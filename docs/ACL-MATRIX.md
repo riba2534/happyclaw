@@ -84,7 +84,10 @@ token（Runner/查询退出即吊销），并拒绝带 `Forwarded`、`X-Forwarde
 Agent 不含宿主机上下文与宿主机 Skills。渠道账号删除、登出或断开时必须清理/更新
 自身连接和绑定，不能影响其他用户或其他账号。飞书扫码建应用的注册
 （`/api/channel-accounts/feishu/registrations/*`）同样只对发起者可见，他人读取或
-取消返回 404，成功后只为发起者建号。
+取消返回 404，成功后只为发起者建号。飞书「升级处理」按钮的设置（`PUT
+/api/channel-accounts/:id/escalation`）同属本人账号；按钮的点击不是 Web 请求，而是飞书卡片回调，
+发起者须通过该群的响应对象（`audience_mode`）检查，且账号、群白名单、卡片三者一致才会发出
+Webhook；开启团队模式的群和私聊没有按钮。
 
 ## 4. 工作区 ACL
 

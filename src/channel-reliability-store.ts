@@ -1335,6 +1335,28 @@ export function getPrimaryStreamingCardForTurn(
   return row ? mapCard(row) : undefined;
 }
 
+/**
+ * The card record behind one provider card message (a button click names the
+ * message). A reply paged across several cards has one record whose message is
+ * the last page; the newest record wins if a message id were ever reused.
+ */
+export function getStreamingCardByMessage(input: {
+  provider: string;
+  accountId: string;
+  messageId: string;
+}): StreamingCardRecord | undefined {
+  const row = requireDatabase()
+    .prepare(
+      `SELECT * FROM streaming_cards
+       WHERE provider = ? AND account_id = ? AND message_id = ?
+       ORDER BY created_at DESC, id DESC LIMIT 1`,
+    )
+    .get(input.provider, input.accountId, input.messageId) as
+    | CardRow
+    | undefined;
+  return row ? mapCard(row) : undefined;
+}
+
 /** The durable Inbox receipt of one provider message. */
 export function getChannelInboxByExternalMessage(input: {
   provider: string;

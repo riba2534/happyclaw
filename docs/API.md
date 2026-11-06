@@ -1095,12 +1095,21 @@ owner 明确拒绝首次设置时可提交
 - `DELETE /api/channel-accounts/:id/paired-chats/:jid`
 - `POST /api/channel-accounts/:id/disconnect`
 - `POST /api/channel-accounts/:id/logout`
+- `PUT /api/channel-accounts/:id/escalation`
 - `POST /api/channel-accounts/feishu/registrations`
 - `GET|DELETE /api/channel-accounts/feishu/registrations/:registrationId`
 
 飞书账号凭证可带 `domain`（`feishu` 或 `lark`，缺省 `feishu`），连接、测试连接和
 开发者后台链接都按它选择飞书或 Lark 的域名；公开账号在 `options.domain` 返回品牌。
 `ownerOpenId` 只能由服务端写入。
+
+`PUT /api/channel-accounts/:id/escalation` 配置飞书回复卡片上的「升级处理」按钮（仅飞书账号，
+其他渠道返回 400）。请求体字段都可省略：`enabled`、`chatIds`（`oc_` 群 ID，最多 500）、
+`buttonLabel`（≤20 字，`null` 清空）、`endpoint`（仅 https）、`secret`（16–256 字符，省略则保持
+原值）。启用时必须已有 `endpoint` 和密钥。成功返回 `{ escalation }`，密钥只以
+`secretConfigured` 表示；公开账号在 `options.escalation` 返回同一份摘要。设置存于账号加密
+凭证的 `escalation` 键，通用的凭证 PATCH 不接受它。保存后无需重连，下一张卡片和下一次点击
+即用新设置。请求格式、签名和幂等约定见[升级处理 Webhook](escalation-webhook.md)。
 
 `feishu/registrations` 扫码一键创建飞书/Lark 应用（OAuth device-code 注册，
 PersonalAgent 应用）。`POST` 请求体 `{ name?, brand? }`，向飞书申请注册码，返回 201

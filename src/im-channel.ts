@@ -14,6 +14,7 @@ import type {
   GroupOwnerView,
 } from './im-group-audience.js';
 import type { FeishuConversationPlan } from './feishu-conversation-policy.js';
+import type { EscalationHostHooks } from './feishu-escalation.js';
 import type { FeishuTransportIssue } from './feishu-connection-conflict.js';
 import type {
   TelegramConnection,
@@ -258,6 +259,8 @@ export interface IMChannelConnectOpts {
   onWeComConnectionStateChange?: (state: WeComConnectionState) => void;
   /** Feishu: read the account owner lazily, so a first-DM claim needs no reconnect. */
   getOwnerOpenId?: () => string | undefined;
+  /** Feishu: the escalate button of the account (docs/escalation-webhook.md). */
+  escalation?: EscalationHostHooks;
   /** Feishu: the App's long connection is taken elsewhere, or `null`: recovered. */
   onTransportIssue?: (issue: FeishuTransportIssue | null) => void;
 }
@@ -402,6 +405,7 @@ export function createFeishuChannel(config: FeishuChannelConfig): IMChannel {
         isGroupOwnerMessage: opts.isGroupOwnerMessage,
         isSenderAllowedInGroup: opts.isSenderAllowedInGroup,
         onCardInterrupt: opts.onCardInterrupt,
+        escalation: opts.escalation,
         onP2pSender: opts.onP2pSender,
         normalizeIncomingJid: opts.normalizeIncomingJid,
         shouldDeferInbound: opts.shouldDeferInbound,
@@ -532,6 +536,7 @@ export function createFeishuChannel(config: FeishuChannelConfig): IMChannel {
       const { StreamingCardController } =
         await import('./feishu-streaming-card.js');
       const target = parseFeishuRouteTarget(chatId);
+      const escalation = await inner.resolveEscalationButton(target.chatId);
       const opts: StreamingCardOptions = {
         client: larkClient,
         chatId: target.chatId,
@@ -542,6 +547,7 @@ export function createFeishuChannel(config: FeishuChannelConfig): IMChannel {
         onCardCreated,
         lifecycle,
         title: options?.title,
+        ...(escalation ? { escalation } : {}),
         // 降级可观测性：卡片连续更新失败进入 error 态时记一条 warn。
         // 终态收口与是否允许静态消息兜底由 controller/index.ts 的严格
         // delivery phase 负责；这里仅补可观测日志。

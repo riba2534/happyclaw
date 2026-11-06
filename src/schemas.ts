@@ -83,6 +83,19 @@ export const ChannelAccountPatchSchema = z.object({
   credentials: ChannelCredentialsSchema.optional(),
 });
 
+/**
+ * The Feishu escalate button of an account (docs/escalation-webhook.md). Every
+ * field is optional; an omitted `secret` keeps the stored one, and the secret
+ * is never returned.
+ */
+export const ChannelEscalationPutSchema = z.object({
+  enabled: z.boolean().optional(),
+  chatIds: z.array(z.string().max(80)).max(500).optional(),
+  buttonLabel: z.string().max(80).nullable().optional(),
+  endpoint: z.string().max(2048).nullable().optional(),
+  secret: z.string().max(512).optional(),
+});
+
 /** Start a one-click Feishu/Lark app creation (device-code registration). */
 export const FeishuAppRegistrationCreateSchema = z.object({
   name: z.string().trim().min(1).max(80).optional(),

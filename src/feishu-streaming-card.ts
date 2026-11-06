@@ -49,6 +49,7 @@ import {
 } from './feishu-card-delivery.js';
 import type {
   AskCardInput,
+  EscalationButtonInput,
   AskQuestionView,
   CardStatus,
   ToolCallStat,
@@ -131,6 +132,12 @@ export interface StreamingCardOptions {
    * the automation's name). Without it the header is a status word.
    */
   title?: string;
+  /**
+   * Put the escalate button on the completed card (an enabled group chat of
+   * an account with an escalation webhook; docs/escalation-webhook.md).
+   * Live and interrupted cards never carry it.
+   */
+  escalation?: EscalationButtonInput;
 }
 
 export interface StreamingCardLifecycleSnapshot {
@@ -2911,6 +2918,7 @@ export class StreamingCardController {
   private readonly onCardCreated?: (messageId: string) => void;
   private readonly lifecycle?: StreamingCardLifecycle;
   private readonly title?: string;
+  private readonly escalation?: EscalationButtonInput;
 
   // CardKit mode
   private useCardKit = false;
@@ -3013,6 +3021,7 @@ export class StreamingCardController {
     this.onCardCreated = opts.onCardCreated;
     this.lifecycle = opts.lifecycle;
     this.title = opts.title?.trim() || undefined;
+    this.escalation = opts.escalation;
     this.idempotencyKey =
       opts.idempotencyKey?.trim() ||
       opts.lifecycle?.idempotencyKey?.trim() ||
@@ -3941,15 +3950,20 @@ export class StreamingCardController {
     state: 'streaming' | 'completed' | 'aborted' = 'streaming',
     neutral = false,
   ): AskCardInput | undefined {
+    const escalation = state === 'completed' ? this.escalation : undefined;
     if (
       state === 'aborted' ||
       !this.askQuestions.length ||
       this.askRendering === 'off'
-    )
-      return undefined;
+    ) {
+      return escalation
+        ? { questions: [], buttons: false, escalation }
+        : undefined;
+    }
     return {
       questions: this.askQuestions,
       buttons: this.askRendering === 'buttons' && !neutral,
+      ...(escalation ? { escalation } : {}),
     };
   }
 

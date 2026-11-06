@@ -474,6 +474,11 @@ import {
   saveChannelAccountSecret,
 } from './channel-account-secrets.js';
 import {
+  ESCALATION_SECRET_KEY,
+  parseStoredEscalation,
+} from './escalation-config.js';
+import { settleAbandonedEscalations } from './escalation-store.js';
+import {
   ensureLegacyDefaultChannelAccount,
   syncDefaultChannelAccountCredentials,
 } from './channel-account-migration.js';
@@ -2829,6 +2834,22 @@ export function removeImGroupRecord(jid: string, reason: string): void {
  * Resolve the workspace folder an IM chat should use for file downloads and
  * execution context. Bound targets take precedence over the source IM folder.
  */
+/** The workspace a chat is bound to and the chat's name, for a webhook body. */
+function resolveEscalationWorkspace(
+  chatJid: string,
+): { folder: string; name: string; chatName?: string } | null {
+  const folder = resolveEffectiveFolder(chatJid);
+  if (!folder) return null;
+  const chat = registeredGroups[chatJid] ?? getRegisteredGroup(chatJid);
+  const workspace =
+    registeredGroups[`web:${folder}`] ?? getRegisteredGroup(`web:${folder}`);
+  return {
+    folder,
+    name: workspace?.name || folder,
+    ...(chat?.name ? { chatName: chat.name } : {}),
+  };
+}
+
 function resolveEffectiveFolder(chatJid: string): string | undefined {
   const group = registeredGroups[chatJid] ?? getRegisteredGroup(chatJid);
   if (!group) return undefined;
@@ -18259,6 +18280,17 @@ async function reloadChannelAccountById(accountId: string): Promise<boolean> {
           onSessionFresh: handleFeishuSessionFresh,
           onMessageRecalled: handleChannelMessageRecalled,
           onCardInterrupt: handleCardInterrupt,
+          escalation: {
+            // Read on every use, so a saved change needs no reconnect.
+            getSettings: () =>
+              parseStoredEscalation(
+                loadChannelAccountSecret(account.secret_ref)?.[
+                  ESCALATION_SECRET_KEY
+                ],
+              ),
+            isTeamModeChat: (jid: string) => mayRunTeamMode(jid),
+            resolveWorkspace: resolveEscalationWorkspace,
+          },
           // The same mutable secret onP2pSender fills on the first DM claim.
           getOwnerOpenId: () => secret.ownerOpenId || undefined,
           onTransportIssue: (issue) => {
@@ -18277,6 +18309,13 @@ async function reloadChannelAccountById(accountId: string): Promise<boolean> {
             const ownerOpenId = secret.ownerOpenId ?? senderOpenId;
             if (!secret.ownerOpenId) {
               secret.ownerOpenId = senderOpenId;
+              // Adopt the webhook settings saved since this connection
+              // started: they change without a reload, and this save would
+              // otherwise write the old copy back.
+              const saved = loadChannelAccountSecret(account.secret_ref)?.[
+                ESCALATION_SECRET_KEY
+              ];
+              if (saved !== undefined) secret[ESCALATION_SECRET_KEY] = saved;
               saveChannelAccountSecret(account.secret_ref, secret);
               if (account.is_legacy_default) {
                 saveFeishuOwnerOpenId(account.owner_user_id, senderOpenId);
@@ -18854,6 +18893,16 @@ async function main(): Promise<void> {
   );
   initDatabase();
   logger.info('Database initialized');
+  try {
+    // An escalation webhook call the old process was making has an unknown
+    // outcome now; the next click retries it with the same idempotency key.
+    const abandoned = settleAbandonedEscalations();
+    if (abandoned > 0) {
+      logger.warn({ abandoned }, 'Settled escalation requests left pending');
+    }
+  } catch (err) {
+    logger.warn({ err }, 'Failed to settle abandoned escalation requests');
+  }
   installSystemMainModelConfigResolver();
   try {
     backfillSystemMainModelBinding();

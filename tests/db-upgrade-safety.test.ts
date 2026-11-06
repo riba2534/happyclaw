@@ -236,6 +236,8 @@ describe('schema version head', () => {
     // by auth-factor-store.ts (schema-v93-auth-factors.test.ts).
     // v94: passkeys, webauthn_credentials, created by auth-factor-store.ts
     // (schema-v94-passkeys.test.ts).
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(94);
+    // v95: escalation_requests, the idempotency fence of the Feishu escalate
+    // button, created by escalation-store.ts (schema-v95-escalation.test.ts).
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(95);
   });
 });
