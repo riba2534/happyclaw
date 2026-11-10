@@ -610,6 +610,8 @@ import {
   HOST_EXECUTION_FORBIDDEN_ERROR,
 } from './host-execution-policy.js';
 import {
+  ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR,
+  canOwnerUseAdditionalMounts,
   parseContainerConfig,
   validateAdditionalMountsStrict,
 } from './mount-security.js';
@@ -7234,16 +7236,16 @@ function registerGroup(jid: string, group: RegisteredGroup): void {
     const currentOwner = group.created_by
       ? getUserById(group.created_by)
       : undefined;
-    if (!canExecuteOnHost(currentOwner)) {
-      throw new Error(
-        'registerGroup: host directory mounts require a currently active administrator owner',
-      );
-    }
     const validated = validateAdditionalMountsStrict(
       additionalMounts,
       group.name,
       group.is_home === true,
     );
+    if (!canOwnerUseAdditionalMounts(currentOwner, validated)) {
+      throw new Error(
+        `registerGroup: ${ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR}`,
+      );
+    }
     group = {
       ...group,
       containerConfig: {

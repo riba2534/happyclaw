@@ -12,6 +12,7 @@ import path from 'path';
 import crypto from 'crypto';
 
 import { DATA_DIR, MOUNT_ALLOWLIST_PATH } from './config.js';
+import { canExecuteOnHost } from './host-execution-policy.js';
 import { logger } from './logger.js';
 import {
   describeStorage,
@@ -29,6 +30,7 @@ import type {
   HostDirectoryMount,
   MountAllowlist,
   StorageSource,
+  User,
 } from './types.js';
 import { isRecord } from './is-record.js';
 
@@ -109,11 +111,28 @@ function validateAllowlistShape(raw: unknown): MountAllowlist {
         `allowedRoots[${index}].nfsDirectMount must be a boolean`,
       );
     }
+    if (
+      entry.allowedUserIds !== undefined &&
+      (!Array.isArray(entry.allowedUserIds) ||
+        !entry.allowedUserIds.every(
+          (id) => typeof id === 'string' && id.trim().length > 0,
+        ))
+    ) {
+      throw new Error(
+        `allowedRoots[${index}].allowedUserIds must be an array of non-empty strings`,
+      );
+    }
+    const allowedUserIds = (entry.allowedUserIds as string[] | undefined)?.map(
+      (id) => id.trim(),
+    );
     return {
       path: entry.path.trim(),
       allowReadWrite: entry.allowReadWrite,
       description: entry.description,
       ...(entry.nfsDirectMount === true ? { nfsDirectMount: true } : {}),
+      ...(allowedUserIds && allowedUserIds.length > 0
+        ? { allowedUserIds }
+        : {}),
     };
   });
 
@@ -631,6 +650,8 @@ export interface MountValidationResult {
   effectiveReadonly?: boolean;
   /** The allowed root (as configured) that opts this path into NFS direct mounting. */
   nfsDirectMountRoot?: string;
+  /** Members the matched allowed root admits; see AllowedRoot.allowedUserIds. */
+  allowedUserIds?: readonly string[];
 }
 
 export function validateMount(
@@ -749,6 +770,9 @@ export function validateMount(
     ...(allowedRoot.nfsDirectMount
       ? { nfsDirectMountRoot: allowedRoot.path }
       : {}),
+    ...(allowedRoot.allowedUserIds
+      ? { allowedUserIds: allowedRoot.allowedUserIds }
+      : {}),
   };
 }
 
@@ -761,6 +785,8 @@ export interface ValidatedAdditionalMount {
   storage?: ResolvedStorage;
   /** Host directories only: the allowed root that opts into NFS direct mounting. */
   nfsDirectMountRoot?: string;
+  /** Host directories only: members the matched allowed root admits. */
+  allowedUserIds?: readonly string[];
   persisted: AdditionalMount;
 }
 
@@ -876,6 +902,9 @@ export function validateAdditionalMountsStrict(
       ...(result.nfsDirectMountRoot
         ? { nfsDirectMountRoot: result.nfsDirectMountRoot }
         : {}),
+      ...(result.allowedUserIds
+        ? { allowedUserIds: result.allowedUserIds }
+        : {}),
       persisted: {
         hostPath: result.realHostPath,
         containerPath: suffix,
@@ -916,19 +945,19 @@ export function validateAdditionalMountsStrict(
   return validated;
 }
 
-/** Compatibility wrapper for callers that only need Docker volume records. */
-export function validateAdditionalMounts(
-  mounts: unknown,
-  groupName: string,
-  isMain: boolean,
-): Array<{
+export interface AdditionalMountVolume {
   hostPath: string;
   containerPath: string;
   readonly: boolean;
   storage?: ResolvedStorage;
   nfsDirectMountRoot?: string;
-}> {
-  return validateAdditionalMountsStrict(mounts, groupName, isMain).map(
+}
+
+/** The Docker volume records of validated additional mounts. */
+export function additionalMountVolumes(
+  validated: readonly ValidatedAdditionalMount[],
+): AdditionalMountVolume[] {
+  return validated.map(
     ({ hostPath, containerPath, readonly, storage, nfsDirectMountRoot }) => ({
       hostPath,
       containerPath,
@@ -938,3 +967,38 @@ export function validateAdditionalMounts(
     }),
   );
 }
+
+/** Compatibility wrapper for callers that only need Docker volume records. */
+export function validateAdditionalMounts(
+  mounts: unknown,
+  groupName: string,
+  isMain: boolean,
+): AdditionalMountVolume[] {
+  return additionalMountVolumes(
+    validateAdditionalMountsStrict(mounts, groupName, isMain),
+  );
+}
+
+/**
+ * Whether a workspace owner, read from the database at the point of use, may
+ * run with these validated additional mounts. An active administrator may use
+ * any of them. An active member may use host directories only, and only when
+ * every one sits under an allowed root that lists the member in
+ * `allowedUserIds`; storage sources stay administrator-only.
+ */
+export function canOwnerUseAdditionalMounts(
+  owner: (Pick<User, 'role' | 'status'> & { id?: string }) | null | undefined,
+  mounts: readonly ValidatedAdditionalMount[],
+): boolean {
+  if (canExecuteOnHost(owner)) return true;
+  if (!owner?.id || owner.role !== 'member' || owner.status !== 'active') {
+    return false;
+  }
+  const ownerId = owner.id;
+  return mounts.every(
+    (mount) => !mount.storage && !!mount.allowedUserIds?.includes(ownerId),
+  );
+}
+
+export const ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR =
+  'Additional mounts require a currently active administrator owner, or a member listed in allowedUserIds of every mounted root';

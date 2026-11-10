@@ -42,6 +42,7 @@ type AllowedRootInput = {
   allowReadWrite: boolean;
   description?: string;
   nfsDirectMount?: unknown;
+  allowedUserIds?: unknown;
 };
 
 function writePolicy(
@@ -66,6 +67,7 @@ async function loadStrictValidator() {
   return {
     validate: security.validateAdditionalMountsStrict,
     ValidationError: security.AdditionalMountValidationError,
+    canOwnerUse: security.canOwnerUseAdditionalMounts,
   };
 }
 
@@ -414,5 +416,90 @@ describe.sequential('validateAdditionalMountsStrict', () => {
     expect(() =>
       validate([mount(source, 'flag')], 'nfs-flag-workspace', false),
     ).toThrow(ValidationError);
+  });
+
+  test('members may use host directories only under roots that list them', async () => {
+    const memberRoot = path.join(allowedRoot, 'members', 'swg');
+    const memberDir = path.join(memberRoot, 'work');
+    const sharedDir = path.join(allowedRoot, 'members-shared');
+    fs.mkdirSync(memberDir, { recursive: true });
+    fs.mkdirSync(sharedDir, { recursive: true });
+    writePolicy([
+      { path: allowedRoot, allowReadWrite: true },
+      {
+        path: memberRoot,
+        allowReadWrite: true,
+        allowedUserIds: [' member-1 '],
+      },
+    ]);
+    const { validate, canOwnerUse } = await loadStrictValidator();
+
+    const own = validate(
+      [mount(memberDir, 'nas', false)],
+      'member-workspace',
+      true,
+    );
+    expect(own[0].allowedUserIds).toEqual(['member-1']);
+    // The member list stays in the allowlist, never in the workspace config.
+    expect(own[0].persisted).toEqual({
+      hostPath: fs.realpathSync(memberDir),
+      containerPath: 'nas',
+      readonly: false,
+    });
+    const mixed = validate(
+      [mount(memberDir, 'nas'), mount(sharedDir, 'shared')],
+      'member-workspace',
+      true,
+    );
+
+    const member = {
+      id: 'member-1',
+      role: 'member',
+      status: 'active',
+    } as const;
+    expect(canOwnerUse(member, own)).toBe(true);
+    expect(canOwnerUse(member, mixed)).toBe(false);
+    expect(canOwnerUse({ ...member, id: 'member-2' }, own)).toBe(false);
+    expect(canOwnerUse({ ...member, status: 'disabled' }, own)).toBe(false);
+    expect(canOwnerUse({ ...member, role: 'guest' }, own)).toBe(false);
+    expect(canOwnerUse({ role: 'member', status: 'active' }, own)).toBe(false);
+    expect(canOwnerUse(undefined, own)).toBe(false);
+    expect(
+      canOwnerUse({ id: 'admin-1', role: 'admin', status: 'active' }, mixed),
+    ).toBe(true);
+    expect(
+      canOwnerUse({ id: 'admin-1', role: 'admin', status: 'disabled' }, own),
+    ).toBe(false);
+  });
+
+  test('storage sources stay administrator-only for members', async () => {
+    const { canOwnerUse } = await loadStrictValidator();
+    const storageMount = {
+      hostPath: 'nfs://nas/export',
+      containerPath: '/workspace/extra/nas',
+      readonly: true,
+      storage: { type: 'nfs' },
+      allowedUserIds: ['member-1'],
+      persisted: { source: 'nas', containerPath: 'nas', readonly: true },
+    } as unknown as Parameters<typeof canOwnerUse>[1][number];
+    expect(
+      canOwnerUse({ id: 'member-1', role: 'member', status: 'active' }, [
+        storageMount,
+      ]),
+    ).toBe(false);
+  });
+
+  test('rejects an allowlist whose allowedUserIds is not a list of ids', async () => {
+    const source = path.join(allowedRoot, 'member-flag');
+    fs.mkdirSync(source, { recursive: true });
+    for (const allowedUserIds of ['member-1', [''], [42]]) {
+      writePolicy([
+        { path: allowedRoot, allowReadWrite: false, allowedUserIds },
+      ]);
+      const { validate, ValidationError } = await loadStrictValidator();
+      expect(() =>
+        validate([mount(source, 'flag')], 'member-flag-workspace', false),
+      ).toThrow(ValidationError);
+    }
   });
 });
