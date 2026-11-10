@@ -542,6 +542,7 @@ import { removeFlowArtifacts } from '../file-manager.js';
 import {
   assertRecordedWorkdirRemovable,
   assignWorkspaceRootDirIfNew,
+  ensureWorkspaceDirs,
   getRecordedWorkdirRecord,
   releaseUnusedWorkdir,
   UnsafeWorkdirError,
@@ -1352,6 +1353,9 @@ groupRoutes.post('/', authMiddleware, async (c) => {
             }
             setRegisteredGroup(jid, group);
             assignWorkspaceRootDirIfNew(jid, group);
+            // The file panel works before the first run: an upload into a new
+            // workspace must find its directory.
+            ensureWorkspaceDirs(folder);
             updateChatName(jid, name);
             deps.getRegisteredGroups()[jid] = group;
             return lockedProfile;

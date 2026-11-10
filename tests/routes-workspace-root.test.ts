@@ -182,6 +182,14 @@ describe('creating workspaces', () => {
     );
   });
 
+  test('a new Container workspace has its directory before the first run', async () => {
+    auth.role = 'member';
+    const { status, json } = await create({ name: 'Upload first' });
+    expect(status).toBe(200);
+    const folder = json.group.folder as string;
+    expect(fs.statSync(path.join(groupsDir, folder)).isDirectory()).toBe(true);
+  });
+
   test('a custom directory inside the workspace root is refused', async () => {
     fs.mkdirSync(path.join(workspaceRoot, 'inside'), { recursive: true });
     const { status, json } = await create({
