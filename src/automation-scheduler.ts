@@ -892,13 +892,25 @@ export class AutomationEngine implements AutomationScheduler {
     automation: Automation,
     run: AutomationRun,
   ): Promise<void> {
-    const sessionJid = run.sessionJid ?? automation.targetSessionJid;
-    const resolved = this.deps.resolveDeliveryRoute({
-      automation,
-      sessionJid,
-      preferredRouteJid: automation.deliveryRouteJid,
-    });
-    const imRoute = isImRoute(resolved) ? resolved : null;
+    // Notices go to the chat of the run's own session when it has one. A
+    // fresh run's session is brand new and a persistent one rarely has a
+    // chat bound to it: those runs are told over the stored route while it
+    // still leads into the workspace (see
+    // AutomationRuntimeDeps.resolveDeliveryRoute). A bound run is resolved
+    // by its session only.
+    const routeFor = (sessionJid: string | null): string | null => {
+      const resolved = this.deps.resolveDeliveryRoute({
+        automation,
+        sessionJid,
+        preferredRouteJid: automation.deliveryRouteJid,
+      });
+      return isImRoute(resolved) ? resolved : null;
+    };
+    const runSessionJid = run.sessionJid ?? automation.targetSessionJid;
+    const sessionRoute = runSessionJid ? routeFor(runSessionJid) : null;
+    const imRoute =
+      sessionRoute ??
+      (automation.sessionMode === 'bound' ? null : routeFor(null));
     const send = (routeJid: string, text: string) =>
       this.deps.sendAutomationNotice({ automation, routeJid, text });
 
