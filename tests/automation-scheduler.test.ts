@@ -1337,3 +1337,203 @@ describe('run lifecycle fixes', () => {
     ]);
   });
 });
+
+describe('results that have no chat of their own', () => {
+  const CHAT = 'telegram:1';
+  const owner: AutomationActor = {
+    kind: 'owner_turn',
+    userId: OWNER,
+    isAdmin: true,
+    workspaceJid: WS,
+    sessionJid: BOUND,
+    sourceRouteJid: CHAT,
+  };
+
+  /**
+   * `chatSession` is the session CHAT is bound to. Like the runtime, a
+   * lookup for another session finds nothing and a workspace lookup (null)
+   * finds the chat.
+   */
+  function world(chatSession: string) {
+    const calls: Array<string | null> = [];
+    const fixture = setup('2026-10-30T00:00:00Z', {
+      resolveDeliveryRoute: ({ sessionJid, preferredRouteJid }) => {
+        calls.push(sessionJid);
+        return sessionJid === null || sessionJid === chatSession
+          ? preferredRouteJid
+          : null;
+      },
+    });
+    const { clock, engine, service, runtime } = fixture;
+    const fire = async (automationId: string) => {
+      clock.advance(60_000);
+      const run = await service.runNow(web, automationId);
+      await engine.idle();
+      return run;
+    };
+    const settle = async (
+      automationId: string,
+      outcome: Parameters<typeof service.runSink.onRunInputSettled>[1],
+    ) => {
+      const run = await fire(automationId);
+      calls.length = 0;
+      service.runSink.onRunInputSettled(run.id, outcome);
+      await new Promise((resolve) => setImmediate(resolve));
+      return run;
+    };
+    const texts = () => runtime.notices.map((n) => n.text);
+    return { ...fixture, calls, fire, settle, texts };
+  }
+
+  function boundAgent(
+    service: ReturnType<typeof setup>['service'],
+    extra: Record<string, unknown> = {},
+  ) {
+    return service.create(owner, {
+      workspaceJid: WS,
+      ...harness.draft({
+        name: 'news',
+        sessionMode: 'bound',
+        schedule: { kind: 'manual' },
+        ...extra,
+      }),
+      targetSessionJid: BOUND,
+    });
+  }
+
+  function boundScript(
+    service: ReturnType<typeof setup>['service'],
+    name: string,
+    scriptCommand: string,
+  ) {
+    return service.create(owner, {
+      workspaceJid: WS,
+      ...harness.draft({
+        name,
+        prompt: null,
+        execution: 'script',
+        scriptCommand,
+        sessionMode: 'bound',
+        schedule: { kind: 'manual' },
+      }),
+      targetSessionJid: BOUND,
+    });
+  }
+
+  test('a bound run whose session has no chat is told on the stored route', async () => {
+    // The chat that created the automation is now bound to another session
+    // of the workspace: the run still answers in BOUND, on the Web only.
+    const w = world(`${WS}#agent:other`);
+    const a = boundAgent(w.service);
+    const run = await w.settle(a.id, {
+      status: 'success',
+      resultText: '今日十条要闻',
+    });
+    // Never a live answer in a chat that belongs to another session.
+    expect(w.runtime.injected.at(-1)?.deliveryRouteJid).toBeNull();
+    expect(store.getAutomationRun(run.id)?.sessionJid).toBe(BOUND);
+    expect(w.calls).toEqual([BOUND, null]);
+    expect(w.runtime.notices).toEqual([
+      { routeJid: CHAT, text: '自动化「news」已完成：今日十条要闻' },
+    ]);
+
+    await w.settle(a.id, { status: 'failed', error: 'boom' });
+    await w.settle(a.id, { status: 'success', resultText: null });
+    expect(w.texts().slice(1)).toEqual([
+      '自动化「news」运行失败：boom',
+      '自动化「news」已恢复正常',
+      '自动化「news」已完成，结果见会话',
+    ]);
+  });
+
+  test('a bound run whose session has the chat answered there and is not announced', async () => {
+    const w = world(BOUND);
+    const a = boundAgent(w.service);
+    await w.settle(a.id, { status: 'success', resultText: '今日十条要闻' });
+    expect(w.runtime.injected.at(-1)?.deliveryRouteJid).toBe(CHAT);
+    // Resolved by its session; the workspace is not asked.
+    expect(w.calls).toEqual([BOUND]);
+    expect(w.runtime.notices).toEqual([]);
+  });
+
+  test('a quiet or silent run is not announced, whatever chat its session has', async () => {
+    const w = world(`${WS}#agent:other`);
+    const quiet = boundAgent(w.service, { silentWhenIdle: true });
+    await w.settle(quiet.id, { status: 'success', resultText: '无变化' });
+    const loud = boundAgent(w.service, { name: 'patrol' });
+    await w.settle(loud.id, {
+      status: 'success',
+      resultText: null,
+      silent: true,
+    });
+    expect(w.runtime.notices).toEqual([]);
+  });
+
+  test('a stored route that no longer leads into the workspace is never used', async () => {
+    const calls: Array<string | null> = [];
+    const { engine, service, runtime } = setup('2026-10-30T00:00:00Z', {
+      resolveDeliveryRoute: ({ sessionJid }) => {
+        calls.push(sessionJid);
+        return null;
+      },
+    });
+    const a = boundAgent(service);
+    const run = await service.runNow(web, a.id);
+    await engine.idle();
+    service.runSink.onRunInputSettled(run.id, {
+      status: 'success',
+      resultText: '今日十条要闻',
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(calls).toEqual([BOUND, BOUND, null]);
+    expect(runtime.notices).toEqual([]);
+  });
+
+  test("a script's output is told on the route; a script that printed nothing tells nothing", async () => {
+    // Whichever session the chat is bound to: the output of a script is only
+    // ever posted into its session.
+    for (const chatSession of [BOUND, `${WS}#agent:other`]) {
+      const w = world(chatSession);
+      const printed = boundScript(w.service, 'sync', 'echo "曲库有更新"');
+      const nothing = boundScript(w.service, 'backup', 'true');
+      await w.fire(printed.id);
+      await w.fire(nothing.id);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(store.listAutomationRuns(nothing.id, 1)[0]).toMatchObject({
+        status: 'success',
+        resultText: null,
+      });
+      expect(w.runtime.notices).toEqual([
+        { routeJid: CHAT, text: '自动化「sync」已完成：曲库有更新' },
+      ]);
+      // Both still post into the session, as before.
+      expect(w.runtime.scripts.map((s) => s.text).sort()).toEqual([
+        '曲库有更新',
+        '（脚本没有输出）',
+      ]);
+    }
+  });
+
+  test('a failing script is told once per streak and its recovery once, even when it prints nothing', async () => {
+    const w = world(`${WS}#agent:other`);
+    const flag = path.join(root, `backup-ok-${Date.now()}`);
+    const a = boundScript(
+      w.service,
+      'backup',
+      `test -e ${JSON.stringify(flag)} || exit 3`,
+    );
+    await w.fire(a.id);
+    await w.fire(a.id);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.texts()).toEqual(['自动化「backup」运行失败：脚本退出码 3']);
+
+    fs.writeFileSync(flag, '');
+    await w.fire(a.id);
+    await w.fire(a.id);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.texts()).toEqual([
+      '自动化「backup」运行失败：脚本退出码 3',
+      '自动化「backup」已恢复正常',
+    ]);
+  });
+});

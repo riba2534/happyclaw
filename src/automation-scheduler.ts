@@ -892,12 +892,13 @@ export class AutomationEngine implements AutomationScheduler {
     automation: Automation,
     run: AutomationRun,
   ): Promise<void> {
-    // Notices go to the chat of the run's own session when it has one. A
-    // fresh run's session is brand new and a persistent one rarely has a
-    // chat bound to it: those runs are told over the stored route while it
-    // still leads into the workspace (see
-    // AutomationRuntimeDeps.resolveDeliveryRoute). A bound run is resolved
-    // by its session only.
+    // Notices go to the chat of the run's own session when it has one. Most
+    // runs have none: a fresh run's session is brand new, a persistent one
+    // rarely has a chat bound to it, and a bound session may have none
+    // either, for instance because the chat that created the automation is
+    // bound to another session of the workspace. Those are told over the
+    // stored route while it still leads into the workspace (see
+    // AutomationRuntimeDeps.resolveDeliveryRoute).
     const routeFor = (sessionJid: string | null): string | null => {
       const resolved = this.deps.resolveDeliveryRoute({
         automation,
@@ -908,9 +909,7 @@ export class AutomationEngine implements AutomationScheduler {
     };
     const runSessionJid = run.sessionJid ?? automation.targetSessionJid;
     const sessionRoute = runSessionJid ? routeFor(runSessionJid) : null;
-    const imRoute =
-      sessionRoute ??
-      (automation.sessionMode === 'bound' ? null : routeFor(null));
+    const imRoute = sessionRoute ?? routeFor(null);
     const send = (routeJid: string, text: string) =>
       this.deps.sendAutomationNotice({ automation, routeJid, text });
 
@@ -935,14 +934,21 @@ export class AutomationEngine implements AutomationScheduler {
     if (recovered) {
       await send(imRoute, `自动化「${automation.name}」已恢复正常`);
     }
-    if (automation.sessionMode !== 'bound' && !run.silenced) {
-      const summary = summarize(run.resultText);
-      await send(
-        imRoute,
-        summary
-          ? `自动化「${automation.name}」已完成：${summary}`
-          : `自动化「${automation.name}」已完成，结果见会话`,
-      );
+    // Only a bound agent run answers on an IM route, and only when its
+    // session has a chat: that answer is its own delivery. Any other result
+    // is told here; a script's output in particular is only ever posted into
+    // its session.
+    const answeredInChat =
+      automation.sessionMode === 'bound' &&
+      automation.execution === 'agent' &&
+      sessionRoute !== null;
+    if (answeredInChat || run.silenced) return;
+    const summary = summarize(run.resultText);
+    if (summary) {
+      await send(imRoute, `自动化「${automation.name}」已完成：${summary}`);
+    } else if (automation.execution === 'agent') {
+      // A script that printed nothing has nothing to tell.
+      await send(imRoute, `自动化「${automation.name}」已完成，结果见会话`);
     }
   }
 
