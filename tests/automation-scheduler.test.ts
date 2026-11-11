@@ -632,6 +632,133 @@ describe('notices', () => {
     expect(service.get(web, a.id).unreadRuns).toBe(1);
     expect(runtime.notices).toHaveLength(1);
   });
+
+  test('a success the agent ended without a visible answer is a quiet run', async () => {
+    const { clock, engine, service, runtime } = setup();
+    // Not in quiet mode: an ordinary success of this automation is unread
+    // and announced on its route.
+    const a = service.create(
+      {
+        kind: 'owner_turn',
+        userId: OWNER,
+        isAdmin: true,
+        workspaceJid: WS,
+        sessionJid: BOUND,
+        sourceRouteJid: 'feishu:oc_4',
+      },
+      { workspaceJid: WS, ...harness.draft({ schedule: { kind: 'manual' } }) },
+    );
+    const silent = await service.runNow(web, a.id);
+    await engine.idle();
+    expect(service.runSink.isRunSilenced(silent.id)).toBe(false);
+    service.runSink.onRunInputSettled(silent.id, {
+      status: 'success',
+      resultText: null,
+      silent: true,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(store.getAutomationRun(silent.id)).toMatchObject({
+      status: 'success',
+      silenced: true,
+      resultText: null,
+    });
+    expect(store.getAutomationRun(silent.id)?.readAt).not.toBeNull();
+    expect(service.get(web, a.id).unreadRuns).toBe(0);
+    expect(runtime.notices).toHaveLength(0);
+
+    // The next run answers visibly: unread and announced as before.
+    clock.advance(60_000);
+    const loud = await service.runNow(web, a.id);
+    await engine.idle();
+    service.runSink.onRunInputSettled(loud.id, {
+      status: 'success',
+      resultText: '通过 1 条改名申请',
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(store.getAutomationRun(loud.id)?.silenced).toBe(false);
+    expect(service.get(web, a.id).unreadRuns).toBe(1);
+    expect(runtime.notices.map((n) => n.text)).toEqual([
+      '自动化「日报」已完成：通过 1 条改名申请',
+    ]);
+  });
+
+  test('silent only applies to a success', async () => {
+    const { engine, service, runtime } = setup();
+    const a = service.create(
+      {
+        kind: 'owner_turn',
+        userId: OWNER,
+        isAdmin: true,
+        workspaceJid: WS,
+        sessionJid: BOUND,
+        sourceRouteJid: 'feishu:oc_5',
+      },
+      { workspaceJid: WS, ...harness.draft({ schedule: { kind: 'manual' } }) },
+    );
+    const run = await service.runNow(web, a.id);
+    await engine.idle();
+    engine.finishRun(run.id, 'failed', { error: 'boom', silent: true });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(store.getAutomationRun(run.id)).toMatchObject({
+      status: 'failed',
+      silenced: false,
+      readAt: null,
+    });
+    expect(runtime.notices.map((n) => n.text)).toEqual([
+      '自动化「日报」运行失败：boom',
+    ]);
+  });
+
+  test('in quiet mode an escalated run stays escalated through a silent final', async () => {
+    const { engine, service, runtime, clock } = setup();
+    const a = service.create(
+      {
+        kind: 'owner_turn',
+        userId: OWNER,
+        isAdmin: true,
+        workspaceJid: WS,
+        sessionJid: BOUND,
+        sourceRouteJid: 'feishu:oc_6',
+      },
+      {
+        workspaceJid: WS,
+        ...harness.draft({
+          schedule: { kind: 'manual' },
+          silentWhenIdle: true,
+        }),
+      },
+    );
+    const run = await service.runNow(web, a.id);
+    await engine.idle();
+    await service.handleIpc(
+      {
+        kind: 'automation_run',
+        workspaceJid: WS,
+        sessionJid: run.sessionJid ?? BOUND,
+        automationId: a.id,
+        runId: run.id,
+      },
+      {
+        type: 'automation_notify_current_run',
+        requestId: 'n2',
+        timestamp: clock.iso(),
+      },
+    );
+    service.runSink.onRunInputSettled(run.id, {
+      status: 'success',
+      resultText: null,
+      silent: true,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(store.getAutomationRun(run.id)).toMatchObject({
+      status: 'success',
+      silenced: false,
+      readAt: null,
+    });
+    expect(runtime.notices.map((n) => n.text)).toEqual([
+      '自动化「日报」已完成，结果见会话',
+    ]);
+  });
 });
 
 describe('startup', () => {

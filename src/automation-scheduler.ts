@@ -829,14 +829,24 @@ export class AutomationEngine implements AutomationScheduler {
   finishRun(
     runId: string,
     status: AutomationRunStatus,
-    fields: { resultText?: string | null; error?: string | null } = {},
+    fields: {
+      resultText?: string | null;
+      error?: string | null;
+      /** A success the agent ended without a visible answer: a quiet run. */
+      silent?: boolean;
+    } = {},
   ): AutomationRun | null {
     const now = this.now();
     const nowIso = now.toISOString();
     const settled = inAutomationTransaction(() => {
       const run = getAutomationRun(runId);
       if (!run || isTerminalRunStatus(run.status)) return null;
+      const automation = getAutomation(run.automationId);
       run.status = status;
+      // In quiet mode the run is already quiet unless the agent escalated
+      // it, and an escalation stands.
+      if (status === 'success' && fields.silent && !automation?.silentWhenIdle)
+        run.silenced = true;
       run.finishedAt = nowIso;
       run.resultText = fields.resultText ?? run.resultText;
       run.error = fields.error ?? run.error;
@@ -848,7 +858,6 @@ export class AutomationEngine implements AutomationScheduler {
         run.readAt = nowIso;
       }
       saveAutomationRun(run);
-      const automation = getAutomation(run.automationId);
       if (!automation) return { run, automation: null };
       automation.lastFinishedAt = nowIso;
       if (automation.status === 'active') {
@@ -937,7 +946,10 @@ export class AutomationEngine implements AutomationScheduler {
     onRunInputSettled: (runId, outcome) => {
       switch (outcome.status) {
         case 'success':
-          this.finishRun(runId, 'success', { resultText: outcome.resultText });
+          this.finishRun(runId, 'success', {
+            resultText: outcome.resultText,
+            silent: outcome.silent,
+          });
           break;
         case 'failed':
         case 'interrupted':

@@ -192,7 +192,15 @@ export type AutomationWsEvent =
 // ─── Core side, implemented by automation-service.ts, used by the runtime
 
 export type AutomationRunOutcome =
-  | { status: 'success'; resultText: string | null }
+  | {
+      status: 'success';
+      resultText: string | null;
+      /**
+       * The agent ended the turn with nothing but `<internal>` blocks: the
+       * run succeeds as a quiet one (born read, no IM delivery).
+       */
+      silent?: boolean;
+    }
   | { status: 'failed'; error: string }
   | {
       status: 'cancelled';
