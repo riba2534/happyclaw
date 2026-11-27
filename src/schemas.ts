@@ -226,7 +226,7 @@ export const MessageAttachmentSchema = z.object({
 });
 
 // 单条消息文本上限 64 KB：覆盖正常超长粘贴 / 长 prompt（远超普通 IM 的 4-5KB
-// 限制），但又远低于 WS frame 上限和 attachments 上限，配合 ws maxPayload 8MiB
+// 限制），但又远低于 WS frame 上限和 attachments 上限，配合 ws maxPayload 72MiB
 // 防止认证 DoS（详见 src/web.ts setupWebSocket 注释）。
 const MAX_MESSAGE_CONTENT_LENGTH = 64 * 1024;
 

@@ -1421,13 +1421,13 @@ export function evaluateWsSpawnCommandAccess(
 }
 
 function setupWebSocket(server: any): WebSocketServer {
-  // 8 MiB 上限：覆盖单条消息含 10 张 5MB base64 image 的合法上限（~70MB 是
+  // 72 MiB 上限：覆盖单条消息含 10 张 5MB 图片（base64 约 6.7MB/张）的合法上限（~70MB 是
   // attachments 上限里的极端情形——通过 schema 上的 attachments.max(10) 控制
   // 而不是把 ws frame 单帧打到 100MB），也防止认证用户用单帧 OOM 服务器
   // （ws 库默认 100 MiB；详见 node_modules/ws/lib/websocket-server.js）。
   const wss = new WebSocketServer({
     noServer: true,
-    maxPayload: 8 * 1024 * 1024,
+    maxPayload: 72 * 1024 * 1024,
   });
 
   // 心跳：保活反代/NAT 会掐掉的空闲 upgraded 连接，并回收 TCP 半开的死连接。
