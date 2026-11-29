@@ -1,7 +1,8 @@
 // The share-image dialog over one reply (no backend):
 //   ?reply=short   fits the phone card
 //          medium  fits the phone card, too tall to export it at 2x
-//          long    cut on the phone card, whole on the 720 card
+//          long    cut on the phone card, whole on the 720 card, too tall
+//                  for one 2x image there
 //          huge    cut on the 720 card too, in under 30,000 characters
 import { createRoot } from 'react-dom/client';
 import { ShareImageDialog } from '../../src/components/chat/ShareImageDialog';
