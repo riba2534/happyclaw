@@ -196,39 +196,22 @@ const errorName = (err: unknown) => (err as { name?: unknown } | null)?.name;
 /** A fetch or share sheet cancelled on purpose (by code or by the user). */
 export const isAbortError = (err: unknown) => errorName(err) === 'AbortError';
 
-// Some browsers drop downloads started in the same instant; space them out.
-const DOWNLOAD_SPACING_MS = 300;
-
 /**
- * Save fetched or generated images: the share sheet where that is the way
- * to Photos (one sheet for all of them), downloads otherwise. WebKit opens
- * the sheet only within a tap's user activation, so call this in the tap's
- * handler before any `await`. A sheet refused for want of one falls back to
- * the downloads; one the user dismisses ends quietly.
+ * Save a fetched image: the share sheet where that is the way to Photos,
+ * a download otherwise. WebKit opens the sheet only within a tap's user
+ * activation, so call this in the tap's handler before any `await`. A sheet
+ * refused for want of one falls back to the download; one the user
+ * dismisses ends quietly.
  */
-export async function saveImageFiles(files: File[]): Promise<void> {
-  if (files.length === 0) return;
-  if (prefersShareSheet() && navigator.canShare?.({ files })) {
+export async function saveImageFile(file: File): Promise<void> {
+  if (prefersShareSheet() && navigator.canShare?.({ files: [file] })) {
     try {
-      await navigator.share({ files });
+      await navigator.share({ files: [file] });
       return;
     } catch (err) {
       if (isAbortError(err)) return;
       if (errorName(err) !== 'NotAllowedError') throw err;
     }
   }
-  files.forEach((file, i) => {
-    if (i === 0) triggerBlobDownload(file, file.name);
-    else {
-      setTimeout(
-        () => triggerBlobDownload(file, file.name),
-        i * DOWNLOAD_SPACING_MS,
-      );
-    }
-  });
-}
-
-/** `saveImageFiles` for one image. */
-export function saveImageFile(file: File): Promise<void> {
-  return saveImageFiles([file]);
+  triggerBlobDownload(file, file.name);
 }
