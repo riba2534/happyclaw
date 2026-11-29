@@ -7,6 +7,7 @@ import {
   DownloadError,
   fetchImageFile,
   saveImageFile,
+  saveImageFiles,
 } from './download';
 import {
   PNG,
@@ -164,6 +165,35 @@ describe('saveImageFile', () => {
     await expect(saveImageFile(file())).rejects.toMatchObject({
       name: 'DataError',
     });
+    expect(downloads).toEqual([]);
+  });
+});
+
+describe('saveImageFiles', () => {
+  const files = () =>
+    ['a-1.png', 'a-2.png', 'a-3.png'].map(
+      (name) => new File([new Uint8Array(PNG)], name, { type: 'image/png' }),
+    );
+
+  test('off iOS it downloads each, in order, spaced out', async () => {
+    vi.useFakeTimers();
+    try {
+      await saveImageFiles(files());
+      // The first starts within the tap.
+      expect(downloads).toEqual(['a-1.png']);
+      vi.runAllTimers();
+      expect(downloads).toEqual(['a-1.png', 'a-2.png', 'a-3.png']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('on iOS one share sheet takes them all', async () => {
+    const share = stubShare();
+    const saved = files();
+    await saveImageFiles(saved);
+    expect(share).toHaveBeenCalledTimes(1);
+    expect(share).toHaveBeenCalledWith({ files: saved });
     expect(downloads).toEqual([]);
   });
 });
