@@ -50,17 +50,28 @@ async function share(page: Page, reply: string): Promise<Export> {
     const footerRect = footer.getBoundingClientRect();
     const scaleX = img.naturalWidth / cardRect.width;
     const scaleY = img.naturalHeight / cardRect.height;
-    const canvas = document.createElement('canvas');
-    canvas.width = img.naturalWidth;
-    canvas.height = img.naturalHeight;
-    const ctx = canvas.getContext('2d')!;
-    ctx.drawImage(img, 0, 0);
     // Body text starts 24px in; the footer caption is centred, well clear.
     const left = Math.ceil(24 * scaleX);
     const right = Math.floor(46 * scaleX);
     const top = Math.ceil((footerRect.top - cardRect.top + 3) * scaleY);
     const bottom = Math.floor((footerRect.bottom - cardRect.top - 3) * scaleY);
-    const pixels = ctx.getImageData(left, top, right - left, bottom - top).data;
+    // Only that strip: the whole image can be taller than a canvas allows.
+    const canvas = document.createElement('canvas');
+    canvas.width = right - left;
+    canvas.height = bottom - top;
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(
+      img,
+      left,
+      top,
+      canvas.width,
+      canvas.height,
+      0,
+      0,
+      canvas.width,
+      canvas.height,
+    );
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
     let footerInk = 0;
     for (let i = 0; i < pixels.length; i += 4) {
       if (pixels[i] + pixels[i + 1] + pixels[i + 2] < 3 * 160) footerInk += 1;

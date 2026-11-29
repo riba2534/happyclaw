@@ -197,7 +197,8 @@ const errorName = (err: unknown) => (err as { name?: unknown } | null)?.name;
 export const isAbortError = (err: unknown) => errorName(err) === 'AbortError';
 
 /**
- * Save a fetched image: the share sheet where that is the way to Photos,
+ * Save a fetched or generated image: the share sheet where that is the
+ * way to Photos,
  * a download otherwise. WebKit opens the sheet only within a tap's user
  * activation, so call this in the tap's handler before any `await`. A sheet
  * refused for want of one falls back to the download; one the user

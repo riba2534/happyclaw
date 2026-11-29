@@ -354,17 +354,22 @@ function loadCardImage(url: string): Promise<HTMLImageElement> {
   });
 }
 
-/** Draws the card and its image overlays, in CSS px, onto `ctx`. */
+/**
+ * Draws the card and its image overlays, in CSS px, onto `ctx`; overlays
+ * wholly outside `rows` are skipped.
+ */
 function paintCard(
   ctx: CanvasRenderingContext2D,
   svg: HTMLImageElement,
   overlays: LoadedOverlay[],
   width: number,
   height: number,
+  rows: [number, number] = [0, height],
 ) {
   ctx.drawImage(svg, 0, 0, width, height);
   // In DOM order: a later image is drawn over an earlier one.
   for (const { overlay, img } of overlays) {
+    if (overlay.y >= rows[1] || overlay.y + overlay.height <= rows[0]) continue;
     ctx.save();
     if (overlay.clip) {
       const [top, bottom] = overlay.clip;
@@ -381,17 +386,22 @@ function paintCard(
 // what iOS allows.
 const BAND_ROWS = 1024;
 
+/** The dialog closed while its image was still being drawn. */
+class ShareImageCancelled extends Error {}
+
 /**
  * The card as one PNG at `ratio`. The image is drawn a band of rows at a time
  * on a small canvas and encoded as it goes, so its height is not bound by the
  * largest canvas a browser allows. A browser without the encoder draws it on
- * one canvas, at a lower ratio where that canvas would be too large.
+ * one canvas, at a lower ratio where that canvas would be too large. Once
+ * `wanted` turns false the next band stops the work.
  */
 async function renderCardPng(
   card: HTMLElement,
   svg: HTMLImageElement,
   overlays: LoadedOverlay[],
   ratio: number,
+  wanted: () => boolean,
 ): Promise<Blob> {
   const rect = card.getBoundingClientRect();
   const cssWidth = svg.naturalWidth || rect.width;
@@ -430,11 +440,15 @@ async function renderCardPng(
       width,
       height,
       (y, count) => {
+        if (!wanted()) throw new ShareImageCancelled();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, width, count);
         ctx.setTransform(ratio, 0, 0, ratio, 0, -y);
-        paintCard(ctx, svg, overlays, cssWidth, cssHeight);
+        paintCard(ctx, svg, overlays, cssWidth, cssHeight, [
+          y / ratio,
+          (y + count) / ratio,
+        ]);
         return ctx.getImageData(0, 0, width, count).data;
       },
       BAND_ROWS,
@@ -557,12 +571,14 @@ export function ShareImageDialog({
         svg,
         await loadOverlays(imageOverlays),
         plan.pixelRatio,
+        () => open.current,
       );
       // A URL only for an image the open dialog shows, so none outlives it.
       if (!open.current) return;
       setImage({ blob, url: URL.createObjectURL(blob) });
       setState('preview');
     } catch (err) {
+      if (err instanceof ShareImageCancelled) return;
       setState('error');
       setErrorMsg(err instanceof Error ? err.message : '生成图片失败');
     }
