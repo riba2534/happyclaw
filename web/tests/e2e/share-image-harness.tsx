@@ -4,6 +4,7 @@
 //          long    cut on the phone card, whole on the 720 card, too tall
 //                  for one 2x image there
 //          huge    cut on the 720 card too, in under 30,000 characters
+//          images  cut on the 720 card within a run of dark pictures
 import { createRoot } from 'react-dom/client';
 import { ShareImageDialog } from '../../src/components/chat/ShareImageDialog';
 import type { Message } from '../../src/stores/chat';
@@ -22,12 +23,19 @@ function paragraphs(count: number, sentences: number): string {
   ).join('\n\n');
 }
 
+// A dark 600×400 picture, inline so the harness needs no server.
+const PICTURE = `data:image/svg+xml,${encodeURIComponent(
+  "<svg xmlns='http://www.w3.org/2000/svg' width='600' height='400'><rect width='600' height='400' fill='#334155'/></svg>",
+)}`;
+
 const replies: Record<string, string> = {
   short: paragraphs(4, 3),
   medium: paragraphs(60, 3),
   long: paragraphs(160, 3),
   // One line each: tall for its length.
   huge: paragraphs(800, 0),
+  // One paragraph of pictures, one per line, running past the cut.
+  images: `${paragraphs(20, 3)}\n\n${Array(70).fill(`![](${PICTURE})`).join(' ')}`,
 };
 
 const reply = new URLSearchParams(window.location.search).get('reply');

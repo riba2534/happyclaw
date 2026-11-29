@@ -145,6 +145,7 @@ export interface ShareImagePage {
 export const SHARE_PAGE_GAP = 20;
 // A cut looks for its widest free gap this far back from an even split.
 const CUT_WINDOW = 0.25;
+// A page that ends in a gap before the window is at least half this long.
 const MIN_PAGE_CONTENT = 200;
 
 /** The rows between `top` and `bottom` that no span covers. */
@@ -201,7 +202,7 @@ function chooseCut(
     const [a, b] = gaps[i];
     if (a >= limit) continue;
     const y = Math.min((a + b) / 2, limit);
-    if (y > start + MIN_PAGE_CONTENT / 2) return y;
+    if (y > start + Math.min(room, MIN_PAGE_CONTENT) / 2) return y;
     break;
   }
   return limit;
@@ -224,7 +225,7 @@ export function planSharePages(
   }
   const footer = height - contentBottom;
   const room = Math.max(
-    MIN_PAGE_CONTENT,
+    1,
     pageHeight - contentTop - footer - 2 * SHARE_PAGE_GAP,
   );
   const gaps = freeGaps(solid, contentTop, contentBottom);

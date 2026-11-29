@@ -175,6 +175,15 @@ test.describe('share image', () => {
     expect(shared.clipped).toBe(false);
     expect(shared.faded).toBe(false);
     expectSharpPages(shared);
+
+    // A page saves on its own, named by its number.
+    const download = page.waitForEvent('download');
+    await page
+      .getByRole('figure')
+      .nth(1)
+      .getByRole('button', { name: '保存' })
+      .click();
+    expect((await download).suggestedFilename()).toMatch(/^share-\d+-2\.png$/);
   });
 
   test('a reply cut on any card fades out above the footer, not over it', async ({
@@ -187,6 +196,14 @@ test.describe('share image', () => {
     expect(shared.cardWidth).toBe(720);
     expect(shared.clipped).toBe(true);
     expect(shared.faded).toBe(true);
+    expectSharpPages(shared);
+  });
+
+  test('pictures past the cut stay out of every page’s footer', async ({
+    page,
+  }) => {
+    const shared = await share(page, 'images');
+    expect(shared.clipped).toBe(true);
     expectSharpPages(shared);
   });
 });

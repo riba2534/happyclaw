@@ -50,6 +50,8 @@ interface ImageOverlay {
   y: number;
   width: number;
   height: number;
+  /** Rows (card coordinates) the image shows in: the reply's visible area. */
+  clip?: [number, number];
 }
 
 /**
@@ -282,10 +284,28 @@ function isSafeImageOverlay(
   return overlay !== null && isSafeOverlayImageSrc(overlay.src);
 }
 
+/**
+ * The card's images to paint over its SVG. One in the reply is kept to the
+ * reply's visible area, and one wholly past a cut reply's end is left out:
+ * the content area hides it, so it must not land on the footer.
+ */
 function collectImageOverlays(container: HTMLElement): ImageOverlay[] {
   const rootRect = container.getBoundingClientRect();
+  const body = container.querySelector('[data-share-card-body]');
+  const bodyRect = body?.getBoundingClientRect();
   return Array.from(container.querySelectorAll('img'))
-    .map((img) => getImageContentRect(img, rootRect))
+    .map((img) => {
+      const overlay = getImageContentRect(img, rootRect);
+      if (!overlay || !body || !bodyRect || !body.contains(img)) return overlay;
+      const clip: [number, number] = [
+        bodyRect.top - rootRect.top,
+        bodyRect.bottom - rootRect.top,
+      ];
+      if (overlay.y >= clip[1] || overlay.y + overlay.height <= clip[0]) {
+        return null;
+      }
+      return { ...overlay, clip };
+    })
     .filter(isSafeImageOverlay);
 }
 
@@ -348,7 +368,9 @@ function measureSections(card: HTMLElement): ShareCardSections {
 }
 
 // Drawn whole: a page break never runs through one of these.
-const SOLID_SELECTOR = 'img, svg, canvas, video, iframe, input, .katex';
+// Inline code, keys and highlights add a box around their text.
+const SOLID_SELECTOR =
+  'img, svg, canvas, video, iframe, input, .katex, :not(pre) > code, kbd, mark';
 
 /**
  * The rows of the reply a page break must not cut: each line of text and
@@ -440,6 +462,18 @@ async function paintPage(
     // Overlays in DOM order: a later image is drawn over an earlier one.
     for (const { overlay, img } of overlays) {
       if (overlay.y + overlay.height <= from || overlay.y >= to) continue;
+      ctx.save();
+      if (overlay.clip) {
+        const [top, bottom] = overlay.clip;
+        ctx.beginPath();
+        ctx.rect(
+          0,
+          (top - from + at) * ratio,
+          canvas.width,
+          (bottom - top) * ratio,
+        );
+        ctx.clip();
+      }
       ctx.drawImage(
         img,
         overlay.x * ratio,
@@ -447,6 +481,7 @@ async function paintPage(
         overlay.width * ratio,
         overlay.height * ratio,
       );
+      ctx.restore();
     }
     ctx.restore();
   }
@@ -492,6 +527,7 @@ export function ShareImageDialog({
   const [clipped, setClipped] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const cardRef = useRef<HTMLDivElement>(null);
+  const open = useRef(true);
   // Decided once: switching layouts mid-render would measure a stale card.
   const isPhone = useIsPhone();
   const [phone] = useState(isPhone);
@@ -585,25 +621,35 @@ export function ShareImageDialog({
         }),
       );
       const overlays = await loadOverlays(imageOverlays);
-      const rendered: SharePage[] = [];
+      const blobs: Blob[] = [];
       for (const [i, page] of layout.entries()) {
-        const blob = await paintPage(
-          el,
-          svg,
-          overlays,
-          page,
-          plan.pixelRatio,
-          layout.length > 1 ? `${i + 1} / ${layout.length}` : null,
+        blobs.push(
+          await paintPage(
+            el,
+            svg,
+            overlays,
+            page,
+            plan.pixelRatio,
+            layout.length > 1 ? `${i + 1} / ${layout.length}` : null,
+          ),
         );
-        rendered.push({ blob, url: URL.createObjectURL(blob) });
       }
-      setPages(rendered);
+      // URLs only for pages the open dialog shows, so none outlives it.
+      if (!open.current) return;
+      setPages(blobs.map((blob) => ({ blob, url: URL.createObjectURL(blob) })));
       setState('preview');
     } catch (err) {
       setState('error');
       setErrorMsg(err instanceof Error ? err.message : '生成图片失败');
     }
   }, [baseWidth, phone]);
+
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     generate();
@@ -616,16 +662,17 @@ export function ShareImageDialog({
 
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
 
-  const handleSave = () => {
+  /** Saves the pages at `indices`, or all of them. */
+  const handleSave = (indices = pages.map((_, i) => i)) => {
     const stamp = Date.now();
-    const files = pages.map(
-      (page, i) =>
+    const files = indices.map(
+      (i) =>
         new File(
-          [page.blob],
+          [pages[i].blob],
           pages.length > 1
             ? `share-${stamp}-${i + 1}.png`
             : `share-${stamp}.png`,
-          { type: page.blob.type },
+          { type: pages[i].blob.type },
         ),
     );
     // Within the tap: iOS opens the share sheet only there.
@@ -720,7 +767,7 @@ export function ShareImageDialog({
               <div className="flex flex-col items-center gap-4">
                 {pages.length > 1 && (
                   <p className="text-caption text-muted-foreground">
-                    回复较长，已分成 {pages.length} 张图片，每张都可单独复制
+                    回复较长，已分成 {pages.length} 张图片，可逐张复制或保存
                   </p>
                 )}
                 {pages.map((page, i) => (
@@ -740,13 +787,23 @@ export function ShareImageDialog({
                         <span className="text-caption text-muted-foreground">
                           {i + 1} / {pages.length}
                         </span>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleCopy(i)}
-                        >
-                          {copyLabel(i, '复制')}
-                        </Button>
+                        <div className="flex items-center gap-1">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => handleCopy(i)}
+                          >
+                            {copyLabel(i, '复制')}
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => handleSave([i])}
+                          >
+                            <Download />
+                            保存
+                          </Button>
+                        </div>
                       </figcaption>
                     )}
                     <img
@@ -777,7 +834,7 @@ export function ShareImageDialog({
                   {copyLabel(0, '复制图片')}
                 </Button>
               )}
-              <Button onClick={handleSave}>
+              <Button onClick={() => handleSave()}>
                 <Download />
                 {pages.length > 1 ? `保存全部 ${pages.length} 张` : '保存图片'}
               </Button>

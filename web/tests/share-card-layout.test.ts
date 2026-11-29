@@ -201,6 +201,13 @@ describe('planSharePages', () => {
     );
   });
 
+  it('keeps every page within even a very small page height', () => {
+    const card = sections(6000);
+    const pages = planSharePages(card, lines(84, 5940), 300);
+    for (const page of pages) expect(page.height).toBeLessThanOrEqual(300);
+    expect(contentSlices(pages).at(-1)!.to).toBe(card.contentBottom);
+  });
+
   it('cuts through a picture taller than a page, as it must', () => {
     const card = sections(20_000);
     const pages = planSharePages(card, [[100, 19_900]], 4861);
