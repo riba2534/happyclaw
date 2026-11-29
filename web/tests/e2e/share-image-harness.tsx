@@ -1,8 +1,8 @@
 // The share-image dialog over one reply (no backend):
 //   ?reply=short   fits the phone card
-//          medium  fits the phone card, too tall to export it at 2x
-//          long    cut on the phone card, whole on the 720 card, too tall
-//                  for one 2x image there
+//          medium  fits the phone card, too tall to keep it
+//          long    cut on the phone card, whole on the 720 card, taller
+//                  there than one canvas holds at 2x
 //          huge    cut on the 720 card too, in under 30,000 characters
 //          images  cut on the 720 card within a run of dark pictures
 import { createRoot } from 'react-dom/client';

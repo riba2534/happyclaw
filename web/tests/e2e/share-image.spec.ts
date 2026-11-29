@@ -1,33 +1,30 @@
 import { expect, test, type Page } from '@playwright/test';
 
 // The share-image dialog over the share-image harness. On a phone the card is
-// laid out at 390px and exported at 3x while that shows the whole reply at
-// no less than the 720 card's 2x; longer replies fall back to the 720 card.
-// A card one image could only hold below 2x is exported as several pages,
-// each at 2x, cut between lines of text and numbered in the footer. A reply
-// cut on any card fades out above the footer instead of running over it.
+// laid out at 390px and exported at 3x while it is whole and short enough;
+// longer replies fall back to the 720 card at 2x. However long the reply,
+// it is exported as one image at that ratio, with copy and save at the
+// bottom of the dialog. A reply cut on any card fades out above the footer
+// instead of running over it.
 
 const PHONE_QUERY = '(max-width: 1023px) and (pointer: coarse)';
-
-interface PageExport {
-  imageWidth: number;
-  imageHeight: number;
-  /** Dark pixels in a footer strip left of its centred caption. */
-  footerInk: number;
-  /** Ink where the page number goes, right of the caption. */
-  numberInk: number;
-  /** Ink in the rows on either side of a cut, where the page continues. */
-  cutInk: number;
-}
+// The long side one canvas holds on desktop (16384 px): the 720 card at 2x
+// reaches it at this height.
+const ONE_CANVAS_AT_2X = 8192;
 
 interface Export {
   phone: boolean;
   viewportWidth: number;
   dialogWidth: number;
   cardWidth: number;
+  cardHeight: number;
+  imageWidth: number;
+  imageHeight: number;
+  previews: number;
   clipped: boolean;
   faded: boolean;
-  pages: PageExport[];
+  /** Dark pixels in a footer strip left of its centred caption. */
+  footerInk: number;
 }
 
 async function share(page: Page, reply: string): Promise<Export> {
@@ -36,9 +33,7 @@ async function share(page: Page, reply: string): Promise<Export> {
     (route) => route.fulfill({ json: {} }),
   );
   await page.goto(`/tests/e2e/share-image-harness.html?reply=${reply}`);
-  await expect(page.getByAltText(/^分享预览/).first()).toBeVisible({
-    timeout: 60_000,
-  });
+  await expect(page.getByAltText('分享预览')).toBeVisible({ timeout: 60_000 });
   const dialogWidth = (await page.getByRole('dialog').boundingBox())!.width;
   const result = await page.evaluate(async (phoneQuery) => {
     const portal = Array.from(document.body.children).find(
@@ -47,89 +42,67 @@ async function share(page: Page, reply: string): Promise<Export> {
     const card = portal.firstElementChild as HTMLElement;
     const footer = card.lastElementChild as HTMLElement;
     const body = footer.previousElementSibling as HTMLElement;
-    const cardRect = card.getBoundingClientRect();
-    const header = body.getBoundingClientRect().top - cardRect.top;
-    const footerHeight = footer.getBoundingClientRect().height;
-    const imgs = Array.from(
-      document.querySelectorAll<HTMLImageElement>('img[alt^="分享预览"]'),
-    );
+    const img =
+      document.querySelector<HTMLImageElement>('img[alt="分享预览"]')!;
+    await img.decode();
 
-    const pages = [];
-    for (const [i, img] of imgs.entries()) {
-      await img.decode();
-      const scale = img.naturalWidth / cardRect.width;
-      const canvas = document.createElement('canvas');
-      canvas.width = img.naturalWidth;
-      canvas.height = img.naturalHeight;
-      const ctx = canvas.getContext('2d')!;
-      ctx.drawImage(img, 0, 0);
-      const ink = (
-        x0: number,
-        x1: number,
-        y0: number,
-        y1: number,
-        dark: number,
-      ) => {
-        const left = Math.ceil(x0 * scale);
-        const top = Math.ceil(y0 * scale);
-        const pixels = ctx.getImageData(
-          left,
-          top,
-          Math.floor(x1 * scale) - left,
-          Math.floor(y1 * scale) - top,
-        ).data;
-        let count = 0;
-        for (let p = 0; p < pixels.length; p += 4) {
-          if (pixels[p] + pixels[p + 1] + pixels[p + 2] < 3 * dark) count += 1;
-        }
-        return count;
-      };
-      const height = img.naturalHeight / scale;
-      const footerTop = height - footerHeight;
-      const right = cardRect.width - 24;
-      // Body text starts 24px in; the footer caption is centred, well clear.
-      const footerInk = ink(24, 46, footerTop + 3, height - 3, 160);
-      const numberInk = ink(right - 40, right, footerTop + 3, height - 3, 220);
-      let cutInk = 0;
-      // A continued slice starts 20px under the header; one that continues
-      // ends 20px above the footer.
-      if (i > 0) cutInk += ink(24, right, header + 20, header + 21.5, 230);
-      if (i < imgs.length - 1) {
-        cutInk += ink(24, right, footerTop - 21.5, footerTop - 20, 230);
-      }
-      pages.push({
-        imageWidth: img.naturalWidth,
-        imageHeight: img.naturalHeight,
-        footerInk,
-        numberInk,
-        cutInk,
-      });
+    const cardRect = card.getBoundingClientRect();
+    const footerRect = footer.getBoundingClientRect();
+    const scaleX = img.naturalWidth / cardRect.width;
+    const scaleY = img.naturalHeight / cardRect.height;
+    // Body text starts 24px in; the footer caption is centred, well clear.
+    const left = Math.ceil(24 * scaleX);
+    const right = Math.floor(46 * scaleX);
+    const top = Math.ceil((footerRect.top - cardRect.top + 3) * scaleY);
+    const bottom = Math.floor((footerRect.bottom - cardRect.top - 3) * scaleY);
+    // Only that strip: the whole image can be taller than a canvas allows.
+    const canvas = document.createElement('canvas');
+    canvas.width = right - left;
+    canvas.height = bottom - top;
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(
+      img,
+      left,
+      top,
+      canvas.width,
+      canvas.height,
+      0,
+      0,
+      canvas.width,
+      canvas.height,
+    );
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let footerInk = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      if (pixels[i] + pixels[i + 1] + pixels[i + 2] < 3 * 160) footerInk += 1;
     }
 
     return {
       phone: matchMedia(phoneQuery).matches,
       viewportWidth: window.innerWidth,
       cardWidth: Math.round(cardRect.width),
+      cardHeight: cardRect.height,
+      imageWidth: img.naturalWidth,
+      imageHeight: img.naturalHeight,
+      previews: document.querySelectorAll('[role="dialog"] img').length,
       clipped: body.scrollHeight - body.clientHeight > 1,
       faded: Array.from(body.children).some((child) =>
         getComputedStyle(child).backgroundImage.includes('gradient'),
       ),
-      pages,
+      footerInk,
     };
   }, PHONE_QUERY);
   return { ...result, dialogWidth };
 }
 
-/** Several 2x pages within the long side, cut cleanly, each numbered. */
-function expectSharpPages(shared: Export) {
-  expect(shared.pages.length).toBeGreaterThan(1);
-  for (const page of shared.pages) {
-    expect(page.imageWidth).toBe(shared.cardWidth * 2);
-    expect(page.imageHeight).toBeLessThanOrEqual(16_384);
-    expect(page.cutInk).toBe(0);
-    expect(page.footerInk).toBe(0);
-    expect(page.numberInk).toBeGreaterThan(0);
-  }
+/** One image of the whole card at `ratio`, nothing over its footer. */
+function expectOneImage(shared: Export, ratio: number) {
+  expect(shared.previews).toBe(1);
+  expect(shared.imageWidth).toBe(shared.cardWidth * ratio);
+  expect(Math.abs(shared.imageHeight - shared.cardHeight * ratio)).toBeLessThan(
+    ratio + 1,
+  );
+  expect(shared.footerInk).toBe(0);
 }
 
 test.describe('share image', () => {
@@ -142,48 +115,67 @@ test.describe('share image', () => {
     if (shared.phone) {
       expect(shared.dialogWidth).toBeCloseTo(shared.viewportWidth, 0);
       expect(shared.cardWidth).toBe(390);
-      expect(shared.pages[0].imageWidth).toBe(390 * 3);
+      expectOneImage(shared, 3);
     } else {
       // The card plus the body padding and the preview ring.
       expect(shared.dialogWidth).toBeCloseTo(720 + 34, 0);
       expect(shared.cardWidth).toBe(720);
-      expect(shared.pages[0].imageWidth).toBe(720 * 2);
+      expectOneImage(shared, 2);
     }
-    expect(shared.pages).toHaveLength(1);
-    expect(shared.pages[0].numberInk).toBe(0);
     expect(shared.clipped).toBe(false);
     expect(shared.faded).toBe(false);
-    expect(shared.pages[0].footerInk).toBe(0);
   });
 
-  test('a reply the phone card could only export below 2x gets the 720 card at 2x', async ({
+  test('a reply too tall for the phone card gets the 720 card at 2x', async ({
     page,
   }) => {
     const shared = await share(page, 'medium');
     expect(shared.cardWidth).toBe(720);
-    expect(shared.pages).toHaveLength(1);
-    expect(shared.pages[0].imageWidth).toBe(720 * 2);
+    expectOneImage(shared, 2);
     expect(shared.clipped).toBe(false);
-    expect(shared.pages[0].footerInk).toBe(0);
   });
 
-  test('a reply too long for one 2x image is exported whole as 2x pages', async ({
+  test('a reply taller than one canvas holds at 2x is still one 2x image', async ({
     page,
+    context,
+    browserName,
   }) => {
     const shared = await share(page, 'long');
     expect(shared.cardWidth).toBe(720);
+    expect(shared.cardHeight).toBeGreaterThan(ONE_CANVAS_AT_2X);
+    expectOneImage(shared, 2);
     expect(shared.clipped).toBe(false);
     expect(shared.faded).toBe(false);
-    expectSharpPages(shared);
 
-    // A page saves on its own, named by its number.
+    // Copy and save are the dialog's last row, under the preview.
+    const footer = page.locator('[data-slot="dialog-footer"]');
+    await expect(footer.getByRole('button')).toHaveText([
+      '复制图片',
+      '保存图片',
+    ]);
+    const preview = (await page.getByAltText('分享预览').boundingBox())!;
+    const copy = footer.getByRole('button', { name: '复制图片' });
+    expect((await copy.boundingBox())!.y).toBeGreaterThan(
+      Math.min(preview.y, page.viewportSize()!.height - 80),
+    );
+
+    if (browserName === 'chromium') {
+      await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+      await copy.click();
+      await expect(
+        footer.getByRole('button', { name: '已复制' }),
+      ).toBeVisible();
+      const copied = await page.evaluate(async () => {
+        const [item] = await navigator.clipboard.read();
+        const bitmap = await createImageBitmap(await item.getType('image/png'));
+        return [bitmap.width, bitmap.height];
+      });
+      expect(copied).toEqual([shared.imageWidth, shared.imageHeight]);
+    }
+
     const download = page.waitForEvent('download');
-    await page
-      .getByRole('figure')
-      .nth(1)
-      .getByRole('button', { name: '保存' })
-      .click();
-    expect((await download).suggestedFilename()).toMatch(/^share-\d+-2\.png$/);
+    await footer.getByRole('button', { name: '保存图片' }).click();
+    expect((await download).suggestedFilename()).toMatch(/^share-\d+\.png$/);
   });
 
   test('a reply cut on any card fades out above the footer, not over it', async ({
@@ -196,14 +188,12 @@ test.describe('share image', () => {
     expect(shared.cardWidth).toBe(720);
     expect(shared.clipped).toBe(true);
     expect(shared.faded).toBe(true);
-    expectSharpPages(shared);
+    expectOneImage(shared, 2);
   });
 
-  test('pictures past the cut stay out of every page’s footer', async ({
-    page,
-  }) => {
+  test('pictures past the cut stay out of the footer', async ({ page }) => {
     const shared = await share(page, 'images');
     expect(shared.clipped).toBe(true);
-    expectSharpPages(shared);
+    expectOneImage(shared, 2);
   });
 });

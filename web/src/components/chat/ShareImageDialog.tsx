@@ -3,7 +3,7 @@ import { createPortal, flushSync } from 'react-dom';
 import { Download, Copy, Check } from 'lucide-react';
 import { toSvg } from 'html-to-image';
 import { Message } from '../../stores/chat';
-import { saveImageFiles } from '../../utils/download';
+import { saveImageFile } from '../../utils/download';
 import { showToast } from '../../utils/toast';
 import { isIOSDevice } from '../../utils/url';
 import { ShareCardRenderer } from './ShareCardRenderer';
@@ -13,12 +13,11 @@ import {
   SHARE_CARD_PADDING,
   SHARE_CARD_PHONE_WIDTH,
   canvasLimits,
+  exportPixelRatio,
   planShareCardExport,
-  planSharePages,
   type ShareCardBox,
-  type ShareCardSections,
-  type ShareImagePage,
 } from './share-card-layout';
+import { canEncodePngInBands, encodePng } from '../../lib/png-encode';
 import { useIsPhone } from '../layout/phone';
 import { resolveAgentDisplayIdentity } from '../../utils/agent-identity';
 import { useAuthStore } from '../../stores/auth';
@@ -355,160 +354,113 @@ function loadCardImage(url: string): Promise<HTMLImageElement> {
   });
 }
 
-function measureSections(card: HTMLElement): ShareCardSections {
-  const rect = card.getBoundingClientRect();
-  const body = card
-    .querySelector('[data-share-card-body]')
-    ?.getBoundingClientRect();
-  return {
-    height: rect.height,
-    contentTop: body ? body.top - rect.top : 0,
-    contentBottom: body ? body.bottom - rect.top : rect.height,
-  };
+/**
+ * Draws the card and its image overlays, in CSS px, onto `ctx`; overlays
+ * wholly outside `rows` are skipped.
+ */
+function paintCard(
+  ctx: CanvasRenderingContext2D,
+  svg: HTMLImageElement,
+  overlays: LoadedOverlay[],
+  width: number,
+  height: number,
+  rows: [number, number] = [0, height],
+) {
+  ctx.drawImage(svg, 0, 0, width, height);
+  // In DOM order: a later image is drawn over an earlier one.
+  for (const { overlay, img } of overlays) {
+    if (overlay.y >= rows[1] || overlay.y + overlay.height <= rows[0]) continue;
+    ctx.save();
+    if (overlay.clip) {
+      const [top, bottom] = overlay.clip;
+      ctx.beginPath();
+      ctx.rect(0, top, width, bottom - top);
+      ctx.clip();
+    }
+    ctx.drawImage(img, overlay.x, overlay.y, overlay.width, overlay.height);
+    ctx.restore();
+  }
 }
 
-// Drawn whole: a page break never runs through one of these.
-// Inline code, keys and highlights add a box around their text.
-const SOLID_SELECTOR =
-  'img, svg, canvas, video, iframe, input, .katex, :not(pre) > code, kbd, mark';
+// Rows per band: a 1200px card at 2x makes a 2400 × 1024 canvas, far inside
+// what iOS allows.
+const BAND_ROWS = 1024;
+
+/** The dialog closed while its image was still being drawn. */
+class ShareImageCancelled extends Error {}
 
 /**
- * The rows of the reply a page break must not cut: each line of text and
- * each picture, formula or diagram, in CSS px from the card's top.
+ * The card as one PNG at `ratio`. The image is drawn a band of rows at a time
+ * on a small canvas and encoded as it goes, so its height is not bound by the
+ * largest canvas a browser allows. A browser without the encoder draws it on
+ * one canvas, at a lower ratio where that canvas would be too large. Once
+ * `wanted` turns false the next band stops the work.
  */
-function measureSolidSpans(card: HTMLElement): Array<[number, number]> {
-  const body = card.querySelector('[data-share-card-body]');
-  if (!body) return [];
-  const origin = card.getBoundingClientRect().top;
-  const spans: Array<[number, number]> = [];
-  const add = (rect: DOMRect) => {
-    if (rect.width > 0 && rect.height > 0) {
-      spans.push([rect.top - origin, rect.bottom - origin]);
-    }
-  };
-  const range = document.createRange();
-  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (!node.nodeValue?.trim()) continue;
-    range.selectNodeContents(node);
-    for (const rect of range.getClientRects()) add(rect);
-  }
-  body.querySelectorAll(SOLID_SELECTOR).forEach((el) => {
-    add(el.getBoundingClientRect());
-  });
-  return spans;
-}
-
-/** "2 / 3" at the right of the footer, in the caption's own type. */
-function drawPageNumber(
-  ctx: CanvasRenderingContext2D,
-  card: HTMLElement,
-  footer: { top: number; height: number },
-  width: number,
-  ratio: number,
-  label: string,
-) {
-  const caption = card.querySelector('[data-share-card-caption]');
-  if (!caption) return;
-  const style = getComputedStyle(caption);
-  ctx.font = `${style.fontWeight} ${parseFloat(style.fontSize) * ratio}px ${style.fontFamily}`;
-  ctx.fillStyle = style.color;
-  ctx.textAlign = 'right';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(
-    label,
-    (width - SHARE_CARD_PADDING / 2) * ratio,
-    (footer.top + footer.height / 2) * ratio,
-  );
-}
-
-/** Paints one page from the card's SVG and its image overlays as a PNG. */
-async function paintPage(
+async function renderCardPng(
   card: HTMLElement,
   svg: HTMLImageElement,
   overlays: LoadedOverlay[],
-  page: ShareImagePage,
   ratio: number,
-  pageLabel: string | null,
+  wanted: () => boolean,
 ): Promise<Blob> {
-  const width = svg.naturalWidth || card.getBoundingClientRect().width;
-  const sourceHeight = svg.naturalHeight || Infinity;
+  const rect = card.getBoundingClientRect();
+  const cssWidth = svg.naturalWidth || rect.width;
+  const cssHeight = svg.naturalHeight || rect.height;
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(width * ratio);
-  canvas.height = Math.ceil(page.height * ratio);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('无法创建画布');
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  for (const { from, to: end, at } of page.segments) {
-    const to = Math.min(end, sourceHeight);
-    if (to <= from) continue;
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(0, at * ratio, canvas.width, (to - from) * ratio);
-    ctx.clip();
-    ctx.drawImage(
-      svg,
-      0,
-      from,
-      width,
-      to - from,
-      0,
-      at * ratio,
-      width * ratio,
-      (to - from) * ratio,
-    );
-    // Overlays in DOM order: a later image is drawn over an earlier one.
-    for (const { overlay, img } of overlays) {
-      if (overlay.y + overlay.height <= from || overlay.y >= to) continue;
-      ctx.save();
-      if (overlay.clip) {
-        const [top, bottom] = overlay.clip;
-        ctx.beginPath();
-        ctx.rect(
-          0,
-          (top - from + at) * ratio,
-          canvas.width,
-          (bottom - top) * ratio,
-        );
-        ctx.clip();
-      }
-      ctx.drawImage(
-        img,
-        overlay.x * ratio,
-        (overlay.y - from + at) * ratio,
-        overlay.width * ratio,
-        overlay.height * ratio,
+  try {
+    if (!canEncodePngInBands()) {
+      const fallback = exportPixelRatio(
+        cssWidth,
+        cssHeight,
+        ratio,
+        canvasLimits(isIOSDevice()),
       );
-      ctx.restore();
+      canvas.width = Math.round(cssWidth * fallback);
+      canvas.height = Math.round(cssHeight * fallback);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('无法创建画布');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.scale(fallback, fallback);
+      paintCard(ctx, svg, overlays, cssWidth, cssHeight);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, 'image/png'),
+      );
+      if (!blob) throw new Error('生成图片失败');
+      return blob;
     }
-    ctx.restore();
-  }
 
-  if (pageLabel) {
-    const footer = page.segments[page.segments.length - 1];
-    drawPageNumber(
-      ctx,
-      card,
-      { top: footer.at, height: footer.to - footer.from },
+    const width = Math.round(cssWidth * ratio);
+    const height = Math.round(cssHeight * ratio);
+    canvas.width = width;
+    canvas.height = Math.min(BAND_ROWS, height);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('无法创建画布');
+    return await encodePng(
       width,
-      ratio,
-      pageLabel,
+      height,
+      (y, count) => {
+        if (!wanted()) throw new ShareImageCancelled();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, count);
+        ctx.setTransform(ratio, 0, 0, ratio, 0, -y);
+        paintCard(ctx, svg, overlays, cssWidth, cssHeight, [
+          y / ratio,
+          (y + count) / ratio,
+        ]);
+        return ctx.getImageData(0, 0, width, count).data;
+      },
+      BAND_ROWS,
     );
+  } finally {
+    // Let iOS reclaim the canvas right away.
+    canvas.width = 0;
+    canvas.height = 0;
   }
-
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob(resolve, 'image/png'),
-  );
-  // Let iOS reclaim the canvas before the next page takes its own.
-  canvas.width = 0;
-  canvas.height = 0;
-  if (!blob) throw new Error('生成图片失败');
-  return blob;
 }
 
-interface SharePage {
+interface ShareImage {
   blob: Blob;
   url: string;
 }
@@ -522,7 +474,7 @@ export function ShareImageDialog({
   agentAvatarColor,
 }: ShareImageDialogProps) {
   const [state, setState] = useState<GenerateState>('generating');
-  const [pages, setPages] = useState<SharePage[]>([]);
+  const [image, setImage] = useState<ShareImage | null>(null);
   const [previewWidth, setPreviewWidth] = useState<number | null>(null);
   const [clipped, setClipped] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -556,7 +508,7 @@ export function ShareImageDialog({
 
   const generate = useCallback(async () => {
     setState('generating');
-    setPages([]);
+    setImage(null);
     setPreviewWidth(null);
     setClipped(false);
     setErrorMsg('');
@@ -605,13 +557,7 @@ export function ShareImageDialog({
       }
       flushSync(() => setClipped(card.clipped));
       setPreviewWidth(card.width);
-      const layout = planSharePages(
-        measureSections(el),
-        plan.pageHeight ? measureSolidSpans(el) : [],
-        plan.pageHeight,
-      );
       const imageOverlays = collectImageOverlays(el);
-      // One SVG of the whole card; every page draws its rows from it.
       const svg = await loadCardImage(
         await toSvg(el, {
           cacheBust: true,
@@ -620,25 +566,19 @@ export function ShareImageDialog({
           backgroundColor: '#ffffff',
         }),
       );
-      const overlays = await loadOverlays(imageOverlays);
-      const blobs: Blob[] = [];
-      for (const [i, page] of layout.entries()) {
-        blobs.push(
-          await paintPage(
-            el,
-            svg,
-            overlays,
-            page,
-            plan.pixelRatio,
-            layout.length > 1 ? `${i + 1} / ${layout.length}` : null,
-          ),
-        );
-      }
-      // URLs only for pages the open dialog shows, so none outlives it.
+      const blob = await renderCardPng(
+        el,
+        svg,
+        await loadOverlays(imageOverlays),
+        plan.pixelRatio,
+        () => open.current,
+      );
+      // A URL only for an image the open dialog shows, so none outlives it.
       if (!open.current) return;
-      setPages(blobs.map((blob) => ({ blob, url: URL.createObjectURL(blob) })));
+      setImage({ blob, url: URL.createObjectURL(blob) });
       setState('preview');
     } catch (err) {
+      if (err instanceof ShareImageCancelled) return;
       setState('error');
       setErrorMsg(err instanceof Error ? err.message : '生成图片失败');
     }
@@ -655,28 +595,20 @@ export function ShareImageDialog({
     generate();
   }, [generate]);
 
-  useEffect(
-    () => () => pages.forEach((page) => URL.revokeObjectURL(page.url)),
-    [pages],
-  );
+  useEffect(() => {
+    if (!image) return;
+    return () => URL.revokeObjectURL(image.url);
+  }, [image]);
 
-  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+  const [copied, setCopied] = useState(false);
 
-  /** Saves the pages at `indices`, or all of them. */
-  const handleSave = (indices = pages.map((_, i) => i)) => {
-    const stamp = Date.now();
-    const files = indices.map(
-      (i) =>
-        new File(
-          [pages[i].blob],
-          pages.length > 1
-            ? `share-${stamp}-${i + 1}.png`
-            : `share-${stamp}.png`,
-          { type: pages[i].blob.type },
-        ),
-    );
+  const handleSave = () => {
+    if (!image) return;
+    const file = new File([image.blob], `share-${Date.now()}.png`, {
+      type: image.blob.type,
+    });
     // Within the tap: iOS opens the share sheet only there.
-    saveImageFiles(files).catch((err) => {
+    saveImageFile(file).catch((err) => {
       console.error('Share image save failed:', err);
       showToast(
         '保存失败',
@@ -685,9 +617,8 @@ export function ShareImageDialog({
     });
   };
 
-  const handleCopy = (index: number) => {
-    const page = pages[index];
-    if (!page) return;
+  const handleCopy = () => {
+    if (!image) return;
     const failed = (err: unknown) => {
       console.error('Share image copy failed:', err);
       showToast('复制失败', '浏览器不支持复制图片到剪切板，请使用保存');
@@ -696,32 +627,15 @@ export function ShareImageDialog({
       // Written within the tap, the image already in hand: Safari refuses a
       // clipboard write that follows an await.
       navigator.clipboard
-        .write([new ClipboardItem({ [page.blob.type]: page.blob })])
+        .write([new ClipboardItem({ [image.blob.type]: image.blob })])
         .then(() => {
-          setCopiedIndex(index);
-          setTimeout(
-            () =>
-              setCopiedIndex((current) => (current === index ? null : current)),
-            2000,
-          );
+          setCopied(true);
+          setTimeout(() => setCopied(false), 2000);
         }, failed);
     } catch (err) {
       failed(err);
     }
   };
-
-  const copyLabel = (index: number, idle: string) =>
-    copiedIndex === index ? (
-      <>
-        <Check className="text-success" />
-        已复制
-      </>
-    ) : (
-      <>
-        <Copy />
-        {idle}
-      </>
-    );
 
   return (
     <>
@@ -739,7 +653,7 @@ export function ShareImageDialog({
           <DialogHeader className="border-b border-surface-border px-4 py-3 pr-12">
             <DialogTitle>生成分享图片</DialogTitle>
             <DialogDescription className="sr-only">
-              将这条回复渲染为图片，可复制或保存
+              将这条回复渲染为长图，可复制或保存
             </DialogDescription>
           </DialogHeader>
 
@@ -763,65 +677,18 @@ export function ShareImageDialog({
               </div>
             )}
 
-            {state === 'preview' && pages.length > 0 && (
-              <div className="flex flex-col items-center gap-4">
-                {pages.length > 1 && (
-                  <p className="text-caption text-muted-foreground">
-                    回复较长，已分成 {pages.length} 张图片，可逐张复制或保存
-                  </p>
-                )}
-                {pages.map((page, i) => (
-                  <figure
-                    key={page.url}
-                    className="flex w-full flex-col items-center gap-2"
-                  >
-                    {pages.length > 1 && (
-                      <figcaption
-                        className="flex w-full items-center justify-between"
-                        style={{
-                          maxWidth: previewWidth
-                            ? `${previewWidth}px`
-                            : undefined,
-                        }}
-                      >
-                        <span className="text-caption text-muted-foreground">
-                          {i + 1} / {pages.length}
-                        </span>
-                        <div className="flex items-center gap-1">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => handleCopy(i)}
-                          >
-                            {copyLabel(i, '复制')}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => handleSave([i])}
-                          >
-                            <Download />
-                            保存
-                          </Button>
-                        </div>
-                      </figcaption>
-                    )}
-                    <img
-                      src={page.url}
-                      alt={
-                        pages.length > 1
-                          ? `分享预览 ${i + 1}/${pages.length}`
-                          : '分享预览'
-                      }
-                      className="block rounded-lg ring-1 ring-surface-border"
-                      style={{
-                        width: previewWidth ? `${previewWidth}px` : undefined,
-                        maxWidth: '100%',
-                        height: 'auto',
-                      }}
-                    />
-                  </figure>
-                ))}
+            {state === 'preview' && image && (
+              <div className="flex justify-center">
+                <img
+                  src={image.url}
+                  alt="分享预览"
+                  className="block rounded-lg ring-1 ring-surface-border"
+                  style={{
+                    width: previewWidth ? `${previewWidth}px` : undefined,
+                    maxWidth: '100%',
+                    height: 'auto',
+                  }}
+                />
               </div>
             )}
           </div>
@@ -829,14 +696,13 @@ export function ShareImageDialog({
           {/* Footer */}
           {state === 'preview' && (
             <DialogFooter className="m-0 rounded-b-xl border-surface-border">
-              {pages.length === 1 && (
-                <Button variant="outline" onClick={() => handleCopy(0)}>
-                  {copyLabel(0, '复制图片')}
-                </Button>
-              )}
-              <Button onClick={() => handleSave()}>
+              <Button variant="outline" onClick={handleCopy}>
+                {copied ? <Check className="text-success" /> : <Copy />}
+                {copied ? '已复制' : '复制图片'}
+              </Button>
+              <Button onClick={handleSave}>
                 <Download />
-                {pages.length > 1 ? `保存全部 ${pages.length} 张` : '保存图片'}
+                保存图片
               </Button>
             </DialogFooter>
           )}
