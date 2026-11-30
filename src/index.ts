@@ -276,7 +276,12 @@ import {
   isWorkspaceMemoryOwnerTurn,
   workspaceMemoryWriteRejection,
 } from './workspace-memory-ipc.js';
-import { isWorkspaceOwnerInput } from './workspace-owner-identity.js';
+import {
+  isTrustedOwnerClaimSource,
+  isWorkspaceOwnerImSender,
+  isWorkspaceOwnerInput,
+  type WorkspaceOwnerIdentityLookup,
+} from './workspace-owner-identity.js';
 import {
   grantWorkspaceMemoryTurnToCurrentRunner,
   verifyAndConsumeWorkspaceMemoryMutation,
@@ -412,6 +417,7 @@ import {
   checkImOwnerCommand,
   isDirectMessageJid,
   OWNER_REQUIRED_IM_COMMANDS,
+  TRUSTED_OWNER_GROUP_IM_COMMAND_REJECTION,
   type BoundChatTarget,
   type WorkspaceInfo,
 } from './im-command-utils.js';
@@ -2901,6 +2907,20 @@ function resolveOwnerHomeFolder(group: RegisteredGroup): string {
   return group.folder;
 }
 
+function buildWorkspaceOwnerIdentityLookup(
+  ownerUserId: string,
+  workspaceFolder: string,
+): WorkspaceOwnerIdentityLookup {
+  return {
+    ownerUserId,
+    workspaceFolder,
+    homeFolder: getUserHomeGroup(ownerUserId)?.folder,
+    registration: (jid: string) =>
+      registeredGroups[jid] ?? getRegisteredGroup(jid),
+    ownerRegistrations: () => getGroupsByOwner(ownerUserId),
+  };
+}
+
 function resolveHappyClawOwnerProfileForTurn(input: {
   group: RegisteredGroup;
   profile: AgentProfile | undefined;
@@ -2921,17 +2941,19 @@ function resolveHappyClawOwnerProfileForTurn(input: {
   const ownerId = input.group.created_by;
   const owner = ownerId ? getUserById(ownerId) : undefined;
   if (!ownerId || owner?.status !== 'active') return undefined;
+  // Match requireOwnerProfileActor: anchor the owner's IM identity across
+  // their Home and workspace registrations (including auto_feishu and legacy
+  // topic groups whose own row never captured owner_im_id).
+  const ownerIdentity = buildWorkspaceOwnerIdentityLookup(
+    ownerId,
+    input.group.folder,
+  );
   try {
     activeAgentBuilderTurns.requireExactActiveOwnerHumanTurn(
       agentBuilderTurnScope(input.group.folder, input.runtimeAgentId),
       input.turnId,
       getAgentBuilderInputMessage,
-      (persistedInput) =>
-        isAgentBuilderOwnerInput(
-          persistedInput,
-          ownerId,
-          (jid) => registeredGroups[jid] ?? getRegisteredGroup(jid),
-        ),
+      (persistedInput) => isWorkspaceOwnerInput(persistedInput, ownerIdentity),
     );
   } catch {
     // A Home group can admit non-owner audience turns. Owner Profile data and
@@ -5236,21 +5258,55 @@ const GROUP_OWNER_ONLY_READ_IM_COMMANDS: ReadonlySet<string> = new Set([
   'rc',
 ]);
 
+function isVerifiedImWorkspaceOwner(
+  chatJid: string,
+  group: RegisteredGroup | undefined,
+  senderImId: string | undefined,
+): boolean {
+  if (
+    !group ||
+    !senderImId ||
+    !group.created_by ||
+    group.owner_claim_source === 'transfer_reset'
+  ) {
+    return false;
+  }
+  return isWorkspaceOwnerImSender(
+    chatJid,
+    senderImId,
+    buildWorkspaceOwnerIdentityLookup(group.created_by, group.folder),
+  );
+}
+
 function checkGroupOwnerOnlyRead(
   cmd: string,
   chatJid: string,
   group: RegisteredGroup | undefined,
   senderImId: string | undefined,
   chatType?: string,
+  isVerifiedWorkspaceOwner = false,
 ): string | null {
   if (!GROUP_OWNER_ONLY_READ_IM_COMMANDS.has(cmd)) return null;
   if (isDirectImConversation(chatJid, group, chatType)) return null;
   if (!senderImId) return '⚠️ 该通道暂不支持此命令（缺少发送者身份）';
+  if (
+    isVerifiedWorkspaceOwner &&
+    group &&
+    group.owner_claim_source !== 'transfer_reset' &&
+    (!group.owner_im_id ||
+      group.owner_im_id === senderImId ||
+      group.owner_claim_source === 'explicit')
+  ) {
+    return null;
+  }
   if (!group?.owner_im_id) {
-    return '⚠️ 群聊中该命令仅限工作区 owner 使用；请由 owner 先在群内发送 /owner_mention 认领';
+    return '⚠️ 群聊中该命令仅限工作区 owner 使用；请由工作区主人在私聊配对或在 Web 中配置 owner 后执行';
   }
   if (senderImId !== group.owner_im_id) {
     return '⚠️ 群聊中只有工作区 owner 才能执行此命令';
+  }
+  if (!isTrustedOwnerClaimSource(group.owner_claim_source)) {
+    return `⚠️ ${TRUSTED_OWNER_GROUP_IM_COMMAND_REJECTION}`;
   }
   return null;
 }
@@ -5293,7 +5349,7 @@ async function handleCommand(
     senderImId &&
     isDirectMessageJid(chatJid)
   ) {
-    const claimed = claimOwner(group, senderImId);
+    const claimed = claimOwner(group, senderImId, 'trusted_direct');
     persistGroupUpdate(chatJid, claimed, registeredGroups);
     group = claimed;
     logger.info(
@@ -5302,7 +5358,18 @@ async function handleCommand(
     );
   }
 
-  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId);
+  const isDirect = isDirectImConversation(
+    chatJid,
+    group,
+    messageMeta?.chatType,
+  );
+  const isVerifiedWorkspaceOwner =
+    !isDirect && isVerifiedImWorkspaceOwner(chatJid, group, senderImId);
+
+  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId, {
+    isDirect,
+    isVerifiedWorkspaceOwner,
+  });
   if (!ownerCheck.ok) {
     return `⚠️ ${ownerCheck.reason}`;
   }
@@ -5312,6 +5379,7 @@ async function handleCommand(
     group,
     senderImId,
     messageMeta?.chatType,
+    isVerifiedWorkspaceOwner,
   );
   if (groupReadRejection) return groupReadRejection;
 
@@ -5973,7 +6041,7 @@ function handleAllowCommand(
   ) {
     const userOwnerOpenId = getUserFeishuConfig(group.created_by)?.ownerOpenId;
     if (userOwnerOpenId && userOwnerOpenId === senderImId) {
-      const updated = claimOwner(group, senderImId);
+      const updated = claimOwner(group, senderImId, 'auto_feishu');
       persistGroupUpdate(chatJid, updated, registeredGroups);
       group = updated;
       logger.info(
@@ -9639,14 +9707,10 @@ async function processTaskIpc(
     // registrations, not the single source row: chats registered before
     // owner capture (legacy topic groups with a NULL owner_im_id) still
     // authorize the owner.
-    const ownerIdentity = {
-      ownerUserId: user.id,
-      workspaceFolder: sourceGroup,
-      homeFolder: getUserHomeGroup(user.id)?.folder,
-      registration: (jid: string) =>
-        registeredGroups[jid] ?? getRegisteredGroup(jid),
-      ownerRegistrations: () => getGroupsByOwner(user.id),
-    };
+    const ownerIdentity = buildWorkspaceOwnerIdentityLookup(
+      user.id,
+      sourceGroup,
+    );
     let activeTurn: ReturnType<typeof resolveOwnerTurn>;
     try {
       activeTurn = resolveOwnerTurn(
@@ -16116,10 +16180,21 @@ function buildOnPairAttempt(
     }
     const pairingUserHome = getUserHomeGroup(result.userId);
     if (!pairingUserHome) return false;
-    buildOnNewChat(result.userId, pairingUserHome.folder)(jid, chatName);
+    const defaultWorkspace = defaultWorkspaceJid
+      ? (registeredGroups[defaultWorkspaceJid] ??
+        getRegisteredGroup(defaultWorkspaceJid))
+      : undefined;
+    const useDefaultWorkspace =
+      !!defaultWorkspace && defaultWorkspace.created_by === result.userId;
+    const registrationFolder = useDefaultWorkspace
+      ? defaultWorkspace.folder
+      : pairingUserHome.folder;
+    const fallbackWorkspaceJid = useDefaultWorkspace
+      ? defaultWorkspaceJid!
+      : pairingUserHome.jid;
+    buildOnNewChat(result.userId, registrationFolder)(jid, chatName);
     const group = registeredGroups[jid] ?? getRegisteredGroup(jid);
     if (group) {
-      const fallbackWorkspaceJid = defaultWorkspaceJid ?? pairingUserHome.jid;
       const updated = attachDefaultChannelAccountMount({
         sourceJid: jid,
         group,
@@ -17539,7 +17614,10 @@ function checkRuntimeControlOwner(
     senderImId &&
     isDirectImConversation(sourceJid, group, chatType)
   ) {
-    const claimed = claimOwner(group, senderImId);
+    const claimSource = isDirectMessageJid(sourceJid)
+      ? 'trusted_direct'
+      : 'auto_feishu';
+    const claimed = claimOwner(group, senderImId, claimSource);
     persistGroupUpdate(sourceJid, claimed, registeredGroups);
     group = claimed;
     logger.info(

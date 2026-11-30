@@ -27,12 +27,17 @@ import {
 import { getChannelType } from '../src/im-channel.js';
 import {
   OWNER_REQUIRED_IM_COMMANDS,
+  TRUSTED_OWNER_GROUP_IM_COMMAND_REJECTION,
   checkImOwnerCommand,
   formatContextMessages,
   isDirectMessageJid,
   resolveBoundChatTarget,
   resolveSessionTarget,
 } from '../src/im-command-utils.js';
+import {
+  isTrustedOwnerClaimSource,
+  isWorkspaceOwnerImSender,
+} from '../src/workspace-owner-identity.js';
 import { createRuntimeSourceHarness } from './helpers/runtime-source.js';
 
 vi.mock('../src/logger.js', () => ({
@@ -60,19 +65,38 @@ function commandLane(groups: Record<string, any>) {
     handleWhereCommand: vi.fn(() => 'WHERE'),
     handleRecallCommand: vi.fn(async () => 'RECALL'),
     handleModelCommand: vi.fn(() => 'MODEL'),
+    handleBindCommand: vi.fn(() => 'BIND'),
+    handleUnbindCommand: vi.fn(() => 'UNBIND'),
+    handleNewCommand: vi.fn(async () => 'NEW'),
+    handleClearCommand: vi.fn(async () => 'CLEAR'),
+    handleReleaseOwnerCommand: vi.fn(() => 'RELEASED'),
   };
   const globals: Record<string, any> = {
     logger,
     registeredGroups: groups,
     getRegisteredGroup: (jid: string) => groups[jid],
+    getUserHomeGroup: (userId: string) => {
+      const entry = Object.entries(groups).find(
+        ([, g]) => g.created_by === userId && g.is_home,
+      );
+      return entry ? { jid: entry[0], ...entry[1] } : undefined;
+    },
+    getGroupsByOwner: (userId: string) =>
+      Object.entries(groups)
+        .filter(([, g]) => g.created_by === userId)
+        .map(([jid, g]) => ({ jid, ...g })),
     OWNER_REQUIRED_IM_COMMANDS,
+    TRUSTED_OWNER_GROUP_IM_COMMAND_REJECTION,
     checkImOwnerCommand,
     isDirectMessageJid,
+    isTrustedOwnerClaimSource,
+    isWorkspaceOwnerImSender,
     resolveChannelConversationKind,
     channelConversationJid,
-    claimOwner: (group: any, sender: string) => ({
+    claimOwner: (group: any, sender: string, source = 'explicit') => ({
       ...group,
       owner_im_id: sender,
+      owner_claim_source: source,
     }),
     persistGroupUpdate: vi.fn((jid: string, group: any, cache: any) => {
       cache[jid] = group;
@@ -82,6 +106,8 @@ function commandLane(groups: Record<string, any>) {
   };
   const harness = createRuntimeSourceHarness(globals);
   for (const name of [
+    'buildWorkspaceOwnerIdentityLookup',
+    'isVerifiedImWorkspaceOwner',
     'GROUP_OWNER_ONLY_READ_IM_COMMANDS',
     'learnFeishuDirectChat',
     'isDirectImConversation',
@@ -111,14 +137,21 @@ describe('group read commands do not expose the owner beyond this chat (P0-2)', 
         folder: 'ws',
         feishu_chat_mode: 'group',
         owner_im_id: OWNER,
+        owner_claim_source: 'auto_feishu',
       },
       [p2pJid]: {
         name: 'p',
         folder: 'ws',
         feishu_chat_mode: 'p2p',
         owner_im_id: OWNER,
+        owner_claim_source: 'auto_feishu',
       },
-      [unknownJid]: { name: 'u', folder: 'ws', owner_im_id: OWNER },
+      [unknownJid]: {
+        name: 'u',
+        folder: 'ws',
+        owner_im_id: OWNER,
+        owner_claim_source: 'auto_feishu',
+      },
     });
 
   test.each(['list', 'ls', 'recall', 'rc'])(
@@ -468,6 +501,7 @@ describe('/model has the owner boundary of /clear', () => {
         folder: 'ws',
         feishu_chat_mode: 'group',
         owner_im_id: OWNER,
+        owner_claim_source: 'auto_feishu',
       },
       [unownedJid]: { name: 'u', folder: 'ws', feishu_chat_mode: 'group' },
       [dmJid]: { name: 'dm', folder: 'ws' },
@@ -496,10 +530,13 @@ describe('/model has the owner boundary of /clear', () => {
     expect(l.handlers.handleModelCommand).not.toHaveBeenCalled();
   });
 
-  test('a private chat claims its sender on first use', async () => {
+  test('a private chat claims its sender as trusted_direct on first use', async () => {
     const l = lane();
     expect(await l.run(dmJid, 'model', 'tg_user')).toBe('MODEL');
     expect(l.globals.registeredGroups[dmJid].owner_im_id).toBe('tg_user');
+    expect(l.globals.registeredGroups[dmJid].owner_claim_source).toBe(
+      'trusted_direct',
+    );
     // Claimed: someone else in the same chat id is not the owner.
     expect(await l.run(dmJid, 'model', 'tg_other')).toBe(
       '⚠️ 只有工作区 owner 才能执行此命令',
@@ -650,9 +687,10 @@ function runtimeControlLane(groups: Record<string, any>) {
     isDirectMessageJid,
     resolveChannelConversationKind,
     channelConversationJid,
-    claimOwner: (group: any, sender: string) => ({
+    claimOwner: (group: any, sender: string, source = 'explicit') => ({
       ...group,
       owner_im_id: sender,
+      owner_claim_source: source,
     }),
     persistGroupUpdate,
     executeSessionReset,
