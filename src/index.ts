@@ -11932,12 +11932,15 @@ async function processAgentConversation(
     ActiveChannelOutboxScope
   >();
   const rejectedAgentInputTurns = new Set<string>();
+  const initialStreamingSessionJid = streamingSessionJid;
   let agentStreamingSession =
-    publishesFrameworkAnswer(interactionMode) && replySourceImJid
+    publishesFrameworkAnswer(interactionMode) &&
+    replySourceImJid &&
+    initialStreamingSessionJid
       ? await createReplyStreamingSession(
           replySourceImJid,
           (messageId) =>
-            registerMessageIdMapping(messageId, streamingSessionJid!),
+            registerMessageIdMapping(messageId, initialStreamingSessionJid),
           activeAgentDurableCardLifecycle,
           lastProcessed.id,
         )
@@ -11955,6 +11958,13 @@ async function processAgentConversation(
     string,
     { session: NonNullable<typeof agentStreamingSession>; jid: string }
   >();
+  const attemptedAgentProjectionInputs = new Set<string>();
+  if (agentStreamingSession && initialStreamingSessionJid) {
+    agentStreamingSessionsByInput.set(lastProcessed.id, {
+      session: agentStreamingSession,
+      jid: initialStreamingSessionJid,
+    });
+  }
   let agentStreamingAccText = '';
   // Process visibility is read live (PATCH /api/groups/:jid changes it
   // without a restart) and every turn's thinking summary and trace is stored
@@ -12538,22 +12548,29 @@ async function processAgentConversation(
       }
       previousAgentSession?.dispose();
       agentStreamingAccText = '';
+      const nextProjectionJid = targetSourceJid
+        ? streamingSessionJidFor(targetSourceJid)
+        : undefined;
       agentStreamingSession =
-        targetSourceJid && inputTurnId && agentInputAdmitted
+        targetSourceJid &&
+        nextProjectionJid &&
+        inputTurnId &&
+        agentInputAdmitted
           ? await createReplyStreamingSession(
               targetSourceJid,
               (messageId) =>
-                registerMessageIdMapping(messageId, streamingSessionJid!),
+                registerMessageIdMapping(messageId, nextProjectionJid),
               admittedAgentLifecycle,
               inputTurnId,
             ).catch(() => undefined)
           : undefined;
-      if (agentStreamingSession && streamingSessionJid) {
-        registerStreamingSession(streamingSessionJid, agentStreamingSession);
+      if (agentStreamingSession && nextProjectionJid) {
+        streamingSessionJid = nextProjectionJid;
+        registerStreamingSession(nextProjectionJid, agentStreamingSession);
         if (inputTurnId) {
           agentStreamingSessionsByInput.set(inputTurnId, {
             session: agentStreamingSession,
-            jid: streamingSessionJid,
+            jid: nextProjectionJid,
           });
         }
       }
@@ -12572,10 +12589,33 @@ async function processAgentConversation(
     const existing = agentStreamingSessionsByInput.get(inputTurnId);
     if (existing) {
       agentStreamingSession = existing.session;
+      streamingSessionJid = existing.jid;
       return;
     }
     const admitted = admittedWarmAgentInputs.get(inputTurnId);
-    if (!admitted?.imJid || !admitted.lifecycle) return;
+    const canProject =
+      typeof publishesFrameworkAnswer === 'function'
+        ? publishesFrameworkAnswer(interactionMode)
+        : interactionMode !== 'proactive';
+    if (!canProject || !admitted?.imJid) {
+      // A warm Web (or non-projecting) input must never stream into a lingering
+      // IM card left over from an earlier input on the same warm runner.
+      if (inputTurnId !== lastProcessed.id && agentStreamingSession) {
+        agentStreamingSession = undefined;
+        streamingSessionJid = undefined;
+        agentStreamingAccText = '';
+      }
+      return;
+    }
+    if (
+      typeof attemptedAgentProjectionInputs !== 'undefined' &&
+      attemptedAgentProjectionInputs.has(inputTurnId)
+    ) {
+      return;
+    }
+    if (typeof attemptedAgentProjectionInputs !== 'undefined') {
+      attemptedAgentProjectionInputs.add(inputTurnId);
+    }
     const projectionJid = streamingSessionJidFor(admitted.imJid);
     const session = await createReplyStreamingSession(
       admitted.imJid,
@@ -12589,7 +12629,20 @@ async function processAgentConversation(
       );
       return undefined;
     });
-    if (!session) return;
+    if (!session) {
+      if (
+        admitted.lifecycle &&
+        admitted.runtime?.rollbackUnpublishedStreamingCardReservation()
+      ) {
+        admitted.lifecycle = undefined;
+      }
+      if (agentStreamingSession) {
+        agentStreamingSession = undefined;
+        streamingSessionJid = undefined;
+        agentStreamingAccText = '';
+      }
+      return;
+    }
     agentStreamingSessionsByInput.set(inputTurnId, {
       session,
       jid: projectionJid,
@@ -13091,7 +13144,13 @@ async function processAgentConversation(
     // billed, never projected onto a card.
     if (recallSuppressed && !isUsageEvent) return;
     if (recallQueryEnding) agentRecallSuppression = false;
-    if (!suppressSupersededOutput && !recallSuppressed && !recallQueryEnding) {
+    if (
+      !suppressSupersededOutput &&
+      !recallSuppressed &&
+      !recallQueryEnding &&
+      !output.providerFailure &&
+      output.status !== 'closed'
+    ) {
       await activateAgentProjectionForInput(output.inputTurnId);
     }
     if (
@@ -14844,6 +14903,15 @@ async function processAgentConversation(
         unregisterStreamingSession(streamingSessionJid, agentStreamingSession);
       }
     }
+    for (const entry of agentStreamingSessionsByInput.values()) {
+      if (entry.session === agentStreamingSession) continue;
+      if (entry.session.isActive()) {
+        await entry.session.abort('会话已结束').catch(() => {});
+      }
+      entry.session.dispose();
+      unregisterStreamingSession(entry.jid, entry.session);
+    }
+    agentStreamingSessionsByInput.clear();
 
     // ── 无卡片场景（纯 Web agent 会话）的挂起序列 DB 收口 ──
     // 上方卡片分支已处理的场景 parts 已清空，此处天然跳过。
