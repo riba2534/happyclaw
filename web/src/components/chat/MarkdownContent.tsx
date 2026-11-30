@@ -22,6 +22,7 @@ import { DetailSheet } from './DetailSheet';
 import { downloadFromUrl, downloadTextFile } from '../../utils/download';
 import { ImageLightbox } from './ImageLightbox';
 import { isOfficeFile, OfficePreview } from './OfficePreview';
+import { useFileStore } from '../../stores/files';
 import {
   decodeMarkdownImagePath,
   resolveMarkdownDownloadHref,
@@ -548,20 +549,25 @@ function MarkdownLink({
   const isPhone = useIsPhone();
   const [preview, setPreview] = useState(false);
   const inPage = href?.startsWith('#') ?? false;
+  const baseJid = groupJid ? groupJid.replace(/#agent:.*$/, '') : '';
+  const fileScopeAgentId = useFileStore((s) =>
+    baseJid ? s.fileScope[baseJid] : undefined,
+  );
   const relativePath =
     href && !inPage ? resolveMarkdownRelativePath(href) : null;
   const resolved =
-    href && !inPage ? resolveMarkdownLinkHref(href, groupJid) : href;
+    href && !inPage
+      ? resolveMarkdownLinkHref(href, groupJid, fileScopeAgentId)
+      : href;
   const workspaceFile =
     !!href && !inPage && resolved !== href && relativePath !== null;
   const name = (href && markdownFileName(href)) || '文件';
   const isOffice = workspaceFile && isOfficeFile(name);
   const downloadUrl =
     workspaceFile && href
-      ? resolveMarkdownDownloadHref(href, groupJid)
+      ? resolveMarkdownDownloadHref(href, groupJid, fileScopeAgentId)
       : resolved;
   const inApp = workspaceFile && (isPhone || isOffice);
-  const baseJid = groupJid ? groupJid.replace(/#agent:.*$/, '') : '';
   const triggerDownload = () => {
     if (!downloadUrl) return;
     // iOS and an installed app ignore a link's `download`.
@@ -576,11 +582,26 @@ function MarkdownLink({
       <a
         {...rest}
         href={isOffice ? downloadUrl : resolved}
+        title={
+          rest.title ??
+          (isOffice && !isPhone
+            ? '点击预览（Cmd/Ctrl+点击下载原文件）'
+            : undefined)
+        }
         {...(inPage
           ? { onClick: scrollToMarkdownAnchor, 'data-hc-anchor': '' }
           : inApp
             ? {
                 onClick: (event: React.MouseEvent<HTMLAnchorElement>) => {
+                  if (
+                    event.metaKey ||
+                    event.ctrlKey ||
+                    event.shiftKey ||
+                    event.altKey ||
+                    event.button !== 0
+                  ) {
+                    return;
+                  }
                   event.preventDefault();
                   setPreview(true);
                 },

@@ -228,7 +228,10 @@ function getAgentAbsolutePath(
 function buildAttachmentContentDisposition(fileName: string): string {
   const sanitized = fileName.replace(/["\\\r\n]/g, '_');
   const asciiFallback = sanitized.replace(/[^\x20-\x7E]/g, '_') || 'download';
-  const encoded = encodeURIComponent(fileName);
+  const encoded = encodeURIComponent(fileName).replace(
+    /['()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 

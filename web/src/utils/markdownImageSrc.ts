@@ -58,11 +58,13 @@ function workspaceFileUrl(
   kind: 'download' | 'preview',
   path: string,
   groupJid: string,
+  agentId?: string,
 ): string {
   const baseJid = groupJid.replace(/#agent:.*$/, '');
   const encoded = toBase64Url(decodeMarkdownImagePath(path));
+  const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
   return withBasePath(
-    `/api/groups/${encodeURIComponent(baseJid)}/files/${kind}/${encoded}`,
+    `/api/groups/${encodeURIComponent(baseJid)}/files/${kind}/${encoded}${query}`,
   );
 }
 
@@ -70,10 +72,11 @@ function workspaceFileUrl(
 export function resolveMarkdownImageSrc(
   src: string,
   groupJid?: string,
+  agentId?: string,
 ): string {
   if (!groupJid || !src) return src;
   if (NON_WORKSPACE_URL.test(src)) return src;
-  return workspaceFileUrl('download', src, groupJid);
+  return workspaceFileUrl('download', src, groupJid, agentId);
 }
 
 /**
@@ -98,12 +101,13 @@ export function resolveMarkdownRelativePath(href: string): string | null {
 export function resolveMarkdownLinkHref(
   href: string,
   groupJid?: string,
+  agentId?: string,
 ): string {
   if (!groupJid || !href || href.startsWith('#')) return href;
   if (NON_WORKSPACE_URL.test(href)) return href;
   const path = href.replace(/[?#].*$/, '');
   if (!path) return href;
-  return workspaceFileUrl('preview', path, groupJid);
+  return workspaceFileUrl('preview', path, groupJid, agentId);
 }
 
 /**
@@ -113,10 +117,11 @@ export function resolveMarkdownLinkHref(
 export function resolveMarkdownDownloadHref(
   href: string,
   groupJid?: string,
+  agentId?: string,
 ): string {
   if (!groupJid || !href || href.startsWith('#')) return href;
   if (NON_WORKSPACE_URL.test(href)) return href;
   const path = href.replace(/[?#].*$/, '');
   if (!path) return href;
-  return workspaceFileUrl('download', path, groupJid);
+  return workspaceFileUrl('download', path, groupJid, agentId);
 }

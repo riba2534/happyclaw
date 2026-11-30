@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, Loader2, X } from 'lucide-react';
+import { Download, FileText, Loader2, X } from 'lucide-react';
 import {
   FileEntry,
   toBase64Url,
@@ -25,8 +25,14 @@ export const OFFICE_EXTENSIONS = new Set([
 
 export function isOfficeFile(name: string): boolean {
   const dot = name.lastIndexOf('.');
-  if (dot < 0) return false;
+  if (dot <= 0) return false;
   return OFFICE_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
+}
+
+function fileFormatBadge(name: string): string | null {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0 || dot === name.length - 1) return null;
+  return name.slice(dot + 1).toUpperCase();
 }
 
 export function buildPreviewUrl(
@@ -61,7 +67,7 @@ export function MediaOverlay({
       overlayClassName={bgOpacity === '90' ? 'bg-black/90' : 'bg-black/80'}
       className="left-1/2 top-1/2 max-h-[calc(100dvh-2rem)] max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2"
     >
-      <div className="fixed top-4 right-4 z-10 flex items-center gap-1">
+      <div className="fixed top-4 right-4 z-10 flex items-center gap-1.5">
         {action}
         <IconButton
           label="关闭预览"
@@ -69,10 +75,10 @@ export function MediaOverlay({
           icon={<X className="size-6" />}
           size="icon-lg"
           onClick={onClose}
-          className="text-white/70 hover:bg-white/10 hover:text-white"
+          className="rounded-full bg-black/55 text-white/90 backdrop-blur-sm hover:bg-black/75 hover:text-white pointer-coarse:size-11"
         />
       </div>
-      <div className="fixed bottom-4 left-1/2 max-w-[calc(100vw-2rem)] -translate-x-1/2 truncate rounded-full bg-black/50 px-3 py-1 text-caption text-white/80">
+      <div className="fixed bottom-4 left-1/2 max-w-[calc(100vw-2rem)] -translate-x-1/2 truncate rounded-full bg-black/60 px-3 py-1 text-caption text-white/90 backdrop-blur-sm">
         {fileName}
       </div>
       {children}
@@ -95,6 +101,7 @@ export function PdfPreview({
 }) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [viewerLoadVersion, setViewerLoadVersion] = useState(0);
+  const extBadge = fileFormatBadge(file.name);
 
   useEffect(() => {
     const iframe = iframeRef.current;
@@ -124,31 +131,67 @@ export function PdfPreview({
   }, [onClose, viewerLoadVersion]);
 
   return (
-    <MediaOverlay
+    <PreviewDialog
+      title={file.name}
       onClose={onClose}
-      fileName={file.name}
-      action={
-        onDownload ? (
-          <IconButton
-            label="下载原文件"
-            hideTooltip
-            icon={<Download className="size-5" />}
-            size="icon-lg"
-            onClick={() => onDownload(file)}
-            className="text-white/70 hover:bg-white/10 hover:text-white"
-          />
-        ) : undefined
-      }
+      overlayClassName="bg-black/80"
+      className="left-1/2 top-1/2 h-[92dvh] w-[92vw] max-h-[calc(100dvh-1.5rem)] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 -translate-y-1/2"
     >
-      <iframe
-        ref={iframeRef}
-        src={src}
-        title={file.name}
-        className="h-[90dvh] w-[90vw] rounded-lg bg-white"
-        tabIndex={0}
-        onLoad={() => setViewerLoadVersion((version) => version + 1)}
-      />
-    </MediaOverlay>
+      <div
+        className="flex h-full w-full flex-col overflow-hidden rounded-xl border border-white/15 bg-zinc-900 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          data-hc-preview-toolbar=""
+          className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 bg-zinc-900/95 px-3 py-2 text-white sm:px-4"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <FileText
+              aria-hidden="true"
+              className="size-4 shrink-0 text-white/70"
+            />
+            <span className="truncate text-sm font-medium text-white">
+              {file.name}
+            </span>
+            {extBadge && (
+              <span className="shrink-0 rounded bg-white/15 px-1.5 py-0.5 text-[11px] font-medium tracking-wide text-white/85">
+                {extBadge}
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onDownload && (
+              <Button
+                type="button"
+                size="sm"
+                aria-label="下载原文件"
+                onClick={() => onDownload(file)}
+                className="bg-white text-zinc-950 hover:bg-white/90 pointer-coarse:min-h-11"
+              >
+                <Download aria-hidden="true" className="size-4" />
+                <span>下载原文件</span>
+              </Button>
+            )}
+            <IconButton
+              label="关闭预览"
+              hideTooltip
+              icon={<X className="size-5" />}
+              size="icon-lg"
+              onClick={onClose}
+              className="text-white/85 hover:bg-white/15 hover:text-white pointer-coarse:size-11"
+            />
+          </div>
+        </div>
+        <iframe
+          ref={iframeRef}
+          src={src}
+          title={file.name}
+          className="min-h-0 w-full flex-1 bg-white"
+          tabIndex={0}
+          onLoad={() => setViewerLoadVersion((version) => version + 1)}
+        />
+      </div>
+    </PreviewDialog>
   );
 }
 
@@ -245,12 +288,18 @@ export function OfficePreview({
           </>
         ) : (
           <>
-            <p className="text-body text-foreground">无法预览此文件</p>
+            <FileText
+              aria-hidden="true"
+              className="size-8 text-muted-foreground"
+            />
+            <p className="max-w-full truncate text-body font-medium text-foreground">
+              {file.name}
+            </p>
             <p className="text-caption text-muted-foreground">
-              {state.message}
+              无法预览此文件：{state.message}
             </p>
             <Button onClick={() => onDownload(file)}>
-              <Download />
+              <Download aria-hidden="true" />
               下载原文件
             </Button>
           </>

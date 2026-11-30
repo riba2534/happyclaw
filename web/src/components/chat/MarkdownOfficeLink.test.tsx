@@ -94,9 +94,13 @@ describe('MarkdownLink Office file handling', () => {
 
     const iframe = document.body.querySelector('iframe');
     expect(iframe?.getAttribute('src')).toBe(OFFICE_PREVIEW_URL);
+    const toolbar = document.body.querySelector('[data-hc-preview-toolbar]');
+    expect(toolbar).toBeTruthy();
+    expect(toolbar?.textContent).toContain('测试表格.xlsx');
+    expect(toolbar?.textContent).toContain('XLSX');
 
-    // Download button is also available while previewing the converted PDF.
-    const downloadBtn = document.body.querySelector(
+    // Download button is also available in the dedicated top bar while previewing the PDF.
+    const downloadBtn = toolbar?.querySelector(
       'button[aria-label="下载原文件"]',
     ) as HTMLButtonElement | null;
     expect(downloadBtn).toBeTruthy();
@@ -107,6 +111,74 @@ describe('MarkdownLink Office file handling', () => {
       new URL(DOWNLOAD_URL, window.location.href).href,
       '测试表格.xlsx',
     );
+  });
+
+  test('carries worktree fileScope agentId on both preview and download URLs', async () => {
+    useFileStore.setState({ fileScope: { [BASE_JID]: 'wt-1' } });
+    fetchMock.mockResolvedValue({ ok: true, status: 200 });
+    await renderMarkdown(`[分支表格](${FILE_PATH})`);
+
+    const scopedDownload = `${DOWNLOAD_URL}?agentId=wt-1`;
+    const scopedPreview = `${OFFICE_PREVIEW_URL}?agentId=wt-1`;
+    const link = container!.querySelector('a')!;
+    expect(link.getAttribute('href')).toBe(scopedDownload);
+
+    await act(async () => {
+      link.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+      );
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      scopedPreview,
+      expect.objectContaining({ method: 'HEAD' }),
+    );
+    const iframe = document.body.querySelector('iframe');
+    expect(iframe?.getAttribute('src')).toBe(scopedPreview);
+
+    const downloadBtn = document.body.querySelector(
+      'button[aria-label="下载原文件"]',
+    ) as HTMLButtonElement | null;
+    await act(async () => {
+      downloadBtn!.click();
+    });
+    expect(downloadFromUrlMock).toHaveBeenCalledWith(
+      new URL(scopedDownload, window.location.href).href,
+      '测试表格.xlsx',
+    );
+  });
+
+  test('does not intercept desktop modifier-key clicks so native download/new-tab works', async () => {
+    await renderMarkdown(`[下载表格](${FILE_PATH})`);
+    const link = container!.querySelector('a')!;
+    expect(link.getAttribute('title')).toContain('Cmd/Ctrl');
+
+    for (const init of [
+      { metaKey: true },
+      { ctrlKey: true },
+      { altKey: true },
+      { shiftKey: true },
+      { button: 1 },
+    ]) {
+      const event = new MouseEvent('click', {
+        bubbles: true,
+        cancelable: true,
+        ...init,
+      });
+      await act(async () => {
+        link.dispatchEvent(event);
+      });
+      expect(event.defaultPrevented).toBe(false);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  test('does not classify dotfiles like .xlsx as Office documents', async () => {
+    await renderMarkdown('[隐藏文件](outputs/.xlsx)');
+    const link = container!.querySelector('a')!;
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(link.getAttribute('href')).toContain('/files/preview/');
   });
 
   test('shows fallback download action when office converter is not configured (501)', async () => {

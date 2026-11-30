@@ -78,9 +78,9 @@ import {
   OfficePreview,
   PdfPreview,
 } from './OfficePreview';
+import { ScrollEdgeAffordance } from '../common/ScrollEdgeAffordance';
 
 export { OfficePreview };
-import { ScrollEdgeAffordance } from '../common/ScrollEdgeAffordance';
 
 interface FilePanelProps {
   groupJid: string;

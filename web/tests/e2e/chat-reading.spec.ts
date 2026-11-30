@@ -308,6 +308,15 @@ test.describe('Markdown', () => {
     await page.route('**/files/preview/**', (route) =>
       route.fulfill({ contentType: 'text/plain', body: '报告正文' }),
     );
+    await page.route('**/files/download/**', (route) =>
+      route.fulfill({
+        contentType: 'text/plain',
+        headers: {
+          'Content-Disposition': 'attachment; filename="report.md"',
+        },
+        body: '报告正文',
+      }),
+    );
     await open(page, 'scenario=markdown');
     const link = page.getByRole('link', { name: 'report.md' }).first();
     await reveal(link);
