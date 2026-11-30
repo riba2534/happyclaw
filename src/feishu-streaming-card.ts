@@ -448,6 +448,8 @@ function surrogateSafeIndex(text: string, index: number): number {
   return index > 0 && code >= 0xd800 && code <= 0xdbff ? index - 1 : index;
 }
 
+const MAX_REOPENED_FENCE_INFO = 32;
+
 /**
  * Split text respecting fenced code block boundaries — never truncates inside
  * a code block without properly closing/reopening the fence.
@@ -480,11 +482,36 @@ export function splitCodeBlockSafe(text: string, maxLen: number): string[] {
         chunks.push(remaining.slice(0, idx).trimEnd());
         remaining = remaining.slice(idx).replace(/^\n+/, '');
       } else {
-        // Block starts too early to retreat — split inside but close/reopen fence
+        // Block starts too early to retreat — split inside but close/reopen fence.
+        // Cap the replayed info string (surrogate-safe, leading whitespace trimmed)
+        // and require strict progress so oversized openers/markers or tiny maxLen
+        // can never prevent `remaining` from shrinking.
         const chunk = remaining.slice(0, idx).trimEnd() + `\n${block.marker}`;
         chunks.push(chunk);
+        const tail = remaining.slice(idx).replace(/^\n/, '');
+        const markerPos = block.opener.indexOf(block.marker);
+        const prefix =
+          markerPos >= 0
+            ? block.opener.slice(0, markerPos + block.marker.length)
+            : block.marker;
+        const info = (
+          markerPos >= 0
+            ? block.opener.slice(markerPos + block.marker.length)
+            : ''
+        ).trimStart();
+        const cappedInfo = info.slice(
+          0,
+          surrogateSafeIndex(
+            info,
+            Math.min(info.length, MAX_REOPENED_FENCE_INFO),
+          ),
+        );
+        const reopened = `${prefix}${cappedInfo}`;
+        const nextRemaining = `${reopened}\n${tail}`;
         remaining =
-          `${block.opener}\n` + remaining.slice(idx).replace(/^\n/, '');
+          tail && nextRemaining.length < remaining.length
+            ? nextRemaining
+            : tail;
       }
     } else {
       chunks.push(remaining.slice(0, idx).trimEnd());

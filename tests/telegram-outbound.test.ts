@@ -120,6 +120,16 @@ describe('chunkTelegramMarkdown', () => {
     );
   });
 
+  test('caps entity-heavy fence info on reopen', () => {
+    const chunks = chunkTelegramMarkdown(
+      '```' + '&'.repeat(1000) + '\n' + 'x\n'.repeat(200),
+    );
+    expect(chunks.length).toBeLessThan(50);
+    for (const chunk of chunks) {
+      expect(chunk.html.length).toBeLessThanOrEqual(4096);
+    }
+  });
+
   test('keeps invalid, relative, file, and localhost links as plain text while preserving surrounding HTML', () => {
     const md =
       '**Bold** [doc](docs/a.md) [local](http://localhost:3000) [f](file:///etc/hosts) [ok](https://example.com/a?x=1&y=2) [quote](https://example.com/"q") [tg](tg://user?id=1) [mail](mailto:a@b.com)';

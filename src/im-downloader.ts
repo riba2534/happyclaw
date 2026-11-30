@@ -64,7 +64,7 @@ function assertDownloadDirInsideGroup(groupRoot: string, dir: string): void {
  * - 半角 + 全角中括号转空格（防 `[文件: …]` 围栏被攻破）。
  * - 折叠空白，截断到 200 字符；空字符串回落 `unnamed`。
  */
-export function sanitizeImFilename(raw: string | undefined | null): string {
+function cleanImFilename(raw: string | undefined | null): string {
   const base = path.basename(String(raw ?? '')).trim();
   if (!base) return 'unnamed';
   const cleaned = base
@@ -81,7 +81,12 @@ export function sanitizeImFilename(raw: string | undefined | null): string {
     .replace(/[\[\]\uff3b\uff3d]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!cleaned) return 'unnamed';
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'unnamed';
+  return cleaned;
+}
+
+export function sanitizeImFilename(raw: string | undefined | null): string {
+  const cleaned = cleanImFilename(raw);
   return cleaned.length > 200 ? `${cleaned.slice(0, 200)}…` : cleaned;
 }
 
@@ -121,6 +126,54 @@ export function resolveImDownloadRoot(
 }
 
 /**
+ * 按 UTF-8 字节截断文件名：Linux NAME_MAX 为 255 字节（不是字符），
+ * 86 个 CJK 字符就会让 openSync 抛 ENAMETOOLONG。保留扩展名，按码点截断
+ * 不拆分多字节字符；预算默认 200 字节，为冲突后缀（`_HHMMSS_<ms>` ≤ 21 字节）留出空间。
+ */
+const MAX_SAFE_NAME_BYTES = 200;
+const MAX_KEPT_EXT_BYTES = 16;
+
+function isUnsafeFilename(name: string): boolean {
+  return !name || name === '.' || name === '..';
+}
+
+function fallbackFilename(maxBytes: number): string {
+  return 'file'.slice(0, Math.min(4, maxBytes));
+}
+
+function truncateUtf8(s: string, maxBytes: number): string {
+  let out = '';
+  let bytes = 0;
+  for (const ch of s) {
+    const n = Buffer.byteLength(ch, 'utf8');
+    if (bytes + n > maxBytes) break;
+    out += ch;
+    bytes += n;
+  }
+  return out;
+}
+
+export function fitFilenameBytes(
+  name: string,
+  maxBytes: number = MAX_SAFE_NAME_BYTES,
+): string {
+  const limit = Math.max(1, Math.floor(maxBytes));
+  if (isUnsafeFilename(name)) return fallbackFilename(limit);
+  if (Buffer.byteLength(name, 'utf8') <= limit) return name;
+
+  const ext = path.extname(name);
+  const extBytes = Buffer.byteLength(ext, 'utf8');
+  const keepExt =
+    ext.length > 1 && extBytes <= MAX_KEPT_EXT_BYTES && extBytes < limit;
+  const extPart = keepExt ? ext : '';
+  const headBudget = limit - (keepExt ? extBytes : 0);
+  const base = keepExt ? name.slice(0, -ext.length) : name;
+  const head = truncateUtf8(base, headBudget).trimEnd();
+  const safeHead = isUnsafeFilename(head) ? fallbackFilename(headBudget) : head;
+  return `${safeHead}${extPart}`;
+}
+
+/**
  * 将 Buffer 写入 downloads/{channel}/{YYYY-MM-DD}/ 目录，
  * 返回 Agent 工作目录相对路径（如 downloads/feishu/2026-03-01/report.pdf）。
  * 工作目录为 resolveImDownloadRoot(groupFolder, routeJid)：通常是
@@ -156,12 +209,13 @@ export async function saveDownloadedFile(
   assertDownloadDirInsideGroup(groupRoot, dir);
 
   // 同时清洗控制字符：returned relPath 会被插入 agent prompt，
-  // 不能保留 \n / 反引号等可被滥用的字符。sanitize 失败 fallback 时
-  // 用时间戳重命名，避免和合法叫 "unnamed" 的文件冲突。
-  let safeName = sanitizeImFilename(originalFilename);
+  // 不能保留 \n / 反引号等可被滥用的字符。清洗后直接按 UTF-8 字节预算截断，
+  // 不走 200 字符提前截断，确保超长文件名仍保留真实扩展名。
+  let safeName = cleanImFilename(originalFilename);
   if (safeName === 'unnamed') {
     safeName = `file_${Date.now()}`;
   }
+  safeName = fitFilenameBytes(safeName);
 
   // 冲突处理：原方案只用 _HHmmss 后缀，同秒并发会让两个并发写入指向同一
   // 后缀名互相覆盖。改为 while 循环递增 -2 / -3 / ... 保证每次都拿到独立

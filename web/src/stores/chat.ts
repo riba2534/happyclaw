@@ -4953,11 +4953,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // race with clearHistory and resurrect just-deleted messages into the
     // agentMessages map.
     if (get().clearing[jid]) return;
+    // First-paint only: if network load (or delete) already established this
+    // key, skip the IDB read instead of merging a stale snapshot over
+    // calibrated state.
+    if (Object.prototype.hasOwnProperty.call(get().agentMessages, agentId)) {
+      return;
+    }
     const snapshot = await loadAgentMessageSnapshot(jid, agentId);
     if (!snapshot || snapshot.messages.length === 0) return;
-    // Re-check after the async IDB read: clearHistory may have started while
-    // we were awaiting.
+    // Re-check after the async IDB read: clearHistory, network load, or delete
+    // may have run while we were awaiting.
     if (get().clearing[jid]) return;
+    if (Object.prototype.hasOwnProperty.call(get().agentMessages, agentId)) {
+      return;
+    }
     set((s) => {
       const existing = s.agentMessages[agentId] || [];
       const mergedUsage = mergePendingMessageUsage(

@@ -386,6 +386,7 @@ export class DiscordStreamingEditController {
   }
 
   updateToolSummary(toolId: string, summary: string): void {
+    if (typeof summary !== 'string') return;
     const tc = this.tools.get(toolId);
     if (tc) {
       tc.summary = summary;
@@ -530,12 +531,13 @@ export class DiscordStreamingEditController {
       if (this.currentFlushPromise || this.currentAuxFlushPromise) return;
       this.auxFlushPending = false;
       this.lastAuxFlushTime = Date.now();
-      // Push combined content (aux prefix + main text)
-      const content = this.buildAuxPrefix() + this.accumulatedText;
-      this.currentAuxFlushPromise = this.editLastMessage(content)
+      this.currentAuxFlushPromise = this.doAuxFlush()
         .catch((err: any) => {
           this.terminalizeDeliveryFailure(err);
-          logger.debug({ err: err.message }, 'Discord aux flush failed');
+          logger.debug(
+            { err: err?.message ?? String(err) },
+            'Discord aux flush failed',
+          );
         })
         .finally(() => {
           this.currentAuxFlushPromise = null;
@@ -546,6 +548,12 @@ export class DiscordStreamingEditController {
           }
         });
     }, delay);
+  }
+
+  private async doAuxFlush(): Promise<void> {
+    // Push combined content (aux prefix + main text)
+    const content = this.buildAuxPrefix() + this.accumulatedText;
+    await this.editLastMessage(content);
   }
 
   // ─── Internal: message creation ────────────────────────────
