@@ -182,6 +182,10 @@ function writeWorkspaceSettings(
   }
 }
 
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
 /**
  * Sync enabled MCP servers to settings.json so SDK can discover them.
  * Disabled servers are removed from settings.json but kept in metadata.
@@ -190,9 +194,22 @@ function syncMcpToSettings(
   group: RegisteredGroup & { jid: string },
   meta: WorkspaceMeta,
   existingSettings?: Record<string, unknown>,
+  removedId?: string,
 ): void {
   const settings = existingSettings ?? readWorkspaceSettings(group);
   const mcpServers: Record<string, Record<string, unknown>> = {};
+
+  // Keep servers that exist only in settings.json (externally added, not
+  // tracked in metadata) unless this call is deleting that id. Servers that
+  // are in metadata are rebuilt below, so disabled ones stay removed.
+  const currentMcp = isPlainRecord(settings.mcpServers)
+    ? settings.mcpServers
+    : {};
+  for (const [id, server] of Object.entries(currentMcp)) {
+    if (Object.hasOwn(meta.mcpServers, id) || id === removedId) continue;
+    if (!isPlainRecord(server)) continue;
+    mcpServers[id] = server;
+  }
 
   for (const [id, entry] of Object.entries(meta.mcpServers)) {
     if (!entry.enabled) continue;
@@ -508,8 +525,9 @@ workspaceConfigRoutes.get(
 
     const meta = readWorkspaceMeta(group);
     const settings = readWorkspaceSettings(group);
-    const settingsMcp =
-      (settings.mcpServers as Record<string, Record<string, unknown>>) || {};
+    const settingsMcp = isPlainRecord(settings.mcpServers)
+      ? settings.mcpServers
+      : {};
 
     // Merge: metadata has full info; also discover servers in settings.json
     // that aren't in metadata (e.g. manually added by user)
@@ -522,7 +540,8 @@ workspaceConfigRoutes.get(
 
     // From settings.json (not in metadata = externally added)
     for (const [id, entry] of Object.entries(settingsMcp)) {
-      if (meta.mcpServers[id]) continue; // already covered
+      if (Object.hasOwn(meta.mcpServers, id)) continue; // already covered
+      if (!isPlainRecord(entry)) continue;
       const isHttpType = entry.type === 'http' || entry.type === 'sse';
       servers.push({
         id,
@@ -532,14 +551,16 @@ workspaceConfigRoutes.get(
           ? {
               type: entry.type as 'http' | 'sse',
               url: entry.url as string,
-              ...(entry.headers
+              ...(isPlainRecord(entry.headers)
                 ? { headers: entry.headers as Record<string, string> }
                 : {}),
             }
           : {
               command: entry.command as string,
-              ...(entry.args ? { args: entry.args as string[] } : {}),
-              ...(entry.env
+              ...(Array.isArray(entry.args)
+                ? { args: entry.args as string[] }
+                : {}),
+              ...(isPlainRecord(entry.env)
                 ? { env: entry.env as Record<string, string> }
                 : {}),
             }),
@@ -593,7 +614,7 @@ workspaceConfigRoutes.post(
     }
 
     const meta = readWorkspaceMeta(group);
-    if (meta.mcpServers[id]) {
+    if (Object.hasOwn(meta.mcpServers, id)) {
       return c.json({ error: `Server "${id}" already exists` }, 409);
     }
 
@@ -649,15 +670,20 @@ workspaceConfigRoutes.patch(
     };
 
     const meta = readWorkspaceMeta(group);
-    let entry = meta.mcpServers[id];
+    let entry = Object.hasOwn(meta.mcpServers, id)
+      ? meta.mcpServers[id]
+      : undefined;
 
     // If not in metadata, check settings.json for externally added servers
     if (!entry) {
       const settings = readWorkspaceSettings(group);
-      const settingsMcp =
-        (settings.mcpServers as Record<string, Record<string, unknown>>) || {};
-      const settingsEntry = settingsMcp[id];
-      if (!settingsEntry) {
+      const settingsMcp = isPlainRecord(settings.mcpServers)
+        ? settings.mcpServers
+        : {};
+      const settingsEntry = Object.hasOwn(settingsMcp, id)
+        ? settingsMcp[id]
+        : undefined;
+      if (!isPlainRecord(settingsEntry)) {
         return c.json({ error: 'Server not found' }, 404);
       }
       // Import from settings into metadata
@@ -670,8 +696,19 @@ workspaceConfigRoutes.patch(
           ? {
               type: settingsEntry.type as 'http' | 'sse',
               url: settingsEntry.url as string,
+              ...(isPlainRecord(settingsEntry.headers)
+                ? { headers: settingsEntry.headers as Record<string, string> }
+                : {}),
             }
-          : { command: settingsEntry.command as string }),
+          : {
+              command: settingsEntry.command as string,
+              ...(Array.isArray(settingsEntry.args)
+                ? { args: settingsEntry.args as string[] }
+                : {}),
+              ...(isPlainRecord(settingsEntry.env)
+                ? { env: settingsEntry.env as Record<string, string> }
+                : {}),
+            }),
       };
       meta.mcpServers[id] = entry;
     }
@@ -711,13 +748,15 @@ workspaceConfigRoutes.delete(
     }
 
     const meta = readWorkspaceMeta(group);
-    const hadMeta = !!meta.mcpServers[id];
+    const hadMeta = Object.hasOwn(meta.mcpServers, id);
     delete meta.mcpServers[id];
 
     // Also remove from settings.json directly
     const settings = readWorkspaceSettings(group);
-    const settingsMcp = (settings.mcpServers as Record<string, unknown>) || {};
-    const hadSettings = id in settingsMcp;
+    const settingsMcp = isPlainRecord(settings.mcpServers)
+      ? settings.mcpServers
+      : {};
+    const hadSettings = Object.hasOwn(settingsMcp, id);
 
     if (!hadMeta && !hadSettings) {
       return c.json({ error: 'Server not found' }, 404);
@@ -726,7 +765,7 @@ workspaceConfigRoutes.delete(
     if (hadMeta) {
       writeWorkspaceMeta(group, meta);
     }
-    syncMcpToSettings(group, meta, settings);
+    syncMcpToSettings(group, meta, settings, id);
 
     return c.json({ success: true });
   },

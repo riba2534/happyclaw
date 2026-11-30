@@ -1,14 +1,18 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
-const { warnMock } = vi.hoisted(() => ({ warnMock: vi.fn() }));
-vi.mock('../src/logger.js', () => ({
-  logger: {
-    warn: warnMock,
-    info: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  },
-}));
+const { warnMock, log } = vi.hoisted(() => {
+  const warnMock = vi.fn();
+  return {
+    warnMock,
+    log: {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: warnMock,
+      error: vi.fn(),
+    },
+  };
+});
+vi.mock('../src/logger.js', () => ({ logger: log }));
 
 import {
   claudeKeychainOwnershipServiceName,
@@ -692,5 +696,412 @@ describe('Keychain claudeAiOauth cleared by Claude Code', () => {
       claudeAiOauth: normalizeClaudeAiOauth(OAUTH),
       mcpOAuth: { keep: true },
     });
+  });
+});
+
+describe('previous-owner Keychain refresh harvest', () => {
+  const OAUTH_A = {
+    accessToken: 'sk-ant-oat01-a-1',
+    refreshToken: 'sk-ant-ort01-a-1',
+    expiresAt: 1_900_000_000_000,
+    scopes: ['user:inference', 'user:profile'],
+    subscriptionType: 'max',
+  };
+  const REFRESHED_A = {
+    accessToken: 'sk-ant-oat01-a-3',
+    refreshToken: 'sk-ant-ort01-a-3',
+    expiresAt: 1_900_008_000_000,
+    scopes: ['user:inference', 'user:profile'],
+    subscriptionType: 'max',
+  };
+  const OAUTH_B = {
+    accessToken: 'sk-ant-oat01-b-1',
+    refreshToken: 'sk-ant-ort01-b-1',
+    expiresAt: 1_900_000_000_000,
+    scopes: ['user:inference', 'user:profile'],
+    subscriptionType: 'max',
+  };
+
+  function harvestStore(initial: Record<string, typeof OAUTH_A>) {
+    const providers = new Map(
+      Object.entries(initial).map(([id, oauth]) => [
+        id,
+        normalizeClaudeAiOauth(oauth),
+      ]),
+    );
+    const snap = (oauth: typeof OAUTH_A) =>
+      JSON.stringify(normalizeClaudeAiOauth(oauth));
+    return {
+      providers,
+      previousOwner: {
+        loadProviderCredentials: (id: string) => providers.get(id) ?? null,
+        persistProviderRefresh: (
+          id: string,
+          expected: typeof OAUTH_A,
+          refreshed: typeof OAUTH_A,
+        ) => {
+          const cur = providers.get(id);
+          if (!cur || snap(cur) !== snap(expected)) return false;
+          providers.set(id, normalizeClaudeAiOauth(refreshed));
+          return true;
+        },
+      },
+    };
+  }
+
+  test('A then B then A: harvest saves rotated refresh and logs sanitized info', async () => {
+    log.warn.mockClear();
+    log.info.mockClear();
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    const ownershipService = claudeKeychainOwnershipServiceName(CONFIG_DIR);
+    const { providers, previousOwner } = harvestStore({
+      'official-a': OAUTH_A,
+      'official-b': OAUTH_B,
+    });
+
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+      previousOwner,
+    });
+    // SDK refreshed A in the Keychain between spawns.
+    fake.items.set(
+      service,
+      JSON.stringify({ claudeAiOauth: REFRESHED_A, mcpOAuth: { keep: true } }),
+    );
+    const writeTrace: Array<{ service: string; payload: any }> = [];
+    fake.beforeRequest = (req) => {
+      if (req.args[0] === '-i' && req.stdin) {
+        const parsed = parseInteractiveWrite(req.stdin);
+        writeTrace.push({
+          service: parsed.service,
+          payload: JSON.parse(parsed.payload),
+        });
+      }
+    };
+
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-b',
+      claudeAiOauth: OAUTH_B,
+      previousOwner,
+    });
+    expect(providers.get('official-a')).toEqual(
+      normalizeClaudeAiOauth(REFRESHED_A),
+    );
+    expect(JSON.parse(fake.items.get(service)!).claudeAiOauth).toEqual(
+      normalizeClaudeAiOauth(OAUTH_B),
+    );
+    expect(JSON.parse(fake.items.get(service)!).mcpOAuth).toEqual({
+      keep: true,
+    });
+
+    // Ownership fingerprint must be cleared before writing B's token, then
+    // updated to B's target fingerprint afterwards.
+    expect(writeTrace).toHaveLength(3);
+    expect(writeTrace[0]).toEqual({
+      service: ownershipService,
+      payload: {
+        version: 1,
+        providerId: 'official-b',
+        credentialFingerprint: null,
+      },
+    });
+    expect(writeTrace[1].service).toBe(service);
+    expect(writeTrace[1].payload.claudeAiOauth).toEqual(
+      normalizeClaudeAiOauth(OAUTH_B),
+    );
+    expect(writeTrace[2].service).toBe(ownershipService);
+    expect(writeTrace[2].payload.providerId).toBe('official-b');
+    expect(writeTrace[2].payload.credentialFingerprint).toMatch(
+      /^[0-9a-f]{64}$/,
+    );
+
+    // Sanitized info log emitted without leaking tokens.
+    expect(log.info).toHaveBeenCalledTimes(1);
+    const infoSerialized = JSON.stringify(log.info.mock.calls);
+    expect(infoSerialized).toContain('official-a');
+    expect(infoSerialized).not.toContain(REFRESHED_A.accessToken);
+    expect(infoSerialized).not.toContain(REFRESHED_A.refreshToken);
+    expect(infoSerialized).not.toContain(OAUTH_A.accessToken);
+    expect(infoSerialized).not.toContain(OAUTH_A.refreshToken);
+
+    // Third turn: A comes back with the harvested refresh.
+    fake.beforeRequest = undefined;
+    const persistA = vi.fn(() => true);
+    const effective = await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: providers.get('official-a')!,
+      persistRefreshedCredentials: persistA,
+      previousOwner,
+    });
+    expect(effective).toEqual(normalizeClaudeAiOauth(REFRESHED_A));
+    expect(persistA).not.toHaveBeenCalled();
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  test('reconcile clears old ownership fingerprint before Keychain write even if write fails', async () => {
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    const ownershipService = claudeKeychainOwnershipServiceName(CONFIG_DIR);
+    const { providers, previousOwner } = harvestStore({
+      'official-a': OAUTH_A,
+      'official-b': OAUTH_B,
+    });
+
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+      previousOwner,
+    });
+    fake.items.set(service, JSON.stringify({ claudeAiOauth: REFRESHED_A }));
+
+    fake.beforeRequest = (req) => {
+      if (req.args[0] === '-i' && req.stdin) {
+        const parsed = parseInteractiveWrite(req.stdin);
+        if (parsed.service === service) {
+          throw new Error('simulated keychain write failure');
+        }
+      }
+    };
+
+    await expect(
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-b',
+        claudeAiOauth: OAUTH_B,
+        previousOwner,
+      }),
+    ).rejects.toThrow();
+
+    // A's refresh was harvested and ownership was cleared before the failed write.
+    expect(providers.get('official-a')).toEqual(
+      normalizeClaudeAiOauth(REFRESHED_A),
+    );
+    expect(JSON.parse(fake.items.get(ownershipService)!)).toEqual({
+      version: 1,
+      providerId: 'official-b',
+      credentialFingerprint: null,
+    });
+  });
+
+  test('remove() after A refreshed harvests into A before stripping (cross-provider)', async () => {
+    log.warn.mockClear();
+    log.info.mockClear();
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    const { providers, previousOwner } = harvestStore({
+      'official-a': OAUTH_A,
+    });
+
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+      previousOwner,
+    });
+    fake.items.set(
+      service,
+      JSON.stringify({
+        claudeAiOauth: REFRESHED_A,
+        mcpOAuth: { keep: 'mcp' },
+      }),
+    );
+
+    await store.remove(CONFIG_DIR, 'gateway-custom', previousOwner);
+    expect(providers.get('official-a')).toEqual(
+      normalizeClaudeAiOauth(REFRESHED_A),
+    );
+    const payload = JSON.parse(fake.items.get(service)!);
+    expect(payload.claudeAiOauth).toBeUndefined();
+    expect(payload.mcpOAuth).toEqual({ keep: 'mcp' });
+    expect(log.info).toHaveBeenCalledTimes(1);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  test('remove() with the same providerId still harvests SDK refresh (e.g. API key / baseURL override)', async () => {
+    log.warn.mockClear();
+    log.info.mockClear();
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    const { providers, previousOwner } = harvestStore({
+      'official-a': OAUTH_A,
+    });
+
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+      previousOwner,
+    });
+    fake.items.set(
+      service,
+      JSON.stringify({
+        claudeAiOauth: REFRESHED_A,
+        mcpOAuth: { keep: 'same-provider' },
+      }),
+    );
+
+    await store.remove(CONFIG_DIR, 'official-a', previousOwner);
+    expect(providers.get('official-a')).toEqual(
+      normalizeClaudeAiOauth(REFRESHED_A),
+    );
+    const payload = JSON.parse(fake.items.get(service)!);
+    expect(payload.claudeAiOauth).toBeUndefined();
+    expect(payload.mcpOAuth).toEqual({ keep: 'same-provider' });
+    expect(log.info).toHaveBeenCalledTimes(1);
+    const infoSerialized = JSON.stringify(log.info.mock.calls);
+    expect(infoSerialized).not.toContain(REFRESHED_A.accessToken);
+    expect(infoSerialized).not.toContain(REFRESHED_A.refreshToken);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  test('harvest callback errors are tolerated: warn is logged and reconcile/remove still complete', async () => {
+    log.warn.mockClear();
+    const fake1 = new FakeKeychain();
+    const store1 = fake1.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    await store1.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+    });
+    fake1.items.set(service, JSON.stringify({ claudeAiOauth: REFRESHED_A }));
+
+    // loadProviderCredentials throws during cross-provider reconcile
+    const effective = await store1.reconcile(CONFIG_DIR, {
+      providerId: 'official-b',
+      claudeAiOauth: OAUTH_B,
+      previousOwner: {
+        loadProviderCredentials: () => {
+          throw new Error('config file unreadable');
+        },
+        persistProviderRefresh: vi.fn(() => true),
+      },
+    });
+    expect(effective).toEqual(normalizeClaudeAiOauth(OAUTH_B));
+    expect(JSON.parse(fake1.items.get(service)!).claudeAiOauth).toEqual(
+      normalizeClaudeAiOauth(OAUTH_B),
+    );
+    expect(log.warn).toHaveBeenCalled();
+
+    // persistProviderRefresh rejects during remove()
+    log.warn.mockClear();
+    const fake2 = new FakeKeychain();
+    const store2 = fake2.store();
+    await store2.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+    });
+    fake2.items.set(
+      service,
+      JSON.stringify({ claudeAiOauth: REFRESHED_A, mcpOAuth: { keep: 1 } }),
+    );
+    await store2.remove(CONFIG_DIR, 'official-a', {
+      loadProviderCredentials: () => normalizeClaudeAiOauth(OAUTH_A),
+      persistProviderRefresh: async () => {
+        throw new Error('disk full');
+      },
+    });
+    const stripped = JSON.parse(fake2.items.get(service)!);
+    expect(stripped.claudeAiOauth).toBeUndefined();
+    expect(stripped.mcpOAuth).toEqual({ keep: 1 });
+    expect(log.warn).toHaveBeenCalled();
+  });
+
+  test('CAS mismatch / stale expiresAt: not saved, warned, B still runs', async () => {
+    log.warn.mockClear();
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    const { providers, previousOwner } = harvestStore({
+      'official-a': OAUTH_A,
+      'official-b': OAUTH_B,
+    });
+
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+      previousOwner,
+    });
+    fake.items.set(service, JSON.stringify({ claudeAiOauth: REFRESHED_A }));
+    // Admin updated A's store since ownership was written — CAS must decline.
+    providers.set(
+      'official-a',
+      normalizeClaudeAiOauth({
+        ...OAUTH_A,
+        accessToken: 'sk-ant-oat01-a-admin-update',
+        refreshToken: 'sk-ant-ort01-a-admin-update',
+      }),
+    );
+
+    const effective = await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-b',
+      claudeAiOauth: OAUTH_B,
+      previousOwner,
+    });
+    expect(effective).toEqual(normalizeClaudeAiOauth(OAUTH_B));
+    expect(providers.get('official-a')!.accessToken).toBe(
+      'sk-ant-oat01-a-admin-update',
+    );
+    expect(log.warn).toHaveBeenCalled();
+
+    // Stale / non-extending rewrite: no harvest, no overwrite of store.
+    log.warn.mockClear();
+    const { providers: providers2, previousOwner: harvest2 } = harvestStore({
+      'official-a': OAUTH_A,
+      'official-b': OAUTH_B,
+    });
+    const fake2 = new FakeKeychain();
+    const store2 = fake2.store();
+    const service2 = claudeKeychainServiceName(CONFIG_DIR);
+    await store2.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+      previousOwner: harvest2,
+    });
+    const notNewer = {
+      ...OAUTH_A,
+      accessToken: 'sk-ant-oat01-a-rewritten',
+      refreshToken: 'sk-ant-ort01-a-rewritten',
+      expiresAt: OAUTH_A.expiresAt, // not later
+    };
+    fake2.items.set(service2, JSON.stringify({ claudeAiOauth: notNewer }));
+    await store2.reconcile(CONFIG_DIR, {
+      providerId: 'official-b',
+      claudeAiOauth: OAUTH_B,
+      previousOwner: harvest2,
+    });
+    expect(providers2.get('official-a')).toEqual(
+      normalizeClaudeAiOauth(OAUTH_A),
+    );
+    expect(JSON.parse(fake2.items.get(service2)!).claudeAiOauth).toEqual(
+      normalizeClaudeAiOauth(OAUTH_B),
+    );
+    expect(log.warn).toHaveBeenCalled();
+  });
+
+  test('sticky same-provider refresh path still persists via persistRefreshedCredentials', async () => {
+    log.warn.mockClear();
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    const { previousOwner } = harvestStore({ 'official-a': OAUTH_A });
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+      previousOwner,
+    });
+    fake.items.set(service, JSON.stringify({ claudeAiOauth: REFRESHED_A }));
+    const persist = vi.fn(() => true);
+    const effective = await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+      persistRefreshedCredentials: persist,
+      previousOwner,
+    });
+    expect(effective).toEqual(normalizeClaudeAiOauth(REFRESHED_A));
+    expect(persist).toHaveBeenCalledOnce();
+    expect(log.warn).not.toHaveBeenCalled();
   });
 });

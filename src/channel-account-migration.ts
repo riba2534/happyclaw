@@ -18,6 +18,7 @@ import {
   saveChannelAccountSecret,
   type ChannelAccountSecret,
 } from './channel-account-secrets.js';
+import { logger } from './logger.js';
 
 export function ensureLegacyDefaultChannelAccount(input: {
   ownerUserId: string;
@@ -94,9 +95,12 @@ const ACCOUNT_OPTION_KEYS: Partial<Record<ChannelProvider, readonly string[]>> =
   };
 
 /**
- * Compatibility write path for old /api/config/user-im/:provider routes. The
- * legacy config replaces the credentials it manages; the account's own
- * options survive.
+ * Compatibility write path for old /api/config/user-im/:provider and legacy
+ * global Feishu config routes. The legacy config replaces the credentials it
+ * manages; the account's own options survive, and a Feishu re-save for the
+ * same appId carries forward an auto-learned ownerOpenId so the next DM
+ * cannot re-claim the bot. Feishu open_ids are per app, so changing appId
+ * drops ownerOpenId.
  */
 export function syncDefaultChannelAccountCredentials(input: {
   ownerUserId: string;
@@ -106,10 +110,32 @@ export function syncDefaultChannelAccountCredentials(input: {
   enabled: boolean;
 }): ChannelAccount {
   const account = ensureLegacyDefaultChannelAccount(input);
-  const current = loadChannelAccountSecret(account.secret_ref);
+  let current: ChannelAccountSecret | null = null;
+  try {
+    current = loadChannelAccountSecret(account.secret_ref);
+  } catch (err) {
+    // An unreadable/corrupt secret is about to be replaced; log and proceed.
+    logger.warn(
+      { err, accountId: account.id, provider: input.provider },
+      'Failed to load existing channel account secret before credential sync; overwriting',
+    );
+  }
   const secret: ChannelAccountSecret = { ...input.secret };
   for (const key of ACCOUNT_OPTION_KEYS[input.provider] ?? []) {
     if (current?.[key] !== undefined) secret[key] = current[key];
+  }
+  if (input.provider === 'feishu' && !secret.ownerOpenId?.trim()) {
+    const currentAppId = current?.appId?.trim();
+    const nextAppId = secret.appId?.trim();
+    const previousOwner = current?.ownerOpenId?.trim();
+    if (
+      previousOwner &&
+      currentAppId &&
+      nextAppId &&
+      currentAppId === nextAppId
+    ) {
+      secret.ownerOpenId = previousOwner;
+    }
   }
   saveChannelAccountSecret(account.secret_ref, secret);
   updateChannelAccountAuthStatus(account.id, 'authorized');
