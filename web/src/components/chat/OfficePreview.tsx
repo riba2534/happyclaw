@@ -134,23 +134,23 @@ export function PdfPreview({
       className="left-1/2 top-1/2 h-[92dvh] w-[92vw] max-h-[calc(100dvh-1.5rem)] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 -translate-y-1/2"
     >
       <div
-        className="flex h-full w-full flex-col overflow-hidden rounded-xl border border-white/15 bg-zinc-900 shadow-2xl"
+        className="flex h-full w-full flex-col overflow-hidden rounded-xl border border-border bg-surface-raised shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div
           data-hc-preview-toolbar=""
-          className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 bg-zinc-900/95 px-3 py-2 text-white sm:px-4"
+          className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-surface-raised px-3 py-2 text-foreground sm:px-4"
         >
           <div className="flex min-w-0 items-center gap-2">
             <FileText
               aria-hidden="true"
-              className="size-4 shrink-0 text-white/70"
+              className="size-4 shrink-0 text-muted-foreground"
             />
-            <span className="truncate text-sm font-medium text-white">
+            <span className="truncate text-sm font-medium text-foreground">
               {file.name}
             </span>
             {extBadge && (
-              <span className="shrink-0 rounded bg-white/15 px-1.5 py-0.5 text-[11px] font-medium tracking-wide text-white/85">
+              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium tracking-wide text-muted-foreground">
                 {extBadge}
               </span>
             )}
@@ -162,7 +162,7 @@ export function PdfPreview({
                 size="sm"
                 aria-label="下载原文件"
                 onClick={() => onDownload(file)}
-                className="bg-white text-zinc-950 hover:bg-white/90 pointer-coarse:min-h-11"
+                className="pointer-coarse:min-h-11"
               >
                 <Download aria-hidden="true" className="size-4" />
                 <span>下载原文件</span>
@@ -174,7 +174,7 @@ export function PdfPreview({
               icon={<X className="size-5" />}
               size="icon-lg"
               onClick={onClose}
-              className="text-white/85 hover:bg-white/15 hover:text-white pointer-coarse:size-11"
+              className="text-muted-foreground hover:bg-muted hover:text-foreground pointer-coarse:size-11"
             />
           </div>
         </div>
