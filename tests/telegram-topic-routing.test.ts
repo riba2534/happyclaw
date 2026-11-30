@@ -11,6 +11,7 @@ import {
   scopeChannelJid,
   extractProviderTarget,
 } from '../src/channel-address.js';
+import { buildNativeThreadRouteJid } from '../src/channel-native-context.js';
 
 describe('Telegram Forum topic routing', () => {
   test('keeps the account-scoped base chat bindable while preserving topic route', () => {
@@ -33,6 +34,41 @@ describe('Telegram Forum topic routing', () => {
     expect(parseTelegramProviderTarget('42')).toEqual({ chatId: 42 });
     expect(parseTelegramProviderTarget('42#thread:not-a-number')).toBeNull();
     expect(parseTelegramProviderTarget('not-a-chat#thread:1')).toBeNull();
+  });
+
+  test('ignores #root: on native thread routes and rejects malformed/duplicate fragments', () => {
+    const nativeRoute = buildNativeThreadRouteJid(
+      'telegram:-100123#account:telegram-account',
+      '77',
+      '77',
+    );
+    expect(
+      parseTelegramProviderTarget(extractProviderTarget(nativeRoute)),
+    ).toEqual({
+      chatId: -100123,
+      messageThreadId: 77,
+    });
+    expect(parseTelegramProviderTarget('-1001#thread:55#root:55')).toEqual({
+      chatId: -1001,
+      messageThreadId: 55,
+    });
+    expect(parseTelegramProviderTarget('-1001#thread:55')).toEqual({
+      chatId: -1001,
+      messageThreadId: 55,
+    });
+    expect(parseTelegramProviderTarget('-1001')).toEqual({ chatId: -1001 });
+    expect(parseTelegramProviderTarget('-1001#root:55')).toBeNull();
+    expect(parseTelegramProviderTarget('-1001#thread:')).toBeNull();
+    expect(parseTelegramProviderTarget('-1001#thread:#root:55')).toBeNull();
+    expect(parseTelegramProviderTarget('-1001#thread:55#root:')).toBeNull();
+    expect(
+      parseTelegramProviderTarget('-1001#thread:55#root:55#root:66'),
+    ).toBeNull();
+    expect(parseTelegramProviderTarget('-1001#thread:55#thread:66')).toBeNull();
+    expect(parseTelegramProviderTarget('-1001#thread:55#foo:1')).toBeNull();
+    expect(parseTelegramProviderTarget('-1001#')).toBeNull();
+    expect(parseTelegramProviderTarget('-1001#thread:0')).toBeNull();
+    expect(parseTelegramProviderTarget('-1001#thread:-1')).toBeNull();
   });
 
   test('persists Forum capability on the base chat before pairing is ready', async () => {

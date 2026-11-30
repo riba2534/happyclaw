@@ -49,6 +49,7 @@ import {
   groupSenderAdmission,
   type ChannelCommandMention,
   type GroupAudienceConnectOpts,
+  type GroupOwnerView,
   type GroupSenderAdmission,
 } from './im-group-audience.js';
 import {
@@ -95,6 +96,18 @@ export function discordAddressedText(
   return leading?.[1] === botId
     ? content.slice(leading[0].length).trim()
     : null;
+}
+
+/**
+ * Remove only this bot's own `<@botId>` / `<@!botId>` mention tokens while
+ * preserving mentions of other users.
+ */
+export function stripDiscordBotMention(
+  content: string,
+  botId: string | undefined,
+): string {
+  if (!botId || !/^\d+$/.test(botId)) return content.trim();
+  return content.replace(new RegExp(`<@!?${botId}>`, 'g'), '').trim();
 }
 
 /**
@@ -154,6 +167,10 @@ export interface DiscordConnectOpts
   onBotRemovedFromGroup?: (chatJid: string) => void;
   shouldProcessGroupMessage?: (chatJid: string, senderImId?: string) => boolean;
   isGroupOwnerMessage?: (chatJid: string, senderImId?: string) => boolean;
+  /** Resolve the registered group for a jid (activation mode and owner). */
+  resolveRegisteredGroup?: (
+    jid: string,
+  ) => ({ activation_mode?: string } & GroupOwnerView) | undefined;
   normalizeIncomingJid?: (jid: string) => string | null;
 }
 
@@ -506,6 +523,10 @@ export function createDiscordConnection(
       inboundLifecycle.assertCurrent(lease);
       // Skip bot messages
       if (msg.author.bot) return;
+      // Discord system messages (THREAD_CREATED, CHANNEL_NAME_CHANGE, pins,
+      // joins, boosts, etc.) keep a human author but are not user prompts;
+      // some carry the thread or channel name in `content`.
+      if (msg.system) return;
 
       // Discord group DMs do not have a stable channel ownership model in
       // HappyClaw (the previous implementation incorrectly keyed them by the
@@ -559,6 +580,16 @@ export function createDiscordConnection(
           : (msg.channel as TextChannel).name || `Discord #${msg.channelId}`;
         const senderImId = msg.author.id;
 
+        const botId = connectedClient.user?.id;
+        // Strip only this bot's mention in guild channels before admission,
+        // audience bootstrap, slash matching, and persistence. Stripping every
+        // <@userId> token would let "<@alice> /clear" trigger /clear under
+        // require_mention=false and erase other users' mentions from history.
+        // Admission sees this text so "<@bot> /pair CODE" pairs cleanly.
+        const unmentionedContent = !isDM
+          ? stripDiscordBotMention(msg.content, botId)
+          : msg.content;
+
         // Admission is deliberately before metadata, registration, group gates
         // and attachment downloads. Pairing establishes the chat's default
         // workspace; resolveEffectiveChatJid later applies workspace/session
@@ -566,7 +597,7 @@ export function createDiscordConnection(
         const admission = await evaluateChannelAdmission({
           jid,
           chatName,
-          text: msg.content,
+          text: unmentionedContent,
           isChatAuthorized: opts.isChatAuthorized,
           onPairAttempt: opts.onPairAttempt,
         });
@@ -589,15 +620,25 @@ export function createDiscordConnection(
           return;
         }
 
-        // Guild text without mention tokens: <@123456> or <@!123456>.
-        const unmentionedContent = msg.content.replace(/<@!?\d+>/g, '').trim();
-
         // Guild channel: check group filtering (must check actual @mention first)
         const audience: GroupSenderAdmission = isDM
           ? 'admitted'
           : groupSenderAdmission(opts, jid, senderImId, unmentionedContent);
         if (!isDM) {
           if (audience === 'rejected') return;
+          // Like WeCom/DingTalk: @bot must never reopen a paused (disabled) group.
+          // shouldProcessGroupMessage returns false for both when_mentioned and
+          // disabled, so Gate 1's (!shouldProcess && !isBotMentioned) check cannot
+          // distinguish them — hard-stop disabled before the mention admit.
+          const activationMode =
+            opts.resolveRegisteredGroup?.(jid)?.activation_mode;
+          if (activationMode === 'disabled') {
+            logger.debug(
+              { jid },
+              'Discord group message dropped (activation disabled)',
+            );
+            return;
+          }
           const isBotMentioned = connectedClient.user
             ? msg.mentions.has(connectedClient.user)
             : false;
@@ -632,18 +673,12 @@ export function createDiscordConnection(
           }
         }
 
-        // Extract content, stripping bot mentions
-        let content =
-          !isDM && connectedClient.user ? unmentionedContent : msg.content;
+        let content = unmentionedContent;
         const inboundAttachments = collectDiscordInboundAttachments(msg);
 
         const addressedText = isDM
           ? msg.content.trim()
-          : discordAddressedText(
-              msg.content,
-              msg.mentions.users,
-              connectedClient.user?.id,
-            );
+          : discordAddressedText(msg.content, msg.mentions.users, botId);
         const runtimeControl = parseConnectorRuntimeControl({
           commandText: addressedText ?? '',
           eligible: addressedText !== null,
@@ -682,7 +717,7 @@ export function createDiscordConnection(
         const requestedFollowUpMode =
           runtimeControl?.kind === 'steer' ? ('steer' as const) : undefined;
         if (runtimeControl?.kind === 'steer') {
-          content = runtimeControl.text.replace(/<@!?\d+>/g, '').trim();
+          content = stripDiscordBotMention(runtimeControl.text, botId);
         }
 
         // Control commands may repair/change a binding, so consume them before
@@ -1186,6 +1221,13 @@ export function createDiscordConnection(
               );
               return;
             }
+            if (
+              !isDM &&
+              opts.resolveRegisteredGroup?.(jid)?.activation_mode === 'disabled'
+            ) {
+              await interaction.editReply('此群组已停用，命令未执行。');
+              return;
+            }
             const reply = await opts.onCommand?.(
               jid,
               cmdBody,
@@ -1218,6 +1260,8 @@ export function createDiscordConnection(
         connectedClient.on(Events.MessageCreate, (msg) => {
           if (stopping || !inboundLifecycle.isCurrent(lease)) return;
           if (msg.author?.bot) return;
+          // Symmetry with handleMessage: drop system messages before lease work.
+          if (msg.system) return;
           const task = inboundLifecycle
             .runMessage(
               lease,
