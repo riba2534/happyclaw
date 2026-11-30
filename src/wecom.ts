@@ -1000,38 +1000,63 @@ export function createWeComConnection(
   }
 
   function stripLeadingGroupMentions(text: string): string {
-    return text.replace(/^(?:@\S+[\s ]+)+/u, '').trim();
+    const trimmed = text.trim();
+    if (!trimmed) return '';
+    // WeCom group mentions inserted by the client terminate with U+2005 and may
+    // contain spaces in the display name (e.g. "@HappyClaw Bot\u2005/pair 123").
+    let remainder = trimmed;
+    const clientMention = /^(?:@[^@\r\n\u2005]+\u2005[ \t]*)+/u.exec(remainder);
+    if (clientMention) {
+      remainder = remainder.slice(clientMention[0].length).trimStart();
+    } else {
+      // Fallback for manual "@Bot /cmd" without U+2005: strip at most one
+      // leading @token so body mentions like "@scope/pkg" or "@alice" stay intact.
+      remainder = remainder.replace(/^@\S+[ \t]+/u, '').trimStart();
+    }
+    return remainder || trimmed;
+  }
+
+  function normalizeMixedTextItem(
+    raw: string | undefined,
+    isGroup: boolean,
+    isFirstTextItem: boolean,
+  ): string {
+    if (typeof raw !== 'string') return '';
+    return isGroup && isFirstTextItem
+      ? stripLeadingGroupMentions(raw)
+      : raw.trim();
   }
 
   function extractInboundAdmissionText(body: BaseMessage): string {
     const isGroup = body.chattype === 'group';
-    const normalize = (value: string) =>
-      isGroup ? stripLeadingGroupMentions(value) : value.trim();
     const msgtype = body.msgtype;
     if (msgtype === 'text') {
-      return typeof body.text?.content === 'string'
-        ? normalize(body.text.content)
-        : '';
+      const raw = typeof body.text?.content === 'string' ? body.text.content : '';
+      return isGroup ? stripLeadingGroupMentions(raw) : raw.trim();
     }
     if (msgtype === 'voice') {
       const transcript =
-        typeof body.voice?.content === 'string'
-          ? normalize(body.voice.content)
-          : '';
+        typeof body.voice?.content === 'string' ? body.voice.content.trim() : '';
       return transcript || '[语音消息]';
     }
     if (msgtype === 'mixed') {
       const items = Array.isArray(body.mixed?.msg_item)
         ? body.mixed.msg_item
         : [];
-      const texts = items
-        .filter((item: { msgtype?: string }) => item?.msgtype === 'text')
-        .map((item: { text?: { content?: string } }) =>
-          typeof item.text?.content === 'string'
-            ? normalize(item.text.content)
-            : '',
-        )
-        .filter(Boolean);
+      const texts: string[] = [];
+      let seenTextItem = false;
+      for (const item of items) {
+        if (item?.msgtype !== 'text') continue;
+        const text = normalizeMixedTextItem(
+          item.text?.content,
+          isGroup,
+          !seenTextItem,
+        );
+        if (text) {
+          seenTextItem = true;
+          texts.push(text);
+        }
+      }
       return texts.length > 0 ? texts.join('\n') : '[图文消息]';
     }
     if (msgtype === 'image') return '[图片]';
@@ -1303,6 +1328,7 @@ export function createWeComConnection(
       );
     }
     if (msgtype === 'mixed') {
+      const isGroup = body.chattype === 'group';
       const items = Array.isArray(body.mixed?.msg_item)
         ? body.mixed.msg_item
         : [];
@@ -1312,11 +1338,19 @@ export function createWeComConnection(
       let plaintextBytes = 0;
       let base64Bytes = 0;
       let limitMarkerAdded = false;
+      let seenTextItem = false;
       for (const item of items) {
         assertConnectionGeneration(generation, signal);
         if (item?.msgtype === 'text') {
-          const text = item.text?.content?.trim();
-          if (text) parts.push(text);
+          const text = normalizeMixedTextItem(
+            item.text?.content,
+            isGroup,
+            !seenTextItem,
+          );
+          if (text) {
+            seenTextItem = true;
+            parts.push(text);
+          }
         } else if (item?.msgtype === 'image') {
           if (
             imageIndex >= WECOM_MIXED_MAX_IMAGES ||

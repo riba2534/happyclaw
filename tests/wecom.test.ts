@@ -434,7 +434,7 @@ describe('WeCom connection security and delivery', () => {
         reqId: 'group-pair',
         chattype: 'group',
         chatId: 'group-pair-1',
-        content: '@影音助手 /pair 123456',
+        content: ' @HappyClaw Bot\u2005/pair 123456',
       }),
     );
     await vi.waitFor(() =>
@@ -443,6 +443,75 @@ describe('WeCom connection security and delivery', () => {
         'user-1',
         '123456',
       ),
+    );
+    await vi.waitFor(() =>
+      expect(connected.client.replyStream).toHaveBeenCalledWith(
+        expect.objectContaining({ headers: { req_id: 'group-pair' } }),
+        expect.any(String),
+        expect.stringContaining('配对成功'),
+        true,
+      ),
+    );
+
+    // Bare group @Bot\u2005 mention must not be stripped to empty and silently dropped.
+    connected.client.emit(
+      'message.text',
+      frame({
+        reqId: 'group-bare-mention',
+        chattype: 'group',
+        chatId: 'group-pair-unpaired',
+        content: '@影音助手\u2005',
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(connected.client.replyStream).toHaveBeenCalledWith(
+        expect.objectContaining({ headers: { req_id: 'group-bare-mention' } }),
+        expect.any(String),
+        expect.stringContaining('未配对'),
+        true,
+      ),
+    );
+  });
+
+  test('preserves body @tokens and strips only first text item mention in group mixed messages', async () => {
+    const connected = await connect({
+      onSteer: vi.fn(),
+    });
+    connected.client.emit(
+      'message.text',
+      frame({
+        reqId: 'group-body-at',
+        chattype: 'group',
+        chatId: 'group-1',
+        content: '@影音助手\u2005@scope/pkg 报错了',
+      }),
+    );
+    await vi.waitFor(() => expect(storeMessageDirect).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(storeMessageDirect).mock.calls[0][4]).toBe(
+      '@scope/pkg 报错了',
+    );
+
+    connected.client.emit('message.mixed', {
+      headers: { req_id: 'group-mixed-steer' },
+      body: {
+        msgid: 'group-mixed-steer',
+        aibotid: 'bot-1',
+        chattype: 'group',
+        chatid: 'group-1',
+        from: { userid: 'user-1' },
+        create_time: Math.floor(Date.now() / 1000),
+        msgtype: 'mixed',
+        mixed: {
+          msg_item: [
+            { msgtype: 'text', text: { content: '@影音助手\u2005/steer 重点看图' } },
+            { msgtype: 'text', text: { content: '@张三 确认下' } },
+          ],
+        },
+      },
+    } as any);
+    await vi.waitFor(() => expect(storeMessageDirect).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(storeMessageDirect).mock.calls[1][4]).toBe(
+      '重点看图\n@张三 确认下',
     );
   });
 
