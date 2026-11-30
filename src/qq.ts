@@ -2096,23 +2096,10 @@ export function createQQConnection(config: QQConnectionConfig): QQConnection {
           return;
         }
 
-        const resolvedRoute = resolveAdmittedChannelRoute(
-          jid,
-          opts.resolveEffectiveChatJid,
-        );
-        if (!resolvedRoute) {
-          logger.warn(
-            { jid },
-            'QQ message dropped: binding resolver rejected route',
-          );
-          return;
-        }
-        const { targetJid, routing: agentRouting } = resolvedRoute;
-
-        // Runtime controls are parsed before the generic slash handler so
-        // `/steer` and `/break` cannot be swallowed as unknown commands.
-        // A C2C message is always eligible: it is addressed to the bot by
-        // construction.
+        // Runtime controls + generic slash commands run before route validation
+        // so a paired-but-unbound account mount can still reach /new, /bind,
+        // /list, etc. `/break` runs after route resolution so bound chats pass
+        // targetJid while unbound chats receive the unbound hint.
         const runtimeControl = parseRuntimeControl({
           commandText: content,
           eligible: true,
@@ -2122,14 +2109,6 @@ export function createQQConnection(config: QQConnectionConfig): QQConnection {
         if (runtimeControl?.kind === 'steer') {
           requestedFollowUpMode = 'steer';
           content = runtimeControl.text;
-        } else if (runtimeControl?.kind === 'break') {
-          const reply = await runSessionBreak(opts.onSessionBreak, {
-            sourceJid: jid,
-            targetJid,
-            senderImId: `c2c:${userOpenId}`,
-          });
-          await sendQQMessage('c2c', userOpenId, markdownToPlainText(reply));
-          return;
         }
 
         // Handle slash commands
@@ -2137,6 +2116,7 @@ export function createQQConnection(config: QQConnectionConfig): QQConnection {
         if (
           slashMatch &&
           !requestedFollowUpMode &&
+          runtimeControl?.kind !== 'break' &&
           opts.onCommand &&
           // Control lookalikes (`/queue ...`, a bare `/steer`, `/break` with
           // arguments) are deliberately not commands: they fall through to the
@@ -2174,6 +2154,28 @@ export function createQQConnection(config: QQConnectionConfig): QQConnection {
             return;
           }
         }
+
+        const resolvedRoute = resolveAdmittedChannelRoute(
+          jid,
+          opts.resolveEffectiveChatJid,
+        );
+        if (runtimeControl?.kind === 'break') {
+          const reply = await runSessionBreak(opts.onSessionBreak, {
+            sourceJid: jid,
+            targetJid: resolvedRoute?.targetJid,
+            senderImId: `c2c:${userOpenId}`,
+          });
+          await sendQQMessage('c2c', userOpenId, markdownToPlainText(reply));
+          return;
+        }
+        if (!resolvedRoute) {
+          logger.warn(
+            { jid },
+            'QQ message dropped: binding resolver rejected route',
+          );
+          return;
+        }
+        const { targetJid, routing: agentRouting } = resolvedRoute;
 
         // Handle attachments (images / files)
         let attachmentsJson: string | undefined;
@@ -2361,24 +2363,10 @@ export function createQQConnection(config: QQConnectionConfig): QQConnection {
         );
         if (admission === 'rejected') return;
 
-        const resolvedRoute = resolveAdmittedChannelRoute(
-          jid,
-          opts.resolveEffectiveChatJid,
-        );
-        if (!resolvedRoute) {
-          logger.warn(
-            { jid },
-            'QQ group message dropped: binding resolver rejected route',
-          );
-          return;
-        }
-        const { targetJid, routing: agentRouting } = resolvedRoute;
-
-        // Runtime controls are parsed before the generic slash handler so
-        // `/steer` and `/break` cannot be swallowed as unknown commands.
+        // Same pre-route command path as C2C: paired-but-unbound account mounts
+        // must reach /new, /bind, /list before resolveAdmittedChannelRoute.
         // Eligibility is structural here: the gateway only delivers
-        // GROUP_AT_MESSAGE_CREATE for messages that actually @-mention the
-        // bot, so reaching this point is the proof Feishu has to compute.
+        // GROUP_AT_MESSAGE_CREATE for messages that actually @-mention the bot.
         const runtimeControl = parseRuntimeControl({
           commandText: content,
           eligible: true,
@@ -2388,19 +2376,6 @@ export function createQQConnection(config: QQConnectionConfig): QQConnection {
         if (runtimeControl?.kind === 'steer') {
           requestedFollowUpMode = 'steer';
           content = runtimeControl.text;
-        } else if (runtimeControl?.kind === 'break') {
-          // An unidentifiable sender is refused rather than passed through
-          // under a placeholder id: the host ignores senderImId today, but a
-          // synthetic one would silently defeat any check added later.
-          const reply = !memberOpenId
-            ? '无法确认发送者身份，未执行 /break。'
-            : await runSessionBreak(opts.onSessionBreak, {
-                sourceJid: jid,
-                targetJid,
-                senderImId: `group:${memberOpenId}`,
-              });
-          await sendQQMessage('group', groupOpenId, markdownToPlainText(reply));
-          return;
         }
 
         // Handle slash commands
@@ -2408,6 +2383,7 @@ export function createQQConnection(config: QQConnectionConfig): QQConnection {
         if (
           slashMatch &&
           !requestedFollowUpMode &&
+          runtimeControl?.kind !== 'break' &&
           opts.onCommand &&
           // Control lookalikes (`/queue ...`, a bare `/steer`, `/break` with
           // arguments) are deliberately not commands: they fall through to the
@@ -2449,6 +2425,33 @@ export function createQQConnection(config: QQConnectionConfig): QQConnection {
         }
         // Admitted only as `/owner_mention`, and not consumed as it.
         if (admission === 'bootstrap') return;
+
+        const resolvedRoute = resolveAdmittedChannelRoute(
+          jid,
+          opts.resolveEffectiveChatJid,
+        );
+        if (runtimeControl?.kind === 'break') {
+          // An unidentifiable sender is refused rather than passed through
+          // under a placeholder id: the host ignores senderImId today, but a
+          // synthetic one would silently defeat any check added later.
+          const reply = !memberOpenId
+            ? '无法确认发送者身份，未执行 /break。'
+            : await runSessionBreak(opts.onSessionBreak, {
+                sourceJid: jid,
+                targetJid: resolvedRoute?.targetJid,
+                senderImId: `group:${memberOpenId}`,
+              });
+          await sendQQMessage('group', groupOpenId, markdownToPlainText(reply));
+          return;
+        }
+        if (!resolvedRoute) {
+          logger.warn(
+            { jid },
+            'QQ group message dropped: binding resolver rejected route',
+          );
+          return;
+        }
+        const { targetJid, routing: agentRouting } = resolvedRoute;
 
         // Handle attachments (images / files)
         let attachmentsJson: string | undefined;

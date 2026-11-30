@@ -946,7 +946,9 @@ export function createWeComConnection(
     frame: WsFrame<BaseMessage>,
     text: string,
   ): Promise<void> {
-    await client.replyStream(frame, generateReqId('reply'), text, true);
+    await awaitWeComProviderAck('command reply', () =>
+      client.replyStream(frame, generateReqId('reply'), text, true),
+    );
   }
 
   async function sendMarkdownPages(
@@ -1474,20 +1476,6 @@ export function createWeComConnection(
         return;
       }
 
-      const resolvedRoute = resolveAdmittedChannelRoute(
-        jid,
-        opts?.resolveEffectiveChatJid,
-      );
-      if (!resolvedRoute) {
-        logger.warn(
-          { ...logCtx, jid },
-          'WeCom message dropped: binding resolver rejected route',
-        );
-        return;
-      }
-      let targetJid = resolvedRoute.targetJid;
-      let routeAgentId = resolvedRoute.routing?.agentId ?? null;
-
       const slashMatch = admissionText.match(/^\/(\S+)(?:\s+(.*))?$/u);
       const commandName = slashMatch?.[1]?.toLowerCase();
       const registeredGroup = conversation.isGroup
@@ -1542,37 +1530,69 @@ export function createWeComConnection(
       const steerText =
         runtimeControl?.kind === 'steer' ? runtimeControl.text : undefined;
       const onCommand = opts?.onCommand;
-      let commandReply: string | null = null;
-      if (runtimeControl?.kind === 'break') {
-        const onSessionBreak = opts?.onSessionBreak;
-        commandReply = await settleCommandReply(dedupKey, jid, 'break', () =>
-          runSessionBreak(onSessionBreak, {
-            sourceJid: jid,
-            targetJid,
-            senderImId: fromUserId,
-            chatType: conversation.isGroup ? 'group' : 'p2p',
-          }),
-        );
-      } else if (slashMatch && onCommand && steerText === undefined) {
+      // Generic slash commands run before route validation so paired-but-unbound
+      // account mounts can still reach /new, /bind, /list, etc.
+      if (
+        runtimeControl?.kind !== 'break' &&
+        slashMatch &&
+        onCommand &&
+        steerText === undefined
+      ) {
         const command = `${slashMatch[1]}${slashMatch[2] ? ` ${slashMatch[2]}` : ''}`;
-        commandReply = await settleCommandReply(
+        const commandReply = await settleCommandReply(
           dedupKey,
           jid,
           commandName,
           () => onCommand(jid, command, fromUserId),
         );
+        if (commandReply) {
+          if (!ws) throw new Error('WeCom connection is unavailable');
+          // A failed send keeps the cached reply for the provider retry.
+          await sendReply(ws, frame, commandReply);
+          commandReplies.delete(dedupKey);
+          return;
+        }
+        // An unknown command (no reply) is ordinary input for the Agent, as on
+        // Feishu.
+        commandReplies.delete(dedupKey);
       }
-      if (commandReply) {
-        if (!ws) throw new Error('WeCom connection is unavailable');
-        // A failed send keeps the cached reply for the provider retry.
-        await sendReply(ws, frame, commandReply);
+      if (bootstrapOnly) return;
+
+      const resolvedRoute = resolveAdmittedChannelRoute(
+        jid,
+        opts?.resolveEffectiveChatJid,
+      );
+      if (runtimeControl?.kind === 'break') {
+        const onSessionBreak = opts?.onSessionBreak;
+        const breakReply = await settleCommandReply(
+          dedupKey,
+          jid,
+          'break',
+          () =>
+            runSessionBreak(onSessionBreak, {
+              sourceJid: jid,
+              targetJid: resolvedRoute?.targetJid,
+              senderImId: fromUserId,
+              chatType: conversation.isGroup ? 'group' : 'p2p',
+            }),
+        );
+        if (breakReply) {
+          if (!ws) throw new Error('WeCom connection is unavailable');
+          // A failed send keeps the cached reply for the provider retry.
+          await sendReply(ws, frame, breakReply);
+        }
         commandReplies.delete(dedupKey);
         return;
       }
-      // An unknown command (no reply) is ordinary input for the Agent, as on
-      // Feishu.
-      commandReplies.delete(dedupKey);
-      if (bootstrapOnly) return;
+      if (!resolvedRoute) {
+        logger.warn(
+          { ...logCtx, jid },
+          'WeCom message dropped: binding resolver rejected route',
+        );
+        return;
+      }
+      let targetJid = resolvedRoute.targetJid;
+      let routeAgentId = resolvedRoute.routing?.agentId ?? null;
 
       // All registration and business side effects are after admission,
       // routing, command handling, and group policy filters.
@@ -2060,7 +2080,9 @@ export function createWeComConnection(
         sendStream: async (streamContent: string, finish: boolean) => {
           // `frame` is deliberately closed over. Never re-read a per-chat map:
           // concurrent messages in one chat retain their own req_id.
-          await client.replyStream(frame, streamId, streamContent, finish);
+          await awaitWeComProviderAck('stream reply', () =>
+            client.replyStream(frame, streamId, streamContent, finish),
+          );
         },
         fallbackSend: async (fallbackText: string) => {
           await sendMarkdownPages(client, chatId, fallbackText);

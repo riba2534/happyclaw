@@ -70,8 +70,10 @@ import {
   sequenceInboundTimestampAfterChatTail,
   storeMessageDirect,
 } from '../src/db.js';
+import { logger } from '../src/logger.js';
 import { createWeComConnection, splitWeComMarkdown } from '../src/wecom.js';
 import { classifyImSendFailure } from '../src/im-send-retry-policy.js';
+import { DefinitiveChannelDeliveryError } from '../src/channel-outbox-delivery.js';
 import {
   truncateWeComUtf8,
   WECOM_MARKDOWN_MAX_BYTES,
@@ -856,6 +858,101 @@ describe('WeCom connection security and delivery', () => {
     connected.client.replyStream.mockRejectedValueOnce(new Error('stream ACK'));
     await expect(session!.complete('answer')).rejects.toThrow('stream ACK');
     expect(connected.client.sendMessage).not.toHaveBeenCalled();
+  });
+
+  test('stream replyStream non-zero errcode rejects definitively and clears isActive', async () => {
+    const connected = await connect();
+    connected.client.emit('message.text', frame({ reqId: 'req-errcode' }));
+    await vi.waitFor(() => expect(storeMessageDirect).toHaveBeenCalledTimes(1));
+    const inputId = vi.mocked(storeMessageDirect).mock.calls[0][0];
+    const session = await connected.connection.createStreamingSession(
+      'c2c:user-1',
+      inputId,
+    );
+    connected.client.replyStream.mockRejectedValueOnce({
+      errcode: 40013,
+      errmsg: 'invalid media',
+      headers: { req_id: 'r1' },
+    });
+
+    let caught: unknown;
+    try {
+      await session!.complete('final answer');
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(DefinitiveChannelDeliveryError);
+    expect(classifyImSendFailure(caught)).toBe('rejected');
+    expect(session!.isActive()).toBe(false);
+    await connected.connection.disconnect();
+  });
+
+  test('stream replyStream timeout stays uncertain and keeps isActive sticky', async () => {
+    const connected = await connect();
+    connected.client.emit('message.text', frame({ reqId: 'req-timeout' }));
+    await vi.waitFor(() => expect(storeMessageDirect).toHaveBeenCalledTimes(1));
+    const inputId = vi.mocked(storeMessageDirect).mock.calls[0][0];
+    const session = await connected.connection.createStreamingSession(
+      'c2c:user-1',
+      inputId,
+    );
+    const timeoutErr = Object.assign(new Error('WeCom stream ACK timed out'), {
+      code: 'ETIMEDOUT',
+    });
+    connected.client.replyStream.mockRejectedValueOnce(timeoutErr);
+
+    await expect(session!.complete('answer')).rejects.toBe(timeoutErr);
+    expect(classifyImSendFailure(timeoutErr)).toBe('uncertain');
+    expect(session!.isActive()).toBe(true);
+    await connected.connection.disconnect();
+  });
+
+  test('command sendReply wraps errcode rejection as Definitive and keeps timeout uncertain', async () => {
+    const onCommand = vi.fn(async () => 'command reply text');
+    const connected = await connect({ onCommand });
+
+    connected.client.replyStream.mockRejectedValueOnce({
+      errcode: 40058,
+      errmsg: 'invalid request',
+    });
+    connected.client.emit(
+      'message.text',
+      frame({
+        reqId: 'cmd-errcode',
+        msgId: 'cmd-errcode-event',
+        content: '/where',
+      }),
+    );
+    await vi.waitFor(() => expect(vi.mocked(logger.error)).toHaveBeenCalled());
+    const errcodeCall = vi
+      .mocked(logger.error)
+      .mock.calls.find((call) => call[1] === 'WeCom inbound handling failed');
+    const errcodeLogged = (errcodeCall?.[0] as { error?: unknown })?.error;
+    expect(errcodeLogged).toBeInstanceOf(DefinitiveChannelDeliveryError);
+    expect(classifyImSendFailure(errcodeLogged)).toBe('rejected');
+
+    vi.mocked(logger.error).mockClear();
+    const timeoutErr = Object.assign(new Error('reply ACK lost'), {
+      code: 'ETIMEDOUT',
+    });
+    connected.client.replyStream.mockRejectedValueOnce(timeoutErr);
+    connected.client.emit(
+      'message.text',
+      frame({
+        reqId: 'cmd-timeout',
+        msgId: 'cmd-timeout-event',
+        content: '/where',
+      }),
+    );
+    await vi.waitFor(() => expect(vi.mocked(logger.error)).toHaveBeenCalled());
+    const timeoutCall = vi
+      .mocked(logger.error)
+      .mock.calls.find((call) => call[1] === 'WeCom inbound handling failed');
+    const timeoutLogged = (timeoutCall?.[0] as { error?: unknown })?.error;
+    expect(timeoutLogged).toBe(timeoutErr);
+    expect(classifyImSendFailure(timeoutLogged)).toBe('uncertain');
+    await connected.connection.disconnect();
   });
 });
 

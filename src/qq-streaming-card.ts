@@ -221,35 +221,28 @@ export class QQStreamingController {
       'QQ streaming complete() entry',
     );
 
-    if (!finalText.trim()) {
-      this.state = 'completed';
-      return;
-    }
-
-    if (this.definitiveStartRejection) {
-      logger.warn(
-        { openid: this.openid },
-        'QQ stream start was rejected; delegating static fallback to the durable host Outbox',
-      );
-      const rejected = new ImDeliveryPhaseError(
-        'rejected',
-        'QQ stream start was definitively rejected',
-        { cause: this.definitiveStartError },
-      );
-      this.terminalDeliveryError ??= rejected;
-      this.state = 'aborted';
-      throw rejected;
-    }
     if (this.uncertainStartError) {
       this.terminalDeliveryError ??= this.uncertainStartError;
       this.state = 'aborted';
       throw this.uncertainStartError;
     }
 
-    // If we never managed to start a stream, use fallback for the full text
-    if (this.sentChunkCount === 0) {
-      await this.tryStartStream(safeFinal);
+    let doneText = safeFinal;
+    if (!finalText.trim()) {
+      if (this.sentChunkCount === 0 && !this.streamMsgId) {
+        this.state = 'completed';
+        return;
+      }
+      doneText = safeFinal.trim()
+        ? safeFinal
+        : '> ⚠️ 本次运行没有生成可展示的最终内容。';
+      this.accumulatedText = doneText;
+    } else {
       if (this.definitiveStartRejection) {
+        logger.warn(
+          { openid: this.openid },
+          'QQ stream start was rejected; delegating static fallback to the durable host Outbox',
+        );
         const rejected = new ImDeliveryPhaseError(
           'rejected',
           'QQ stream start was definitively rejected',
@@ -259,17 +252,32 @@ export class QQStreamingController {
         this.state = 'aborted';
         throw rejected;
       }
-      if (this.uncertainStartError) {
-        this.terminalDeliveryError ??= this.uncertainStartError;
-        this.state = 'aborted';
-        throw this.uncertainStartError;
-      }
-      if (!this.streamMsgId) {
-        this.terminalDeliveryError ??= new Error(
-          'QQ streaming start returned no provider receipt; delivery outcome is uncertain',
-        );
-        this.state = 'aborted';
-        throw this.terminalDeliveryError;
+
+      // If we never managed to start a stream, use fallback for the full text
+      if (this.sentChunkCount === 0) {
+        await this.tryStartStream(safeFinal);
+        if (this.definitiveStartRejection) {
+          const rejected = new ImDeliveryPhaseError(
+            'rejected',
+            'QQ stream start was definitively rejected',
+            { cause: this.definitiveStartError },
+          );
+          this.terminalDeliveryError ??= rejected;
+          this.state = 'aborted';
+          throw rejected;
+        }
+        if (this.uncertainStartError) {
+          this.terminalDeliveryError ??= this.uncertainStartError;
+          this.state = 'aborted';
+          throw this.uncertainStartError;
+        }
+        if (!this.streamMsgId) {
+          this.terminalDeliveryError ??= new Error(
+            'QQ streaming start returned no provider receipt; delivery outcome is uncertain',
+          );
+          this.state = 'aborted';
+          throw this.terminalDeliveryError;
+        }
       }
     }
 
@@ -278,7 +286,7 @@ export class QQStreamingController {
       // safeFinal is the streamed baseline (a prefix of what we'd ideally
       // send) — DONE succeeds and the user sees a slightly truncated final.
       // Logged above; investigate via logs if it ever appears in production.
-      await this.doSendChunk(safeFinal, 10); // DONE
+      await this.doSendChunk(doneText, 10); // DONE
       this.state = 'completed';
       logger.info(
         { openid: this.openid, chunks: this.sentChunkCount },
@@ -286,7 +294,7 @@ export class QQStreamingController {
       );
     } catch (err: any) {
       logger.warn(
-        { err: err.message, openid: this.openid },
+        { err: err?.message ?? String(err), openid: this.openid },
         'QQ streaming finalize failed; refusing duplicate plain fallback',
       );
       this.terminalDeliveryError ??= new PartialChannelDeliveryError(

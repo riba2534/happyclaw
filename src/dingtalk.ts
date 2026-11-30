@@ -2399,17 +2399,44 @@ export function createDingTalkConnection(
           return;
         }
 
+        // DingTalk pushes a group message only for an @mention and marks it
+        // with isInAtList; a 1:1 chat is addressed to the bot by construction.
+        const isTextOnlyRichText =
+          data.msgtype === 'richText' &&
+          'content' in data &&
+          !((data as DingTalkRobotMessage).content?.richText ?? []).some(
+            (entry) =>
+              entry.type === 'picture' ||
+              Boolean(entry.downloadCode || entry.pictureDownloadCode),
+          );
+        const canRunPreRouteCommand =
+          (data.msgtype === 'text' &&
+            !(data as DingTalkRobotMessage).text?.isReplyMsg) ||
+          isTextOnlyRichText;
+
+        const runtimeControl = parseConnectorRuntimeControl({
+          commandText: admissionText,
+          eligible: !isGroup || isDingTalkBotMentioned(data),
+          hasAttachments: data.msgtype !== 'text' && !isTextOnlyRichText,
+        });
+        const steerText =
+          runtimeControl?.kind === 'steer' ? runtimeControl.text : undefined;
+        // Text and text-only richText slash commands run before route
+        // validation so a paired-but-unbound account mount can still reach
+        // /new, /bind, /list, etc.
+        if (
+          steerText === undefined &&
+          runtimeControl?.kind !== 'break' &&
+          canRunPreRouteCommand &&
+          (await runSlashCommand(admissionText))
+        ) {
+          return;
+        }
+
         const resolvedRoute = resolveAdmittedChannelRoute(
           jid,
           opts.resolveEffectiveChatJid,
         );
-        // DingTalk pushes a group message only for an @mention and marks it
-        // with isInAtList; a 1:1 chat is addressed to the bot by construction.
-        const runtimeControl = parseConnectorRuntimeControl({
-          commandText: admissionText,
-          eligible: !isGroup || isDingTalkBotMentioned(data),
-          hasAttachments: data.msgtype !== 'text',
-        });
         if (runtimeControl?.kind === 'break') {
           const reply = await runSessionBreak(opts.onSessionBreak, {
             sourceJid: jid,
@@ -2429,8 +2456,6 @@ export function createDingTalkConnection(
           }
           return;
         }
-        const steerText =
-          runtimeControl?.kind === 'steer' ? runtimeControl.text : undefined;
         if (!resolvedRoute) {
           logger.warn(
             { jid },
@@ -2959,8 +2984,14 @@ export function createDingTalkConnection(
 
         // ── Authorized: process message ──
 
-        // Handle slash commands
-        if (steerText === undefined && (await runSlashCommand(content))) return;
+        // Handle slash commands (skip msgtypes already attempted pre-route so
+        // an unknown slash command is never passed to onCommand twice).
+        if (
+          steerText === undefined &&
+          !canRunPreRouteCommand &&
+          (await runSlashCommand(content))
+        )
+          return;
 
         // Route was resolved before registration and media download.
         const id = crypto.randomUUID();
