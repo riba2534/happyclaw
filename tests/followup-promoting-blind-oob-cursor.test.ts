@@ -169,6 +169,7 @@ function buildFollowUpHost(sendResult: 'sent' | 'no_active') {
     'hasEarlierPendingMessage',
     'flushDeferredOutOfBandMessages',
     'completeOutOfBandMessage',
+    'completeOutOfBandMessages',
     'completeFollowUpReply',
     'releaseFollowUpToColdReader',
     'injectPreparedFollowUp',
@@ -261,5 +262,30 @@ describe('defer follow-up OOB cursors past pending toSend', () => {
       'Bot',
     );
     expect(committedVisible.map((m) => m.id)).toEqual([mHello.id, mCmd.id]);
+  });
+
+  test('hasEarlierPendingMessage sees earlier queued follow-ups so OOB completion does not skip them', () => {
+    const chatJid = 'web:test-1078-4#agent:a1';
+    db.ensureChatExists(chatJid);
+    seedQueued(chatJid, 'u1078-q-first', 'earlier queued');
+    const mLater = seedQueued(chatJid, 'u1078-q-later', '/help');
+    db.releaseQueuedFollowUp(
+      chatJid,
+      mLater.id,
+      'run-1',
+      '2026-10-12T07:05:00.000Z',
+    );
+
+    const host = buildFollowUpHost('sent');
+    (
+      host.globals.completeOutOfBandMessage as (
+        jid: string,
+        cursor: MessageCursor,
+      ) => void
+    )(chatJid, { timestamp: mLater.ts, id: mLater.id });
+
+    // Committed cursor must stay behind the still-queued earlier message.
+    expect(host.lastCommittedCursor[chatJid]).toBeUndefined();
+    expect(host.lastAgentTimestamp[chatJid]?.id).toBe(mLater.id);
   });
 });

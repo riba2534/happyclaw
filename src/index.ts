@@ -1242,10 +1242,31 @@ function hasEarlierPendingMessage(
   candidate: MessageCursor,
 ): boolean {
   const sinceCursor = lastCommittedCursor[jid] || EMPTY_CURSOR;
-  return hasEarlierCursorMessage(
-    getMessagesSince(jid, sinceCursor),
-    resolveMessageCursorSequence(candidate, jid),
-  );
+  const resolvedCandidate = resolveMessageCursorSequence(candidate, jid);
+  if (
+    hasEarlierCursorMessage(
+      getMessagesSince(jid, sinceCursor),
+      resolvedCandidate,
+    )
+  ) {
+    return true;
+  }
+  if (typeof listQueuedFollowUps === 'function') {
+    const queuedPending = listQueuedFollowUps(jid).filter((item) =>
+      isCursorAfter(
+        {
+          timestamp: item.timestamp,
+          id: item.id,
+          sequence: item.ingest_sequence,
+        },
+        sinceCursor,
+      ),
+    );
+    if (hasEarlierCursorMessage(queuedPending, resolvedCandidate)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function createIpcDeliveryTarget(
@@ -1748,11 +1769,20 @@ function injectPreparedFollowUp(
     // prepare-cancel path: restore remaining promoting rows to queued so they
     // stay claimable. Without this, siblings stay stuck in promoting
     // (invisible to getMessagesSince and claimNext) until process restart.
-    const remaining = items.filter((queued) =>
-      getQueuedFollowUp(queued.chat_jid, queued.id),
+    const remaining = items.filter(
+      (queued) =>
+        getQueuedFollowUp(queued.chat_jid, queued.id)?.delivery_status ===
+        'promoting',
     );
-    if (remaining.length > 0) {
-      restorePromotingFollowUpBatch(remaining);
+    if (remaining.length > 0 && !restorePromotingFollowUpBatch(remaining)) {
+      logger.error(
+        {
+          chatJid: item.chat_jid,
+          messageIds: remaining.map((queued) => queued.id),
+          runId,
+        },
+        'Failed to restore promoting follow-ups after sibling cancel',
+      );
     }
     return 'cancelled';
   }
@@ -2084,39 +2114,36 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
       return;
     }
     // Claimed follow-up rows stay delivery_status='promoting', which
-    // getMessagesSince excludes. completeOutOfBandMessage →
-    // hasEarlierPendingMessage is therefore blind to earlier toSend
-    // siblings and can advance BOTH next_pull and committed past a later
-    // plugin reply. inject→no_active then releases toSend as 'released',
-    // but the cursors already skipped it — a silent drop that survives
-    // restart. While prepared.messages (toSend) remains, never advance any
-    // cursor for replies with sequence >= min(toSend); defer those advances
-    // until after a successful inject, and leave them unadvanced on
-    // no_active.
-    const minToSendSeq =
-      prepared.messages.length > 0
-        ? Math.min(
-            ...prepared.messages.map(
-              (m) => m.ingest_sequence ?? Number.MAX_SAFE_INTEGER,
-            ),
-          )
-        : null;
+    // getMessagesSince excludes. While prepared.messages (toSend) or earlier
+    // replies remain pending, never advance cursors past them; defer those
+    // advances until after a successful inject (or full cancel with no
+    // remaining agent items), and leave them unadvanced on no_active.
     const deferredFollowUpReplyCursors: MessageCursor[] = [];
+    const remainingReplyIds = new Set(
+      prepared.replies.map((reply) => reply.item.id),
+    );
     const completeFollowUpReplyCursor = (item: QueuedFollowUp): void => {
-      const cursor: MessageCursor = {
+      remainingReplyIds.delete(item.id);
+      const rawCursor: MessageCursor = {
         timestamp: item.timestamp,
         id: item.id,
         sequence: item.ingest_sequence,
       };
-      if (
-        minToSendSeq != null &&
-        typeof cursor.sequence === 'number' &&
-        cursor.sequence >= minToSendSeq
-      ) {
-        deferredFollowUpReplyCursors.push(cursor);
+      const resolvedCursor =
+        typeof resolveMessageCursorSequence === 'function'
+          ? resolveMessageCursorSequence(rawCursor, item.chat_jid)
+          : rawCursor;
+      const pendingBatchSiblings = [
+        ...prepared.messages,
+        ...prepared.replies
+          .filter((reply) => remainingReplyIds.has(reply.item.id))
+          .map((reply) => reply.item),
+      ];
+      if (hasEarlierCursorMessage(pendingBatchSiblings, resolvedCursor)) {
+        deferredFollowUpReplyCursors.push(resolvedCursor);
         return;
       }
-      completeOutOfBandMessage(item.chat_jid, cursor);
+      completeOutOfBandMessage(item.chat_jid, resolvedCursor);
     };
     for (const reply of prepared.replies) {
       const completed = await completeFollowUpReply(reply.item, reply.text, {
@@ -2171,8 +2198,8 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
     if (result === 'sent') {
       // The active main/agent admission map now owns terminal cleanup.
       prePublishedIndicatorOwners = [];
-      for (const cursor of deferredFollowUpReplyCursors) {
-        completeOutOfBandMessage(chatJid, cursor);
+      if (deferredFollowUpReplyCursors.length > 0) {
+        completeOutOfBandMessages(chatJid, deferredFollowUpReplyCursors);
       }
     } else {
       void clearUntrackedBatchAckReactions(
@@ -2181,7 +2208,19 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
       );
       prePublishedIndicatorOwners = [];
     }
-    if (result !== 'sent') {
+    if (result === 'cancelled') {
+      const hasSurvivingAgentSibling = agentItems.some((queued) =>
+        Boolean(getQueuedFollowUp(chatJid, queued.id)),
+      );
+      if (
+        !hasSurvivingAgentSibling &&
+        deferredFollowUpReplyCursors.length > 0
+      ) {
+        completeOutOfBandMessages(chatJid, deferredFollowUpReplyCursors);
+      }
+      broadcastFollowUpUpdate(chatJid);
+      queue.releaseQueryReservation(chatJid, reservedRunId, true);
+    } else if (result !== 'sent') {
       queue.releaseQueryReservation(chatJid, reservedRunId);
     }
   } catch (err) {
@@ -11226,6 +11265,10 @@ async function processAgentConversation(
   // Replies go to virtualChatJid so the agent UI tab routes them correctly;
   // cursor advancement also uses the virtual JID since that's the read key.
   const deferredReplyCursors: MessageCursor[] = [];
+  const flushDeferredReplyCursors = (): void => {
+    if (deferredReplyCursors.length === 0) return;
+    completeOutOfBandMessages(virtualChatJid, deferredReplyCursors.splice(0));
+  };
   {
     const fallbackExpandCtx = buildExpandContext(
       virtualChatJid,
@@ -11240,31 +11283,23 @@ async function processAgentConversation(
         persistPluginExpansion,
       );
       // Crash-safe split (#18 P2-bug-2): while toSend still has work pending,
-      // never advance next_pull past min(toSend.sequence). Defer later reply
-      // cursors until toSend commits so a failed turn never skips earlier
-      // undelivered user messages on retry.
-      const minToSendSeq =
-        toSend.length > 0
-          ? Math.min(
-              ...toSend.map(
-                (m) => m.ingest_sequence ?? Number.MAX_SAFE_INTEGER,
-              ),
-            )
-          : null;
+      // never advance next_pull past earlier undelivered toSend messages.
+      // Defer later reply cursors until toSend commits so a failed turn never
+      // skips earlier undelivered user messages on retry.
       const advanceReplyCursor = (cursor: MessageCursor) => {
+        const resolvedCursor = resolveMessageCursorSequence(
+          cursor,
+          virtualChatJid,
+        );
         if (toSend.length === 0) {
-          completeOutOfBandMessage(virtualChatJid, cursor);
+          completeOutOfBandMessage(virtualChatJid, resolvedCursor);
           return;
         }
-        if (
-          minToSendSeq != null &&
-          typeof cursor.sequence === 'number' &&
-          cursor.sequence >= minToSendSeq
-        ) {
-          deferredReplyCursors.push(cursor);
+        if (hasEarlierCursorMessage(toSend, resolvedCursor)) {
+          deferredReplyCursors.push(resolvedCursor);
           return;
         }
-        advanceNextPullCursorOnly(virtualChatJid, cursor);
+        advanceNextPullCursorOnly(virtualChatJid, resolvedCursor);
       };
       // A Web plugin command must not inherit a prior IM recipient.
       let agentPluginRepliesAcknowledged = true;
@@ -11337,9 +11372,7 @@ async function processAgentConversation(
           ),
     });
     if (!answered) return false;
-    for (const cursor of deferredReplyCursors.splice(0)) {
-      advanceNextPullCursorOnly(virtualChatJid, cursor);
-    }
+    flushDeferredReplyCursors();
     automationTurns.remember(batchInputId, missedMessages);
     automationTurns.settleAll(UNSETTLED_RUN_OUTCOME);
     if (agent.kind === 'spawn') {
@@ -11878,6 +11911,7 @@ async function processAgentConversation(
         id: lastProcessed.id,
         sequence: lastProcessed.ingest_sequence,
       });
+      flushDeferredReplyCursors();
       return true;
     }
     agentChannelTurnRuntime.dispose();
@@ -11899,6 +11933,7 @@ async function processAgentConversation(
         id: lastProcessed.id,
         sequence: lastProcessed.ingest_sequence,
       });
+      flushDeferredReplyCursors();
       return true;
     }
     logger.info(
@@ -12777,10 +12812,11 @@ async function processAgentConversation(
     flushAcknowledgedIpcForJid(virtualChatJid);
     // Source-extracted test harnesses evaluate commitCursor without the
     // enclosing processAgentConversation scope; keep this guard.
-    if (typeof deferredReplyCursors !== 'undefined') {
-      for (const cursor of deferredReplyCursors.splice(0)) {
-        advanceNextPullCursorOnly(virtualChatJid, cursor);
-      }
+    if (
+      typeof deferredReplyCursors !== 'undefined' &&
+      deferredReplyCursors.length > 0
+    ) {
+      completeOutOfBandMessages(virtualChatJid, deferredReplyCursors.splice(0));
     }
     cursorCommittedInputTurns.add(inputTurnId);
   };

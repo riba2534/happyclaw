@@ -30,6 +30,7 @@ vi.mock('../src/logger.js', () => ({
 
 const db = await import('../src/db.js');
 const { getChannelType } = await import('../src/im-channel.js');
+const { hasEarlierCursorMessage } = await import('../src/delivery-cursor.js');
 const { createRuntimeSourceHarness } =
   await import('./helpers/runtime-source.js');
 
@@ -79,6 +80,10 @@ function buildInjectHarness() {
   const globals: Record<string, unknown> = {
     queue,
     getChannelType,
+    hasEarlierCursorMessage,
+    resolveMessageCursorSequence: db.resolveMessageCursorSequence,
+    completeOutOfBandMessage: vi.fn(),
+    completeOutOfBandMessages: vi.fn(),
     listQueuedFollowUps: db.listQueuedFollowUps,
     listQueuedAutomationFollowUps: db.listQueuedAutomationFollowUps,
     getQueuedFollowUp: db.getQueuedFollowUp,
@@ -181,6 +186,7 @@ describe('injectPreparedFollowUp restores promoting siblings on cancel', () => {
             sender_name: i.sender_name,
             content: i.content,
             timestamp: i.timestamp,
+            ingest_sequence: i.ingest_sequence,
           })),
         replies: [
           {
@@ -205,7 +211,18 @@ describe('injectPreparedFollowUp restores promoting siblings on cancel', () => {
 
     await dispatchNextQueuedFollowUp(CHAT_JID);
 
+    expect(
+      (globals.logger as { error: ReturnType<typeof vi.fn> }).error,
+    ).not.toHaveBeenCalled();
     expect(queue.sendMessage).not.toHaveBeenCalled();
+    expect(globals.broadcastFollowUpUpdate).toHaveBeenCalledTimes(2);
+    expect(queue.releaseQueryReservation).toHaveBeenCalledWith(
+      CHAT_JID,
+      'run-1',
+      true,
+    );
+    expect(globals.completeOutOfBandMessage).not.toHaveBeenCalled();
+    expect(globals.completeOutOfBandMessages).not.toHaveBeenCalled();
     expect(db.getQueuedFollowUp(CHAT_JID, 'd-keep')?.delivery_status).toBe(
       'queued',
     );

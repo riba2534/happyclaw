@@ -109,6 +109,7 @@ function buildColdStartHost(opts: {
     resolveMessageCursorSequence: db.resolveMessageCursorSequence,
     getMessagesSince: (jid: string, cursor: MessageCursor) =>
       db.getMessagesSince(jid, cursor, 'Bot'),
+    listQueuedFollowUps: db.listQueuedFollowUps,
     getMessagesSinceBounded: db.getMessagesSinceBounded,
     registeredGroups: {
       [opts.baseChatJid]: {
@@ -145,7 +146,23 @@ function buildColdStartHost(opts: {
     billingDeniedNoticeOf: vi.fn(() => 'quota exceeded'),
     resolveBatchChannelReplySource: vi.fn(() => null),
     answerSessionBatchWithBillingNotice: vi.fn(
-      async () => opts.billingAnswered,
+      async (input: { laneJid: string; messages: NewMessage[] }) => {
+        if (!opts.billingAnswered) return false;
+        const last = input.messages[input.messages.length - 1];
+        if (last) {
+          (
+            globals.advanceCursors as (
+              jid: string,
+              cursor: MessageCursor,
+            ) => void
+          )(input.laneJid, {
+            timestamp: last.timestamp,
+            id: last.id,
+            sequence: last.ingest_sequence,
+          });
+        }
+        return true;
+      },
     ),
     updateAgentStatus: vi.fn(),
     broadcastAgentStatus: vi.fn(),
@@ -263,6 +280,7 @@ describe('defer cold-start plugin-reply next_pull past pending toSend', () => {
 
     expect(ok).toBe(true);
     expect(host.lastAgentTimestamp[virtualChatJid]?.id).toBe(mCmd.id);
+    expect(host.lastCommittedCursor[virtualChatJid]?.id).toBe(mCmd.id);
   });
 
   test('toSend empty: reply completes immediately via completeOutOfBandMessage', async () => {
