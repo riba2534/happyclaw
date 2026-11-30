@@ -128,7 +128,9 @@ describe('chunkTelegramMarkdown', () => {
     expect(html).toContain('[doc](docs/a.md)');
     expect(html).toContain('[local](http://localhost:3000)');
     expect(html).toContain('[f](file:///etc/hosts)');
-    expect(html).toContain('<a href="https://example.com/a?x=1&amp;y=2">ok</a>');
+    expect(html).toContain(
+      '<a href="https://example.com/a?x=1&amp;y=2">ok</a>',
+    );
     expect(html).toContain(
       '<a href="https://example.com/&quot;q&quot;">quote</a>',
     );

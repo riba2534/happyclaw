@@ -85,7 +85,9 @@ describe('MarkdownLink Office file handling', () => {
     expect(link.getAttribute('target')).toBeNull();
 
     await act(async () => {
-      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      link.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+      );
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -187,7 +189,9 @@ describe('MarkdownLink Office file handling', () => {
 
     const link = container!.querySelector('a')!;
     await act(async () => {
-      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      link.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+      );
     });
 
     expect(document.body.querySelector('iframe')).toBeNull();
@@ -214,7 +218,9 @@ describe('MarkdownLink Office file handling', () => {
 
     const link = container!.querySelector('a')!;
     await act(async () => {
-      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      link.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+      );
     });
 
     const iframe = document.body.querySelector('iframe');

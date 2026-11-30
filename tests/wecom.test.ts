@@ -503,7 +503,10 @@ describe('WeCom connection security and delivery', () => {
         msgtype: 'mixed',
         mixed: {
           msg_item: [
-            { msgtype: 'text', text: { content: '@影音助手\u2005/steer 重点看图' } },
+            {
+              msgtype: 'text',
+              text: { content: '@影音助手\u2005/steer 重点看图' },
+            },
             { msgtype: 'text', text: { content: '@张三 确认下' } },
           ],
         },

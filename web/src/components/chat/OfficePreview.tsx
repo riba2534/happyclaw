@@ -1,10 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Download, FileText, Loader2, X } from 'lucide-react';
-import {
-  FileEntry,
-  toBase64Url,
-  workspaceFilesUrl,
-} from '../../stores/files';
+import { FileEntry, toBase64Url, workspaceFilesUrl } from '../../stores/files';
 import { withBasePath } from '../../utils/url';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/common/IconButton';

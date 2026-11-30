@@ -91,7 +91,9 @@ describe('1. resolveHappyClawOwnerProfileForTurn uses isWorkspaceOwnerInput', ()
       registeredGroups: groups,
       getRegisteredGroup: (jid: string) => groups[jid],
       getUserHomeGroup: (userId: string) =>
-        userId === OWNER ? { jid: 'web:home', ...groups['web:home'] } : undefined,
+        userId === OWNER
+          ? { jid: 'web:home', ...groups['web:home'] }
+          : undefined,
       getGroupsByOwner: (userId: string) =>
         Object.values(groups).filter((g) => g.created_by === userId),
       getUserById: (id: string) =>
@@ -410,7 +412,12 @@ describe('3 & 4. DM auto-claim and Feishu /allow backfill record trusted provena
     expect(groups['telegram:12345'].owner_claim_source).toBe('trusted_direct');
 
     expect(
-      globals.checkRuntimeControlOwner('fresh', 'feishu:oc_p2p', 'ou_owner', 'p2p'),
+      globals.checkRuntimeControlOwner(
+        'fresh',
+        'feishu:oc_p2p',
+        'ou_owner',
+        'p2p',
+      ),
     ).toBeNull();
     expect(groups['feishu:oc_p2p'].owner_im_id).toBe('ou_owner');
     expect(groups['feishu:oc_p2p'].owner_claim_source).toBe('auto_feishu');
@@ -481,9 +488,7 @@ describe('5. buildOnPairAttempt aligns defaultWorkspaceJid registration folder w
         groups[jid] = group;
       },
       verifyPairingCode: (code: string) =>
-        code === 'VALID'
-          ? { userId: 'owner-1', accountId: 'tg-w' }
-          : null,
+        code === 'VALID' ? { userId: 'owner-1', accountId: 'tg-w' } : null,
       parseChannelAddress,
       getChannelAccount: (id: string) =>
         id === 'tg-w' ? { id: 'tg-w', owner_user_id: 'owner-1' } : undefined,
@@ -524,7 +529,9 @@ describe('5. buildOnPairAttempt aligns defaultWorkspaceJid registration folder w
     const pair = globals.buildOnPairAttempt('owner-1', 'tg-w', 'web:ws-w');
     const ok = await pair('telegram:555#account:tg-w', 'Owner DM', 'VALID');
     expect(ok).toBe(true);
-    expect(buildOnNewChatCalls).toEqual([{ userId: 'owner-1', folder: 'ws-w' }]);
+    expect(buildOnNewChatCalls).toEqual([
+      { userId: 'owner-1', folder: 'ws-w' },
+    ]);
     expect(attachCalls).toEqual([{ fallbackWorkspaceJid: 'web:ws-w' }]);
     expect(groups['telegram:555#account:tg-w'].folder).toBe('ws-w');
     expect(groups['telegram:555#account:tg-w'].owner_im_id).toBe('555');

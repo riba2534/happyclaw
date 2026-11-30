@@ -1031,12 +1031,15 @@ export function createWeComConnection(
     const isGroup = body.chattype === 'group';
     const msgtype = body.msgtype;
     if (msgtype === 'text') {
-      const raw = typeof body.text?.content === 'string' ? body.text.content : '';
+      const raw =
+        typeof body.text?.content === 'string' ? body.text.content : '';
       return isGroup ? stripLeadingGroupMentions(raw) : raw.trim();
     }
     if (msgtype === 'voice') {
       const transcript =
-        typeof body.voice?.content === 'string' ? body.voice.content.trim() : '';
+        typeof body.voice?.content === 'string'
+          ? body.voice.content.trim()
+          : '';
       return transcript || '[语音消息]';
     }
     if (msgtype === 'mixed') {

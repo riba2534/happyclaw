@@ -10,7 +10,15 @@ import os from 'node:os';
 import path from 'node:path';
 
 import Database from 'better-sqlite3';
-import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+  vi,
+} from 'vitest';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-invites-ceiling-'));
 const dataDir = path.join(tmp, 'data');
