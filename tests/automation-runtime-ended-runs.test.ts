@@ -340,6 +340,7 @@ describe('an input answered without the agent settles its run', () => {
         virtualChatJid: LANE,
         lastProcessed: { id: 'input-d', timestamp: '' },
         advanceCursors: vi.fn(),
+        flushDeferredReplyCursors: vi.fn(),
         automationTurns: tracker,
       };
       const harness = createRuntimeSourceHarness(globals);

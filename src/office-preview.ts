@@ -33,7 +33,7 @@ import { logger } from './logger.js';
  * OFFICE_PREVIEW_CACHE_MAX_MB（缓存总量上限，默认 1024）。
  */
 
-// 前端 web/src/components/chat/FilePanel.tsx 的 OFFICE_EXTENSIONS 是同一份列表。
+// 前端 web/src/components/chat/OfficePreview.tsx 的 OFFICE_EXTENSIONS 是同一份列表。
 export const OFFICE_PREVIEW_EXTENSIONS = new Set([
   'doc',
   'docx',

@@ -8,6 +8,7 @@ import {
   classifyProviderError,
   describeBaseUrlProblem,
   effectiveProviderModels,
+  effortSuffixedBaseModel,
   findPresetsByBaseUrl,
   getModelPreset,
   isValidModelId,
@@ -667,6 +668,32 @@ describe('resolved capabilities', () => {
     expect(
       resolveModelCapabilities({ id: 'claude-haiku-4-5' }).effortsSource,
     ).toBe('none');
+  });
+
+  test('effortSuffixedBaseModel recognizes relay effort suffixes without hitting -max tiers', () => {
+    expect(effortSuffixedBaseModel('grok-4.20-high')).toMatchObject({
+      baseId: 'grok-4.20',
+      effort: 'high',
+      capabilities: {
+        effortsSource: 'registry',
+        suggestedContextWindow: 1_000_000,
+      },
+    });
+    expect(effortSuffixedBaseModel('xai/grok-4.20-xhigh')).toMatchObject({
+      baseId: 'xai/grok-4.20',
+      effort: 'xhigh',
+    });
+    expect(effortSuffixedBaseModel('gpt-6.1-terra-medium')).toMatchObject({
+      baseId: 'gpt-6.1-terra',
+      effort: 'medium',
+      capabilities: { effortsSource: 'family' },
+    });
+    // grok-4.3 does not support xhigh.
+    expect(effortSuffixedBaseModel('grok-4.3-xhigh')).toBeNull();
+    // -max is commonly a model tier name, never treated as a pinned effort.
+    expect(effortSuffixedBaseModel('kimi-k3-max')).toBeNull();
+    // Unknown base models stay unknown.
+    expect(effortSuffixedBaseModel('acme/vx-lab-high')).toBeNull();
   });
 });
 

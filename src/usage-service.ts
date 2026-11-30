@@ -10,6 +10,7 @@ import {
 import {
   deductUsageCost,
   getUserEffectivePlan,
+  invalidateUserBillingCache,
   isBillingEnabled,
 } from './billing.js';
 import {
@@ -224,13 +225,22 @@ export function recordUsageEvent(options: RecordUsageEventOptions): {
   // The wallet mutation already committed atomically in recordUsageEventBatch.
   // This compatibility call emits the existing billing audit/access hooks;
   // only run it for a newly inserted event so replays cannot duplicate audits.
-  if (result.inserted && shouldCharge && billedCostUSD > 0) {
-    deductUsageCost(
-      options.userId,
-      providerEstimatedCostUSD,
-      eventId,
-      effective,
-    );
+  if (result.inserted) {
+    if (shouldCharge && billedCostUSD > 0) {
+      // deductUsageCost snapshots the cached pre-turn access state for
+      // wallet_blocked transition auditing before invalidating the cache.
+      deductUsageCost(
+        options.userId,
+        providerEstimatedCostUSD,
+        eventId,
+        effective,
+      );
+    } else {
+      // The batch above still incremented daily/monthly token quota ledgers
+      // even when the event is billed $0 (or charging was skipped), so drop
+      // the cached quota verdict before the next pre-turn check.
+      invalidateUserBillingCache(options.userId);
+    }
   }
 
   return {

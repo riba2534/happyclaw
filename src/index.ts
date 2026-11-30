@@ -276,7 +276,12 @@ import {
   isWorkspaceMemoryOwnerTurn,
   workspaceMemoryWriteRejection,
 } from './workspace-memory-ipc.js';
-import { isWorkspaceOwnerInput } from './workspace-owner-identity.js';
+import {
+  isTrustedOwnerClaimSource,
+  isWorkspaceOwnerImSender,
+  isWorkspaceOwnerInput,
+  type WorkspaceOwnerIdentityLookup,
+} from './workspace-owner-identity.js';
 import {
   grantWorkspaceMemoryTurnToCurrentRunner,
   verifyAndConsumeWorkspaceMemoryMutation,
@@ -412,6 +417,7 @@ import {
   checkImOwnerCommand,
   isDirectMessageJid,
   OWNER_REQUIRED_IM_COMMANDS,
+  TRUSTED_OWNER_GROUP_IM_COMMAND_REJECTION,
   type BoundChatTarget,
   type WorkspaceInfo,
 } from './im-command-utils.js';
@@ -1242,10 +1248,31 @@ function hasEarlierPendingMessage(
   candidate: MessageCursor,
 ): boolean {
   const sinceCursor = lastCommittedCursor[jid] || EMPTY_CURSOR;
-  return hasEarlierCursorMessage(
-    getMessagesSince(jid, sinceCursor),
-    resolveMessageCursorSequence(candidate, jid),
-  );
+  const resolvedCandidate = resolveMessageCursorSequence(candidate, jid);
+  if (
+    hasEarlierCursorMessage(
+      getMessagesSince(jid, sinceCursor),
+      resolvedCandidate,
+    )
+  ) {
+    return true;
+  }
+  if (typeof listQueuedFollowUps === 'function') {
+    const queuedPending = listQueuedFollowUps(jid).filter((item) =>
+      isCursorAfter(
+        {
+          timestamp: item.timestamp,
+          id: item.id,
+          sequence: item.ingest_sequence,
+        },
+        sinceCursor,
+      ),
+    );
+    if (hasEarlierCursorMessage(queuedPending, resolvedCandidate)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function createIpcDeliveryTarget(
@@ -1689,6 +1716,7 @@ async function prepareFollowUp(
 async function completeFollowUpReply(
   item: QueuedFollowUp,
   replyText: string,
+  opts?: { advanceCursor?: boolean },
 ): Promise<boolean> {
   const runId = item.delivery_run_id || crypto.randomUUID();
   const deliveryUpdatedAt = new Date().toISOString();
@@ -1709,11 +1737,13 @@ async function completeFollowUpReply(
     deliveryUpdatedAt,
   );
   if (!released) return false;
-  completeOutOfBandMessage(item.chat_jid, {
-    timestamp: item.timestamp,
-    id: item.id,
-    sequence: item.ingest_sequence,
-  });
+  if (opts?.advanceCursor !== false) {
+    completeOutOfBandMessage(item.chat_jid, {
+      timestamp: item.timestamp,
+      id: item.id,
+      sequence: item.ingest_sequence,
+    });
+  }
   broadcastFollowUpUpdate(item.chat_jid, {
     id: item.id,
     delivery_status: 'released',
@@ -1741,6 +1771,25 @@ function injectPreparedFollowUp(
 ): 'sent' | 'no_active' | 'cancelled' {
   const item = items[items.length - 1];
   if (items.some((queued) => !getQueuedFollowUp(queued.chat_jid, queued.id))) {
+    // A sibling may have been cancelled during prepare/reply awaits. Mirror the
+    // prepare-cancel path: restore remaining promoting rows to queued so they
+    // stay claimable. Without this, siblings stay stuck in promoting
+    // (invisible to getMessagesSince and claimNext) until process restart.
+    const remaining = items.filter(
+      (queued) =>
+        getQueuedFollowUp(queued.chat_jid, queued.id)?.delivery_status ===
+        'promoting',
+    );
+    if (remaining.length > 0 && !restorePromotingFollowUpBatch(remaining)) {
+      logger.error(
+        {
+          chatJid: item.chat_jid,
+          messageIds: remaining.map((queued) => queued.id),
+          runId,
+        },
+        'Failed to restore promoting follow-ups after sibling cancel',
+      );
+    }
     return 'cancelled';
   }
   const linkedAnchor = resolveForwardBundleBatchAnchor(items);
@@ -2070,8 +2119,43 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
       queue.releaseQueryReservation(chatJid, reservedRunId, true);
       return;
     }
+    // Claimed follow-up rows stay delivery_status='promoting', which
+    // getMessagesSince excludes. While prepared.messages (toSend) or earlier
+    // replies remain pending, never advance cursors past them; defer those
+    // advances until after a successful inject (or full cancel with no
+    // remaining agent items), and leave them unadvanced on no_active.
+    const deferredFollowUpReplyCursors: MessageCursor[] = [];
+    const remainingReplyIds = new Set(
+      prepared.replies.map((reply) => reply.item.id),
+    );
+    const completeFollowUpReplyCursor = (item: QueuedFollowUp): void => {
+      remainingReplyIds.delete(item.id);
+      const rawCursor: MessageCursor = {
+        timestamp: item.timestamp,
+        id: item.id,
+        sequence: item.ingest_sequence,
+      };
+      const resolvedCursor =
+        typeof resolveMessageCursorSequence === 'function'
+          ? resolveMessageCursorSequence(rawCursor, item.chat_jid)
+          : rawCursor;
+      const pendingBatchSiblings = [
+        ...prepared.messages,
+        ...prepared.replies
+          .filter((reply) => remainingReplyIds.has(reply.item.id))
+          .map((reply) => reply.item),
+      ];
+      if (hasEarlierCursorMessage(pendingBatchSiblings, resolvedCursor)) {
+        deferredFollowUpReplyCursors.push(resolvedCursor);
+        return;
+      }
+      completeOutOfBandMessage(item.chat_jid, resolvedCursor);
+    };
     for (const reply of prepared.replies) {
-      const completed = await completeFollowUpReply(reply.item, reply.text);
+      const completed = await completeFollowUpReply(reply.item, reply.text, {
+        advanceCursor: false,
+      });
+      if (completed) completeFollowUpReplyCursor(reply.item);
       if (!completed) {
         const remaining = items.filter((queued) =>
           getQueuedFollowUp(chatJid, queued.id),
@@ -2120,6 +2204,9 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
     if (result === 'sent') {
       // The active main/agent admission map now owns terminal cleanup.
       prePublishedIndicatorOwners = [];
+      if (deferredFollowUpReplyCursors.length > 0) {
+        completeOutOfBandMessages(chatJid, deferredFollowUpReplyCursors);
+      }
     } else {
       void clearUntrackedBatchAckReactions(
         chatJid,
@@ -2127,7 +2214,19 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
       );
       prePublishedIndicatorOwners = [];
     }
-    if (result !== 'sent') {
+    if (result === 'cancelled') {
+      const hasSurvivingAgentSibling = agentItems.some((queued) =>
+        Boolean(getQueuedFollowUp(chatJid, queued.id)),
+      );
+      if (
+        !hasSurvivingAgentSibling &&
+        deferredFollowUpReplyCursors.length > 0
+      ) {
+        completeOutOfBandMessages(chatJid, deferredFollowUpReplyCursors);
+      }
+      broadcastFollowUpUpdate(chatJid);
+      queue.releaseQueryReservation(chatJid, reservedRunId, true);
+    } else if (result !== 'sent') {
       queue.releaseQueryReservation(chatJid, reservedRunId);
     }
   } catch (err) {
@@ -2808,6 +2907,20 @@ function resolveOwnerHomeFolder(group: RegisteredGroup): string {
   return group.folder;
 }
 
+function buildWorkspaceOwnerIdentityLookup(
+  ownerUserId: string,
+  workspaceFolder: string,
+): WorkspaceOwnerIdentityLookup {
+  return {
+    ownerUserId,
+    workspaceFolder,
+    homeFolder: getUserHomeGroup(ownerUserId)?.folder,
+    registration: (jid: string) =>
+      registeredGroups[jid] ?? getRegisteredGroup(jid),
+    ownerRegistrations: () => getGroupsByOwner(ownerUserId),
+  };
+}
+
 function resolveHappyClawOwnerProfileForTurn(input: {
   group: RegisteredGroup;
   profile: AgentProfile | undefined;
@@ -2828,17 +2941,19 @@ function resolveHappyClawOwnerProfileForTurn(input: {
   const ownerId = input.group.created_by;
   const owner = ownerId ? getUserById(ownerId) : undefined;
   if (!ownerId || owner?.status !== 'active') return undefined;
+  // Match requireOwnerProfileActor: anchor the owner's IM identity across
+  // their Home and workspace registrations (including auto_feishu and legacy
+  // topic groups whose own row never captured owner_im_id).
+  const ownerIdentity = buildWorkspaceOwnerIdentityLookup(
+    ownerId,
+    input.group.folder,
+  );
   try {
     activeAgentBuilderTurns.requireExactActiveOwnerHumanTurn(
       agentBuilderTurnScope(input.group.folder, input.runtimeAgentId),
       input.turnId,
       getAgentBuilderInputMessage,
-      (persistedInput) =>
-        isAgentBuilderOwnerInput(
-          persistedInput,
-          ownerId,
-          (jid) => registeredGroups[jid] ?? getRegisteredGroup(jid),
-        ),
+      (persistedInput) => isWorkspaceOwnerInput(persistedInput, ownerIdentity),
     );
   } catch {
     // A Home group can admit non-owner audience turns. Owner Profile data and
@@ -5143,21 +5258,55 @@ const GROUP_OWNER_ONLY_READ_IM_COMMANDS: ReadonlySet<string> = new Set([
   'rc',
 ]);
 
+function isVerifiedImWorkspaceOwner(
+  chatJid: string,
+  group: RegisteredGroup | undefined,
+  senderImId: string | undefined,
+): boolean {
+  if (
+    !group ||
+    !senderImId ||
+    !group.created_by ||
+    group.owner_claim_source === 'transfer_reset'
+  ) {
+    return false;
+  }
+  return isWorkspaceOwnerImSender(
+    chatJid,
+    senderImId,
+    buildWorkspaceOwnerIdentityLookup(group.created_by, group.folder),
+  );
+}
+
 function checkGroupOwnerOnlyRead(
   cmd: string,
   chatJid: string,
   group: RegisteredGroup | undefined,
   senderImId: string | undefined,
   chatType?: string,
+  isVerifiedWorkspaceOwner = false,
 ): string | null {
   if (!GROUP_OWNER_ONLY_READ_IM_COMMANDS.has(cmd)) return null;
   if (isDirectImConversation(chatJid, group, chatType)) return null;
   if (!senderImId) return '⚠️ 该通道暂不支持此命令（缺少发送者身份）';
+  if (
+    isVerifiedWorkspaceOwner &&
+    group &&
+    group.owner_claim_source !== 'transfer_reset' &&
+    (!group.owner_im_id ||
+      group.owner_im_id === senderImId ||
+      group.owner_claim_source === 'explicit')
+  ) {
+    return null;
+  }
   if (!group?.owner_im_id) {
-    return '⚠️ 群聊中该命令仅限工作区 owner 使用；请由 owner 先在群内发送 /owner_mention 认领';
+    return '⚠️ 群聊中该命令仅限工作区 owner 使用；请由工作区主人在私聊配对或在 Web 中配置 owner 后执行';
   }
   if (senderImId !== group.owner_im_id) {
     return '⚠️ 群聊中只有工作区 owner 才能执行此命令';
+  }
+  if (!isTrustedOwnerClaimSource(group.owner_claim_source)) {
+    return `⚠️ ${TRUSTED_OWNER_GROUP_IM_COMMAND_REJECTION}`;
   }
   return null;
 }
@@ -5200,7 +5349,7 @@ async function handleCommand(
     senderImId &&
     isDirectMessageJid(chatJid)
   ) {
-    const claimed = claimOwner(group, senderImId);
+    const claimed = claimOwner(group, senderImId, 'trusted_direct');
     persistGroupUpdate(chatJid, claimed, registeredGroups);
     group = claimed;
     logger.info(
@@ -5209,7 +5358,18 @@ async function handleCommand(
     );
   }
 
-  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId);
+  const isDirect = isDirectImConversation(
+    chatJid,
+    group,
+    messageMeta?.chatType,
+  );
+  const isVerifiedWorkspaceOwner =
+    !isDirect && isVerifiedImWorkspaceOwner(chatJid, group, senderImId);
+
+  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId, {
+    isDirect,
+    isVerifiedWorkspaceOwner,
+  });
   if (!ownerCheck.ok) {
     return `⚠️ ${ownerCheck.reason}`;
   }
@@ -5219,6 +5379,7 @@ async function handleCommand(
     group,
     senderImId,
     messageMeta?.chatType,
+    isVerifiedWorkspaceOwner,
   );
   if (groupReadRejection) return groupReadRejection;
 
@@ -5710,6 +5871,7 @@ async function handleNewCommand(
     channel_type: getChannelType(chatJid),
     chat_mode: group.feishu_chat_mode,
     group_message_type: group.feishu_group_message_type,
+    native_context_type: group.native_context_type,
   });
   let updated: RegisteredGroup;
   let targetLabel: string;
@@ -5880,7 +6042,7 @@ function handleAllowCommand(
   ) {
     const userOwnerOpenId = getUserFeishuConfig(group.created_by)?.ownerOpenId;
     if (userOwnerOpenId && userOwnerOpenId === senderImId) {
-      const updated = claimOwner(group, senderImId);
+      const updated = claimOwner(group, senderImId, 'auto_feishu');
       persistGroupUpdate(chatJid, updated, registeredGroups);
       group = updated;
       logger.info(
@@ -9546,14 +9708,10 @@ async function processTaskIpc(
     // registrations, not the single source row: chats registered before
     // owner capture (legacy topic groups with a NULL owner_im_id) still
     // authorize the owner.
-    const ownerIdentity = {
-      ownerUserId: user.id,
-      workspaceFolder: sourceGroup,
-      homeFolder: getUserHomeGroup(user.id)?.folder,
-      registration: (jid: string) =>
-        registeredGroups[jid] ?? getRegisteredGroup(jid),
-      ownerRegistrations: () => getGroupsByOwner(user.id),
-    };
+    const ownerIdentity = buildWorkspaceOwnerIdentityLookup(
+      user.id,
+      sourceGroup,
+    );
     let activeTurn: ReturnType<typeof resolveOwnerTurn>;
     try {
       activeTurn = resolveOwnerTurn(
@@ -11171,6 +11329,11 @@ async function processAgentConversation(
   // Plugin command expander (DMI commands) — agent conversation cold start.
   // Replies go to virtualChatJid so the agent UI tab routes them correctly;
   // cursor advancement also uses the virtual JID since that's the read key.
+  const deferredReplyCursors: MessageCursor[] = [];
+  const flushDeferredReplyCursors = (): void => {
+    if (deferredReplyCursors.length === 0) return;
+    completeOutOfBandMessages(virtualChatJid, deferredReplyCursors.splice(0));
+  };
   {
     const fallbackExpandCtx = buildExpandContext(
       virtualChatJid,
@@ -11184,12 +11347,25 @@ async function processAgentConversation(
         undefined,
         persistPluginExpansion,
       );
-      // Crash-safe split (#18 P2-bug-2): hold the recovery cursor when toSend
-      // still has work pending.
-      const advanceReplyCursor =
-        toSend.length === 0
-          ? completeOutOfBandMessage
-          : advanceNextPullCursorOnly;
+      // Crash-safe split (#18 P2-bug-2): while toSend still has work pending,
+      // never advance next_pull past earlier undelivered toSend messages.
+      // Defer later reply cursors until toSend commits so a failed turn never
+      // skips earlier undelivered user messages on retry.
+      const advanceReplyCursor = (cursor: MessageCursor) => {
+        const resolvedCursor = resolveMessageCursorSequence(
+          cursor,
+          virtualChatJid,
+        );
+        if (toSend.length === 0) {
+          completeOutOfBandMessage(virtualChatJid, resolvedCursor);
+          return;
+        }
+        if (hasEarlierCursorMessage(toSend, resolvedCursor)) {
+          deferredReplyCursors.push(resolvedCursor);
+          return;
+        }
+        advanceNextPullCursorOnly(virtualChatJid, resolvedCursor);
+      };
       // A Web plugin command must not inherit a prior IM recipient.
       let agentPluginRepliesAcknowledged = true;
       for (const r of replies) {
@@ -11214,7 +11390,7 @@ async function processAgentConversation(
             r.originalMsg.id,
           );
         }
-        advanceReplyCursor(virtualChatJid, {
+        advanceReplyCursor({
           timestamp: r.originalMsg.timestamp,
           id: r.originalMsg.id,
           sequence: r.originalMsg.ingest_sequence,
@@ -11261,6 +11437,7 @@ async function processAgentConversation(
           ),
     });
     if (!answered) return false;
+    flushDeferredReplyCursors();
     automationTurns.remember(batchInputId, missedMessages);
     automationTurns.settleAll(UNSETTLED_RUN_OUTCOME);
     if (agent.kind === 'spawn') {
@@ -11429,8 +11606,12 @@ async function processAgentConversation(
   // A session streams only when the message originates from an IM channel
   // (replySourceImJid); Web-only interactions need no Feishu streaming card.
   // The key is session-scoped so sessions bound to one chat never collide (#242).
-  const streamingSessionJid = replySourceImJid
-    ? `${replySourceImJid}#agent:${agentId}`
+  // A warm runner first spawned for a Web input may later admit an IM input,
+  // so the key follows the IM route of the card currently being projected.
+  const streamingSessionJidFor = (imJid: string): string =>
+    `${imJid}#agent:${agentId}`;
+  let streamingSessionJid = replySourceImJid
+    ? streamingSessionJidFor(replySourceImJid)
     : undefined;
   const healthyAgentCompletedInputTurns = new Set<string>();
   const agentInputUsageProjection = new InputUsageProjection(lastProcessed.id);
@@ -11795,6 +11976,7 @@ async function processAgentConversation(
         id: lastProcessed.id,
         sequence: lastProcessed.ingest_sequence,
       });
+      flushDeferredReplyCursors();
       return true;
     }
     agentChannelTurnRuntime.dispose();
@@ -11816,6 +11998,7 @@ async function processAgentConversation(
         id: lastProcessed.id,
         sequence: lastProcessed.ingest_sequence,
       });
+      flushDeferredReplyCursors();
       return true;
     }
     logger.info(
@@ -11849,12 +12032,15 @@ async function processAgentConversation(
     ActiveChannelOutboxScope
   >();
   const rejectedAgentInputTurns = new Set<string>();
+  const initialStreamingSessionJid = streamingSessionJid;
   let agentStreamingSession =
-    publishesFrameworkAnswer(interactionMode) && replySourceImJid
+    publishesFrameworkAnswer(interactionMode) &&
+    replySourceImJid &&
+    initialStreamingSessionJid
       ? await createReplyStreamingSession(
           replySourceImJid,
           (messageId) =>
-            registerMessageIdMapping(messageId, streamingSessionJid!),
+            registerMessageIdMapping(messageId, initialStreamingSessionJid),
           activeAgentDurableCardLifecycle,
           lastProcessed.id,
         )
@@ -11872,6 +12058,13 @@ async function processAgentConversation(
     string,
     { session: NonNullable<typeof agentStreamingSession>; jid: string }
   >();
+  const attemptedAgentProjectionInputs = new Set<string>();
+  if (agentStreamingSession && initialStreamingSessionJid) {
+    agentStreamingSessionsByInput.set(lastProcessed.id, {
+      session: agentStreamingSession,
+      jid: initialStreamingSessionJid,
+    });
+  }
   let agentStreamingAccText = '';
   // Process visibility is read live (PATCH /api/groups/:jid changes it
   // without a restart) and every turn's thinking summary and trace is stored
@@ -12455,22 +12648,29 @@ async function processAgentConversation(
       }
       previousAgentSession?.dispose();
       agentStreamingAccText = '';
+      const nextProjectionJid = targetSourceJid
+        ? streamingSessionJidFor(targetSourceJid)
+        : undefined;
       agentStreamingSession =
-        targetSourceJid && inputTurnId && agentInputAdmitted
+        targetSourceJid &&
+        nextProjectionJid &&
+        inputTurnId &&
+        agentInputAdmitted
           ? await createReplyStreamingSession(
               targetSourceJid,
               (messageId) =>
-                registerMessageIdMapping(messageId, streamingSessionJid!),
+                registerMessageIdMapping(messageId, nextProjectionJid),
               admittedAgentLifecycle,
               inputTurnId,
             ).catch(() => undefined)
           : undefined;
-      if (agentStreamingSession && streamingSessionJid) {
-        registerStreamingSession(streamingSessionJid, agentStreamingSession);
+      if (agentStreamingSession && nextProjectionJid) {
+        streamingSessionJid = nextProjectionJid;
+        registerStreamingSession(nextProjectionJid, agentStreamingSession);
         if (inputTurnId) {
           agentStreamingSessionsByInput.set(inputTurnId, {
             session: agentStreamingSession,
-            jid: streamingSessionJid,
+            jid: nextProjectionJid,
           });
         }
       }
@@ -12489,13 +12689,37 @@ async function processAgentConversation(
     const existing = agentStreamingSessionsByInput.get(inputTurnId);
     if (existing) {
       agentStreamingSession = existing.session;
+      streamingSessionJid = existing.jid;
       return;
     }
     const admitted = admittedWarmAgentInputs.get(inputTurnId);
-    if (!admitted?.imJid || !admitted.lifecycle || !streamingSessionJid) return;
+    const canProject =
+      typeof publishesFrameworkAnswer === 'function'
+        ? publishesFrameworkAnswer(interactionMode)
+        : interactionMode !== 'proactive';
+    if (!canProject || !admitted?.imJid) {
+      // A warm Web (or non-projecting) input must never stream into a lingering
+      // IM card left over from an earlier input on the same warm runner.
+      if (inputTurnId !== lastProcessed.id && agentStreamingSession) {
+        agentStreamingSession = undefined;
+        streamingSessionJid = undefined;
+        agentStreamingAccText = '';
+      }
+      return;
+    }
+    if (
+      typeof attemptedAgentProjectionInputs !== 'undefined' &&
+      attemptedAgentProjectionInputs.has(inputTurnId)
+    ) {
+      return;
+    }
+    if (typeof attemptedAgentProjectionInputs !== 'undefined') {
+      attemptedAgentProjectionInputs.add(inputTurnId);
+    }
+    const projectionJid = streamingSessionJidFor(admitted.imJid);
     const session = await createReplyStreamingSession(
       admitted.imJid,
-      (messageId) => registerMessageIdMapping(messageId, streamingSessionJid),
+      (messageId) => registerMessageIdMapping(messageId, projectionJid),
       admitted.lifecycle,
       admitted.inputMessageId,
     ).catch((error) => {
@@ -12505,12 +12729,26 @@ async function processAgentConversation(
       );
       return undefined;
     });
-    if (!session) return;
+    if (!session) {
+      if (
+        admitted.lifecycle &&
+        admitted.runtime?.rollbackUnpublishedStreamingCardReservation()
+      ) {
+        admitted.lifecycle = undefined;
+      }
+      if (agentStreamingSession) {
+        agentStreamingSession = undefined;
+        streamingSessionJid = undefined;
+        agentStreamingAccText = '';
+      }
+      return;
+    }
     agentStreamingSessionsByInput.set(inputTurnId, {
       session,
-      jid: streamingSessionJid,
+      jid: projectionJid,
     });
-    registerStreamingSession(streamingSessionJid, session);
+    registerStreamingSession(projectionJid, session);
+    streamingSessionJid = projectionJid;
     agentStreamingSession = session;
     agentStreamingAccText = '';
   };
@@ -12637,6 +12875,14 @@ async function processAgentConversation(
       sequence: lastProcessed.ingest_sequence,
     });
     flushAcknowledgedIpcForJid(virtualChatJid);
+    // Source-extracted test harnesses evaluate commitCursor without the
+    // enclosing processAgentConversation scope; keep this guard.
+    if (
+      typeof deferredReplyCursors !== 'undefined' &&
+      deferredReplyCursors.length > 0
+    ) {
+      completeOutOfBandMessages(virtualChatJid, deferredReplyCursors.splice(0));
+    }
     cursorCommittedInputTurns.add(inputTurnId);
   };
   // A deterministic failure (one a replay cannot fix): the input fails its
@@ -12999,7 +13245,13 @@ async function processAgentConversation(
     // billed, never projected onto a card.
     if (recallSuppressed && !isUsageEvent) return;
     if (recallQueryEnding) agentRecallSuppression = false;
-    if (!suppressSupersededOutput && !recallSuppressed && !recallQueryEnding) {
+    if (
+      !suppressSupersededOutput &&
+      !recallSuppressed &&
+      !recallQueryEnding &&
+      !output.providerFailure &&
+      output.status !== 'closed'
+    ) {
       await activateAgentProjectionForInput(output.inputTurnId);
     }
     if (
@@ -14752,6 +15004,15 @@ async function processAgentConversation(
         unregisterStreamingSession(streamingSessionJid, agentStreamingSession);
       }
     }
+    for (const entry of agentStreamingSessionsByInput.values()) {
+      if (entry.session === agentStreamingSession) continue;
+      if (entry.session.isActive()) {
+        await entry.session.abort('会话已结束').catch(() => {});
+      }
+      entry.session.dispose();
+      unregisterStreamingSession(entry.jid, entry.session);
+    }
+    agentStreamingSessionsByInput.clear();
 
     // ── 无卡片场景（纯 Web agent 会话）的挂起序列 DB 收口 ──
     // 上方卡片分支已处理的场景 parts 已清空，此处天然跳过。
@@ -15920,10 +16181,21 @@ function buildOnPairAttempt(
     }
     const pairingUserHome = getUserHomeGroup(result.userId);
     if (!pairingUserHome) return false;
-    buildOnNewChat(result.userId, pairingUserHome.folder)(jid, chatName);
+    const defaultWorkspace = defaultWorkspaceJid
+      ? (registeredGroups[defaultWorkspaceJid] ??
+        getRegisteredGroup(defaultWorkspaceJid))
+      : undefined;
+    const useDefaultWorkspace =
+      !!defaultWorkspace && defaultWorkspace.created_by === result.userId;
+    const registrationFolder = useDefaultWorkspace
+      ? defaultWorkspace.folder
+      : pairingUserHome.folder;
+    const fallbackWorkspaceJid = useDefaultWorkspace
+      ? defaultWorkspaceJid!
+      : pairingUserHome.jid;
+    buildOnNewChat(result.userId, registrationFolder)(jid, chatName);
     const group = registeredGroups[jid] ?? getRegisteredGroup(jid);
     if (group) {
-      const fallbackWorkspaceJid = defaultWorkspaceJid ?? pairingUserHome.jid;
       const updated = attachDefaultChannelAccountMount({
         sourceJid: jid,
         group,
@@ -17343,7 +17615,10 @@ function checkRuntimeControlOwner(
     senderImId &&
     isDirectImConversation(sourceJid, group, chatType)
   ) {
-    const claimed = claimOwner(group, senderImId);
+    const claimSource = isDirectMessageJid(sourceJid)
+      ? 'trusted_direct'
+      : 'auto_feishu';
+    const claimed = claimOwner(group, senderImId, claimSource);
     persistGroupUpdate(sourceJid, claimed, registeredGroups);
     group = claimed;
     logger.info(

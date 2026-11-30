@@ -10,14 +10,96 @@ import { getSystemSettings } from './runtime-config.js';
 import { logger } from './logger.js';
 import { OutputFrameScanner } from './output-frame-scanner.js';
 import type { ContainerOutput } from './agent-runtime-contracts.js';
+import type { StreamEvent } from './types.js';
 
 // Sentinel markers for robust output parsing (must match agent-runner)
 export const OUTPUT_START_MARKER = '---HAPPYCLAW_OUTPUT_START---';
 export const OUTPUT_END_MARKER = '---HAPPYCLAW_OUTPUT_END---';
 
+type StreamEventStringKey = {
+  [K in Exclude<keyof StreamEvent, 'eventType'>]-?: NonNullable<
+    StreamEvent[K]
+  > extends string
+    ? K
+    : never;
+}[Exclude<keyof StreamEvent, 'eventType'>];
+
 /**
- * Parse a framed payload slice, accepting it only if it yields a JSON *object*
- * (a real ContainerOutput). Returns null on any parse error or a non-object.
+ * Compile-time exhaustive key map of every top-level StreamEvent field whose
+ * non-nullish contract type is a string (including string-literal unions such
+ * as `agentScope`, `displayLevel`, and `usageProjection`). Host code slices,
+ * trims, and interpolates these, often inside card flush timers outside any
+ * try/catch, so a non-string value here can crash the host.
+ * `parentToolUseId` may also be null; `eventType` is checked separately.
+ */
+const STREAM_EVENT_STRING_FIELD_MAP: Record<StreamEventStringKey, true> = {
+  agentScope: true,
+  queryRunId: true,
+  turnId: true,
+  inputTurnId: true,
+  sessionId: true,
+  messageUuid: true,
+  displayLevel: true,
+  text: true,
+  title: true,
+  summary: true,
+  detail: true,
+  rawType: true,
+  toolName: true,
+  toolUseId: true,
+  parentToolUseId: true,
+  skillName: true,
+  toolInputSummary: true,
+  toolResult: true,
+  hookName: true,
+  hookEvent: true,
+  hookOutcome: true,
+  statusText: true,
+  taskDescription: true,
+  taskId: true,
+  taskStatus: true,
+  taskSummary: true,
+  taskResult: true,
+  taskType: true,
+  workflowName: true,
+  subagentType: true,
+  lastToolName: true,
+  outputFile: true,
+  usageProjection: true,
+};
+
+export const STREAM_EVENT_STRING_FIELDS: ReadonlyArray<StreamEventStringKey> =
+  Object.keys(STREAM_EVENT_STRING_FIELD_MAP) as StreamEventStringKey[];
+
+/**
+ * Validate a framed `streamEvent`. Returns undefined (drop the event) when it
+ * is not a plain object or its required `eventType` discriminant is not a
+ * string; otherwise removes every string-typed field that arrived as a
+ * non-string (`parentToolUseId: null` is kept, as the contract allows it).
+ */
+function normalizeStreamEvent(value: unknown): StreamEvent | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  const event = value as Record<string, unknown>;
+  if (typeof event.eventType !== 'string') return undefined;
+  for (const field of STREAM_EVENT_STRING_FIELDS) {
+    const fieldValue = event[field];
+    if (fieldValue === undefined || typeof fieldValue === 'string') continue;
+    if (field === 'parentToolUseId' && fieldValue === null) continue;
+    delete event[field];
+  }
+  return event as unknown as StreamEvent;
+}
+
+/**
+ * Parse a framed payload slice, accepting it only if it yields a plain JSON
+ * *object* (a real ContainerOutput). Returns null on any parse error, array,
+ * or non-object.
+ *
+ * Framed stdout is untrusted, so fields host code consumes as strings are
+ * validated here at the host boundary: a non-string `result` becomes null and
+ * `streamEvent` is normalized via `normalizeStreamEvent()`.
  */
 function tryParseContainerOutput(jsonStr: string): ContainerOutput | null {
   let v: unknown;
@@ -26,7 +108,18 @@ function tryParseContainerOutput(jsonStr: string): ContainerOutput | null {
   } catch {
     return null;
   }
-  return typeof v === 'object' && v !== null ? (v as ContainerOutput) : null;
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
+  const output = v as ContainerOutput;
+  const result: unknown = output.result;
+  if (result !== undefined && result !== null && typeof result !== 'string') {
+    output.result = null;
+  }
+  if ('streamEvent' in output) {
+    const streamEvent = normalizeStreamEvent(output.streamEvent);
+    if (streamEvent) output.streamEvent = streamEvent;
+    else delete output.streamEvent;
+  }
+  return output;
 }
 
 // ─── Stdout Stream Parser ────────────────────────────────────────────
@@ -1060,7 +1153,8 @@ function hasKnownClaudeLimitNoticeTail(tail: string): boolean {
 export function classifyProviderLimitNotice(
   result: string | null,
 ): ProviderLimitScope | null {
-  if (!result) return null;
+  // Defence in depth: callers pass untrusted agent output.
+  if (typeof result !== 'string' || !result) return null;
   const normalized = result.trim().replace(/\s+/g, ' ');
   if (!normalized || normalized.length > 400) return null;
 

@@ -10,6 +10,7 @@ import {
   getUserById,
   getUserActiveSubscription,
   createUserSubscription,
+  setSubscriptionTrialEndsAt,
   cancelUserSubscription as dbCancelSubscription,
   getUserBalance,
   adjustUserBalance,
@@ -796,21 +797,62 @@ export function redeemCode(
  * Extend or create a trial period for a user's current subscription.
  */
 export function redeemTrial(userId: string, days: number): boolean {
-  const effective = getUserEffectivePlan(userId);
-  if (!effective) return false;
-
   const now = new Date();
-  const currentTrialEnd = effective.subscription.trial_ends_at
-    ? new Date(effective.subscription.trial_ends_at)
-    : now;
-  const base = currentTrialEnd > now ? currentTrialEnd : now;
-  const newTrialEnd = new Date(base.getTime() + days * 24 * 60 * 60 * 1000);
+  const nowIso = now.toISOString();
 
-  // Re-assign the same plan with extended trial
-  assignPlan(userId, effective.plan.id, userId, undefined, {
-    trialDays: Math.ceil(
-      (newTrialEnd.getTime() - now.getTime()) / (24 * 60 * 60 * 1000),
-    ),
+  let active = getUserActiveSubscription(userId);
+  if (
+    active &&
+    active.expires_at &&
+    new Date(active.expires_at).getTime() <= now.getTime()
+  ) {
+    // Settle lapsed subscriptions before extending a trial so we neither
+    // attach a trial to a row awaiting expiration nor lose it on the next
+    // sweep (and so auto-renewing plans renew first when eligible).
+    checkAndExpireSubscriptions();
+    active = getUserActiveSubscription(userId);
+  }
+
+  if (active) {
+    assertBillableUser(userId);
+    const computeTrialEnd = (sub: typeof active) => {
+      const currentTrialEnd = sub.trial_ends_at
+        ? new Date(sub.trial_ends_at)
+        : now;
+      const base = currentTrialEnd > now ? currentTrialEnd : now;
+      return new Date(
+        base.getTime() + days * 24 * 60 * 60 * 1000,
+      ).toISOString();
+    };
+
+    // Update trial_ends_at in-place on the active subscription so id,
+    // started_at, expires_at, auto_renew, and notes remain untouched (re-running
+    // assignPlan would reset started_at to now and shrink the renewal window).
+    if (
+      setSubscriptionTrialEndsAt(active.id, computeTrialEnd(active), nowIso)
+    ) {
+      invalidateUserBillingCache(userId);
+      return true;
+    }
+
+    // Re-read once in case the subscription rotated concurrently.
+    const latest = getUserActiveSubscription(userId);
+    if (
+      latest &&
+      (!latest.expires_at ||
+        new Date(latest.expires_at).getTime() > now.getTime()) &&
+      setSubscriptionTrialEndsAt(latest.id, computeTrialEnd(latest), nowIso)
+    ) {
+      invalidateUserBillingCache(userId);
+      return true;
+    }
+  }
+
+  const defaultPlan = getDefaultBillingPlan();
+  if (!defaultPlan) return false;
+
+  assignPlan(userId, defaultPlan.id, userId, undefined, {
+    trialDays: days,
     notes: `试用延长 ${days} 天`,
   });
   return true;

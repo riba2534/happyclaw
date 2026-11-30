@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 import { afterAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { proto } from 'baileys';
@@ -36,9 +37,19 @@ const harness = vi.hoisted(() => {
   return { sockets: [] as ReturnType<typeof createSocket>[], createSocket };
 });
 
-const downloadMediaMessage = vi.hoisted(() =>
-  vi.fn(async () => Buffer.from('sticker-bytes')),
-);
+const downloadMediaMessage = vi.hoisted(() => vi.fn());
+
+// Baileys returns a Readable for 'stream' and the concatenated Buffer for
+// 'buffer'; serve the same bytes either way.
+function mediaFor(type: unknown, bytes: Buffer) {
+  return type === 'stream' ? Readable.from([bytes]) : bytes;
+}
+
+function serveMedia(bytes: string) {
+  downloadMediaMessage.mockImplementation(async (_message, type) =>
+    mediaFor(type, Buffer.from(bytes)),
+  );
+}
 
 vi.mock('baileys', async (importOriginal) => {
   const original = (await importOriginal()) as Record<string, unknown>;
@@ -144,6 +155,34 @@ function lottieStickerPayload() {
   };
 }
 
+function associatedChildImagePayload() {
+  return {
+    associatedChildMessage: {
+      message: {
+        imageMessage: {
+          mimetype: 'image/jpeg',
+          url: 'https://mmg.whatsapp.net/assoc-image.enc',
+          caption: 'album child',
+        },
+      },
+    },
+  };
+}
+
+function associatedChildVideoPayload() {
+  return {
+    associatedChildMessage: {
+      message: {
+        videoMessage: {
+          mimetype: 'video/mp4',
+          url: 'https://mmg.whatsapp.net/assoc-video.enc',
+          caption: 'assoc video',
+        },
+      },
+    },
+  };
+}
+
 async function connect(authorized: boolean) {
   const connection = createWhatsAppConnection({
     accountId: authorized ? 'bot-ok' : 'bot-deny',
@@ -161,7 +200,7 @@ describe('WhatsApp inbound sticker / location / contact (live upsert)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     harness.sockets.length = 0;
-    downloadMediaMessage.mockResolvedValue(Buffer.from('sticker-bytes'));
+    serveMedia('sticker-bytes');
   });
 
   test('authorized stickerMessage persists and notifies via messages.upsert', async () => {
@@ -176,7 +215,9 @@ describe('WhatsApp inbound sticker / location / contact (live upsert)', () => {
     });
     expect(downloadMediaMessage).toHaveBeenCalled();
     expect(db.storeMessageDirect).toHaveBeenCalled();
-    expect(String(db.storeMessageDirect.mock.calls[0][4])).toMatch(/贴纸/);
+    expect(db.storeMessageDirect.mock.calls[0][4]).toBe(
+      '[贴纸（未关联工作区）]',
+    );
   });
 
   test('authorized ptvMessage video note downloads and persists', async () => {
@@ -192,8 +233,8 @@ describe('WhatsApp inbound sticker / location / contact (live upsert)', () => {
 
     expect(downloadMediaMessage).toHaveBeenCalledOnce();
     expect(db.storeMessageDirect).toHaveBeenCalledOnce();
-    expect(String(db.storeMessageDirect.mock.calls[0][4])).toMatch(
-      /视频.*video note/s,
+    expect(db.storeMessageDirect.mock.calls[0][4]).toBe(
+      '[视频（未关联工作区）\nvideo note]',
     );
   });
 
@@ -234,7 +275,88 @@ describe('WhatsApp inbound sticker / location / contact (live upsert)', () => {
     };
     expect(passed.message?.stickerMessage).toBeTruthy();
     expect(passed.message?.lottieStickerMessage).toBeUndefined();
-    expect(String(db.storeMessageDirect.mock.calls[0][4])).toMatch(/贴纸/);
+    expect(db.storeMessageDirect.mock.calls[0][4]).toBe(
+      '[贴纸（未关联工作区）]',
+    );
+  });
+
+  test('authorized associatedChildMessage image downloads and persists via upsert', async () => {
+    const { connection, socket } = await connect(true);
+    await socket.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        upsertMessage('15559876543@s.whatsapp.net', 'assoc-img-1', {
+          ...associatedChildImagePayload(),
+        }),
+      ],
+    });
+
+    expect(downloadMediaMessage).toHaveBeenCalledOnce();
+    const passed = downloadMediaMessage.mock.calls[0][0] as {
+      message?: {
+        imageMessage?: unknown;
+        associatedChildMessage?: unknown;
+      };
+    };
+    expect(passed.message?.imageMessage).toBeTruthy();
+    expect(passed.message?.associatedChildMessage).toBeUndefined();
+    expect(db.storeMessageDirect).toHaveBeenCalledOnce();
+    expect(db.storeMessageDirect.mock.calls[0][4]).toBe(
+      '[图片（未关联工作区）\nalbum child]',
+    );
+    await connection.disconnect();
+  });
+
+  test('authorized associatedChildMessage video downloads and persists via upsert', async () => {
+    const { connection, socket } = await connect(true);
+    await socket.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        upsertMessage('15559876543@s.whatsapp.net', 'assoc-vid-1', {
+          ...associatedChildVideoPayload(),
+        }),
+      ],
+    });
+
+    expect(downloadMediaMessage).toHaveBeenCalledOnce();
+    const passed = downloadMediaMessage.mock.calls[0][0] as {
+      message?: {
+        videoMessage?: unknown;
+        associatedChildMessage?: unknown;
+      };
+    };
+    expect(passed.message?.videoMessage).toBeTruthy();
+    expect(passed.message?.associatedChildMessage).toBeUndefined();
+    expect(db.storeMessageDirect).toHaveBeenCalledOnce();
+    expect(db.storeMessageDirect.mock.calls[0][4]).toBe(
+      '[视频（未关联工作区）\nassoc video]',
+    );
+    await connection.disconnect();
+  });
+
+  test('authorized groupStatusMessage and groupStatusMessageV2 persist inner text via upsert', async () => {
+    const { connection, socket } = await connect(true);
+    await socket.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        upsertMessage('15559876543@s.whatsapp.net', 'gstatus-1', {
+          groupStatusMessage: {
+            message: { conversation: 'status text' },
+          },
+        }),
+        upsertMessage('15559876543@s.whatsapp.net', 'gstatus-2', {
+          groupStatusMessageV2: {
+            message: { conversation: 'status v2' },
+          },
+        }),
+      ],
+    });
+
+    expect(downloadMediaMessage).not.toHaveBeenCalled();
+    expect(db.storeMessageDirect).toHaveBeenCalledTimes(2);
+    expect(db.storeMessageDirect.mock.calls[0][4]).toBe('status text');
+    expect(db.storeMessageDirect.mock.calls[1][4]).toBe('status v2');
+    await connection.disconnect();
   });
 
   test('authorized locationMessage persists as text via messages.upsert', async () => {
@@ -293,10 +415,11 @@ describe('WhatsApp inbound sticker / location / contact (live upsert)', () => {
     ['ptv', { ptvMessage: { mimetype: 'video/mp4' } }],
     ['event', { eventMessage: { name: '秘密会议' } }],
     ['lottie', lottieStickerPayload()],
+    ['associatedChild', associatedChildImagePayload()],
   ])(
     'unauthorized %s payload has no durable or media side effect',
     async (_label, message) => {
-      const { socket } = await connect(false);
+      const { connection, socket } = await connect(false);
       await socket.emit('messages.upsert', {
         type: 'notify',
         messages: [
@@ -310,6 +433,7 @@ describe('WhatsApp inbound sticker / location / contact (live upsert)', () => {
 
       expect(downloadMediaMessage).not.toHaveBeenCalled();
       expect(db.storeMessageDirect).not.toHaveBeenCalled();
+      await connection.disconnect();
     },
   );
 
@@ -317,10 +441,10 @@ describe('WhatsApp inbound sticker / location / contact (live upsert)', () => {
     let releaseDownload!: (value: Buffer) => void;
     let admittedSignal: AbortSignal | undefined;
     downloadMediaMessage.mockImplementation(
-      async (_message, _type, options) =>
-        new Promise<Buffer>((resolve) => {
+      async (_message, type, options) =>
+        new Promise((resolve) => {
           admittedSignal = options?.options?.signal ?? undefined;
-          releaseDownload = resolve;
+          releaseDownload = (value) => resolve(mediaFor(type, value));
         }),
     );
 
@@ -342,7 +466,7 @@ describe('WhatsApp inbound sticker / location / contact (live upsert)', () => {
     await Promise.all([oldAttempt, disconnect]);
     expect(db.storeMessageDirect).not.toHaveBeenCalled();
 
-    downloadMediaMessage.mockResolvedValue(Buffer.from('fresh-sticker'));
+    serveMedia('fresh-sticker');
     const second = await connect(true);
     await second.socket.emit('messages.upsert', {
       type: 'notify',
@@ -353,6 +477,9 @@ describe('WhatsApp inbound sticker / location / contact (live upsert)', () => {
       messages: [inbound],
     });
     expect(db.storeMessageDirect).toHaveBeenCalledTimes(1);
+    expect(db.storeMessageDirect.mock.calls[0][4]).toBe(
+      '[贴纸（未关联工作区）]',
+    );
     await second.connection.disconnect();
   });
 
@@ -360,10 +487,10 @@ describe('WhatsApp inbound sticker / location / contact (live upsert)', () => {
     let releaseDownload!: (value: Buffer) => void;
     let admittedSignal: AbortSignal | undefined;
     downloadMediaMessage.mockImplementation(
-      async (_message, _type, options) =>
-        new Promise<Buffer>((resolve) => {
+      async (_message, type, options) =>
+        new Promise((resolve) => {
           admittedSignal = options?.options?.signal ?? undefined;
-          releaseDownload = resolve;
+          releaseDownload = (value) => resolve(mediaFor(type, value));
         }),
     );
 
@@ -389,13 +516,16 @@ describe('WhatsApp inbound sticker / location / contact (live upsert)', () => {
     await Promise.all([oldAttempt, disconnect]);
     expect(db.storeMessageDirect).not.toHaveBeenCalled();
 
-    downloadMediaMessage.mockResolvedValue(Buffer.from('fresh-lottie'));
+    serveMedia('fresh-lottie');
     const second = await connect(true);
     await second.socket.emit('messages.upsert', {
       type: 'notify',
       messages: [inbound],
     });
     expect(db.storeMessageDirect).toHaveBeenCalledOnce();
+    expect(db.storeMessageDirect.mock.calls[0][4]).toBe(
+      '[贴纸（未关联工作区）]',
+    );
     await second.connection.disconnect();
   });
 
@@ -500,6 +630,36 @@ describe('detectMedia / extractMessageText helpers', () => {
         },
       },
     },
+    {
+      associatedChildMessage: {
+        message: {
+          imageMessage: {
+            caption: '@bot',
+            contextInfo: { mentionedJid: ['19990001111@s.whatsapp.net'] },
+          },
+        },
+      },
+    },
+    {
+      groupStatusMessage: {
+        message: {
+          extendedTextMessage: {
+            text: '@bot',
+            contextInfo: { mentionedJid: ['19990001111@s.whatsapp.net'] },
+          },
+        },
+      },
+    },
+    {
+      groupStatusMessageV2: {
+        message: {
+          extendedTextMessage: {
+            text: '@bot',
+            contextInfo: { mentionedJid: ['19990001111@s.whatsapp.net'] },
+          },
+        },
+      },
+    },
   ])('new supported payloads retain group mention policy', (wrapped) => {
     expect(
       isMentioningBot(
@@ -515,6 +675,54 @@ describe('detectMedia / extractMessageText helpers', () => {
     } as proto.IMessage);
     expect(unwrapped.stickerMessage).toBeTruthy();
     expect(unwrapped.lottieStickerMessage).toBeUndefined();
+  });
+
+  test('associatedChildMessage unwraps to inner imageMessage and videoMessage', () => {
+    const image = unwrapMessageContent({
+      ...associatedChildImagePayload(),
+    } as proto.IMessage);
+    expect(image.imageMessage).toBeTruthy();
+    expect(image.associatedChildMessage).toBeUndefined();
+    expect(detectMedia(image)?.kind).toBe('image');
+
+    const video = unwrapMessageContent({
+      ...associatedChildVideoPayload(),
+    } as proto.IMessage);
+    expect(video.videoMessage).toBeTruthy();
+    expect(video.associatedChildMessage).toBeUndefined();
+    expect(detectMedia(video)?.kind).toBe('video');
+  });
+
+  test('groupStatusMessage and groupStatusMessageV2 unwrap to inner conversation', () => {
+    const status = unwrapMessageContent({
+      groupStatusMessage: {
+        message: { conversation: 'status text' },
+      },
+    } as proto.IMessage);
+    expect(status.conversation).toBe('status text');
+    expect(status.groupStatusMessage).toBeUndefined();
+    expect(extractMessageText(status)).toBe('status text');
+
+    const statusV2 = unwrapMessageContent({
+      groupStatusMessageV2: {
+        message: { conversation: 'status v2' },
+      },
+    } as proto.IMessage);
+    expect(statusV2.conversation).toBe('status v2');
+    expect(statusV2.groupStatusMessageV2).toBeUndefined();
+    expect(extractMessageText(statusV2)).toBe('status v2');
+  });
+
+  test('ephemeralMessage continues to unwrap inner media', () => {
+    const unwrapped = unwrapMessageContent({
+      ephemeralMessage: {
+        message: {
+          imageMessage: { mimetype: 'image/jpeg' },
+        },
+      },
+    } as proto.IMessage);
+    expect(unwrapped.imageMessage).toBeTruthy();
+    expect(unwrapped.ephemeralMessage).toBeUndefined();
   });
 
   test('location and contact extract as text', () => {

@@ -3,10 +3,12 @@ import {
   ChannelOutboxItem,
   ChannelOutboxKind,
   ChannelRouteSnapshot,
+  ClaimedChannelOutboxItem,
   claimChannelOutboxById,
   completeChannelOutbox,
   enqueueChannelOutbox,
   failChannelOutbox,
+  fenceExpiredSendingChannelOutbox,
   getChannelOutboxItem,
   getUncertainChannelOutboxForTurn,
   markChannelOutboxSending,
@@ -259,20 +261,27 @@ async function notifyPersisted(
 }
 
 function leaseLost(
-  itemId: string,
-  fallbackAttempt: number,
+  claim: Pick<
+    ClaimedChannelOutboxItem,
+    'id' | 'attempt' | 'leaseOwner' | 'leaseToken'
+  >,
+  now: Date | string,
 ): ChannelOutboxDeliveryResult {
-  const current = getChannelOutboxItem(itemId);
+  // If complete/fail lost the lease while this claim was still `sending`,
+  // fence only this row as `uncertain` so live host settlement and sibling
+  // guards observe the fence immediately without scanning other sessions.
+  fenceExpiredSendingChannelOutbox(claim, now);
+  const current = getChannelOutboxItem(claim.id);
   if (current?.status === 'delivered' || current?.status === 'uncertain') {
     return resultFromItem(current, current.status === 'delivered');
   }
   return {
-    itemId,
+    itemId: claim.id,
     status: 'lease_lost',
     error:
       'Channel delivery lease was lost before the receipt could be persisted',
     reused: false,
-    attempt: current?.attempt ?? fallbackAttempt,
+    attempt: current?.attempt ?? claim.attempt,
   };
 }
 
@@ -353,7 +362,7 @@ export async function deliverChannelOutboxItem(
     let uploadKey = claim.providerUploadKey;
     if (input.delivery.mode === 'upload_then_send' && !uploadKey) {
       if (!markChannelOutboxUploading(claim, nowValue(input))) {
-        return leaseLost(claim.id, claim.attempt);
+        return leaseLost(claim, nowValue(input));
       }
       await notifyPersisted(input, 'uploading', claim.id);
       const uploaded = await input.delivery.upload({
@@ -367,13 +376,13 @@ export async function deliverChannelOutboxItem(
         true,
       );
       if (!markChannelOutboxUploaded(claim, uploadKey, nowValue(input))) {
-        return leaseLost(claim.id, claim.attempt);
+        return leaseLost(claim, nowValue(input));
       }
       await notifyPersisted(input, 'uploaded', claim.id);
     }
 
     if (!markChannelOutboxSending(claim, nowValue(input))) {
-      return leaseLost(claim.id, claim.attempt);
+      return leaseLost(claim, nowValue(input));
     }
     await notifyPersisted(input, 'sending', claim.id);
 
@@ -455,7 +464,7 @@ export async function deliverChannelOutboxItem(
         now: nowValue(input),
       })
     ) {
-      return leaseLost(claim.id, claim.attempt);
+      return leaseLost(claim, nowValue(input));
     }
     await notifyPersisted(input, 'delivered', claim.id);
     const delivered = getChannelOutboxItem(claim.id)!;
@@ -473,7 +482,7 @@ export async function deliverChannelOutboxItem(
   } catch (error) {
     if (error instanceof ChannelDeliveryProcessCrash) throw error;
     const current = getChannelOutboxItem(claim.id);
-    if (!current) return leaseLost(claim.id, claim.attempt);
+    if (!current) return leaseLost(claim, nowValue(input));
 
     // Once sending started, an ordinary timeout/disconnect cannot prove that
     // the provider rejected the message. Only an explicit rejection is safe
@@ -490,7 +499,7 @@ export async function deliverChannelOutboxItem(
       uncertain,
       now: nowValue(input),
     });
-    if (!persisted) return leaseLost(claim.id, claim.attempt);
+    if (!persisted) return leaseLost(claim, nowValue(input));
     const failed = getChannelOutboxItem(claim.id)!;
     const replayedFailure = Boolean(
       (error as { replayed?: unknown } | null)?.replayed,

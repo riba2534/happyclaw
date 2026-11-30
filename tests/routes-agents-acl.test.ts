@@ -865,6 +865,7 @@ describe('formal sessions API', () => {
       // A session not running still has its lane stopped (a retry timer goes).
       expect(webContext.getWebDeps()!.queue.stopGroup).toHaveBeenCalledWith(
         doomedLane,
+        { force: true },
       );
       const carried = db
         .getMessagesSince(targetLane, { timestamp: '', id: '' })

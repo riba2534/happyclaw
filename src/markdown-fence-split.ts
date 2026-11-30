@@ -44,8 +44,16 @@ function openFenceAfter(text: string): OpenFence | null {
   return open;
 }
 
+const MAX_REOPENED_FENCE_INFO = 32;
+
 function fenceOpener(fence: OpenFence): string {
-  return `${fence.indent}${fence.marker}${fence.info}\n`;
+  const trimmed = fence.info.trimStart();
+  let end = Math.min(trimmed.length, MAX_REOPENED_FENCE_INFO);
+  if (end > 0) {
+    const code = trimmed.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return `${fence.indent}${fence.marker}${trimmed.slice(0, end)}\n`;
 }
 
 /**

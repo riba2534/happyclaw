@@ -91,6 +91,18 @@ describe('normalizeTimestamp', () => {
     const longLike = { toNumber: () => 1700000001 };
     expect(normalizeTimestamp(longLike as never)).toBe(1700000001_000);
   });
+
+  test('NaN / Infinity / non-positive → 0', () => {
+    expect(normalizeTimestamp(Number.NaN)).toBe(0);
+    expect(normalizeTimestamp(Number.POSITIVE_INFINITY)).toBe(0);
+    expect(normalizeTimestamp(Number.NEGATIVE_INFINITY)).toBe(0);
+    expect(normalizeTimestamp(0)).toBe(0);
+    expect(normalizeTimestamp(-10)).toBe(0);
+    expect(normalizeTimestamp({ toNumber: () => Number.NaN })).toBe(0);
+    expect(
+      normalizeTimestamp({ toNumber: () => Number.POSITIVE_INFINITY }),
+    ).toBe(0);
+  });
 });
 
 describe('guessMimeType', () => {

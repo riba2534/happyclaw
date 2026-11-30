@@ -412,16 +412,22 @@ export function telegramReferencedMessage(
 /** Public provider context of one Telegram inbound message. */
 export function buildTelegramChannelTurnContext(input: {
   sourceJid: string;
-  chat: { id: string | number; type: string; title?: string };
+  chat: {
+    id: string | number;
+    type: string;
+    title?: string;
+    is_forum?: boolean;
+  };
   message: TelegramMessageLike & {
     message_id: number;
     has_protected_content?: boolean;
+    is_topic_message?: boolean;
   };
   from?: TelegramUserLike;
   botUserId?: number;
 }): ChannelTurnContext {
   const reference = telegramReferencedMessage(input.message, input.botUserId);
-  const threadId = input.message.message_thread_id;
+  const threadId = telegramTopicThreadId(input.message, input.chat);
   const senderImId = telegramSenderImId({
     from: input.from,
     sender_chat: input.message.sender_chat,
@@ -696,44 +702,97 @@ export function parseTelegramProviderTarget(
   if (!/^-?[1-9]\d*$/.test(rawChatId)) return null;
   const chatId = Number(rawChatId);
   if (!Number.isSafeInteger(chatId)) return null;
+  // Native thread routes carry #thread:N#root:N (buildNativeThreadRouteJid).
+  // Telegram Bot API only understands message_thread_id; ignore #root: and
+  // fail closed on any other fragment.
+  const unknown = fragments.filter(
+    (part) => !part.startsWith('thread:') && !part.startsWith('root:'),
+  );
+  if (unknown.length > 0) return null;
+  const threadFragments = fragments.filter((part) =>
+    part.startsWith('thread:'),
+  );
+  const rootFragments = fragments.filter((part) => part.startsWith('root:'));
+  if (threadFragments.length > 1 || rootFragments.length > 1) return null;
+  if (fragments.length > 0 && threadFragments.length === 0) {
+    // root-only is not a valid Telegram send target
+    return null;
+  }
   if (
-    fragments.length > 1 ||
-    (fragments.length === 1 && !fragments[0].startsWith('thread:'))
+    rootFragments.length === 1 &&
+    rootFragments[0].slice('root:'.length).length === 0
   ) {
     return null;
   }
-  const threadFragment = fragments[0];
-  let rawThreadId: string | undefined;
+  const threadFragment = threadFragments[0];
+  if (!threadFragment) return { chatId };
+  let rawThreadId: string;
   try {
-    rawThreadId = threadFragment
-      ? decodeURIComponent(threadFragment.slice('thread:'.length))
-      : undefined;
+    rawThreadId = decodeURIComponent(threadFragment.slice('thread:'.length));
   } catch {
     return null;
   }
-  const messageThreadId = rawThreadId ? Number(rawThreadId) : undefined;
-  if (
-    messageThreadId !== undefined &&
-    (!Number.isSafeInteger(messageThreadId) || messageThreadId <= 0)
-  ) {
-    return null;
-  }
-  return { chatId, ...(messageThreadId ? { messageThreadId } : {}) };
+  if (!/^[1-9]\d*$/.test(rawThreadId)) return null;
+  const messageThreadId = Number(rawThreadId);
+  if (!Number.isSafeInteger(messageThreadId)) return null;
+  return { chatId, messageThreadId };
 }
 
-function telegramMessageMeta(message: {
-  message_id: number;
-  message_thread_id?: number;
-  text?: string;
-  caption?: string;
-}): ChannelMessageMeta | undefined {
-  if (!message.message_thread_id) return undefined;
+/**
+ * The Forum topic a message belongs to, if any. Bot API: `message_thread_id`
+ * is the "message thread or forum topic" of the message, and
+ * `is_topic_message` is true "if the message is sent to a topic in a forum".
+ * A reply in an ordinary supergroup (and in a Forum's General topic) carries
+ * `message_thread_id` as the id of its reply chain, with `is_topic_message`
+ * absent and the replied message in `reply_to_message`. Treating that id as
+ * a topic would upgrade a flat chat into a native-thread container and route
+ * replies to a thread Telegram does not accept for sends. A thread id that
+ * comes with no reply (and no `is_topic_message: false`) cannot be a reply
+ * chain and is kept as a topic.
+ */
+export function telegramTopicThreadId(
+  message: {
+    message_thread_id?: number;
+    is_topic_message?: boolean;
+    reply_to_message?: { forum_topic_created?: unknown };
+  },
+  chat?: { type?: string; is_forum?: boolean },
+): number | undefined {
+  const threadId = message.message_thread_id;
+  if (
+    typeof threadId !== 'number' ||
+    !Number.isSafeInteger(threadId) ||
+    threadId <= 0
+  ) {
+    return undefined;
+  }
+  if (chat?.is_forum === false) return undefined;
+  if (chat?.type && chat.type !== 'supergroup') return undefined;
+  if (message.is_topic_message === true) return threadId;
+  if (message.is_topic_message === false) return undefined;
+  const replied = message.reply_to_message;
+  if (replied && !replied.forum_topic_created) return undefined;
+  return threadId;
+}
+
+function telegramMessageMeta(
+  message: {
+    message_id: number;
+    message_thread_id?: number;
+    is_topic_message?: boolean;
+    reply_to_message?: { forum_topic_created?: unknown };
+    text?: string;
+    caption?: string;
+  },
+  topicThreadId: number | undefined = telegramTopicThreadId(message),
+): ChannelMessageMeta | undefined {
+  if (!topicThreadId) return undefined;
   return {
     provider: 'telegram',
     nativeContextType: 'thread',
-    contextId: String(message.message_thread_id),
-    threadId: String(message.message_thread_id),
-    rootId: String(message.message_thread_id),
+    contextId: String(topicThreadId),
+    threadId: String(topicThreadId),
+    rootId: String(topicThreadId),
     messageId: String(message.message_id),
     text: message.text ?? message.caption,
   };
@@ -1420,12 +1479,12 @@ export function createTelegramConnection(
               return;
 
             const chatId = String(ctx.chat.id);
+            const topicThreadId = telegramTopicThreadId(ctx.message, ctx.chat);
+            const baseRouteJid = buildTelegramRouteJid(chatId, topicThreadId);
             const routeJid =
-              opts.normalizeIncomingJid?.(
-                buildTelegramRouteJid(chatId, ctx.message.message_thread_id),
-              ) ?? buildTelegramRouteJid(chatId, ctx.message.message_thread_id);
+              opts.normalizeIncomingJid?.(baseRouteJid) ?? baseRouteJid;
             const jid = channelConversationJid(routeJid);
-            const messageMeta = telegramMessageMeta(ctx.message);
+            const messageMeta = telegramMessageMeta(ctx.message, topicThreadId);
             const chatName =
               ctx.chat.title ||
               [ctx.chat.first_name, ctx.chat.last_name]
@@ -1615,7 +1674,7 @@ export function createTelegramConnection(
             const sourceJid = agentRouting?.sourceJid ?? routeJid;
 
             // ── Authorized chat: normal flow ──
-            await reportNativeContext(opts, jid, ctx.message.message_thread_id);
+            await reportNativeContext(opts, jid, topicThreadId);
             // 自动注册（确保 metadata 和名称同步）
             storeChatMetadata(jid, new Date().toISOString());
             updateChatName(jid, chatName);
@@ -1703,12 +1762,12 @@ export function createTelegramConnection(
               return;
 
             const chatId = String(ctx.chat.id);
+            const topicThreadId = telegramTopicThreadId(ctx.message, ctx.chat);
+            const baseRouteJid = buildTelegramRouteJid(chatId, topicThreadId);
             const routeJid =
-              opts.normalizeIncomingJid?.(
-                buildTelegramRouteJid(chatId, ctx.message.message_thread_id),
-              ) ?? buildTelegramRouteJid(chatId, ctx.message.message_thread_id);
+              opts.normalizeIncomingJid?.(baseRouteJid) ?? baseRouteJid;
             const jid = channelConversationJid(routeJid);
-            const messageMeta = telegramMessageMeta(ctx.message);
+            const messageMeta = telegramMessageMeta(ctx.message, topicThreadId);
             const chatName =
               ctx.chat.title ||
               [ctx.chat.first_name, ctx.chat.last_name]
@@ -1765,7 +1824,7 @@ export function createTelegramConnection(
             const { targetJid, routing: agentRouting } = resolvedRoute;
             const sourceJid = agentRouting?.sourceJid ?? routeJid;
 
-            await reportNativeContext(opts, jid, ctx.message.message_thread_id);
+            await reportNativeContext(opts, jid, topicThreadId);
             storeChatMetadata(jid, new Date().toISOString());
             updateChatName(jid, chatName);
             opts.onNewChat(jid, chatName);
@@ -1907,12 +1966,12 @@ export function createTelegramConnection(
               return;
 
             const chatId = String(ctx.chat.id);
+            const topicThreadId = telegramTopicThreadId(ctx.message, ctx.chat);
+            const baseRouteJid = buildTelegramRouteJid(chatId, topicThreadId);
             const routeJid =
-              opts.normalizeIncomingJid?.(
-                buildTelegramRouteJid(chatId, ctx.message.message_thread_id),
-              ) ?? buildTelegramRouteJid(chatId, ctx.message.message_thread_id);
+              opts.normalizeIncomingJid?.(baseRouteJid) ?? baseRouteJid;
             const jid = channelConversationJid(routeJid);
-            const messageMeta = telegramMessageMeta(ctx.message);
+            const messageMeta = telegramMessageMeta(ctx.message, topicThreadId);
             const chatName =
               ctx.chat.title ||
               [ctx.chat.first_name, ctx.chat.last_name]
@@ -1969,7 +2028,7 @@ export function createTelegramConnection(
             const { targetJid, routing: agentRouting } = resolvedRoute;
             const sourceJid = agentRouting?.sourceJid ?? routeJid;
 
-            await reportNativeContext(opts, jid, ctx.message.message_thread_id);
+            await reportNativeContext(opts, jid, topicThreadId);
             storeChatMetadata(jid, new Date().toISOString());
             updateChatName(jid, chatName);
             opts.onNewChat(jid, chatName);
@@ -2104,12 +2163,12 @@ export function createTelegramConnection(
               return;
 
             const chatId = String(tgChat.id);
+            const topicThreadId = telegramTopicThreadId(tgMessage, tgChat);
+            const baseRouteJid = buildTelegramRouteJid(chatId, topicThreadId);
             const routeJid =
-              opts.normalizeIncomingJid?.(
-                buildTelegramRouteJid(chatId, tgMessage.message_thread_id),
-              ) ?? buildTelegramRouteJid(chatId, tgMessage.message_thread_id);
+              opts.normalizeIncomingJid?.(baseRouteJid) ?? baseRouteJid;
             const jid = channelConversationJid(routeJid);
-            const messageMeta = telegramMessageMeta(tgMessage);
+            const messageMeta = telegramMessageMeta(tgMessage, topicThreadId);
             const chatName =
               tgChat.title ||
               [tgChat.first_name, tgChat.last_name].filter(Boolean).join(' ') ||
@@ -2164,7 +2223,7 @@ export function createTelegramConnection(
             const { targetJid, routing: agentRouting } = resolvedRoute;
             const sourceJid = agentRouting?.sourceJid ?? routeJid;
 
-            await reportNativeContext(opts, jid, tgMessage.message_thread_id);
+            await reportNativeContext(opts, jid, topicThreadId);
             storeChatMetadata(jid, new Date().toISOString());
             updateChatName(jid, chatName);
             opts.onNewChat(jid, chatName);

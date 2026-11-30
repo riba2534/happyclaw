@@ -26,6 +26,7 @@ import {
 } from './auth.js';
 import type {
   AuthUser,
+  InviteCode,
   Permission,
   PermissionTemplateKey,
   AuthEventType,
@@ -1168,9 +1169,30 @@ adminRoutes.delete(
 
 // --- Invite Codes ---
 
+/**
+ * Invite visibility and deletion share the same privilege ceiling as creation:
+ * non-admin actors with `manage_invites` may only inspect or delete `member`
+ * invites whose granted permissions are a subset of their own. This prevents
+ * a `user_admin` from reading an `admin` or `ops_manager` invite code to
+ * escalate privileges, or from deleting higher-privileged invites.
+ */
+function inviteWithinActorCeiling(
+  actor: Pick<AuthUser, 'role' | 'permissions'>,
+  invite: Pick<InviteCode, 'role' | 'permissions'>,
+): boolean {
+  if (actor.role === 'admin') return true;
+  if (invite.role !== 'member') return false;
+  const allowed = new Set<Permission>(actor.permissions);
+  return invite.permissions.every((perm) => allowed.has(perm));
+}
+
 // GET /api/admin/invites - 获取邀请码列表
 adminRoutes.get('/invites', authMiddleware, inviteManageMiddleware, (c) => {
-  return c.json({ invites: getAllInviteCodes() });
+  const actor = c.get('user') as AuthUser;
+  const invites = getAllInviteCodes().filter((invite) =>
+    inviteWithinActorCeiling(actor, invite),
+  );
+  return c.json({ invites });
 });
 
 // POST /api/admin/invites - 创建邀请码
@@ -1272,10 +1294,12 @@ adminRoutes.delete(
   (c) => {
     const code = c.req.param('code');
     const invite = getInviteCode(code);
-    if (!invite) return c.json({ error: 'Invite not found' }, 404);
+    const actor = c.get('user') as AuthUser;
+    if (!invite || !inviteWithinActorCeiling(actor, invite)) {
+      return c.json({ error: 'Invite not found' }, 404);
+    }
 
     deleteInviteCode(code);
-    const actor = c.get('user') as AuthUser;
     logAuthEvent({
       event_type: 'invite_deleted',
       username: actor.username,

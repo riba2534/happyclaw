@@ -2520,6 +2520,35 @@ export function resolveModelCapabilities(
   };
 }
 
+const PINNED_EFFORT_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh)$/i;
+
+/**
+ * When a relay encodes a fixed effort into a model id (e.g. `grok-4.20-high`),
+ * returns the base model's resolved capabilities and the pinned effort — only
+ * when the base model is known (registry or family) and accepts that effort.
+ * `-max` is excluded because vendors use it as a model tier name (e.g.
+ * `qwen3.8-max`, `kimi-k3-max`).
+ */
+export function effortSuffixedBaseModel(id: string): {
+  baseId: string;
+  effort: ModelEffort;
+  capabilities: ResolvedModelCapabilities;
+} | null {
+  const { model } = splitOneMillionSuffix(id);
+  const match = PINNED_EFFORT_SUFFIX_RE.exec(model);
+  if (!match) return null;
+  const baseId = match[1];
+  const effort = match[2].toLowerCase() as ModelEffort;
+  const capabilities = resolveModelCapabilities({ id: baseId });
+  if (
+    capabilities.effortsSource === 'none' ||
+    !capabilities.efforts.includes(effort)
+  ) {
+    return null;
+  }
+  return { baseId, effort, capabilities };
+}
+
 // ─── magpie quotas ─────────────────────────────────────────────
 
 /** One usage window of a magpie account (`GET /v1/magpie/quotas`). */

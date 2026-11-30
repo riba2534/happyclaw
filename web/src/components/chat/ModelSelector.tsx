@@ -1571,17 +1571,24 @@ const EFFORTS_SOURCE_TITLES: Partial<Record<ModelCapabilitySource, string>> = {
   none: '没有这个模型的资料，各档位都可以试，但未经验证',
 };
 
+const EFFORTS_SOURCE_ADMIN_NONE_TITLE =
+  '没有这个模型的资料，各档位都可以试，但未经验证；可在 设置 → 模型 中指定';
+
 /**
  * 推断, 自定义 or 未验证 next to a list of efforts the registry did not
  * supply.
  */
 function EffortsSourceBadge({ source }: { source: ModelCapabilitySource }) {
+  const canManageModels = useAuthStore((s) =>
+    s.hasPermission('manage_system_config'),
+  );
   const badge = effortsSourceBadge(source);
+  const title =
+    source === 'none' && canManageModels
+      ? EFFORTS_SOURCE_ADMIN_NONE_TITLE
+      : EFFORTS_SOURCE_TITLES[source];
   return badge ? (
-    <Badge
-      variant={source === 'none' ? 'warning' : 'neutral'}
-      title={EFFORTS_SOURCE_TITLES[source]}
-    >
+    <Badge variant={source === 'none' ? 'warning' : 'neutral'} title={title}>
       {badge}
     </Badge>
   ) : null;

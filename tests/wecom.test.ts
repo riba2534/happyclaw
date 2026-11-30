@@ -70,8 +70,10 @@ import {
   sequenceInboundTimestampAfterChatTail,
   storeMessageDirect,
 } from '../src/db.js';
+import { logger } from '../src/logger.js';
 import { createWeComConnection, splitWeComMarkdown } from '../src/wecom.js';
 import { classifyImSendFailure } from '../src/im-send-retry-policy.js';
+import { DefinitiveChannelDeliveryError } from '../src/channel-outbox-delivery.js';
 import {
   truncateWeComUtf8,
   WECOM_MARKDOWN_MAX_BYTES,
@@ -427,6 +429,95 @@ describe('WeCom connection security and delivery', () => {
       expect.stringContaining('配对成功'),
       true,
     );
+
+    connected.client.emit(
+      'message.text',
+      frame({
+        reqId: 'group-pair',
+        chattype: 'group',
+        chatId: 'group-pair-1',
+        content: ' @HappyClaw Bot\u2005/pair 123456',
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(connected.opts.onPairAttempt).toHaveBeenCalledWith(
+        'wecom:group:group-pair-1',
+        'user-1',
+        '123456',
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(connected.client.replyStream).toHaveBeenCalledWith(
+        expect.objectContaining({ headers: { req_id: 'group-pair' } }),
+        expect.any(String),
+        expect.stringContaining('配对成功'),
+        true,
+      ),
+    );
+
+    // Bare group @Bot\u2005 mention must not be stripped to empty and silently dropped.
+    connected.client.emit(
+      'message.text',
+      frame({
+        reqId: 'group-bare-mention',
+        chattype: 'group',
+        chatId: 'group-pair-unpaired',
+        content: '@影音助手\u2005',
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(connected.client.replyStream).toHaveBeenCalledWith(
+        expect.objectContaining({ headers: { req_id: 'group-bare-mention' } }),
+        expect.any(String),
+        expect.stringContaining('未配对'),
+        true,
+      ),
+    );
+  });
+
+  test('preserves body @tokens and strips only first text item mention in group mixed messages', async () => {
+    const connected = await connect({
+      onSteer: vi.fn(),
+    });
+    connected.client.emit(
+      'message.text',
+      frame({
+        reqId: 'group-body-at',
+        chattype: 'group',
+        chatId: 'group-1',
+        content: '@影音助手\u2005@scope/pkg 报错了',
+      }),
+    );
+    await vi.waitFor(() => expect(storeMessageDirect).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(storeMessageDirect).mock.calls[0][4]).toBe(
+      '@scope/pkg 报错了',
+    );
+
+    connected.client.emit('message.mixed', {
+      headers: { req_id: 'group-mixed-steer' },
+      body: {
+        msgid: 'group-mixed-steer',
+        aibotid: 'bot-1',
+        chattype: 'group',
+        chatid: 'group-1',
+        from: { userid: 'user-1' },
+        create_time: Math.floor(Date.now() / 1000),
+        msgtype: 'mixed',
+        mixed: {
+          msg_item: [
+            {
+              msgtype: 'text',
+              text: { content: '@影音助手\u2005/steer 重点看图' },
+            },
+            { msgtype: 'text', text: { content: '@张三 确认下' } },
+          ],
+        },
+      },
+    } as any);
+    await vi.waitFor(() => expect(storeMessageDirect).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(storeMessageDirect).mock.calls[1][4]).toBe(
+      '重点看图\n@张三 确认下',
+    );
   });
 
   test('applies stale filtering, bounded msgid dedup, and in-flight exclusion', async () => {
@@ -444,6 +535,11 @@ describe('WeCom connection security and delivery', () => {
     connected.client.emit('message.text', duplicate);
     connected.client.emit('message.text', duplicate);
     await vi.waitFor(() => expect(storeMessageDirect).toHaveBeenCalledTimes(1));
+
+    const missingCreateTime = frame({ reqId: 'no-ts', msgId: 'no-ts' });
+    delete missingCreateTime.body.create_time;
+    connected.client.emit('message.text', missingCreateTime);
+    await vi.waitFor(() => expect(storeMessageDirect).toHaveBeenCalledTimes(2));
   });
 
   test('retries a failed provider event without repeating completed side effects', async () => {
@@ -762,6 +858,101 @@ describe('WeCom connection security and delivery', () => {
     connected.client.replyStream.mockRejectedValueOnce(new Error('stream ACK'));
     await expect(session!.complete('answer')).rejects.toThrow('stream ACK');
     expect(connected.client.sendMessage).not.toHaveBeenCalled();
+  });
+
+  test('stream replyStream non-zero errcode rejects definitively and clears isActive', async () => {
+    const connected = await connect();
+    connected.client.emit('message.text', frame({ reqId: 'req-errcode' }));
+    await vi.waitFor(() => expect(storeMessageDirect).toHaveBeenCalledTimes(1));
+    const inputId = vi.mocked(storeMessageDirect).mock.calls[0][0];
+    const session = await connected.connection.createStreamingSession(
+      'c2c:user-1',
+      inputId,
+    );
+    connected.client.replyStream.mockRejectedValueOnce({
+      errcode: 40013,
+      errmsg: 'invalid media',
+      headers: { req_id: 'r1' },
+    });
+
+    let caught: unknown;
+    try {
+      await session!.complete('final answer');
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(DefinitiveChannelDeliveryError);
+    expect(classifyImSendFailure(caught)).toBe('rejected');
+    expect(session!.isActive()).toBe(false);
+    await connected.connection.disconnect();
+  });
+
+  test('stream replyStream timeout stays uncertain and keeps isActive sticky', async () => {
+    const connected = await connect();
+    connected.client.emit('message.text', frame({ reqId: 'req-timeout' }));
+    await vi.waitFor(() => expect(storeMessageDirect).toHaveBeenCalledTimes(1));
+    const inputId = vi.mocked(storeMessageDirect).mock.calls[0][0];
+    const session = await connected.connection.createStreamingSession(
+      'c2c:user-1',
+      inputId,
+    );
+    const timeoutErr = Object.assign(new Error('WeCom stream ACK timed out'), {
+      code: 'ETIMEDOUT',
+    });
+    connected.client.replyStream.mockRejectedValueOnce(timeoutErr);
+
+    await expect(session!.complete('answer')).rejects.toBe(timeoutErr);
+    expect(classifyImSendFailure(timeoutErr)).toBe('uncertain');
+    expect(session!.isActive()).toBe(true);
+    await connected.connection.disconnect();
+  });
+
+  test('command sendReply wraps errcode rejection as Definitive and keeps timeout uncertain', async () => {
+    const onCommand = vi.fn(async () => 'command reply text');
+    const connected = await connect({ onCommand });
+
+    connected.client.replyStream.mockRejectedValueOnce({
+      errcode: 40058,
+      errmsg: 'invalid request',
+    });
+    connected.client.emit(
+      'message.text',
+      frame({
+        reqId: 'cmd-errcode',
+        msgId: 'cmd-errcode-event',
+        content: '/where',
+      }),
+    );
+    await vi.waitFor(() => expect(vi.mocked(logger.error)).toHaveBeenCalled());
+    const errcodeCall = vi
+      .mocked(logger.error)
+      .mock.calls.find((call) => call[1] === 'WeCom inbound handling failed');
+    const errcodeLogged = (errcodeCall?.[0] as { error?: unknown })?.error;
+    expect(errcodeLogged).toBeInstanceOf(DefinitiveChannelDeliveryError);
+    expect(classifyImSendFailure(errcodeLogged)).toBe('rejected');
+
+    vi.mocked(logger.error).mockClear();
+    const timeoutErr = Object.assign(new Error('reply ACK lost'), {
+      code: 'ETIMEDOUT',
+    });
+    connected.client.replyStream.mockRejectedValueOnce(timeoutErr);
+    connected.client.emit(
+      'message.text',
+      frame({
+        reqId: 'cmd-timeout',
+        msgId: 'cmd-timeout-event',
+        content: '/where',
+      }),
+    );
+    await vi.waitFor(() => expect(vi.mocked(logger.error)).toHaveBeenCalled());
+    const timeoutCall = vi
+      .mocked(logger.error)
+      .mock.calls.find((call) => call[1] === 'WeCom inbound handling failed');
+    const timeoutLogged = (timeoutCall?.[0] as { error?: unknown })?.error;
+    expect(timeoutLogged).toBe(timeoutErr);
+    expect(classifyImSendFailure(timeoutLogged)).toBe('uncertain');
+    await connected.connection.disconnect();
   });
 });
 

@@ -21,6 +21,7 @@ import qrcode from 'qrcode';
 import {
   makeWASocket,
   DisconnectReason,
+  WAMessageStubType,
   downloadMediaMessage,
   jidNormalizedUser,
   useMultiFileAuthState,
@@ -35,7 +36,11 @@ import { readFile } from 'node:fs/promises';
 import { logger } from './logger.js';
 import { storeChatMetadata, storeMessageDirect, updateChatName } from './db.js';
 import { markdownToPlainText, splitTextChunks } from './im-utils.js';
-import { saveDownloadedFile, FileTooLargeError } from './im-downloader.js';
+import {
+  saveDownloadedFile,
+  FileTooLargeError,
+  MAX_FILE_SIZE,
+} from './im-downloader.js';
 import { ProcessingLock, isStale } from './im-safety/index.js';
 import {
   evaluateChannelAdmission,
@@ -565,14 +570,49 @@ export function createWhatsAppConnection(
         !inboundLifecycle.isCurrent(lease)
       )
         return;
-      // 'notify' = real-time incoming, 'append' = history sync (skip)
-      if (type !== 'notify') return;
+      // 'notify' = real-time incoming. 'append' is what Baileys emits for
+      // stanzas the server releases from this device's offline queue after a
+      // reconnect (messages-recv: `node.attrs.offline ? 'append' : 'notify'`).
+      // Those are real inbound messages that were already receipted to the
+      // sender; dropping them loses them silently. Both types still pass the
+      // stub / fromMe / broadcast / isStale (30 min) / ignoreMessagesBefore /
+      // dedup gates below.
+      if (type !== 'notify' && type !== 'append') return;
       const task = (async (): Promise<void> => {
         for (const msg of messages) {
           const remoteJid = msg.key?.remoteJid;
-          const logicalJid = remoteJid
-            ? canonicalizeWhatsAppProviderConversationJid(remoteJid)
-            : '';
+          // Drop own echoes and broadcast/newsletter traffic before runMessage
+          // so high-volume non-inbound upserts cannot evict real message IDs
+          // from the 1000-entry msgCache LRU.
+          if (
+            !remoteJid ||
+            msg.key?.fromMe ||
+            remoteJid === 'status@broadcast' ||
+            remoteJid.endsWith('@newsletter')
+          ) {
+            continue;
+          }
+          // Baileys upserts CIPHERTEXT/unavailable stubs (no decryptable body)
+          // and later re-emits the same key.id with real content via PDO
+          // placeholder resend or decrypt retry. Admitting the stub into
+          // runMessage markSeen's the key and permanently drops the follow-up.
+          if (
+            !msg.message ||
+            msg.messageStubType === WAMessageStubType.CIPHERTEXT
+          ) {
+            logger.debug(
+              {
+                msgId: msg.key?.id,
+                remoteJid,
+                stubType: msg.messageStubType,
+                type,
+              },
+              'Skipping WhatsApp placeholder/empty stub before dedup',
+            );
+            continue;
+          }
+          const logicalJid =
+            canonicalizeWhatsAppProviderConversationJid(remoteJid);
           const messageKey = msg.key?.id
             ? `${logicalJid}|${msg.key.id}`
             : undefined;
@@ -582,7 +622,7 @@ export function createWhatsAppConnection(
               messageKey,
               isDuplicate,
               markSeen,
-              () => handleIncomingMessage(msg, lease, nextSock),
+              () => handleIncomingMessage(msg, lease, nextSock, type),
             );
           } catch (err) {
             if (inboundLifecycle.isCancellation(err, lease)) {
@@ -691,20 +731,56 @@ export function createWhatsAppConnection(
     const downloadEnvelope: WAMessage =
       msg.message === content ? msg : { ...msg, message: content };
 
+    const captionLine = caption ? `\n${caption}` : '';
+    const fileName =
+      (node as { fileName?: string }).fileName ||
+      `wa_${kind}_${Date.now()}${extFromMime(node.mimetype) || defaultExt}`;
+
+    // Baileys' 'buffer' mode concatenates the whole decrypted media with no
+    // in-flight cap (WhatsApp documents can be ~2GB). Drain the 'stream' mode
+    // ourselves and abort as soon as MAX_FILE_SIZE is crossed, like the other
+    // channels' capped downloaders.
     let buffer: Buffer;
+    let received = 0;
     try {
-      buffer = await downloadMediaMessage(
+      const stream = await downloadMediaMessage(
         downloadEnvelope,
-        'buffer',
+        'stream',
         { options: { signal: lease.signal } },
         {
           logger: logger.child({ feature: 'whatsapp-media' }) as never,
           reuploadRequest: activeSock.updateMediaMessage as never,
         },
       );
+      const chunks: Buffer[] = [];
+      try {
+        inboundLifecycle.assertCurrent(lease);
+        for await (const chunk of stream as AsyncIterable<
+          Buffer | Uint8Array
+        >) {
+          inboundLifecycle.assertCurrent(lease);
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          received += buf.length;
+          if (received > MAX_FILE_SIZE) {
+            throw new FileTooLargeError(fileName, received);
+          }
+          chunks.push(buf);
+        }
+      } finally {
+        stream.destroy();
+      }
+      buffer = Buffer.concat(chunks, received);
       inboundLifecycle.assertCurrent(lease);
     } catch (err) {
       inboundLifecycle.assertCurrent(lease);
+      if (err instanceof FileTooLargeError) {
+        if (!groupFolder) {
+          return { content: `[${label}（未关联工作区）${captionLine}]` };
+        }
+        return {
+          content: `[${label}: 文件过大未保存（超过 ${MAX_FILE_SIZE / 1024 / 1024}MB 上限）${captionLine}]`,
+        };
+      }
       logger.warn(
         { err, kind, msgId: msg.key?.id },
         'WhatsApp media download failed',
@@ -713,16 +789,10 @@ export function createWhatsAppConnection(
       return { content: `[${label} 下载失败${cap}]` };
     }
 
-    const captionLine = caption ? `\n${caption}` : '';
-
     if (!groupFolder) {
       // No workspace mapping for this chat — skip disk save, just signal what arrived
       return { content: `[${label}（未关联工作区）${captionLine}]` };
     }
-
-    const fileName =
-      (node as { fileName?: string }).fileName ||
-      `wa_${kind}_${Date.now()}${extFromMime(node.mimetype) || defaultExt}`;
 
     let savedPath: string;
     try {
@@ -737,11 +807,6 @@ export function createWhatsAppConnection(
       inboundLifecycle.assertCurrent(lease);
     } catch (err) {
       inboundLifecycle.assertCurrent(lease);
-      if (err instanceof FileTooLargeError) {
-        return {
-          content: `[${label}: 文件过大未保存 ${(buffer.length / 1024 / 1024).toFixed(1)}MB${captionLine}]`,
-        };
-      }
       logger.warn({ err, kind, fileName }, 'WhatsApp media save failed');
       return { content: `[${label} 保存失败${captionLine}]` };
     }
@@ -769,6 +834,7 @@ export function createWhatsAppConnection(
     msg: WAMessage,
     lease: ChannelInboundLease,
     activeSock: WASocket,
+    upsertType: 'notify' | 'append' = 'notify',
   ): Promise<void> {
     inboundLifecycle.assertCurrent(lease);
     if (!opts) return;
@@ -805,13 +871,22 @@ export function createWhatsAppConnection(
     const processingKey = key.id ? `${logicalRemoteJid}|${key.id}` : '';
     if (processingKey && !processingLock.acquire(processingKey)) return;
     try {
-      // Filter old messages (heat-up after reconnect, history sync stragglers)
-      if (
-        tsMs > 0 &&
-        opts.ignoreMessagesBefore &&
-        tsMs < opts.ignoreMessagesBefore
-      ) {
-        return;
+      // Filter old messages (heat-up after reconnect, history sync stragglers).
+      // For 'append' upserts, fail closed when ignoreMessagesBefore is active
+      // and the message lacks a valid timestamp so dateless history entries
+      // cannot bypass the startup watermark.
+      if (opts.ignoreMessagesBefore) {
+        if (tsMs > 0) {
+          if (tsMs < opts.ignoreMessagesBefore) {
+            return;
+          }
+        } else if (upsertType === 'append') {
+          logger.debug(
+            { msgId: key.id, remoteJid, messageTimestamp },
+            'Dropping WhatsApp append message with missing/invalid timestamp',
+          );
+          return;
+        }
       }
 
       // Unwrap ephemeral / view-once envelopes once so text, media, and mention
@@ -1344,7 +1419,12 @@ export function unwrapMessageContent(content: proto.IMessage): proto.IMessage {
       inner.viewOnceMessageV2Extension?.message ||
       inner.documentWithCaptionMessage?.message ||
       inner.editedMessage?.message ||
-      inner.lottieStickerMessage?.message;
+      inner.lottieStickerMessage?.message ||
+      // Keep pace with baileys getFutureProofMessage (7.0.0-rc13): album/association
+      // children and group-status envelopes otherwise empty-gate before download.
+      inner.associatedChildMessage?.message ||
+      inner.groupStatusMessage?.message ||
+      inner.groupStatusMessageV2?.message;
     if (!next) break;
     inner = next;
   }
@@ -1546,18 +1626,25 @@ export function formatWhatsAppContacts(
 
 /**
  * Baileys `messageTimestamp` may be number, Long, or undefined. Convert to ms.
- * Returns 0 if not a usable value (caller falls back to Date.now()).
+ * Returns 0 if not a usable positive finite value (caller falls back to
+ * Date.now() for live notifies or fails closed for offline append upserts).
  */
 export function normalizeTimestamp(
   ts: number | { toNumber(): number } | null | undefined,
 ): number {
   if (ts === null || ts === undefined) return 0;
-  if (typeof ts === 'number') return ts * 1000;
-  // Long.js-like object exposes toNumber()
-  if (typeof (ts as { toNumber?: () => number }).toNumber === 'function') {
-    return (ts as { toNumber: () => number }).toNumber() * 1000;
+  let seconds: number;
+  if (typeof ts === 'number') {
+    seconds = ts;
+  } else if (
+    typeof (ts as { toNumber?: () => number }).toNumber === 'function'
+  ) {
+    seconds = (ts as { toNumber: () => number }).toNumber();
+  } else {
+    return 0;
   }
-  return 0;
+  const ms = seconds * 1000;
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
 interface DetectedMedia {

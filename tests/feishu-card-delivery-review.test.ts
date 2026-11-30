@@ -1230,6 +1230,56 @@ describe('P2-9 v1/legacy fence parsing and titles', () => {
     );
     expect(extractTitleAndBody('# 标题\n正文').title).toBe('标题');
   });
+
+  test('caps reopened fence info string (with trimStart) on oversized opener', () => {
+    const opener = '```   ' + 'x'.repeat(5000);
+    const body = 'const line = 1;\n'.repeat(300);
+    const text = opener + '\n' + body + '```\nafter';
+    const chunks = splitCodeBlockSafe(text, 4000);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.length).toBeLessThan(10);
+    const reopened = chunks.slice(1).filter((c) => c.startsWith('```'));
+    expect(reopened.length).toBeGreaterThan(0);
+    for (const chunk of reopened) {
+      expect(chunk.startsWith('```' + 'x'.repeat(32) + '\n')).toBe(true);
+    }
+    expect(chunks.join('\n').match(/const line = 1;/g)?.length).toBe(300);
+    expect(chunks.at(-1)!.endsWith('```\nafter')).toBe(true);
+  });
+
+  test('reopened fence info slice never tears UTF-16 emoji surrogate pairs', () => {
+    // 1 ASCII char + 20 2-code-unit emojis puts a high surrogate at index 31 (just before the 32 cap)
+    const opener = '```a' + '😀'.repeat(20);
+    const body = 'const line = 1;\n'.repeat(300);
+    const text = opener + '\n' + body + '```\nafter';
+    const chunks = splitCodeBlockSafe(text, 1000);
+    expect(chunks.length).toBeGreaterThan(1);
+    const reopened = chunks.slice(1).filter((c) => c.startsWith('```'));
+    expect(reopened.length).toBeGreaterThan(0);
+    for (const chunk of reopened) {
+      const firstLine = chunk.split('\n', 1)[0]!;
+      expect(firstLine).toBe('```a' + '😀'.repeat(15));
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(firstLine)).toBe(false);
+      expect(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(firstLine)).toBe(false);
+    }
+  });
+
+  test('terminates without infinite loop on huge fence markers and tiny maxLen', () => {
+    const hugeMarker = '~'.repeat(5000);
+    const hugeText = `${hugeMarker}\n${'code\n'.repeat(500)}${hugeMarker}\nafter`;
+    const hugeChunks = splitCodeBlockSafe(hugeText, 4000);
+    expect(hugeChunks.length).toBeGreaterThan(1);
+    expect(hugeChunks.length).toBeLessThan(20);
+    expect(hugeChunks.at(-1)).toContain('after');
+
+    // Tiny maxLen where even the capped 32-char opener exceeds maxLen
+    const smallChunks = splitCodeBlockSafe(
+      '```' + 'y'.repeat(50) + '\n' + 'line\n'.repeat(40) + '```',
+      20,
+    );
+    expect(smallChunks.length).toBeGreaterThan(1);
+    expect(smallChunks.length).toBeLessThan(100);
+  });
 });
 
 describe('P2-12 single-column tables', () => {

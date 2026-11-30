@@ -16,8 +16,16 @@ const db = vi.hoisted(() => ({
   isDatabaseInitialized: () => false,
 }));
 
-vi.mock('../src/wechat-crypto.js', () => crypto);
-vi.mock('../src/im-downloader.js', () => downloader);
+// Keep the real exports (e.g. WeChatMediaTooLargeError, sanitizeImFilename);
+// only the network/IO functions are stubbed.
+vi.mock('../src/wechat-crypto.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/wechat-crypto.js')>()),
+  ...crypto,
+}));
+vi.mock('../src/im-downloader.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/im-downloader.js')>()),
+  ...downloader,
+}));
 vi.mock('../src/db.js', () => db);
 vi.mock('../src/logger.js', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },

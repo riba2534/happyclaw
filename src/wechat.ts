@@ -17,12 +17,20 @@ import path from 'node:path';
 import { fetch as undiciFetch, type Dispatcher } from 'undici';
 import { storeChatMetadata, storeMessageDirect, updateChatName } from './db.js';
 import { logger } from './logger.js';
-import { saveDownloadedFile, MAX_FILE_SIZE } from './im-downloader.js';
+import {
+  saveDownloadedFile,
+  sanitizeImFilename,
+  MAX_FILE_SIZE,
+} from './im-downloader.js';
 import {
   detectImageMimeType,
   detectImageMimeTypeStrict,
 } from './image-detector.js';
-import { downloadAndDecryptMedia, uploadMediaBuffer } from './wechat-crypto.js';
+import {
+  downloadAndDecryptMedia,
+  uploadMediaBuffer,
+  WeChatMediaTooLargeError,
+} from './wechat-crypto.js';
 import { createDedupCache } from './im-utils.js';
 import { weChatIlinkHeaders } from './wechat-onboarding.js';
 import { resolveAdmittedChannelRoute } from './channel-admission.js';
@@ -64,6 +72,22 @@ const DEFAULT_API_REQUEST_TIMEOUT_MS = 30000;
 const RECONNECT_MIN_DELAY_MS = 3000;
 const RECONNECT_MAX_DELAY_MS = 60000;
 const REPEATED_ERROR_LOG_INTERVAL_MS = 5 * 60 * 1000;
+/** Retry cadence while host intake is paused/deferred (cursor not acked). */
+const INBOUND_DEFER_RETRY_MS = 1000;
+
+function weChatInboundDeferredError(): Error {
+  return Object.assign(new Error('WeChat inbound intake is deferred'), {
+    code: 'WECHAT_INBOUND_DEFERRED',
+  });
+}
+
+function isWeChatInboundDeferred(err: unknown): boolean {
+  return (
+    !!err &&
+    typeof err === 'object' &&
+    (err as { code?: unknown }).code === 'WECHAT_INBOUND_DEFERRED'
+  );
+}
 
 const IMAGE_MAX_BASE64_SIZE = 5 * 1024 * 1024; // 5 MB for inline base64
 
@@ -163,6 +187,11 @@ export interface WeChatConnectOpts extends ChannelFollowUpConnectOpts {
   onConnectionStateChange?: (state: WeChatConnectionState) => void;
   /** Persist a fully processed getUpdates cursor before the next poll. */
   onUpdatesBuf?: (cursor: string) => void | Promise<void>;
+  /**
+   * Host intake is paused (graceful shutdown) or deferred (startup recovery).
+   * The batch must stay unacknowledged so the durable cursor replays it.
+   */
+  shouldDeferInbound?: () => boolean;
 }
 
 export interface WeChatConnection {
@@ -1025,6 +1054,15 @@ export function createWeChatConnection(
 
   // ─── CDN Media Download ────────────────────────────────────
 
+  /** Log and describe inbound media rejected by the MAX_FILE_SIZE cap. */
+  function mediaTooLargeText(label: string, err: WeChatMediaTooLargeError) {
+    logger.warn(
+      { size: err.size, maxBytes: err.maxBytes },
+      `WeChat ${label} exceeds max file size, skipping`,
+    );
+    return `文件过大未保存（超过 ${MAX_FILE_SIZE / 1024 / 1024}MB 上限）`;
+  }
+
   /**
    * Download, decrypt, and save a CDN media item (image, file, etc.).
    * `resolveFileName` receives the decrypted buffer so callers can inspect
@@ -1047,6 +1085,7 @@ export function createWeChatConnection(
       media.aes_key,
       cdnBaseUrl,
       ensureDispatcher(),
+      MAX_FILE_SIZE,
     );
 
     if (!buffer || buffer.length === 0) {
@@ -1055,11 +1094,7 @@ export function createWeChatConnection(
     }
 
     if (buffer.length > MAX_FILE_SIZE) {
-      logger.warn(
-        { size: buffer.length },
-        `WeChat ${label} exceeds max file size, skipping`,
-      );
-      return null;
+      throw new WeChatMediaTooLargeError(buffer.length, MAX_FILE_SIZE);
     }
 
     let savedPath: string | undefined;
@@ -1142,6 +1177,9 @@ export function createWeChatConnection(
       }
       return { attachmentEntry };
     } catch (err) {
+      if (err instanceof WeChatMediaTooLargeError) {
+        return { textPrefix: `[图片消息: ${mediaTooLargeText('image', err)}]` };
+      }
       logger.warn({ err }, 'WeChat image download/decrypt failed');
       return { textPrefix: downloadFailed };
     }
@@ -1176,6 +1214,10 @@ export function createWeChatConnection(
       }
       return fallback;
     } catch (err) {
+      if (err instanceof WeChatMediaTooLargeError) {
+        const name = kind === 'video' ? '视频消息' : '语音消息';
+        return `[${name}: ${mediaTooLargeText(kind, err)}]`;
+      }
       logger.warn({ err, kind }, `WeChat ${kind} download/decrypt failed`);
       return fallback;
     }
@@ -1186,7 +1228,9 @@ export function createWeChatConnection(
     groupFolder: string | undefined,
     routeJid: string,
   ): Promise<string | null> {
-    const fileName = item.file_item?.file_name || 'unknown_file';
+    const fileName = sanitizeImFilename(
+      item.file_item?.file_name || 'unknown_file',
+    );
     try {
       const result = await downloadCdnMediaItem(
         item.file_item?.media,
@@ -1199,6 +1243,9 @@ export function createWeChatConnection(
       // CDN media unavailable, fall back to name-only label
       return `[文件: ${fileName}]`;
     } catch (err) {
+      if (err instanceof WeChatMediaTooLargeError) {
+        return `[文件: ${fileName}，${mediaTooLargeText('file', err)}]`;
+      }
       logger.warn({ err, fileName }, 'WeChat file download/decrypt failed');
       return `[文件: ${fileName}]`;
     }
@@ -1217,6 +1264,10 @@ export function createWeChatConnection(
 
       const fromUserId = msg.from_user_id;
       if (!fromUserId) return;
+
+      // A paused host would turn this into an "unauthorized" terminal ignore
+      // and the batch cursor would be acknowledged past an unstored message.
+      if (opts.shouldDeferInbound?.()) throw weChatInboundDeferredError();
 
       // Dedup
       const key = dedupKey(msg);
@@ -1286,22 +1337,11 @@ export function createWeChatConnection(
         return;
       }
 
-      const resolvedRoute = resolveAdmittedChannelRoute(
-        jid,
-        opts.resolveEffectiveChatJid,
-      );
-      if (!resolvedRoute) {
-        logger.warn(
-          { jid },
-          'WeChat message dropped: binding resolver rejected route',
-        );
-        return;
-      }
-      const { targetJid, routing: agentRouting } = resolvedRoute;
-
       // Cache a reply token only after authorization, preventing arbitrary
       // senders from growing durable account-scoped storage. Persist before
       // acknowledging the getUpdates cursor so a restart cannot lose it.
+      // Token refresh stays ahead of slash commands so /new and /break replies
+      // can be delivered.
       if (msg.context_token) {
         try {
           contextTokens.refresh(
@@ -1329,15 +1369,6 @@ export function createWeChatConnection(
         }
       }
 
-      // ── Register the authorized base chat ──
-      const nowIso = new Date().toISOString();
-      if (!knownJids.has(jid)) {
-        knownJids.add(jid);
-        storeChatMetadata(jid, nowIso);
-        updateChatName(jid, chatName);
-        opts.onNewChat(jid, chatName);
-      }
-
       // iLink delivers 1:1 conversations only, so every message is directly
       // addressed to the bot.
       const items = msg.item_list ?? [];
@@ -1351,27 +1382,19 @@ export function createWeChatConnection(
           (item) => item.type !== MESSAGE_ITEM_TYPE_TEXT,
         ),
       });
-      if (runtimeControl?.kind === 'break') {
-        const reply = await runSessionBreak(opts.onSessionBreak, {
-          sourceJid: jid,
-          targetJid,
-          senderImId: fromUserId,
-          chatType: 'p2p',
-        });
-        try {
-          await sendManagedText(fromUserId, reply);
-        } catch (err) {
-          logger.warn({ jid, err }, 'Failed to send WeChat /break reply');
-        }
-        return;
-      }
       const requestedFollowUpMode =
         runtimeControl?.kind === 'steer' ? ('steer' as const) : undefined;
       if (runtimeControl?.kind === 'steer') content = runtimeControl.text;
 
-      // Handle slash commands
+      // Slash commands run before route validation so a paired-but-unbound
+      // account mount can still reach /new, /bind, /list, etc.
       const slashMatch = content.match(/^\/(\S+)(?:\s+(.*))?$/i);
-      if (slashMatch && opts.onCommand && !requestedFollowUpMode) {
+      if (
+        slashMatch &&
+        opts.onCommand &&
+        !requestedFollowUpMode &&
+        runtimeControl?.kind !== 'break'
+      ) {
         const cmdBody = (
           slashMatch[1] + (slashMatch[2] ? ' ' + slashMatch[2] : '')
         ).trim();
@@ -1393,6 +1416,42 @@ export function createWeChatConnection(
           }
           return;
         }
+      }
+
+      const resolvedRoute = resolveAdmittedChannelRoute(
+        jid,
+        opts.resolveEffectiveChatJid,
+      );
+      if (runtimeControl?.kind === 'break') {
+        const reply = await runSessionBreak(opts.onSessionBreak, {
+          sourceJid: jid,
+          targetJid: resolvedRoute?.targetJid,
+          senderImId: fromUserId,
+          chatType: 'p2p',
+        });
+        try {
+          await sendManagedText(fromUserId, reply);
+        } catch (err) {
+          logger.warn({ jid, err }, 'Failed to send WeChat /break reply');
+        }
+        return;
+      }
+      if (!resolvedRoute) {
+        logger.warn(
+          { jid },
+          'WeChat message dropped: binding resolver rejected route',
+        );
+        return;
+      }
+      const { targetJid, routing: agentRouting } = resolvedRoute;
+
+      // ── Register the authorized base chat (only after a valid route) ──
+      const nowIso = new Date().toISOString();
+      if (!knownJids.has(jid)) {
+        knownJids.add(jid);
+        storeChatMetadata(jid, nowIso);
+        updateChatName(jid, chatName);
+        opts.onNewChat(jid, chatName);
       }
 
       // Handle image attachments
@@ -1542,10 +1601,17 @@ export function createWeChatConnection(
         );
       }
     } catch (err) {
-      logger.error(
-        { err, msgId: msg.message_id },
-        'Error handling WeChat message',
-      );
+      if (isWeChatInboundDeferred(err)) {
+        logger.debug(
+          { msgId: msg.message_id },
+          'WeChat inbound message deferred while host intake is paused',
+        );
+      } else {
+        logger.error(
+          { err, msgId: msg.message_id },
+          'Error handling WeChat message',
+        );
+      }
       // Every return above is an intentional terminal ignore. Reaching this
       // catch means an infrastructure/business operation failed, so release the
       // provisional dedup mark and reject processMessage. The batch cursor then
@@ -1633,6 +1699,11 @@ export function createWeChatConnection(
 
     while (!stopping) {
       try {
+        // Do not even fetch while host intake is paused/deferred.
+        if (activeOpts?.shouldDeferInbound?.()) {
+          await sleep(INBOUND_DEFER_RETRY_MS);
+          continue;
+        }
         const response = await getUpdates();
         if (stopping) break;
 
@@ -1671,6 +1742,11 @@ export function createWeChatConnection(
 
         const opts = activeOpts;
         if (!opts || stopping) break;
+        if (opts.shouldDeferInbound?.()) {
+          // Keep currentGetUpdatesBuf: the same batch is replayed later.
+          await sleep(INBOUND_DEFER_RETRY_MS);
+          continue;
+        }
 
         // Cursor acknowledgement is deliberately last. A crash or processing
         // failure replays the whole batch from the previous durable cursor.
@@ -1683,6 +1759,10 @@ export function createWeChatConnection(
         });
       } catch (err) {
         if (stopping) break;
+        if (isWeChatInboundDeferred(err)) {
+          await sleep(INBOUND_DEFER_RETRY_MS);
+          continue;
+        }
 
         // Once healthy, a client-side long-poll timeout only means the server
         // kept the request open longer than advertised. It is not an outage.

@@ -2280,11 +2280,35 @@ export function failChannelOutbox(
   },
 ): boolean {
   const now = isoNow(input.now);
-  const nextStatus: ChannelOutboxStatus = input.uncertain
-    ? 'uncertain'
-    : input.retryAt
-      ? 'retry_wait'
-      : 'failed';
+  if (input.uncertain) {
+    // When fencing an already-started send as uncertain, do not require a live
+    // lease so live host settlement and sibling guards activate immediately.
+    // Strictly require status='sending' (never fence pre-send states) and bump
+    // lease_token so stale claim holders cannot mutate the row again.
+    const changed = requireDatabase()
+      .prepare(
+        `UPDATE channel_outbox
+         SET status = 'uncertain', error = ?,
+             available_at = COALESCE(?, available_at),
+             lease_owner = NULL, lease_expires_at = NULL,
+             lease_token = lease_token + 1,
+             revision = revision + 1, updated_at = ?
+         WHERE id = ? AND status = 'sending'
+           AND lease_owner = ? AND lease_token = ?`,
+      )
+      .run(
+        input.error,
+        input.retryAt ?? null,
+        now,
+        claim.id,
+        claim.leaseOwner,
+        claim.leaseToken,
+      );
+    return changed.changes === 1;
+  }
+  const nextStatus: ChannelOutboxStatus = input.retryAt
+    ? 'retry_wait'
+    : 'failed';
   const changed = requireDatabase()
     .prepare(
       `UPDATE channel_outbox
@@ -2304,6 +2328,33 @@ export function failChannelOutbox(
       claim.leaseToken,
       now,
     );
+  return changed.changes === 1;
+}
+
+/**
+ * Targeted single-row fence for a `sending` claim whose lease has expired.
+ * Unlike startup `reconcileExpiredChannelOutbox()`, this only updates the
+ * exact claim so a live worker never touches unrelated sessions or rows.
+ */
+export function fenceExpiredSendingChannelOutbox(
+  claim: Pick<ClaimedChannelOutboxItem, 'id' | 'leaseOwner' | 'leaseToken'>,
+  nowInput?: Date | string,
+): boolean {
+  const now = isoNow(nowInput);
+  const changed = requireDatabase()
+    .prepare(
+      `UPDATE channel_outbox
+       SET status = 'uncertain',
+           error = COALESCE(error,
+             'Delivery lease expired after send began; reconcile provider receipt before retry'),
+           lease_owner = NULL, lease_expires_at = NULL,
+           lease_token = lease_token + 1, revision = revision + 1,
+           updated_at = ?
+       WHERE id = ? AND status = 'sending'
+         AND lease_owner = ? AND lease_token = ?
+         AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
+    )
+    .run(now, claim.id, claim.leaseOwner, claim.leaseToken, now);
   return changed.changes === 1;
 }
 

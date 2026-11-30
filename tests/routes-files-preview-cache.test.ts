@@ -160,4 +160,23 @@ describe('GET /:jid/files/preview/:path caching', () => {
     expect(res.headers.get('ETag')).not.toBe(etag);
     expect((await res.arrayBuffer()).byteLength).toBe(4096);
   });
+
+  test('uses RFC 5987 filename*=UTF-8 for non-inline attachment downloads with Unicode and special chars', async () => {
+    const fileName = "需求表(终版)'*.xlsx";
+    fs.writeFileSync(
+      path.join(workspaceDir, fileName),
+      Buffer.from('PK\x03\x04'),
+    );
+    const xlsxUrl = `http://localhost/web%3Apreview/files/preview/${Buffer.from(fileName).toString('base64url')}`;
+    const res = await routes.request(xlsxUrl);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('application/octet-stream');
+    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.headers.get('Content-Security-Policy')).toContain('sandbox');
+    const disposition = res.headers.get('Content-Disposition') ?? '';
+    expect(disposition).toContain('attachment; filename="___(__)\'*.xlsx"');
+    expect(disposition).toContain(
+      "filename*=UTF-8''%E9%9C%80%E6%B1%82%E8%A1%A8%28%E7%BB%88%E7%89%88%29%27%2A.xlsx",
+    );
+  });
 });

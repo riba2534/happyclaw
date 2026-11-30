@@ -22,6 +22,43 @@ export function escapeTelegramHtml(text: string): string {
     .replace(/>/g, '&gt;');
 }
 
+function sanitizeTelegramLinkHref(escapedUrl: string): string | null {
+  const trimmed = escapedUrl.trim();
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+  const raw = trimmed
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto === 'http:' || proto === 'https:') {
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      (!host.includes('.') && !host.includes(':'))
+    ) {
+      return null;
+    }
+  } else if (proto === 'tg:') {
+    if (!parsed.hostname && !parsed.pathname.replace(/^\/+/, '')) {
+      return null;
+    }
+  } else if (proto === 'mailto:') {
+    if (!parsed.pathname.includes('@')) return null;
+  } else {
+    return null;
+  }
+  return trimmed.replace(/"/g, '&quot;');
+}
+
 /**
  * Convert Markdown to Telegram-compatible HTML.
  * Handles: code blocks, inline code, bold, italic, strikethrough, links, headings.
@@ -46,8 +83,16 @@ export function markdownToTelegramHtml(md: string): string {
   text = escapeTelegramHtml(text);
 
   // Step 4: Convert Markdown formatting
-  // Links: [text](url)
-  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+  // Links: [text](url) — only emit <a href> for URLs Telegram accepts so
+  // relative workspace paths, file:// URIs, or localhost links keep the rest
+  // of the chunk's HTML formatting intact instead of triggering a 400 fallback.
+  text = text.replace(
+    /\[([^\]]+)\]\(([^)]+)\)/g,
+    (full, label: string, rawUrl: string) => {
+      const safeHref = sanitizeTelegramLinkHref(rawUrl);
+      return safeHref ? `<a href="${safeHref}">${label}</a>` : full;
+    },
+  );
   // Bold: **text** or __text__
   text = text.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
   text = text.replace(/__(.+?)__/g, '<b>$1</b>');
@@ -186,7 +231,7 @@ export function isTelegramHtmlParseError(err: unknown): boolean {
     const description = String(rec.description ?? rec.message ?? '');
     if (
       code === 400 &&
-      /parse entities|unclosed|unsupported start tag|can't find end tag/i.test(
+      /parse entities|unclosed|unsupported start tag|can't find end tag|message is too long|url host is empty|wrong http url|entity[_ ]url|unsupported url protocol|invalid url/i.test(
         description,
       )
     ) {

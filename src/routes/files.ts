@@ -228,7 +228,10 @@ function getAgentAbsolutePath(
 function buildAttachmentContentDisposition(fileName: string): string {
   const sanitized = fileName.replace(/["\\\r\n]/g, '_');
   const asciiFallback = sanitized.replace(/[^\x20-\x7E]/g, '_') || 'download';
-  const encoded = encodeURIComponent(fileName);
+  const encoded = encodeURIComponent(fileName).replace(
+    /['()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
@@ -891,7 +894,7 @@ fileRoutes.get('/:jid/files/preview/:path', authMiddleware, (c) => {
       disposition = 'inline';
     } else {
       contentType = 'application/octet-stream';
-      disposition = `attachment; filename="${encodeURIComponent(fileName)}"`;
+      disposition = buildAttachmentContentDisposition(fileName);
     }
 
     // 预览经公网链路往返很慢：用大小+修改时间做 ETag，没变就回 304、不再传整个文件。

@@ -22,6 +22,12 @@ const OWNER_IDENTITY_CLAIM_SOURCES: readonly string[] = [
   'auto_feishu',
 ];
 
+export function isTrustedOwnerClaimSource(
+  source: string | null | undefined,
+): boolean {
+  return !!source && OWNER_IDENTITY_CLAIM_SOURCES.includes(source);
+}
+
 /**
  * Providers whose sender ids are unique only inside one organization: a WeCom
  * userid (often the member's pinyin) and a DingTalk staffId or senderId belong
@@ -78,6 +84,42 @@ function identityScope(
 }
 
 /**
+ * Whether an IM command's provider-native `senderImId` (already in the exact
+ * representation stored in `registered_groups.owner_im_id`) belongs to the
+ * workspace owner via a host-verified registration on Home or this workspace.
+ */
+export function isWorkspaceOwnerImSender(
+  sourceJid: string,
+  senderImId: string | undefined,
+  lookup: WorkspaceOwnerIdentityLookup,
+): boolean {
+  const { ownerUserId, workspaceFolder, homeFolder } = lookup;
+  if (!ownerUserId || !senderImId) return false;
+  const conversationJid = channelConversationJid(sourceJid);
+  const source = lookup.registration(conversationJid);
+  if (source?.created_by !== ownerUserId) return false;
+  const scope = identityScope(conversationJid, source);
+  if (!scope) return false;
+  const canonical =
+    parseChannelAddress(conversationJid)?.provider === 'whatsapp'
+      ? jidNormalizedUser
+      : (id: string) => id;
+  const normalizedSender = canonical(senderImId);
+  return lookup
+    .ownerRegistrations()
+    .some(
+      (row) =>
+        row.created_by === ownerUserId &&
+        !!row.folder &&
+        (row.folder === workspaceFolder || row.folder === homeFolder) &&
+        !!row.owner_im_id &&
+        isTrustedOwnerClaimSource(row.owner_claim_source) &&
+        identityScope(row.jid, row) === scope &&
+        canonical(row.owner_im_id) === normalizedSender,
+    );
+}
+
+/**
  * Whether the workspace owner themself sent this input. A Web input is the
  * owner's when its sender is the owner's user id. An IM input is when its
  * chat is the owner's own registration and its sender is an IM identity the
@@ -97,33 +139,13 @@ export function isWorkspaceOwnerInput(
   input: Pick<AgentBuilderPersistedInput, 'sender' | 'source_jid'>,
   lookup: WorkspaceOwnerIdentityLookup,
 ): boolean {
-  const { ownerUserId, workspaceFolder, homeFolder } = lookup;
+  const { ownerUserId } = lookup;
   if (!ownerUserId || !input.sender) return false;
   const sourceJid = input.source_jid;
   if (!sourceJid || sourceJid.startsWith('web:')) {
     return input.sender === ownerUserId;
   }
-  const conversationJid = channelConversationJid(sourceJid);
-  const source = lookup.registration(conversationJid);
-  if (source?.created_by !== ownerUserId) return false;
-  const scope = identityScope(conversationJid, source);
   const senderImId = ownerImIdFromPersistedSender(sourceJid, input.sender);
-  if (!scope || !senderImId) return false;
-  const canonical =
-    parseChannelAddress(conversationJid)?.provider === 'whatsapp'
-      ? jidNormalizedUser
-      : (id: string) => id;
-  return lookup
-    .ownerRegistrations()
-    .some(
-      (row) =>
-        row.created_by === ownerUserId &&
-        !!row.folder &&
-        (row.folder === workspaceFolder || row.folder === homeFolder) &&
-        !!row.owner_im_id &&
-        !!row.owner_claim_source &&
-        OWNER_IDENTITY_CLAIM_SOURCES.includes(row.owner_claim_source) &&
-        identityScope(row.jid, row) === scope &&
-        canonical(row.owner_im_id) === senderImId,
-    );
+  if (!senderImId) return false;
+  return isWorkspaceOwnerImSender(sourceJid, senderImId, lookup);
 }

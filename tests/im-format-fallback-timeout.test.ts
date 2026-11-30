@@ -148,6 +148,42 @@ describe('Telegram HTML format fallback must not duplicate after timeout', () =>
     expect(physicalSends[1]?.parseMode).toBeUndefined();
   });
 
+  test('falls back to plain text on GrammyError 400 URL rejection (ENTITY_URL_INVALID / URL host is empty)', async () => {
+    const telegram = await connectTelegram();
+    for (const description of [
+      'Bad Request: ENTITY_URL_INVALID',
+      'Bad Request: URL host is empty',
+    ]) {
+      telegramControls.sendMessage.mockReset();
+      const physicalSends: Array<{ text: string; parseMode?: string }> = [];
+      telegramControls.sendMessage.mockImplementation(
+        async (
+          _chatId: number,
+          text: string,
+          extra?: { parse_mode?: string },
+        ) => {
+          physicalSends.push({ text, parseMode: extra?.parse_mode });
+          if (extra?.parse_mode === 'HTML') {
+            const err = Object.assign(new Error(description), {
+              name: 'GrammyError',
+              error_code: 400,
+              description,
+              method: 'sendMessage',
+              ok: false,
+            });
+            throw err;
+          }
+          return { message_id: physicalSends.length };
+        },
+      );
+
+      await telegram.sendMessage('12345', 'see [link](https://example.com)');
+      expect(physicalSends).toHaveLength(2);
+      expect(physicalSends[0]?.parseMode).toBe('HTML');
+      expect(physicalSends[1]?.parseMode).toBeUndefined();
+    }
+  });
+
   test('does not plain-resend on GrammyError 429', async () => {
     const telegram = await connectTelegram();
     telegramControls.sendMessage.mockImplementation(async () => {

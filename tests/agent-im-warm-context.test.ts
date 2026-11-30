@@ -235,7 +235,14 @@ async function fixture(
     agentProcessingIndicatorJidsByInput: new Map(),
     trackProcessingIndicator: vi.fn(),
     activeRouteAdmissions: new Map(),
+    // The runner of input A started without an IM reply route.
     streamingSessionJid: undefined,
+    createReplyStreamingSession: vi.fn(async () => ({ isActive: () => true })),
+    registerMessageIdMapping: vi.fn(),
+    registerStreamingSession: vi.fn(),
+    agentStreamingSession: undefined,
+    agentStreamingAccText: '',
+    attemptedAgentProjectionInputs: new Set(),
     agentId: 'agent1',
     admitWarmSessionInputs: () => true,
     virtualChatJid: jid,
@@ -283,6 +290,7 @@ async function fixture(
   harness.install('processTaskIpc');
   harness.install('writeTaskResult');
   harness.install('resolveImRoute');
+  harness.install('streamingSessionJidFor', 'processAgentConversation');
   harness.install(
     'activateAgentProjectionForInput',
     'processAgentConversation',
@@ -379,6 +387,81 @@ test('same-Bot IM follow-up preserves context and keeps A active until B execute
   await f.globals.activateAgentProjectionForInput(payload.receipt.deliveryId);
   // Rendering B or late A output cannot change capability ownership.
   expect(f.registry.require(f.scope, 'cold-a').context).toEqual(f.cold);
+  // B came from IM, so it projects its own card even though the runner that
+  // took it was first spawned without an IM reply route.
+  const projectionJid = `${f.warm.sourceJid}#agent:agent1`;
+  expect(f.globals.createReplyStreamingSession).toHaveBeenCalledTimes(1);
+  expect(f.globals.createReplyStreamingSession.mock.calls[0][0]).toBe(
+    f.warm.sourceJid,
+  );
+  expect(f.globals.registerStreamingSession).toHaveBeenCalledWith(
+    projectionJid,
+    f.globals.agentStreamingSession,
+  );
+  expect(f.globals.streamingSessionJid).toBe(projectionJid);
+  expect(
+    f.globals.agentStreamingSessionsByInput.get(payload.receipt.deliveryId),
+  ).toMatchObject({ jid: projectionJid });
+
+  // Verify onCardCreated callback binds the immutable projectionJid.
+  const onCardCreated = f.globals.createReplyStreamingSession.mock.calls[0][1];
+  onCardCreated('om_card_1');
+  expect(f.globals.registerMessageIdMapping).toHaveBeenCalledWith(
+    'om_card_1',
+    projectionJid,
+  );
+});
+
+test('warm projection activates non-Feishu streaming channels, blocks IM->Web bleed, and rolls back failed reservations once', async () => {
+  const f = await fixture();
+  const dingTalkSession = { isActive: () => true, dispose: vi.fn() };
+  f.globals.createReplyStreamingSession.mockResolvedValueOnce(dingTalkSession);
+  f.globals.admittedWarmAgentInputs.set('ding-1', {
+    imJid: 'dingtalk:cid-1',
+    lifecycle: undefined,
+    inputMessageId: 'ding-1',
+  });
+  await f.globals.activateAgentProjectionForInput('ding-1');
+  expect(f.globals.createReplyStreamingSession).toHaveBeenCalledWith(
+    'dingtalk:cid-1',
+    expect.any(Function),
+    undefined,
+    'ding-1',
+  );
+  expect(f.globals.agentStreamingSession).toBe(dingTalkSession);
+  expect(f.globals.streamingSessionJid).toBe('dingtalk:cid-1#agent:agent1');
+
+  // Switching to a warm Web input detaches the lingering IM card so Web output never bleeds into IM.
+  f.globals.admittedWarmAgentInputs.set('web-2', {
+    imJid: null,
+    inputMessageId: 'web-2',
+  });
+  await f.globals.activateAgentProjectionForInput('web-2');
+  expect(f.globals.agentStreamingSession).toBeUndefined();
+  expect(f.globals.streamingSessionJid).toBeUndefined();
+
+  // Switching back to the existing IM input restores both session and streamingSessionJid.
+  await f.globals.activateAgentProjectionForInput('ding-1');
+  expect(f.globals.agentStreamingSession).toBe(dingTalkSession);
+  expect(f.globals.streamingSessionJid).toBe('dingtalk:cid-1#agent:agent1');
+
+  // Failed warm card creation rolls back the Feishu reservation and never retries on subsequent chunks.
+  const rollback = vi.fn(() => true);
+  f.globals.createReplyStreamingSession.mockResolvedValueOnce(undefined);
+  f.globals.admittedWarmAgentInputs.set('feishu-fail', {
+    imJid: 'feishu:oc_fail',
+    lifecycle: { cardId: 'reserved' },
+    runtime: { rollbackUnpublishedStreamingCardReservation: rollback },
+    inputMessageId: 'feishu-fail',
+  });
+  await f.globals.activateAgentProjectionForInput('feishu-fail');
+  await f.globals.activateAgentProjectionForInput('feishu-fail');
+  expect(f.globals.createReplyStreamingSession).toHaveBeenCalledTimes(2);
+  expect(rollback).toHaveBeenCalledTimes(1);
+  expect(
+    f.globals.admittedWarmAgentInputs.get('feishu-fail').lifecycle,
+  ).toBeUndefined();
+  expect(f.globals.agentStreamingSession).toBeUndefined();
 });
 
 test('idle injection waits for runner activation before changing the input', async () => {

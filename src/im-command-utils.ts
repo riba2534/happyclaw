@@ -4,6 +4,7 @@
  */
 
 import { resolveChannelConversationKind } from './channel-conversation-kind.js';
+import { isTrustedOwnerClaimSource } from './workspace-owner-identity.js';
 
 // ─── Types ──────────────────────────────────────────────────────
 
@@ -315,8 +316,42 @@ export const OWNER_REQUIRED_IM_COMMANDS: ReadonlySet<string> = new Set([
   'release_owner',
 ]);
 
+/**
+ * Commands that cross workspace boundaries, expose owner-wide state, or read
+ * bound session history that may include the owner's private Web inputs. In a
+ * group chat, an unverified `/owner_mention` self-claim
+ * (`owner_claim_source === 'explicit'` or missing provenance) must never
+ * unlock these; only a host-verified owner claim (`configured`,
+ * `trusted_direct`, `auto_feishu`) or a verified workspace-owner IM identity
+ * anchored on Home or this workspace suffices.
+ */
+export const TRUSTED_OWNER_GROUP_IM_COMMANDS: ReadonlySet<string> = new Set([
+  'list',
+  'ls',
+  'bind',
+  'unbind',
+  'new',
+  'model',
+  'recall',
+  'rc',
+]);
+
+export const TRUSTED_OWNER_GROUP_IM_COMMAND_REJECTION =
+  '群聊中的跨工作区/账号级命令需要可信的 owner 身份认证，仅通过 /owner_mention 认领不足以授权；请由工作区主人在私聊配对或在 Web 中配置 owner 后执行';
+
 export interface ImOwnerCheckGroup {
   owner_im_id?: string | null;
+  owner_claim_source?: string | null;
+}
+
+export interface ImOwnerCheckOptions {
+  /** True for 1:1 DMs; false for group chats; undefined for legacy callers. */
+  isDirect?: boolean;
+  /**
+   * True when the host verified `senderImId` as the workspace owner via a
+   * trusted IM identity anchored on Home or this workspace.
+   */
+  isVerifiedWorkspaceOwner?: boolean;
 }
 
 /**
@@ -330,10 +365,32 @@ export function checkImOwnerCommand(
   cmd: string,
   group: ImOwnerCheckGroup | null | undefined,
   senderImId: string | undefined,
+  options?: ImOwnerCheckOptions,
 ): { ok: true } | { ok: false; reason: string } {
   if (!OWNER_REQUIRED_IM_COMMANDS.has(cmd)) return { ok: true };
   if (!senderImId) {
     return { ok: false, reason: '该通道暂不支持此命令（缺少发送者身份）' };
+  }
+  if (
+    options?.isVerifiedWorkspaceOwner &&
+    group &&
+    group.owner_claim_source !== 'transfer_reset'
+  ) {
+    if (cmd === 'release_owner') {
+      if (
+        group.owner_im_id &&
+        (group.owner_im_id === senderImId ||
+          group.owner_claim_source === 'explicit')
+      ) {
+        return { ok: true };
+      }
+    } else if (
+      !group.owner_im_id ||
+      group.owner_im_id === senderImId ||
+      group.owner_claim_source === 'explicit'
+    ) {
+      return { ok: true };
+    }
   }
   if (!group?.owner_im_id) {
     return {
@@ -344,6 +401,22 @@ export function checkImOwnerCommand(
   }
   if (senderImId !== group.owner_im_id) {
     return { ok: false, reason: '只有工作区 owner 才能执行此命令' };
+  }
+  const requiresTrustedOwner =
+    TRUSTED_OWNER_GROUP_IM_COMMANDS.has(cmd) &&
+    options?.isDirect !== true &&
+    !options?.isVerifiedWorkspaceOwner;
+  if (
+    requiresTrustedOwner &&
+    (options?.isDirect === false
+      ? !isTrustedOwnerClaimSource(group.owner_claim_source)
+      : group.owner_claim_source === 'explicit' ||
+        group.owner_claim_source === 'transfer_reset')
+  ) {
+    return {
+      ok: false,
+      reason: TRUSTED_OWNER_GROUP_IM_COMMAND_REJECTION,
+    };
   }
   return { ok: true };
 }

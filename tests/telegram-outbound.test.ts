@@ -56,6 +56,7 @@ import { createTelegramConnection } from '../src/telegram.js';
 import {
   chunkTelegramMarkdown,
   createTelegramRateLimitRetry,
+  isTelegramHtmlParseError,
   markdownToTelegramHtml,
   TELEGRAM_MESSAGE_LIMIT,
 } from '../src/telegram-outbound.js';
@@ -117,6 +118,65 @@ describe('chunkTelegramMarkdown', () => {
     expect(markdownToTelegramHtml('`a<b>` [x](https://e.x) ~~s~~')).toBe(
       '<code>a&lt;b&gt;</code> <a href="https://e.x">x</a> <s>s</s>',
     );
+  });
+
+  test('caps entity-heavy fence info on reopen', () => {
+    const chunks = chunkTelegramMarkdown(
+      '```' + '&'.repeat(1000) + '\n' + 'x\n'.repeat(200),
+    );
+    expect(chunks.length).toBeLessThan(50);
+    for (const chunk of chunks) {
+      expect(chunk.html.length).toBeLessThanOrEqual(4096);
+    }
+  });
+
+  test('keeps invalid, relative, file, and localhost links as plain text while preserving surrounding HTML', () => {
+    const md =
+      '**Bold** [doc](docs/a.md) [local](http://localhost:3000) [f](file:///etc/hosts) [ok](https://example.com/a?x=1&y=2) [quote](https://example.com/"q") [tg](tg://user?id=1) [mail](mailto:a@b.com)';
+    const html = markdownToTelegramHtml(md);
+    expect(html).toContain('<b>Bold</b>');
+    expect(html).toContain('[doc](docs/a.md)');
+    expect(html).toContain('[local](http://localhost:3000)');
+    expect(html).toContain('[f](file:///etc/hosts)');
+    expect(html).toContain(
+      '<a href="https://example.com/a?x=1&amp;y=2">ok</a>',
+    );
+    expect(html).toContain(
+      '<a href="https://example.com/&quot;q&quot;">quote</a>',
+    );
+    expect(html).toContain('<a href="tg://user?id=1">tg</a>');
+    expect(html).toContain('<a href="mailto:a@b.com">mail</a>');
+  });
+
+  test('isTelegramHtmlParseError matches 400 parse/URL errors including underscore ENTITY_URL_INVALID without matching 429 or unrelated 400s', () => {
+    for (const description of [
+      "Bad Request: can't parse entities: unclosed tag",
+      'Bad Request: URL host is empty',
+      'Bad Request: wrong HTTP URL specified',
+      'Bad Request: ENTITY_URL_INVALID',
+      'Bad Request: entity url host missing',
+      'Bad Request: unsupported URL protocol',
+      'Bad Request: invalid URL',
+      'Bad Request: message is too long',
+    ]) {
+      expect(
+        isTelegramHtmlParseError({ error_code: 400, description }),
+        description,
+      ).toBe(true);
+    }
+    expect(
+      isTelegramHtmlParseError({
+        error_code: 400,
+        description: 'Bad Request: chat not found',
+      }),
+    ).toBe(false);
+    expect(
+      isTelegramHtmlParseError({
+        error_code: 429,
+        description: 'Too Many Requests: ENTITY_URL_INVALID',
+      }),
+    ).toBe(false);
+    expect(isTelegramHtmlParseError(new Error('timeout'))).toBe(false);
   });
 });
 
