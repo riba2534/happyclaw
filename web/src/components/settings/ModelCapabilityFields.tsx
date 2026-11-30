@@ -40,8 +40,8 @@ const NO_THINKING_TITLE = '服务商声明这个模型不推理，对话会关�
  * declares the window the registry suggests (launches use only declared
  * windows); an official one does not, since above 200K that is the billed 1M
  * opt-in. A relay variant whose id pins a known base model's effort (e.g.
- * `gemini-4-neon-high`) starts with that single effort and the base model's
- * suggested window. A model nothing is known about gets every effort,
+ * `grok-4.20-high`) starts with that single effort and inherits the base
+ * model's suggested window. A model nothing is known about gets every effort,
  * unverified, for the user to trim; one the vendor declared to take none keeps
  * its empty list, which is a declaration and not a gap.
  */
@@ -56,24 +56,21 @@ export function withAddDefaults(
 } {
   const next = { ...entry };
   const known = resolveModelCapabilities(entry);
-  let windowSuggested =
-    declareSuggestedWindow &&
-    !next.contextWindow &&
-    !!known.suggestedContextWindow;
-  if (windowSuggested) next.contextWindow = known.suggestedContextWindow!;
+  const suffixed =
+    !known.suggestedContextWindow || known.effortsSource === 'none'
+      ? effortSuffixedBaseModel(entry.id)
+      : null;
+  const suggestedWindow =
+    known.suggestedContextWindow ??
+    suffixed?.capabilities.suggestedContextWindow ??
+    null;
+  const windowSuggested =
+    declareSuggestedWindow && !next.contextWindow && !!suggestedWindow;
+  if (windowSuggested) next.contextWindow = suggestedWindow!;
   if (known.effortsSource !== 'none') {
     return { entry: next, effortsUnverified: false, windowSuggested };
   }
-  const suffixed = effortSuffixedBaseModel(entry.id);
   if (suffixed) {
-    if (
-      declareSuggestedWindow &&
-      !next.contextWindow &&
-      suffixed.capabilities.suggestedContextWindow
-    ) {
-      next.contextWindow = suffixed.capabilities.suggestedContextWindow;
-      windowSuggested = true;
-    }
     return {
       entry: { ...next, efforts: [suffixed.effort] },
       effortsUnverified: false,
@@ -178,12 +175,17 @@ export function ModelCapabilityFields({
           ? { label: '推断', title: '按同系列模型推断' }
           : null;
 
+  const suggestedWindow =
+    resolved.suggestedContextWindow ??
+    effortSuffixedBaseModel(entry.id)?.capabilities.suggestedContextWindow ??
+    null;
+
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
       <ContextWindowField
         id={entry.id}
         value={entry.contextWindow}
-        suggestedWindow={resolved.suggestedContextWindow}
+        suggestedWindow={suggestedWindow}
         onChange={setWindow}
         disabled={disabled}
       />
