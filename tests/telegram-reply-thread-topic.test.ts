@@ -4,13 +4,20 @@
  * that id so the flat chat is not upgraded to a native-thread container.
  *
  * Real Forum topics (is_topic_message === true) still route per thread.
- * ensureNativeContextChannelMount is a verbatim extract of src/index.ts
- * (index.ts is not importable from tests).
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  test,
+  vi,
+} from 'vitest';
+import { createRuntimeSourceHarness } from './helpers/runtime-source.js';
 
 const root = fs.mkdtempSync(
   path.join(os.tmpdir(), 'telegram-reply-thread-topic-'),
@@ -102,48 +109,23 @@ const { upgradeNativeContextChannelMount, isNativeContextContainer } =
   await import('../src/channel-mount-service.js');
 const { getChannelType } = await import('../src/im-channel.js');
 
-// ── verbatim extract of src/index.ts:19998-20044 (markThreadMapWorkspace stubbed) ──
 const registeredGroups: Record<string, any> = {};
-const setRegisteredGroup = (jid: string, g: any) => h.groups.set(jid, g);
-const markThreadMapWorkspace = (_jid?: string) => {};
-const logger = { error: (_o: unknown, m: string) => h.warn.push(m) };
-function ensureNativeContextChannelMount(chatJid: string, group: any): any {
-  if (
-    getChannelType(chatJid) === 'feishu' &&
-    !isNativeContextContainer(chatJid, group)
-  ) {
-    return null;
-  }
-  const persistNativeCapability = true;
-  const detectedGroup = {
-    ...group,
-    native_context_type: 'thread',
-  };
-  const upgrade = upgradeNativeContextChannelMount(chatJid, detectedGroup);
-  if (upgrade.status === 'conflict') {
-    setRegisteredGroup(chatJid, detectedGroup);
-    registeredGroups[chatJid] = detectedGroup;
-    logger.error(
-      { chatJid },
-      'Native-context channel mount upgrade rejected; dropping message',
-    );
-    return null;
-  }
-  let updated = upgrade.updated;
-  if (
-    persistNativeCapability &&
-    ((upgrade.status === 'unchanged' &&
-      group.native_context_type !== 'thread') ||
-      updated.native_context_type !== 'thread')
-  ) {
-    updated = { ...updated, native_context_type: 'thread' };
-    setRegisteredGroup(chatJid, updated);
-  }
-  registeredGroups[chatJid] = updated;
-  markThreadMapWorkspace(updated.target_main_jid);
-  return updated;
-}
-// ── end extract ──
+const runtimeGlobals: Record<string, unknown> = {
+  getChannelType,
+  isNativeContextContainer,
+  upgradeNativeContextChannelMount,
+  setRegisteredGroup: (jid: string, g: any) => h.groups.set(jid, g),
+  registeredGroups,
+  markThreadMapWorkspace: (_jid?: string) => {},
+  logger: { error: (_o: unknown, m: string) => h.warn.push(m) },
+};
+const runtimeHarness = createRuntimeSourceHarness(runtimeGlobals);
+runtimeHarness.install('ensureNativeContextChannelMount');
+const ensureNativeContextChannelMount =
+  runtimeGlobals.ensureNativeContextChannelMount as (
+    chatJid: string,
+    group: any,
+  ) => any;
 
 const CHAT = 'telegram:-100777';
 const WS = 'web:ws-1';
@@ -235,35 +217,35 @@ afterEach(async () => {
   await conn?.disconnect();
   conn = null;
 });
+afterAll(() => {
+  fs.rmSync(root, { recursive: true, force: true });
+});
 
-// Upstream removed single_context workspace bindings (a7c4a463); test session-bound flat chat.
-for (const bound of ['session'] as const) {
-  describe(`ordinary supergroup bound to ${bound}`, () => {
-    test('a reply (reply-chain message_thread_id, no is_topic_message) must not turn the chat into a topic container; next top-level message must still route', async () => {
-      seed(bound);
-      const onText = h.handlers.get('message:text')!;
-      await onText(ctx('first question @topic_bot'));
-      // user replies to the bot's answer: Telegram stamps the reply-chain root
-      await onText(
-        ctx('thanks, follow-up', {
-          message_thread_id: 101,
-          reply_to_message: { message_id: 101 },
-        }),
-      );
-      await onText(ctx('new unrelated question @topic_bot'));
+describe('ordinary supergroup bound to session', () => {
+  test('a reply (reply-chain message_thread_id, no is_topic_message) must not turn the chat into a topic container; next top-level message must still route', async () => {
+    seed('session');
+    const onText = h.handlers.get('message:text')!;
+    await onText(ctx('first question @topic_bot'));
+    // user replies to the bot's answer: Telegram stamps the reply-chain root
+    await onText(
+      ctx('thanks, follow-up', {
+        message_thread_id: 101,
+        reply_to_message: { message_id: 101 },
+      }),
+    );
+    await onText(ctx('new unrelated question @topic_bot'));
 
-      const persisted = h.groups.get(CHAT);
-      expect(persisted.native_context_type ?? 'none').not.toBe('thread');
-      expect(h.stored.map((s) => s.text)).toContain(
-        'new unrelated question @topic_bot',
-      );
-      // Flat route: no #thread: in the persisted source / chat jids from the reply
-      const replyStored = h.stored.find((s) => s.text === 'thanks, follow-up');
-      expect(replyStored?.chatJid).not.toMatch(/#thread:/);
-      expect(replyStored?.sourceJid ?? '').not.toMatch(/#thread:/);
-    });
+    const persisted = h.groups.get(CHAT);
+    expect(persisted.native_context_type ?? 'none').not.toBe('thread');
+    expect(h.stored.map((s) => s.text)).toContain(
+      'new unrelated question @topic_bot',
+    );
+    // Flat route: no #thread: in the persisted source / chat jids from the reply
+    const replyStored = h.stored.find((s) => s.text === 'thanks, follow-up');
+    expect(replyStored?.chatJid).not.toMatch(/#thread:/);
+    expect(replyStored?.sourceJid ?? '').not.toMatch(/#thread:/);
   });
-}
+});
 
 describe('control: real Forum topic still routes to its thread agent', () => {
   test('is_topic_message=true in a thread_map forum routes to thread agent', async () => {

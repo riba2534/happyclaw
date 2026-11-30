@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 import {
+  buildTelegramChannelTurnContext,
   buildTelegramRouteJid,
   parseTelegramProviderTarget,
   prepareTelegramForumPairing,
@@ -120,5 +121,45 @@ describe('telegramTopicThreadId', () => {
     // No reply, so no reply chain: the thread is the topic.
     expect(telegramTopicThreadId({ message_thread_id: 55 })).toBe(55);
     expect(telegramTopicThreadId({ is_topic_message: true })).toBeUndefined();
+    // Invalid thread IDs, non-forum chats, and non-supergroup chats stay unthreaded.
+    expect(telegramTopicThreadId({ message_thread_id: 0 })).toBeUndefined();
+    expect(telegramTopicThreadId({ message_thread_id: -3 })).toBeUndefined();
+    expect(
+      telegramTopicThreadId(
+        { message_thread_id: 55, is_topic_message: true },
+        { type: 'supergroup', is_forum: false },
+      ),
+    ).toBeUndefined();
+    expect(
+      telegramTopicThreadId(
+        { message_thread_id: 55, is_topic_message: true },
+        { type: 'private' },
+      ),
+    ).toBeUndefined();
+  });
+
+  test('buildTelegramChannelTurnContext omits threadId for ordinary supergroup reply chains', () => {
+    const replyCtx = buildTelegramChannelTurnContext({
+      sourceJid: 'telegram:-100777',
+      chat: { id: -100777, type: 'supergroup', title: 'Team' },
+      message: {
+        message_id: 202,
+        message_thread_id: 101,
+        reply_to_message: { message_id: 101, text: 'root' },
+      },
+    });
+    expect(replyCtx.message.threadId).toBeUndefined();
+
+    const topicCtx = buildTelegramChannelTurnContext({
+      sourceJid: 'telegram:-100777#thread:55',
+      chat: { id: -100777, type: 'supergroup', title: 'Team', is_forum: true },
+      message: {
+        message_id: 203,
+        message_thread_id: 55,
+        is_topic_message: true,
+        reply_to_message: { message_id: 55, text: 'topic root' },
+      },
+    });
+    expect(topicCtx.message.threadId).toBe('55');
   });
 });
