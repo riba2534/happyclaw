@@ -886,6 +886,87 @@ describe('previous-owner Keychain refresh harvest', () => {
     });
   });
 
+  test('after a failed switch write, the next launch of that provider writes its token', async () => {
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    const ownershipService = claudeKeychainOwnershipServiceName(CONFIG_DIR);
+    const { previousOwner } = harvestStore({
+      'official-a': OAUTH_A,
+      'official-b': OAUTH_B,
+    });
+    fake.items.set(service, JSON.stringify({ claudeAiOauth: OAUTH_A }));
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+      previousOwner,
+    });
+    fake.beforeRequest = (req) => {
+      if (
+        req.args[0] === '-i' &&
+        req.stdin &&
+        parseInteractiveWrite(req.stdin).service === service
+      ) {
+        throw new Error('simulated keychain write failure');
+      }
+    };
+    const switchToB = () =>
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-b',
+        claudeAiOauth: OAUTH_B,
+        previousOwner,
+      });
+    await expect(switchToB()).rejects.toThrow();
+    expect(JSON.parse(fake.items.get(service)!).claudeAiOauth).toEqual(
+      normalizeClaudeAiOauth(OAUTH_A),
+    );
+
+    fake.beforeRequest = undefined;
+    await expect(switchToB()).resolves.toEqual(normalizeClaudeAiOauth(OAUTH_B));
+    expect(JSON.parse(fake.items.get(service)!).claudeAiOauth).toEqual(
+      normalizeClaudeAiOauth(OAUTH_B),
+    );
+    expect(JSON.parse(fake.items.get(ownershipService)!)).toEqual({
+      version: 1,
+      providerId: 'official-b',
+      credentialFingerprint: expect.any(String),
+    });
+    await expect(switchToB()).resolves.toEqual(normalizeClaudeAiOauth(OAUTH_B));
+  });
+
+  test('a provider holding the item unconfirmed adopts an SDK refresh of its own token', async () => {
+    const fake = new FakeKeychain();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    const refreshedB = {
+      ...OAUTH_B,
+      accessToken: 'sk-ant-oat01-b-2',
+      expiresAt: OAUTH_B.expiresAt + 3_600_000,
+    };
+    fake.items.set(service, JSON.stringify({ claudeAiOauth: refreshedB }));
+    fake.items.set(
+      claudeKeychainOwnershipServiceName(CONFIG_DIR),
+      JSON.stringify({
+        version: 1,
+        providerId: 'official-b',
+        credentialFingerprint: null,
+      }),
+    );
+    const persist = vi.fn(() => true);
+    const effective = await fake.store().reconcile(CONFIG_DIR, {
+      providerId: 'official-b',
+      claudeAiOauth: OAUTH_B,
+      persistRefreshedCredentials: persist,
+    });
+    expect(effective).toEqual(normalizeClaudeAiOauth(refreshedB));
+    expect(persist).toHaveBeenCalledWith(
+      normalizeClaudeAiOauth(OAUTH_B),
+      normalizeClaudeAiOauth(refreshedB),
+    );
+    expect(JSON.parse(fake.items.get(service)!).claudeAiOauth).toEqual(
+      normalizeClaudeAiOauth(refreshedB),
+    );
+  });
+
   test('remove() after A refreshed harvests into A before stripping (cross-provider)', async () => {
     log.warn.mockClear();
     log.info.mockClear();
