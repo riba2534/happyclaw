@@ -325,15 +325,6 @@ export function buildPushPayload(input: {
 /** A page's presence report goes stale this long after its last refresh. */
 export const PRESENCE_TTL_MS = 60_000;
 
-export interface ClientPresence {
-  visible: boolean;
-  /** The workspace the page has open, or null off the chat page. */
-  chatJid: string | null;
-  /** The session the page has open in it. */
-  agentId: string | null;
-  at: number;
-}
-
 /**
  * Whether one of the user's visible pages has this conversation open. A page
  * reports its presence on every change and every ~25 seconds while visible,
