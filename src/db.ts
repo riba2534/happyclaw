@@ -11070,9 +11070,19 @@ export function updateUserFields(id: string, updates: UserFieldUpdates): void {
   values.push(new Date().toISOString());
   values.push(id);
 
-  db.prepare(`UPDATE users SET ${fields.join(', ')} WHERE id = ?`).run(
-    ...values,
+  const update = db.prepare(
+    `UPDATE users SET ${fields.join(', ')} WHERE id = ?`,
   );
+  if (updates.status !== 'deleted') {
+    update.run(...values);
+    return;
+  }
+  // Marking a user deleted ends their logins like deleteUser() does, so a
+  // restored account comes back without the old passkeys, TOTP and codes.
+  db.transaction(() => {
+    update.run(...values);
+    deleteLoginStateForUser(id);
+  })();
 }
 
 /**
@@ -11102,12 +11112,17 @@ export function updateUserFieldsAndForceRuntimesToHost(
     .immediate();
 }
 
+/** Sessions, Web Push subscriptions and every login factor of a user. */
+function deleteLoginStateForUser(userId: string): void {
+  prepareCached('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
+  deleteWebPushSubscriptionsForUser(userId);
+  deleteAuthFactorsForUser(userId);
+}
+
 export function deleteUser(id: string): void {
   const now = new Date().toISOString();
   const tx = db.transaction((userId: string) => {
-    prepareCached('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
-    deleteWebPushSubscriptionsForUser(userId);
-    deleteAuthFactorsForUser(userId);
+    deleteLoginStateForUser(userId);
     prepareCached(`UPDATE users
        SET status = 'deleted', deleted_at = ?, disable_reason = COALESCE(disable_reason, 'deleted_by_admin'), updated_at = ?
        WHERE id = ?`).run(now, now, userId);

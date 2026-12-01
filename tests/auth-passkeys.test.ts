@@ -69,8 +69,14 @@ vi.mock('../src/middleware/auth.js', async (importOriginal) => {
 const db = await import('../src/db.js');
 const { resetLoginAttemptsForTest } = await import('../src/auth.js');
 const { resetMfaChallengesForTest } = await import('../src/auth-mfa.js');
-const { enableTotp, insertPasskey, listPasskeys, savePendingTotp } =
-  await import('../src/auth-factor-store.js');
+const {
+  enableTotp,
+  getUserTotp,
+  insertPasskey,
+  listPasskeys,
+  remainingRecoveryCodes,
+  savePendingTotp,
+} = await import('../src/auth-factor-store.js');
 const { totpCode, totpStep } = await import('../src/totp.js');
 const {
   LOGIN_CHALLENGES_PER_CLIENT,
@@ -276,6 +282,8 @@ beforeAll(() => {
   createUser('ella');
   createUser('nina');
   createUser('omar');
+  createUser('pat');
+  createUser('quinn');
   createUser('owner', 'admin');
   as('alice');
 });
@@ -694,6 +702,56 @@ describe('passkeys and two-factor authentication', () => {
     db.deleteUser('dave');
     expect(listPasskeys('dave')).toEqual([]);
   });
+
+  test.each([
+    {
+      user: 'pat',
+      how: 'set to deleted',
+      remove: () =>
+        app.request('/api/admin/users/pat', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ status: 'deleted' }),
+        }),
+    },
+    {
+      user: 'quinn',
+      how: 'deleted',
+      remove: () => app.request('/api/admin/users/quinn', { method: 'DELETE' }),
+    },
+  ])(
+    'a user $how in user management comes back without any login factor',
+    async ({ user, remove }) => {
+      const key = new SoftAuthenticator(user);
+      expect((await register(key)).status).toBe(200);
+      as(user);
+      const pending = await (
+        await request('/api/auth/passkeys/options', { password: PASSWORD })
+      ).json();
+      savePendingTotp(user, 'sealed');
+      enableTotp(user, 1, ['abcde-fghij']);
+
+      as('owner');
+      expect((await remove()).status).toBe(200);
+      expect(listPasskeys(user)).toEqual([]);
+      expect(getUserTotp(user)).toBeUndefined();
+      expect(remainingRecoveryCodes(user)).toBe(0);
+
+      const restored = await app.request(`/api/admin/users/${user}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ status: 'active' }),
+      });
+      expect(restored.status).toBe(200);
+      expect((await login(key)).status).toBe(400);
+      as(user);
+      const saved = await request('/api/auth/passkeys', {
+        response: new SoftAuthenticator(user).create(pending),
+      });
+      expect(saved.status).toBe(400);
+      expect(listPasskeys(user)).toEqual([]);
+    },
+  );
 });
 
 describe('guests', () => {

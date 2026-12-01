@@ -670,6 +670,7 @@ adminRoutes.patch(
               invalidateUserSessions(id);
               deleteUserSessionsByUserId(id);
               dropMfaChallengesForUser(id);
+              dropPasskeyRegistrationChallenges(id);
               revokeGuestSessionsForOwner(id);
               if (target.role === 'guest') {
                 deleteGuestWorkspaceGrantsForGuest(id);
@@ -960,6 +961,8 @@ adminRoutes.delete(
       if (err.persisted) {
         invalidateUserSessions(id);
         deleteUserSessionsByUserId(id);
+        dropMfaChallengesForUser(id);
+        dropPasskeyRegistrationChallenges(id);
         revokeGuestSessionsForOwner(id);
         void imManager.disconnectAllUserChannels(id).catch(() => undefined);
       }
@@ -978,6 +981,7 @@ adminRoutes.delete(
     // DELETE 之后 sessionCache 仍是 active 状态、IM bot 持续响应群消息直到重启。
     invalidateUserSessions(id);
     dropMfaChallengesForUser(id);
+    dropPasskeyRegistrationChallenges(id);
     revokeGuestSessionsForOwner(id);
     void imManager.disconnectAllUserChannels(id).catch(() => undefined);
 
