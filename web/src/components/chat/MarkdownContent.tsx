@@ -172,31 +172,51 @@ function markdownFileName(src: string): string | undefined {
   return base ? decodeMarkdownImagePath(base) : undefined;
 }
 
+/**
+ * The session whose worktree the workspace's files are read from (the file
+ * panel's scope), or undefined for the workspace directory itself.
+ */
+function useWorkspaceFileScope(
+  groupJid: string | undefined,
+): string | undefined {
+  const baseJid = workspaceJidOf(groupJid ?? '');
+  return useFileStore((s) => (baseJid ? s.fileScope[baseJid] : undefined));
+}
+
+/**
+ * An image in Markdown. A relative source is a workspace file, read from the
+ * same file scope as a link's target.
+ */
 function MarkdownImage({
-  src,
-  name,
+  src: rawSrc,
+  groupJid,
   alt,
   title,
   width,
   height,
   loading,
 }: {
-  src?: string;
-  /** What saving it from the viewer names the file. */
-  name?: string;
+  /** The source as the Markdown wrote it. */
+  src: string;
+  groupJid?: string;
   alt?: string;
   title?: string;
   width?: number | string;
   height?: number | string;
   loading?: 'lazy' | 'eager';
 }) {
+  const fileScopeAgentId = useWorkspaceFileScope(groupJid);
+  const src = resolveMarkdownImageSrc(rawSrc, groupJid, fileScopeAgentId);
+  // What saving it from the viewer names the file.
+  const name = markdownFileName(rawSrc);
   const [gallery, setGallery] = useState<Gallery | null>(null);
-  const [error, setError] = useState(false);
+  // Kept per URL: once the file scope changes, the image is tried again.
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const open = (event: React.SyntheticEvent<HTMLImageElement>) =>
     setGallery(markdownGallery(event.currentTarget));
 
   if (!src) return null;
-  if (error) {
+  if (failedSrc === src) {
     return (
       <span className="inline-flex items-center gap-1 px-2 py-1 bg-muted text-muted-foreground rounded text-sm">
         <svg
@@ -242,7 +262,7 @@ function MarkdownImage({
             open(event);
           }
         }}
-        onError={() => setError(true)}
+        onError={() => setFailedSrc(src)}
       />
       {gallery && (
         <ImageLightbox
@@ -551,9 +571,7 @@ function MarkdownLink({
   const [preview, setPreview] = useState(false);
   const inPage = href?.startsWith('#') ?? false;
   const baseJid = workspaceJidOf(groupJid ?? '');
-  const fileScopeAgentId = useFileStore((s) =>
-    baseJid ? s.fileScope[baseJid] : undefined,
-  );
+  const fileScopeAgentId = useWorkspaceFileScope(groupJid);
   const relativePath =
     href && !inPage ? resolveMarkdownRelativePath(href) : null;
   const resolved =
@@ -718,21 +736,18 @@ function markdownComponents(
       );
     },
     code: ({ children }) => <code className={inlineCodeClass}>{children}</code>,
-    img: ({ src, alt, title, width, height }) => (
-      <MarkdownImage
-        src={
-          typeof src === 'string'
-            ? resolveMarkdownImageSrc(src, groupJid)
-            : undefined
-        }
-        name={typeof src === 'string' ? markdownFileName(src) : undefined}
-        alt={alt}
-        title={title}
-        width={width}
-        height={height}
-        loading={eagerImages ? 'eager' : 'lazy'}
-      />
-    ),
+    img: ({ src, alt, title, width, height }) =>
+      typeof src === 'string' ? (
+        <MarkdownImage
+          src={src}
+          groupJid={groupJid}
+          alt={alt}
+          title={title}
+          width={width}
+          height={height}
+          loading={eagerImages ? 'eager' : 'lazy'}
+        />
+      ) : null,
     a: ({
       node: _node,
       href,

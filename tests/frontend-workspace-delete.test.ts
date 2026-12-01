@@ -28,6 +28,7 @@ function state(
           imGroups: [{ jid: 'qq:two', name: 'QQ 账单群' }],
         },
       ],
+      bound_main_im_groups: [],
       // Duplicate source proves the dialog lists channels, not every thread.
       bound_thread_contexts: [
         {
@@ -49,6 +50,37 @@ describe('workspace deletion confirmation', () => {
     ]);
   });
 
+  it('lists a topic group bound to the workspace before any topic spoke', () => {
+    const topicGroupOnly = state({
+      impact: {
+        has_channel_bindings: true,
+        channel_binding_count: 1,
+        bound_sessions: [],
+        bound_main_im_groups: [{ jid: 'feishu:topics', name: '飞书话题群' }],
+        bound_thread_contexts: [],
+      },
+    });
+    expect(workspaceDeleteBindingNames(topicGroupOnly)).toEqual(['飞书话题群']);
+    const message = workspaceDeleteDialogMessage(topicGroupOnly);
+    expect(message).toContain('仍绑定 1 个消息渠道：\n• 飞书话题群');
+  });
+
+  it('counts a topic group once when its topics are bound too', () => {
+    const withTopics = state({
+      impact: {
+        has_channel_bindings: true,
+        channel_binding_count: 1,
+        bound_sessions: [],
+        bound_main_im_groups: [{ jid: 'feishu:topics', name: '飞书话题群' }],
+        bound_thread_contexts: [
+          { jid: 'feishu:topics', name: '飞书话题群', context_id: 'thread-1' },
+          { jid: 'feishu:topics', name: '飞书话题群', context_id: 'thread-2' },
+        ],
+      },
+    });
+    expect(workspaceDeleteBindingNames(withTopics)).toEqual(['飞书话题群']);
+  });
+
   it('explains automatic rerouting before destructive deletion', () => {
     const message = workspaceDeleteDialogMessage(state());
     expect(message).toContain('仍绑定 2 个消息渠道');
@@ -65,6 +97,7 @@ describe('workspace deletion confirmation', () => {
           has_channel_bindings: false,
           channel_binding_count: 0,
           bound_sessions: [],
+          bound_main_im_groups: [],
           bound_thread_contexts: [],
         },
       }),
