@@ -1671,13 +1671,9 @@ function settlementOf(
   live: StreamingState | undefined,
   settled: StreamingState | undefined,
   msg: Message,
-  /** A system error ends a turn too, but only a reply takes its card's place. */
-  isReply = true,
 ): FinalSettlement {
   const inPlace =
-    isReply &&
-    endsTurn(msg) &&
-    streamsInputOf(runs, runtimeJid, live, msg.turn_id);
+    endsTurn(msg) && streamsInputOf(runs, runtimeJid, live, msg.turn_id);
   const replacesLive = inPlace || !runs[runtimeJid] || isFrozenProjection(live);
   return {
     inPlace,
