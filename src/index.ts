@@ -419,6 +419,7 @@ import {
   OWNER_REQUIRED_IM_COMMANDS,
   TRUSTED_OWNER_GROUP_IM_COMMAND_REJECTION,
   type BoundChatTarget,
+  type ImOwnerCheckOptions,
   type WorkspaceInfo,
 } from './im-command-utils.js';
 import { runModelCommand } from './im-model-command.js';
@@ -5291,6 +5292,26 @@ function isVerifiedImWorkspaceOwner(
   );
 }
 
+/**
+ * How checkImOwnerCommand treats this sender in this chat: a direct chat, or a
+ * group sender the host verified as the workspace owner. Slash commands and
+ * runtime controls (/clear, /fresh) both gate through this, so the two keep
+ * one owner boundary.
+ */
+function imOwnerCheckOptions(
+  chatJid: string,
+  group: RegisteredGroup | undefined,
+  senderImId: string | undefined,
+  chatType?: string,
+): ImOwnerCheckOptions {
+  const isDirect = isDirectImConversation(chatJid, group, chatType);
+  return {
+    isDirect,
+    isVerifiedWorkspaceOwner:
+      !isDirect && isVerifiedImWorkspaceOwner(chatJid, group, senderImId),
+  };
+}
+
 function checkGroupOwnerOnlyRead(
   cmd: string,
   chatJid: string,
@@ -5371,18 +5392,13 @@ async function handleCommand(
     );
   }
 
-  const isDirect = isDirectImConversation(
+  const ownerOptions = imOwnerCheckOptions(
     chatJid,
     group,
+    senderImId,
     messageMeta?.chatType,
   );
-  const isVerifiedWorkspaceOwner =
-    !isDirect && isVerifiedImWorkspaceOwner(chatJid, group, senderImId);
-
-  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId, {
-    isDirect,
-    isVerifiedWorkspaceOwner,
-  });
+  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId, ownerOptions);
   if (!ownerCheck.ok) {
     return `⚠️ ${ownerCheck.reason}`;
   }
@@ -5392,7 +5408,7 @@ async function handleCommand(
     group,
     senderImId,
     messageMeta?.chatType,
-    isVerifiedWorkspaceOwner,
+    ownerOptions.isVerifiedWorkspaceOwner,
   );
   if (groupReadRejection) return groupReadRejection;
 
@@ -17616,7 +17632,12 @@ function checkRuntimeControlOwner(
       'Auto-claimed DM owner on first runtime control command',
     );
   }
-  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId);
+  const ownerCheck = checkImOwnerCommand(
+    cmd,
+    group,
+    senderImId,
+    imOwnerCheckOptions(sourceJid, group, senderImId, chatType),
+  );
   return ownerCheck.ok ? null : `⚠️ ${ownerCheck.reason}`;
 }
 
