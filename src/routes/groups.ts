@@ -92,7 +92,6 @@ import {
   getWorkspaceAgentProfileId,
   getWorkspaceInteractionMode,
   setWorkspaceInteractionMode,
-  getWorkspaceProcessVisibility,
   setWorkspaceProcessVisibility,
   getWorkspaceModes,
   getWorkspaceWorkMode,
@@ -1796,9 +1795,7 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   return c.json({
     success: true,
     pinned_at,
-    interaction_mode: getWorkspaceInteractionMode(existing.folder),
-    process_visibility: getWorkspaceProcessVisibility(existing.folder),
-    work_mode: getWorkspaceWorkMode(existing.folder),
+    ...getWorkspaceModes(existing.folder),
   });
 });
 
