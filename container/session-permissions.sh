@@ -247,10 +247,23 @@ happyclaw_start_session_permission_watcher() {
     *) return 0 ;;
   esac
   happyclaw_verify_rootless_bridge || return 1
-  rm -f -- /run/happyclaw-session-watcher.ready /run/happyclaw-session-watcher.failed
+  rm -f -- /run/happyclaw-session-watcher.ready /run/happyclaw-session-watcher.failed \
+    /run/happyclaw-session-watcher.progress
   /usr/local/bin/node /app/session-permissions-watcher.mjs $watcher_mode &
   HAPPYCLAW_INTERNAL_WATCHER_PID=$!
-  for ((attempt = 0; attempt < 500; attempt++)); do
+  # 20 ms ticks. The watcher heartbeats every 1024 scanned entries, so a large
+  # workspace keeps the deadline alive; only 10 s without progress, or the
+  # 10 min hard cap, counts as a hang.
+  local idle=0 progress last_progress=
+  for ((attempt = 0; attempt < 30000 && idle < 500; attempt++)); do
+    progress=
+    read -r progress </run/happyclaw-session-watcher.progress 2>/dev/null || true
+    if [ "$progress" != "$last_progress" ]; then
+      last_progress=$progress
+      idle=0
+    else
+      idle=$((idle + 1))
+    fi
     if [ -e /run/happyclaw-session-watcher.ready ]; then
       export HAPPYCLAW_INTERNAL_WATCHER_PID
       return 0

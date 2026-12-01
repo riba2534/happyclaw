@@ -11,6 +11,10 @@ import { createBoundedRescanScheduler } from './session-permissions-rescan-queue
 
 const READY_FILE = '/run/happyclaw-session-watcher.ready';
 const FAILED_FILE = '/run/happyclaw-session-watcher.failed';
+// Startup heartbeat: the entrypoint keeps waiting while this file advances, so
+// readiness scales with the tree size instead of a fixed wall-clock budget.
+const PROGRESS_FILE = '/run/happyclaw-session-watcher.progress';
+const PROGRESS_EVERY = 1024;
 const RESCAN_INTERVAL_MS = 30_000;
 const MAX_RECOVERY_FAILURES = 3;
 const OPEN_FLAGS =
@@ -137,6 +141,17 @@ const reportedStaleEntries = new Set();
 const recoveryFailures = new Map();
 let stopping = false;
 let periodicTimer;
+let startupProgress = 0;
+let reportingProgress = false;
+
+function reportProgress() {
+  if (!reportingProgress) return;
+  startupProgress += 1;
+  if (startupProgress % PROGRESS_EVERY !== 0) return;
+  try {
+    fs.writeFileSync(PROGRESS_FILE, `${startupProgress}\n`, { mode: 0o600 });
+  } catch {}
+}
 
 function isReadonlyError(error) {
   return error && (error.code === 'EROFS' || error.code === 'ENOTSUP');
@@ -263,6 +278,7 @@ function inspectDescriptorBoundary(fd, root) {
 }
 
 function normalizeDescriptor(fd, root, required = false) {
+  reportProgress();
   const { stat, outsideRootMount } = inspectDescriptorBoundary(fd, root);
   if (outsideRootMount) return { stat, outsideRootMount: true };
   const mode = secureMode(stat, root);
@@ -579,15 +595,20 @@ function stop() {
 
 try {
   initializeRoots();
-  normalizeAll();
   if (process.argv.includes('--once') || oneShotOperationCount > 0) {
+    normalizeAll();
     closeRoots();
     process.exit(0);
   }
+  // Register the watches first, then scan once. Any change made while the
+  // scan runs is queued by the watcher and rescanned afterwards, so a scan
+  // before registration would only repeat this one and double startup time.
+  reportingProgress = true;
   for (const root of roots) {
     if (root.active) startWatch(root);
   }
   normalizeAll();
+  reportingProgress = false;
   fs.writeFileSync(READY_FILE, 'ready\n', { mode: 0o600 });
   periodicTimer = setInterval(() => {
     try {

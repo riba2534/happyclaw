@@ -1224,6 +1224,31 @@ describe.skipIf(!integrationImageAvailable)(
       ).toBe('660:660:stopped');
     }, 20_000);
 
+    test('watcher heartbeats startup progress and scans the tree once', () => {
+      expect(
+        runHelper(`
+            mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
+            mkdir -p /workspace/group/bulk
+            for i in $(seq 1 3000); do : > /workspace/group/bulk/f$i; done
+            chmod 0600 /workspace/group/bulk/f*
+            node /app/session-permissions-watcher.mjs &
+            watcher_pid=$!
+            for attempt in $(seq 1 1000); do
+              [ -e /run/happyclaw-session-watcher.ready ] && break
+              kill -0 "$watcher_pid"
+              sleep 0.02
+            done
+            read -r progress </run/happyclaw-session-watcher.progress
+            mode=$(stat -c %a /workspace/group/bulk/f3000)
+            kill "$watcher_pid"
+            wait "$watcher_pid"
+            # One pass over ~3000 entries reports 2 heartbeats; a second
+            # startup pass would push the counter past 4096.
+            printf '%s:%s' "$mode" "$([ "$progress" -ge 2048 ] && [ "$progress" -lt 4096 ] && echo single || echo "bad-$progress")"
+          `),
+      ).toBe('660:single');
+    }, 30_000);
+
     test('normalizes a 10000-file session in bounded startup time', () => {
       const elapsed = Number(
         runHelper(`
