@@ -516,6 +516,49 @@ function checkRequestedModelChoice(
   return checked.choice;
 }
 
+/**
+ * Create the session a request asks for: its model choice is checked and its
+ * worktree created first, so a refusal leaves nothing behind.
+ */
+async function createRequestedSession(
+  c: Context<{ Variables: Variables }>,
+  input: {
+    body: Record<string, unknown>;
+    jid: string;
+    group: RegisteredGroup;
+    user: AuthUser;
+    name: string;
+    description: string;
+  },
+): Promise<{ session: SubAgent; worktree: SessionWorktree | null } | Response> {
+  const { body, jid, group, user } = input;
+  const modelChoice = checkRequestedModelChoice(c, { body, group, user });
+  if (modelChoice instanceof Response) return modelChoice;
+
+  const sessionId = crypto.randomUUID();
+  const worktree = await createRequestedWorktree(c, {
+    body,
+    jid,
+    group,
+    user,
+    sessionId,
+  });
+  if (worktree instanceof Response) return worktree;
+  const session = await createConversationSession({
+    workspaceJid: jid,
+    group,
+    createdBy: user.id,
+    name: input.name,
+    description: input.description,
+    sessionId,
+    worktree,
+  });
+  if (modelChoice) {
+    setNewSessionModelChoice(group.folder, session.id, modelChoice, user.id);
+  }
+  return { session, worktree };
+}
+
 /** The workspace's worktrees, rechecked on disk so the list shows broken and
  * recovered checkouts as they are now. */
 /** Each session's worktree; none for guests, who get no repository details. */
@@ -635,30 +678,16 @@ router.post('/:jid/agents', authMiddleware, async (c) => {
   const description =
     typeof body.description === 'string' ? body.description.trim() : '';
 
-  const modelChoice = checkRequestedModelChoice(c, { body, group, user });
-  if (modelChoice instanceof Response) return modelChoice;
-
-  const agentId = crypto.randomUUID();
-  const worktree = await createRequestedWorktree(c, {
+  const created = await createRequestedSession(c, {
     body,
     jid,
     group,
     user,
-    sessionId: agentId,
-  });
-  if (worktree instanceof Response) return worktree;
-  const agent = await createConversationSession({
-    workspaceJid: jid,
-    group,
-    createdBy: user.id,
     name,
     description,
-    sessionId: agentId,
-    worktree,
   });
-  if (modelChoice) {
-    setNewSessionModelChoice(group.folder, agent.id, modelChoice, user.id);
-  }
+  if (created instanceof Response) return created;
+  const { session: agent, worktree } = created;
 
   return c.json({
     agent: {
@@ -706,33 +735,19 @@ router.post('/:jid/sessions', authMiddleware, async (c) => {
   }
   const description =
     typeof body.description === 'string' ? body.description.trim() : '';
-  const modelChoice = checkRequestedModelChoice(c, { body, group, user });
-  if (modelChoice instanceof Response) return modelChoice;
-
-  const sessionId = crypto.randomUUID();
-  const worktree = await createRequestedWorktree(c, {
+  // A thread-mapped channel only controls its own native sessions. It must
+  // not remove the workspace owner's ability to create independent Web
+  // sessions in the same workspace.
+  const created = await createRequestedSession(c, {
     body,
     jid,
     group,
     user,
-    sessionId,
-  });
-  if (worktree instanceof Response) return worktree;
-  // A thread-mapped channel only controls its own native sessions. It must
-  // not remove the workspace owner's ability to create independent Web
-  // sessions in the same workspace.
-  const session = await createConversationSession({
-    workspaceJid: jid,
-    group,
-    createdBy: user.id,
     name,
     description,
-    sessionId,
-    worktree,
   });
-  if (modelChoice) {
-    setNewSessionModelChoice(group.folder, session.id, modelChoice, user.id);
-  }
+  if (created instanceof Response) return created;
+  const { session, worktree } = created;
 
   const payload = {
     id: session.id,
