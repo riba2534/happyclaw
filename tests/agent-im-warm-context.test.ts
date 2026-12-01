@@ -222,7 +222,6 @@ async function fixture(
         inputTurnId,
         owner: 'test',
         turnRunId: 'turn-b',
-        logicalBaseChatJid: 'web:review',
       }),
     activeChannelOutboxScopes: outbox,
     agentChannelTurnRuntimes: new Map(),
