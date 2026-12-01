@@ -540,8 +540,16 @@ function requeueStoredWebInput(
   );
 }
 
-/** Store and broadcast a system notice (a failed /clear or /fresh) in `jid`. */
-function postSystemNotice(jid: string, content: string): void {
+/**
+ * Store and broadcast a system notice (a failed /clear or /fresh) in a
+ * session: the workspace JID is no session's chat, so nobody would see it.
+ */
+function postSystemNotice(
+  chatJid: string,
+  agentId: string,
+  content: string,
+): void {
+  const jid = `${chatJid}#agent:${agentId}`;
   const id = crypto.randomUUID();
   const timestamp = new Date().toISOString();
   ensureChatExists(jid);
@@ -605,6 +613,7 @@ async function runSessionResetCommand(
     );
     postSystemNotice(
       chatJid,
+      agentId,
       freshCommand
         ? SESSION_FRESH_WINDOW_FAILURE_MESSAGE
         : SESSION_RESET_FAILURE_MESSAGE,
@@ -1941,7 +1950,7 @@ function setupWebSocket(server: any): WebSocketServer {
               );
             } catch (err) {
               logger.error({ chatJid, agentId, err }, '/clear command failed');
-              postSystemNotice(sessionJid, SESSION_RESET_FAILURE_MESSAGE);
+              postSystemNotice(chatJid, agentId, SESSION_RESET_FAILURE_MESSAGE);
             }
             return;
           }
@@ -1979,7 +1988,8 @@ function setupWebSocket(server: any): WebSocketServer {
             } catch (err) {
               logger.error({ chatJid, agentId, err }, '/fresh command failed');
               postSystemNotice(
-                sessionJid,
+                chatJid,
+                agentId,
                 SESSION_FRESH_WINDOW_FAILURE_MESSAGE,
               );
             }
