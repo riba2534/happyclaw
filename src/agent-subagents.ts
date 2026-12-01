@@ -1,3 +1,4 @@
+import { SDK_AGENT_EFFORT_LEVELS } from './agent-effort.js';
 import {
   findModelEntry,
   launchModelName,
@@ -21,13 +22,8 @@ import type {
  * decides, the same way a session pick drops `agent_profiles.model`.
  */
 
-export const SUBAGENT_EFFORT_LEVELS = [
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-] as const satisfies readonly SubagentEffortLevel[];
+export const SUBAGENT_EFFORT_LEVELS =
+  SDK_AGENT_EFFORT_LEVELS satisfies readonly SubagentEffortLevel[];
 
 export const SUBAGENT_NAME_RE = /^[a-z][a-z0-9-]{1,47}$/;
 export const MAX_SUBAGENT_DEFINITIONS = 20;
