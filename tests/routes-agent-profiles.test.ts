@@ -1875,7 +1875,7 @@ describe('/api/agent-profiles model within a configuration', () => {
     expect(cleared.body.profile.runtime_policy.subagents).toBeUndefined();
   });
 
-  test('a sub-agent model the connection dropped blocks only edits of it', async () => {
+  test('a sub-agent model the connection dropped blocks only changes to it', async () => {
     const definition = {
       name: 'reviewer',
       description: 'Reviews diffs',
@@ -1903,18 +1903,34 @@ describe('/api/agent-profiles model within a configuration', () => {
         runtime_policy: { mcp: { mode: 'disabled' } },
       }),
     ).toMatchObject({ status: 200 });
+    // A capability form sends the saved sub-agents back with its edit, and
+    // the saved connection with a model picked within it.
     expect(
-      await send('PATCH', at, { runtime_policy: { subagents: stale } }),
-    ).toMatchObject({
+      await send('PATCH', at, {
+        model_config_id: listed.id,
+        model: 'list-fast',
+        runtime_policy: {
+          mcp: { mode: 'inherit', ids: [] },
+          subagents: stale,
+        },
+      }),
+    ).toMatchObject({ status: 200 });
+    const refused = {
       status: 400,
       body: { code: 'SUBAGENT_MODEL_NOT_IN_CONNECTION' },
-    });
+    };
     expect(
-      await send('PATCH', at, { model_config_id: listed.id }),
-    ).toMatchObject({
-      status: 400,
-      body: { code: 'SUBAGENT_MODEL_NOT_IN_CONNECTION' },
-    });
+      await send('PATCH', at, {
+        runtime_policy: {
+          subagents: {
+            definitions: [{ ...stale.definitions[0], prompt: 'Review it.' }],
+          },
+        },
+      }),
+    ).toMatchObject(refused);
+    expect(
+      await send('PATCH', at, { model_config_id: other.id }),
+    ).toMatchObject(refused);
     const fixed = await send('PATCH', at, {
       runtime_policy: { subagents: { definitions: [definition] } },
     });
@@ -2035,6 +2051,23 @@ describe('/api/agent-profiles model within a configuration', () => {
     expect(await send('PATCH', at, { name: 'Toolless renamed' })).toMatchObject(
       { status: 200 },
     );
+    expect(
+      await send('PATCH', at, {
+        runtime_policy: {
+          mcp: { mode: 'disabled' },
+          subagents: { definitions: [definition(['EnterPlanMode'])] },
+        },
+      }),
+    ).toMatchObject({ status: 200 });
+    expect(
+      await send('PATCH', at, {
+        runtime_policy: {
+          subagents: {
+            definitions: [definition(['EnterPlanMode', 'CronList'])],
+          },
+        },
+      }),
+    ).toMatchObject(refused);
     expect(
       await send('PATCH', at, {
         runtime_policy: { subagents: { definitions: [definition(null)] } },
