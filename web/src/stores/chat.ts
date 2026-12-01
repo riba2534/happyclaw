@@ -1401,6 +1401,8 @@ interface ChatState {
     titleGenerating?: boolean,
     /** Sent for a session that owns a worktree. */
     worktree?: SessionWorktreeInfo,
+    /** Sent for a /sw task: the session runtime JID that started it. */
+    spawnedFromJid?: string,
   ) => void;
   restoreActiveState: () => Promise<void>;
   handleStreamSnapshot: (
@@ -4651,6 +4653,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     kind?,
     titleGenerating?,
     worktree?,
+    spawnedFromJid?,
   ) => {
     // '__removed__' signal: agent has been cleaned up, remove from list
     if (resultSummary === '__removed__') {
@@ -4681,6 +4684,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ? titleGenerating
             : previous?.title_generating,
         ...(worktree ? { worktree } : {}),
+        ...(spawnedFromJid ? { spawned_from_jid: spawnedFromJid } : {}),
       };
 
       // Spawn agents are fire-and-forget: auto-remove from frontend state after completion

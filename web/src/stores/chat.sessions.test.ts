@@ -253,6 +253,36 @@ describe('a workspace whose sessions the server has not listed', () => {
   });
 });
 
+describe('a /sw task announced while the page is open', () => {
+  it('keeps the session that started it, whose transcript streams it', () => {
+    const origin = `${JID}#agent:s1`;
+    useChatStore
+      .getState()
+      .handleAgentStatus(
+        JID,
+        'task',
+        'idle',
+        '⚡ 并行任务',
+        '',
+        undefined,
+        'spawn',
+        undefined,
+        undefined,
+        origin,
+      );
+    useChatStore
+      .getState()
+      .handleAgentStatus(JID, 'task', 'running', '⚡ 并行任务', '');
+    expect(
+      useChatStore.getState().agents[JID].find((a) => a.id === 'task'),
+    ).toMatchObject({
+      kind: 'spawn',
+      status: 'running',
+      spawned_from_jid: origin,
+    });
+  });
+});
+
 describe('every conversation is a session', () => {
   it('ignores a message or stream event that names no session', () => {
     const before = useChatStore.getState();
