@@ -92,7 +92,6 @@ import {
   getWorkspaceAgentProfileId,
   getWorkspaceInteractionMode,
   setWorkspaceInteractionMode,
-  getWorkspaceProcessVisibility,
   setWorkspaceProcessVisibility,
   getWorkspaceModes,
   getWorkspaceWorkMode,
@@ -1796,9 +1795,7 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   return c.json({
     success: true,
     pinned_at,
-    interaction_mode: getWorkspaceInteractionMode(existing.folder),
-    process_visibility: getWorkspaceProcessVisibility(existing.folder),
-    work_mode: getWorkspaceWorkMode(existing.folder),
+    ...getWorkspaceModes(existing.folder),
   });
 });
 
@@ -2912,31 +2909,26 @@ groupRoutes.get('/:jid/messages', authMiddleware, async (c) => {
   const agentExposure = resolveTurnTraceExposure(group.folder, {
     agentKind: agent.kind,
   });
-  if (afterSequence !== undefined || after) {
-    const messages = await presentWebMessages(
+  const present = (rows: ReturnType<typeof getMessagesPage>) =>
+    presentWebMessages(
       markMessagesWithTrace(
-        attachSessionWorkflowRuns(
-          getMessagesAfter(virtualJid, after, limit, afterSequence),
-          { groupFolder: group.folder, agentId: agentIdParam },
-        ),
+        attachSessionWorkflowRuns(rows, {
+          groupFolder: group.folder,
+          agentId: agentIdParam,
+        }),
         agentExposure,
       ),
       authUser,
+    );
+  if (afterSequence !== undefined || after) {
+    const messages = await present(
+      getMessagesAfter(virtualJid, after, limit, afterSequence),
     );
     return c.json({ messages });
   }
   const rows = getMessagesPage(virtualJid, before, limit + 1, beforeSequence);
   const hasMore = rows.length > limit;
-  const messages = await presentWebMessages(
-    markMessagesWithTrace(
-      attachSessionWorkflowRuns(hasMore ? rows.slice(0, limit) : rows, {
-        groupFolder: group.folder,
-        agentId: agentIdParam,
-      }),
-      agentExposure,
-    ),
-    authUser,
-  );
+  const messages = await present(hasMore ? rows.slice(0, limit) : rows);
   return c.json({ messages, hasMore });
 });
 
