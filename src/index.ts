@@ -1257,22 +1257,17 @@ function hasEarlierPendingMessage(
   ) {
     return true;
   }
-  if (typeof listQueuedFollowUps === 'function') {
-    const queuedPending = listQueuedFollowUps(jid).filter((item) =>
-      isCursorAfter(
-        {
-          timestamp: item.timestamp,
-          id: item.id,
-          sequence: item.ingest_sequence,
-        },
-        sinceCursor,
-      ),
-    );
-    if (hasEarlierCursorMessage(queuedPending, resolvedCandidate)) {
-      return true;
-    }
-  }
-  return false;
+  const queuedPending = listQueuedFollowUps(jid).filter((item) =>
+    isCursorAfter(
+      {
+        timestamp: item.timestamp,
+        id: item.id,
+        sequence: item.ingest_sequence,
+      },
+      sinceCursor,
+    ),
+  );
+  return hasEarlierCursorMessage(queuedPending, resolvedCandidate);
 }
 
 function createIpcDeliveryTarget(
@@ -2130,15 +2125,14 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
     );
     const completeFollowUpReplyCursor = (item: QueuedFollowUp): void => {
       remainingReplyIds.delete(item.id);
-      const rawCursor: MessageCursor = {
-        timestamp: item.timestamp,
-        id: item.id,
-        sequence: item.ingest_sequence,
-      };
-      const resolvedCursor =
-        typeof resolveMessageCursorSequence === 'function'
-          ? resolveMessageCursorSequence(rawCursor, item.chat_jid)
-          : rawCursor;
+      const resolvedCursor = resolveMessageCursorSequence(
+        {
+          timestamp: item.timestamp,
+          id: item.id,
+          sequence: item.ingest_sequence,
+        },
+        item.chat_jid,
+      );
       const pendingBatchSiblings = [
         ...prepared.messages,
         ...prepared.replies
@@ -12688,11 +12682,7 @@ async function processAgentConversation(
       return;
     }
     const admitted = admittedWarmAgentInputs.get(inputTurnId);
-    const canProject =
-      typeof publishesFrameworkAnswer === 'function'
-        ? publishesFrameworkAnswer(interactionMode)
-        : interactionMode !== 'proactive';
-    if (!canProject || !admitted?.imJid) {
+    if (!publishesFrameworkAnswer(interactionMode) || !admitted?.imJid) {
       // A warm Web (or non-projecting) input must never stream into a lingering
       // IM card left over from an earlier input on the same warm runner.
       if (inputTurnId !== lastProcessed.id && agentStreamingSession) {
@@ -12702,15 +12692,8 @@ async function processAgentConversation(
       }
       return;
     }
-    if (
-      typeof attemptedAgentProjectionInputs !== 'undefined' &&
-      attemptedAgentProjectionInputs.has(inputTurnId)
-    ) {
-      return;
-    }
-    if (typeof attemptedAgentProjectionInputs !== 'undefined') {
-      attemptedAgentProjectionInputs.add(inputTurnId);
-    }
+    if (attemptedAgentProjectionInputs.has(inputTurnId)) return;
+    attemptedAgentProjectionInputs.add(inputTurnId);
     const projectionJid = streamingSessionJidFor(admitted.imJid);
     const session = await createReplyStreamingSession(
       admitted.imJid,
@@ -12870,14 +12853,7 @@ async function processAgentConversation(
       sequence: lastProcessed.ingest_sequence,
     });
     flushAcknowledgedIpcForJid(virtualChatJid);
-    // Source-extracted test harnesses evaluate commitCursor without the
-    // enclosing processAgentConversation scope; keep this guard.
-    if (
-      typeof deferredReplyCursors !== 'undefined' &&
-      deferredReplyCursors.length > 0
-    ) {
-      completeOutOfBandMessages(virtualChatJid, deferredReplyCursors.splice(0));
-    }
+    flushDeferredReplyCursors();
     cursorCommittedInputTurns.add(inputTurnId);
   };
   // A deterministic failure (one a replay cannot fix): the input fails its
