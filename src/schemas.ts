@@ -366,13 +366,7 @@ export const SessionCreateModelChoiceSchema = SessionModelSelectionSchema.pick({
  * An Agent's model within its configuration; null runs the configuration's
  * default. Whether the configuration offers it is checked by the route.
  */
-const AgentProfileModelSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(MAX_PROVIDER_MODEL_ID_LENGTH)
-  .nullable()
-  .optional();
+const AgentProfileModelSchema = ChoiceModelSchema;
 
 const AgentProfileRuntimePolicyModeSchema = z.enum([
   'inherit',
@@ -392,14 +386,6 @@ const McpPolicyReferenceSchema = z
     (reference) => reference.replace(/^(?:system|user):/, '').length <= 128,
     'MCP id is too long',
   );
-
-const SubagentModelSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(MAX_PROVIDER_MODEL_ID_LENGTH)
-  .nullable()
-  .optional();
 
 const AgentSubagentDefinitionSchema = z
   .object({
@@ -431,14 +417,14 @@ const AgentSubagentDefinitionSchema = z
       .max(MAX_SUBAGENT_TOOLS)
       .nullable()
       .optional(),
-    model: SubagentModelSchema,
+    model: AgentProfileModelSchema,
     effort: z.enum(SUBAGENT_EFFORT_LEVELS).nullable().optional(),
   })
   .strict();
 
 const AgentSubagentPolicySchema = z
   .object({
-    model: SubagentModelSchema,
+    model: AgentProfileModelSchema,
     max_concurrent: z
       .number()
       .int()
