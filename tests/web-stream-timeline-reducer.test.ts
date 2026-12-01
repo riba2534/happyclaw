@@ -63,6 +63,7 @@ vi.mock('../web/src/utils/messageSnapshotCache', () => ({
 }));
 
 const { useChatStore } = await import('../web/src/stores/chat');
+const toast = await import('../web/src/utils/toast');
 const initialState = useChatStore.getState();
 
 const JID = 'web:timeline';
@@ -583,6 +584,38 @@ describe('steps', () => {
     expect(frozen.interrupted).toBe(true);
     const bash = frozen.steps!.find((s) => s.toolUseId === 't1')!;
     expect(bash).toMatchObject({ status: 'error', resultPreview: '已停止' });
+  });
+});
+
+describe('the notice of a background task’s end', () => {
+  it('says a stopped or killed task stopped, not that it failed', () => {
+    const end = (taskId: string, taskStatus: string) => {
+      vi.mocked(toast.shouldEmitBackgroundTaskNotice).mockReturnValueOnce(true);
+      emit({
+        eventType: 'task_notification',
+        taskId,
+        taskDescription: taskId,
+        isBackground: true,
+        taskStatus,
+        taskSummary: taskId,
+      });
+    };
+    end('done', 'completed');
+    end('stopped', 'stopped');
+    end('killed', 'killed');
+    end('failed', 'failed');
+    expect(
+      vi.mocked(toast.showToast).mock.calls.map(([title]) => title),
+    ).toEqual([
+      'done 已完成',
+      'stopped 已停止',
+      'killed 已停止',
+      'failed 失败',
+    ]);
+    expect(vi.mocked(toast.notifyIfHidden)).toHaveBeenLastCalledWith(
+      'HappyClaw: failed 失败',
+      'failed',
+    );
   });
 });
 

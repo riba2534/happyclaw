@@ -3700,8 +3700,12 @@ export function broadcastAgentStatus(
   titleGenerating?: boolean,
 ): void {
   const jid = normalizeHomeJid(chatJid);
-  // Resolve kind from DB if not provided
-  const resolvedKind = kind || getAgent(agentId)?.kind;
+  // Resolve kind from DB if not provided; a /sw task also names the session
+  // that started it, whose transcript streams it.
+  const stored = kind && kind !== 'spawn' ? undefined : getAgent(agentId);
+  const resolvedKind = kind || stored?.kind;
+  const spawnedFromJid =
+    resolvedKind === 'spawn' ? stored?.spawned_from_jid : undefined;
   // Every tab learns a session's worktree branch from its status updates.
   const worktree =
     resultSummary === '__removed__'
@@ -3717,6 +3721,7 @@ export function broadcastAgentStatus(
     prompt,
     resultSummary,
     titleGenerating,
+    ...(spawnedFromJid ? { spawnedFromJid } : {}),
     ...(worktree ? { worktree } : {}),
   };
   // Guests see sessions, not their git worktrees (git review is denied).

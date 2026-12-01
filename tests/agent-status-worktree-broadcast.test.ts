@@ -143,3 +143,55 @@ describe('agent_status and session worktrees', () => {
     expect(lastMessage(client)).not.toHaveProperty('worktree');
   });
 });
+
+describe('agent_status of a /sw task', () => {
+  test('names the session that started it, which streams it', () => {
+    const origin = `${JID}#agent:origin-session`;
+    db.createAgent({
+      id: 'spawned-task',
+      group_folder: 'worktree-status',
+      chat_jid: JID,
+      name: '⚡ 并行任务',
+      prompt: '',
+      status: 'idle',
+      kind: 'spawn',
+      created_by: OWNER,
+      created_at: new Date().toISOString(),
+      completed_at: null,
+      result_summary: null,
+      last_im_jid: null,
+      spawned_from_jid: origin,
+    });
+    const client = addOwnerClient();
+    // Created (kind given) and started (kind read from the database).
+    broadcastAgentStatus(
+      JID,
+      'spawned-task',
+      'idle',
+      '⚡ 并行任务',
+      '',
+      undefined,
+      'spawn',
+    );
+    expect(lastMessage(client)).toMatchObject({
+      kind: 'spawn',
+      spawnedFromJid: origin,
+    });
+    broadcastAgentStatus(JID, 'spawned-task', 'running', '⚡ 并行任务', '');
+    expect(lastMessage(client)).toMatchObject({
+      status: 'running',
+      kind: 'spawn',
+      spawnedFromJid: origin,
+    });
+    broadcastAgentStatus(
+      JID,
+      'plain',
+      'idle',
+      'Plain',
+      '',
+      undefined,
+      'conversation',
+    );
+    expect(lastMessage(client)).not.toHaveProperty('spawnedFromJid');
+  });
+});
