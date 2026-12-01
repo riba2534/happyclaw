@@ -73,6 +73,8 @@ import {
 import { AttachmentTray } from './composer/AttachmentTray';
 import {
   ComposerDockContext,
+  composerPaddingBottom,
+  DOCK_LIFT,
   type ComposerDockApi,
 } from './composer/composerDock';
 import { ComposerPalette, paletteOptionId } from './composer/ComposerPalette';
@@ -163,10 +165,7 @@ const FOCUS_HANDOFF_MS = 1000;
 // A visual viewport at least this much shorter than the layout viewport means
 // a software keyboard is up (a hardware keyboard's shortcut bar is smaller).
 const SOFT_KEYBOARD_MIN_PX = 150;
-// The phone dock sits 8px above the safe area, or above the keyboard.
-const DOCK_LIFT =
-  'max(calc(var(--safe-bottom, 0px) + 8px), calc(var(--keyboard-height, 0px) + 8px))';
-// Its feathered top edge (pt-6), over which the conversation fades out.
+// The phone dock's feathered top edge (pt-6), over which the conversation fades out.
 const DOCK_FEATHER_PX = 24;
 // The docking slide covers half the window; a little longer than a fade.
 const DOCK_SLIDE_MS = 280;
@@ -1017,13 +1016,7 @@ export const MessageInput = memo(function MessageInput({
               'bg-background pt-1 pb-3 max-lg:border-t max-lg:border-surface-border max-lg:bg-background/80 max-lg:backdrop-blur-xl',
       )}
       style={
-        centered
-          ? undefined
-          : {
-              paddingBottom: dock
-                ? DOCK_LIFT
-                : `max(0.75rem, var(--safe-bottom, 0px), var(--keyboard-height, 0px))`,
-            }
+        centered ? undefined : { paddingBottom: composerPaddingBottom(dock) }
       }
     >
       {/* Soft fade so scrolled messages don't end at a hard edge. */}
