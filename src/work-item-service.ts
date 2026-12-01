@@ -770,9 +770,9 @@ function requireItem(id: string): WorkItem {
   return item;
 }
 
-function stopItem(item: WorkItem, by: string, stopLane = true): WorkItem {
+function stopItem(item: WorkItem, by: string): WorkItem {
   const { stopped } = endStopped(item, by);
-  if (stopLane) stopWorkerLane(item);
+  stopWorkerLane(item);
   return stopped;
 }
 
@@ -2936,7 +2936,7 @@ export function onTeamSessionDeleted(agentId: string): () => void {
     // Its delegating session hears that it stopped, once this commits.
     after.push(stopDelegatedItem(item, 'session_deleted'));
   } else if (item?.status === 'open') {
-    const stopped = stopItem(item, 'session_deleted', false);
+    const { stopped } = endStopped(item, 'session_deleted');
     after.push(() => broadcast(stopped));
   }
   // A deleted delegating session stops what it delegated: nobody is left to
