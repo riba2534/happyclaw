@@ -210,6 +210,17 @@ export interface SettingsPermissions {
   singleUserHost?: boolean;
 }
 
+/** System sections only an admin manages, whatever else they may do. */
+const ADMIN_ONLY_TABS: readonly SettingsTab[] = [
+  'main-agent',
+  'host-integration',
+  'storage-sources',
+];
+
+export function isAdminOnlySettingsTab(tab: SettingsTab): boolean {
+  return ADMIN_ONLY_TABS.includes(tab);
+}
+
 /** Settings sections visible to the current user (also used by ⌘K). */
 export function getSettingsSections({
   canManageSystemConfig,
@@ -233,13 +244,7 @@ export function getSettingsSections({
   const system = systemItems.filter((item) => {
     if (!shown(item)) return false;
     if (item.key === 'billing') return canManageBilling;
-    if (
-      item.key === 'main-agent' ||
-      item.key === 'host-integration' ||
-      item.key === 'storage-sources'
-    ) {
-      return isAdmin;
-    }
+    if (isAdminOnlySettingsTab(item.key)) return isAdmin;
     return canManageSystemConfig;
   });
   const management = managementItems.filter((item) => {

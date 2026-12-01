@@ -10,9 +10,25 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/common/IconButton';
+import { cn } from '@/lib/utils';
 import { confirmDialog } from '@/stores/confirm';
 import { PAIRING_OWNER_RISK_NOTE } from '../../utils/channel-accounts';
 import type { PairedChat } from './hooks/usePairedChats';
+
+/** What pairing a direct chat grants, wherever pairing is offered. */
+export function PairingOwnerRiskNote({ className }: { className?: string }) {
+  return (
+    <p
+      className={cn(
+        'flex items-start gap-1.5 text-caption leading-5 text-warning',
+        className,
+      )}
+    >
+      <AlertTriangle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+      {PAIRING_OWNER_RISK_NOTE}
+    </p>
+  );
+}
 
 interface PairingSectionProps {
   channelName: string;
@@ -54,13 +70,7 @@ export function PairingSection({
   return (
     <section className="space-y-3 border-t border-surface-border pt-4">
       <h4 className="text-title-sm text-foreground">聊天配对</h4>
-      <p className="flex items-start gap-1.5 text-caption leading-5 text-warning">
-        <AlertTriangle
-          aria-hidden="true"
-          className="mt-0.5 size-3.5 shrink-0"
-        />
-        {PAIRING_OWNER_RISK_NOTE}
-      </p>
+      <PairingOwnerRiskNote />
 
       {pairing.code && pairing.countdown > 0 ? (
         <div className="space-y-2">
