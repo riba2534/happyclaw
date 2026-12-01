@@ -21,6 +21,7 @@ import {
   type ResolvedStorage,
 } from './storage-sources.js';
 import { workspaceRootDirs } from './workspace-dir.js';
+import { isPathInside, pathsOverlap } from './workspace-root-fs.js';
 import type {
   AdditionalMount,
   AllowedRoot,
@@ -361,20 +362,6 @@ export function matchesBlockedPattern(
   return null;
 }
 
-function isPathWithin(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return (
-    relative === '' ||
-    (!relative.startsWith(`..${path.sep}`) &&
-      relative !== '..' &&
-      !path.isAbsolute(relative))
-  );
-}
-
-function pathsOverlap(left: string, right: string): boolean {
-  return isPathWithin(left, right) || isPathWithin(right, left);
-}
-
 /**
  * Select the most-specific matching root. This prevents a broad writable root
  * from overriding a nested read-only root merely because it appears first.
@@ -386,7 +373,7 @@ export function findAllowedRoot(
   let selected: { root: AllowedRoot; realRoot: string } | null = null;
   for (const root of allowedRoots) {
     const realRoot = getRealPath(expandPath(root.path));
-    if (!realRoot || !isPathWithin(realRoot, realPath)) continue;
+    if (!realRoot || !isPathInside(realPath, realRoot)) continue;
     if (!selected || realRoot.length > selected.realRoot.length) {
       selected = { root, realRoot };
     }
@@ -462,7 +449,7 @@ export function isHostMountNavigationPathAllowed(
   protectedPaths: string[] = getProtectedHostPaths(),
 ): boolean {
   for (const protectedPath of protectedPaths) {
-    if (isPathWithin(protectedPath, realPath)) return false;
+    if (isPathInside(realPath, protectedPath)) return false;
   }
   return !realPath
     .split(path.sep)
