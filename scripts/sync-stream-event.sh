@@ -100,6 +100,10 @@ sync_file "$ROOT/shared/automation.ts" "$ROOT/container/agent-runner/src/automat
 sync_file "$ROOT/shared/workspace-root-problems.ts" "$ROOT/src/workspace-root-problems.ts"
 sync_file "$ROOT/shared/workspace-root-problems.ts" "$ROOT/web/src/lib/workspace-root-problems.ts"
 
+# --- Office preview: the extensions the server converts and the Web offers ---
+sync_file "$ROOT/shared/office-extensions.ts" "$ROOT/src/office-extensions.ts"
+sync_file "$ROOT/shared/office-extensions.ts" "$ROOT/web/src/lib/office-extensions.ts"
+
 # --- Team mode shapes (3 targets: backend, web and agent-runner) ---
 for target in \
   "$ROOT/src/work-items.ts" \

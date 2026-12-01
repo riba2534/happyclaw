@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 
 import { DATA_DIR } from './config.js';
 import { logger } from './logger.js';
+import { OFFICE_EXTENSIONS } from './office-extensions.js';
 
 /**
  * Office 文件预览：把 docx/xlsx/pptx 等转成 PDF（按源文件内容的 sha256 缓存），
@@ -32,19 +33,6 @@ import { logger } from './logger.js';
  * OFFICE_PREVIEW_TIMEOUT_MS（转换超时，默认 60000）、
  * OFFICE_PREVIEW_CACHE_MAX_MB（缓存总量上限，默认 1024）。
  */
-
-// 前端 web/src/components/chat/OfficePreview.tsx 的 OFFICE_EXTENSIONS 是同一份列表。
-export const OFFICE_PREVIEW_EXTENSIONS = new Set([
-  'doc',
-  'docx',
-  'xls',
-  'xlsx',
-  'ppt',
-  'pptx',
-  'odt',
-  'ods',
-  'odp',
-]);
 
 /** 同时进行的转换数。每次 soffice 运行都有自己的 UserInstallation，可以并发。 */
 export const OFFICE_PREVIEW_MAX_ACTIVE = 2;
@@ -77,7 +65,7 @@ export class OfficePreviewError extends Error {
 }
 
 export function isOfficePreviewExtension(ext: string): boolean {
-  return OFFICE_PREVIEW_EXTENSIONS.has(ext.toLowerCase());
+  return OFFICE_EXTENSIONS.has(ext.toLowerCase());
 }
 
 function positiveInt(value: string | undefined, fallback: number): number {
