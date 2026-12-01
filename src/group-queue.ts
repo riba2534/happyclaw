@@ -1728,17 +1728,7 @@ export class GroupQueue {
       }
     }
     const completedQueryId = state.queryId;
-    state.queryInFlight = false;
-    state.ipcOwedSinceAt = null;
-    state.queryOpening = null;
-    state.ipcAppendedSinceAt = null;
-    state.backgroundHoldQueryId = null;
-    state.backgroundHoldSince = null;
-    state.queryId = null;
-    state.queryStartedAt = null;
-    state.announcedQueryId = null;
-    state.pendingInterruptQueryId = null;
-    state.currentQueryCoveredMessageIds = new Set();
+    this.clearQueryState(state);
     state.idleSince = Date.now();
     state.idleFromContinuation = options?.preserveIpcDebt === true;
     if (state.closing === 'after_query') this.closeStdin(groupJid);
@@ -1754,6 +1744,21 @@ export class GroupQueue {
     }
     // Work already waiting for a container slot can take this one now.
     if (this.waitingGroups.size > 0) this.reclaimIdleContainerRunner();
+  }
+
+  /** Forget the query a lane was serving: it ended, or its runner did. */
+  private clearQueryState(state: GroupState): void {
+    state.queryInFlight = false;
+    state.ipcOwedSinceAt = null;
+    state.queryOpening = null;
+    state.ipcAppendedSinceAt = null;
+    state.backgroundHoldQueryId = null;
+    state.backgroundHoldSince = null;
+    state.queryId = null;
+    state.queryStartedAt = null;
+    state.announcedQueryId = null;
+    state.pendingInterruptQueryId = null;
+    state.currentQueryCoveredMessageIds = new Set();
   }
 
   getActiveQueryId(groupJid: string): string | null {
@@ -3212,17 +3217,7 @@ export class GroupQueue {
       state.activeTask = null;
       state.drainSentinelWritten = false;
       state.lastActivityAt = null;
-      state.ipcOwedSinceAt = null;
-      state.queryOpening = null;
-      state.ipcAppendedSinceAt = null;
-      state.backgroundHoldQueryId = null;
-      state.backgroundHoldSince = null;
-      state.queryInFlight = false;
-      state.queryId = null;
-      state.queryStartedAt = null;
-      state.announcedQueryId = null;
-      state.pendingInterruptQueryId = null;
-      state.currentQueryCoveredMessageIds = new Set();
+      this.clearQueryState(state);
       try {
         this.onRunnerQueryTeardownFn?.(groupJid);
       } catch (err) {
