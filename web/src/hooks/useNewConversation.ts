@@ -78,11 +78,17 @@ export function useNewConversation() {
       target = 'current',
       replace = false,
       create,
+      wanted = () => true,
     }: {
       target?: NewConversationTarget;
       replace?: boolean;
       /** Always create one, with these options (the new-session dialog). */
       create?: NewSessionOptions;
+      /**
+       * Asked before creating one and before opening it: false gives up
+       * (the user has gone elsewhere meanwhile).
+       */
+      wanted?: () => boolean;
     } = {}): Promise<boolean> => {
       const state = useChatStore.getState();
       const targetJid = newConversationWorkspace(
@@ -106,8 +112,9 @@ export function useNewConversation() {
           current.agentMessages,
         );
       }
+      if (!wanted()) return false;
       const session = reusable ?? (await createSession(targetJid, create));
-      if (!session) return false;
+      if (!session || !wanted()) return false;
       openWorkspaceSession(navigate, group, session.id, { replace });
       requestComposerFocus();
       return true;

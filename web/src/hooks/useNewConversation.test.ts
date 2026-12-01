@@ -178,4 +178,45 @@ describe('starting a new conversation', () => {
       { replace: false },
     );
   });
+
+  test('gives up, creating and opening nothing, once it is no longer wanted', async () => {
+    const state = {
+      groups,
+      agents: {} as Record<string, AgentInfo[]>,
+      activeAgentTab: {},
+      agentMessages: {},
+      loadAgents: vi.fn(async () => {
+        state.agents = { 'web:work': [] };
+      }),
+    };
+    getState.mockReturnValue(state);
+    let start!: ReturnType<typeof useNewConversation>['startNewConversation'];
+    function Probe() {
+      start = useNewConversation().startNewConversation;
+      return null;
+    }
+    await act(async () => {
+      createRoot(document.createElement('div')).render(createElement(Probe));
+    });
+    createSession.mockClear();
+    openWorkspaceSession.mockClear();
+
+    // Left while the list loaded.
+    expect(
+      await start({ target: { jid: 'web:work' }, wanted: () => false }),
+    ).toBe(false);
+    expect(createSession).not.toHaveBeenCalled();
+
+    // Left while the session was being created: it is kept, not opened.
+    let wanted = true;
+    createSession.mockImplementationOnce(async () => {
+      wanted = false;
+      return session('made');
+    });
+    expect(
+      await start({ target: { jid: 'web:work' }, wanted: () => wanted }),
+    ).toBe(false);
+    expect(createSession).toHaveBeenCalledTimes(1);
+    expect(openWorkspaceSession).not.toHaveBeenCalled();
+  });
 });

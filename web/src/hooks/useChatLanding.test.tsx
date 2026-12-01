@@ -2,7 +2,14 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useNavigate,
+  useParams,
+  type NavigateFunction,
+} from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { AgentInfo, GroupInfo } from '../types';
@@ -12,7 +19,9 @@ import type { AgentInfo, GroupInfo } from '../types';
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
 const { startNewConversation, openWorkspaceSession } = vi.hoisted(() => ({
-  startNewConversation: vi.fn(async () => true),
+  startNewConversation: vi.fn(
+    async (_options: { wanted: () => boolean }): Promise<boolean> => true,
+  ),
   openWorkspaceSession: vi.fn(),
 }));
 
@@ -59,11 +68,13 @@ const session = (id: string): AgentInfo => ({
 
 let root: Root | null = null;
 let landed = false;
+let navigate!: NavigateFunction;
 
 /** `/chat` lands while no workspace is in the URL, as on a desktop. */
 function Probe() {
   const { groupFolder } = useParams<{ groupFolder?: string }>();
   landed = useChatLanding(!groupFolder);
+  navigate = useNavigate();
   return null;
 }
 
@@ -82,7 +93,12 @@ async function renderAt(path: string) {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  useChatStore.setState({ groups: {}, groupsLoaded: false, agents: {} });
+  useChatStore.setState({
+    groups: {},
+    groupsLoaded: false,
+    agents: {},
+    loadAgents: vi.fn(async () => undefined),
+  });
 });
 
 afterEach(() => {
@@ -117,5 +133,54 @@ describe('opening the app on a desktop', () => {
       { replace: true },
     );
     expect(landed).toBe(true);
+  });
+
+  test('gives up when the user opens a workspace while it loads', async () => {
+    let answer!: () => void;
+    useChatStore.setState({
+      groups: { [HOME]: home },
+      groupsLoaded: true,
+      loadAgents: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            answer = () => {
+              useChatStore.setState({ agents: { [HOME]: [session('s1')] } });
+              resolve();
+            };
+          }),
+      ),
+    });
+    await renderAt('/chat');
+    await act(async () => {
+      navigate('/chat/work');
+    });
+    await act(async () => answer());
+    expect(openWorkspaceSession).not.toHaveBeenCalled();
+    expect(startNewConversation).not.toHaveBeenCalled();
+  });
+
+  test('a new conversation it starts in Home is no longer wanted once the user leaves', async () => {
+    useChatStore.setState({
+      groups: { [HOME]: home },
+      groupsLoaded: true,
+      agents: { [HOME]: [] },
+    });
+    // It is still creating when the user leaves.
+    let wanted!: () => boolean;
+    startNewConversation.mockImplementationOnce(
+      (options) =>
+        new Promise<boolean>(() => {
+          wanted = options.wanted;
+        }),
+    );
+    await renderAt('/chat');
+    expect(startNewConversation).toHaveBeenCalledWith(
+      expect.objectContaining({ target: { jid: HOME }, replace: true }),
+    );
+    expect(wanted()).toBe(true);
+    await act(async () => {
+      navigate('/chat/work');
+    });
+    expect(wanted()).toBe(false);
   });
 });
