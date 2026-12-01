@@ -4742,11 +4742,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
           `/api/groups/${encodeURIComponent(jid)}/agents`,
         );
         set((s) => {
-          const visibleAgents = data.agents.filter(
-            (a) =>
-              a.kind === 'conversation' ||
-              (a.kind === 'spawn' && a.status !== 'completed'),
+          // title_generating comes only with status updates; a reload keeps
+          // it while the title it waits for has not been written yet.
+          const previous = new Map(
+            (s.agents[jid] ?? []).map((a) => [a.id, a] as const),
           );
+          const visibleAgents = data.agents
+            .filter(
+              (a) =>
+                a.kind === 'conversation' ||
+                (a.kind === 'spawn' && a.status !== 'completed'),
+            )
+            .map((a) => {
+              const prev = previous.get(a.id);
+              return prev?.title_generating &&
+                a.title_generating === undefined &&
+                prev.name === a.name
+                ? { ...a, title_generating: true }
+                : a;
+            });
           const open = s.activeAgentTab[jid];
           return {
             agents: { ...s.agents, [jid]: visibleAgents },

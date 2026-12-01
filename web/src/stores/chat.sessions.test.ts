@@ -232,6 +232,37 @@ describe('a workspace whose sessions the server has not listed', () => {
     ]);
   });
 
+  it('keeps a title being generated across a reload until the title is written', async () => {
+    apiGetMock.mockResolvedValueOnce({ agents: [session('s7')] });
+    await useChatStore.getState().loadAgents(OTHER);
+    useChatStore
+      .getState()
+      .handleAgentStatus(
+        OTHER,
+        's7',
+        'running',
+        session('s7').name,
+        '',
+        undefined,
+        'conversation',
+        true,
+      );
+
+    apiGetMock.mockResolvedValueOnce({ agents: [session('s7')] });
+    await useChatStore.getState().loadAgents(OTHER, { force: true });
+    expect(useChatStore.getState().agents[OTHER][0].title_generating).toBe(
+      true,
+    );
+
+    apiGetMock.mockResolvedValueOnce({
+      agents: [session('s7', { name: '整理周报' })],
+    });
+    await useChatStore.getState().loadAgents(OTHER, { force: true });
+    expect(
+      useChatStore.getState().agents[OTHER][0].title_generating,
+    ).toBeUndefined();
+  });
+
   it('keeps no list made up from a session created, renamed or pinned there', async () => {
     apiPostMock.mockResolvedValueOnce({ session: session('s9') });
     apiPatchMock.mockResolvedValue({ success: true, pinned_at: null });

@@ -19,6 +19,10 @@ interface ShareCardRendererProps {
 
 const MAX_HEIGHT = 20000;
 
+// The card is an exported image laid out at a fixed pixel width, so its
+// header and footer use fixed pixel font sizes rather than the role tokens,
+// which follow the app's root size; the colours come from .share-card-palette.
+
 /**
  * Override styles for the share card content area.
  * Tables are allowed to expand the card width (up to MAX_WIDTH).
