@@ -2,7 +2,6 @@ import type { AvailableImGroup } from '../types';
 import { getImChannelCapabilities } from '../constants/im-capabilities';
 import { apiErrorBody } from './error';
 
-/** Binding destination is independent of audience and mention activation. */
 /**
  * What a bind refused with `session_not_bindable` says; null for any other
  * failure.
@@ -13,6 +12,7 @@ export function notBindableMessage(err: unknown): string | null {
     : null;
 }
 
+/** Binding destination is independent of audience and mention activation. */
 export function resolveBindingTargetType(
   group: AvailableImGroup,
 ): 'workspace' | 'session' | null {
