@@ -114,6 +114,49 @@ function formatEpochReset(value: number | undefined): string | null {
   return formatResetTime(new Date(milliseconds).toISOString());
 }
 
+/** One usage window as a card: its figure, a bar and an optional footnote. */
+function UsageMeter({
+  label,
+  figure,
+  bar,
+  footnote,
+}: {
+  label: string;
+  figure: string;
+  /** The bar's width and the share used that colours it, in percent. */
+  bar: { width: number; used: number } | null;
+  footnote?: string | null;
+}) {
+  return (
+    <div className="min-w-0 rounded-lg bg-muted/50 px-2.5 py-2">
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <span
+          className="truncate text-micro font-medium text-muted-foreground"
+          title={label}
+        >
+          {label}
+        </span>
+        <span className="shrink-0 font-mono text-micro text-muted-foreground tabular-nums">
+          {figure}
+        </span>
+      </div>
+      <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-foreground/10">
+        {bar && (
+          <div
+            className={`h-full rounded-full transition-all ${barColor(bar.used)}`}
+            style={{ width: `${bar.width}%` }}
+          />
+        )}
+      </div>
+      {footnote && (
+        <div className="mt-1 truncate text-micro text-faint-foreground">
+          {footnote}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function UsageColumn({
   label,
   bucket,
@@ -126,32 +169,12 @@ function UsageColumn({
   const pct = clampUsagePercentage(bucket.utilization);
   const reset = formatResetTime(bucket.resets_at);
   return (
-    <div className="min-w-0 rounded-lg bg-muted/50 px-2.5 py-2">
-      <div className="flex min-w-0 items-center justify-between gap-2">
-        <span
-          className="truncate text-micro font-medium text-muted-foreground"
-          title={label}
-        >
-          {label}
-        </span>
-        <span className="shrink-0 font-mono text-micro text-muted-foreground tabular-nums">
-          {pct === null ? '—' : `${Math.round(pct)}%`}
-        </span>
-      </div>
-      <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-foreground/10">
-        {pct !== null && (
-          <div
-            className={`h-full rounded-full transition-all ${barColor(pct)}`}
-            style={{ width: `${pct}%` }}
-          />
-        )}
-      </div>
-      {(reset || detail) && (
-        <div className="mt-1 truncate text-micro text-faint-foreground">
-          {detail ?? (reset ? `${reset} 后重置` : null)}
-        </div>
-      )}
-    </div>
+    <UsageMeter
+      label={label}
+      figure={pct === null ? '—' : `${Math.round(pct)}%`}
+      bar={pct === null ? null : { width: pct, used: pct }}
+      footnote={detail ?? (reset ? `${reset} 后重置` : null)}
+    />
   );
 }
 
@@ -296,38 +319,21 @@ function QuotaWindowColumn({ quota }: { quota: MagpieQuotaWindow }) {
     ? null
     : clampUsagePercentage(quota.remaining);
   const reset = formatResetTime(quota.resetsAt);
-  const label = quota.name || '额度';
   return (
-    <div className="min-w-0 rounded-lg bg-muted/50 px-2.5 py-2">
-      <div className="flex min-w-0 items-center justify-between gap-2">
-        <span
-          className="truncate text-micro font-medium text-muted-foreground"
-          title={label}
-        >
-          {label}
-        </span>
-        <span className="shrink-0 font-mono text-micro text-muted-foreground tabular-nums">
-          {quota.unlimited
-            ? '不限量'
-            : remaining === null
-              ? '—'
-              : `剩余 ${Math.round(remaining)}%`}
-        </span>
-      </div>
-      <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-foreground/10">
-        {remaining !== null && (
-          <div
-            className={`h-full rounded-full transition-all ${barColor(100 - remaining)}`}
-            style={{ width: `${remaining}%` }}
-          />
-        )}
-      </div>
-      {reset && (
-        <div className="mt-1 truncate text-micro text-faint-foreground">
-          {reset} 后重置
-        </div>
-      )}
-    </div>
+    <UsageMeter
+      label={quota.name || '额度'}
+      figure={
+        quota.unlimited
+          ? '不限量'
+          : remaining === null
+            ? '—'
+            : `剩余 ${Math.round(remaining)}%`
+      }
+      bar={
+        remaining === null ? null : { width: remaining, used: 100 - remaining }
+      }
+      footnote={reset ? `${reset} 后重置` : null}
+    />
   );
 }
 
