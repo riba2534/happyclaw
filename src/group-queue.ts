@@ -8,7 +8,7 @@ import { getSystemSettings } from './runtime-config.js';
 import { logger } from './logger.js';
 import { resolveFeishuCliBoundAccountId } from './feishu-cli-runtime.js';
 import { isIpcInputPayloadFilename } from './ipc-delivery-recovery.js';
-import { agentIdOfJid, sessionIpcDir } from './utils.js';
+import { agentIdOfJid, sessionIpcDir, stripVirtualJidSuffix } from './utils.js';
 import {
   BACKGROUND_HOLD_MAX_MS,
   type RunnerRuntime,
@@ -466,11 +466,6 @@ export class GroupQueue {
     return state;
   }
 
-  private getMutationBaseJid(groupJid: string): string {
-    const agentSep = groupJid.indexOf('#agent:');
-    return agentSep >= 0 ? groupJid.slice(0, agentSep) : groupJid;
-  }
-
   /**
    * Every session lane the queue holds for a workspace JID. Unlike
    * listDescendantJids it includes lanes whose only work is an armed retry.
@@ -483,7 +478,7 @@ export class GroupQueue {
   private getMutationPauseKey(groupJid: string): string {
     const stamped = this.groups.get(groupJid)?.mutationKey;
     if (stamped) return stamped;
-    const baseJid = this.getMutationBaseJid(groupJid);
+    const baseJid = stripVirtualJidSuffix(groupJid);
     return (
       this.mutationBaseKeyAliases.get(baseJid) ??
       this.getSerializationKey(baseJid)
@@ -526,7 +521,7 @@ export class GroupQueue {
     for (const jid of groupJids) {
       const key = this.getMutationPauseKey(jid);
       this.getGroup(jid).mutationKey = key;
-      this.mutationBaseKeyAliases.set(this.getMutationBaseJid(jid), key);
+      this.mutationBaseKeyAliases.set(stripVirtualJidSuffix(jid), key);
       let sourceBlocks = this.runtimeSafetyBlocks.get(key);
       if (!sourceBlocks) {
         sourceBlocks = new Map<string, string>();
@@ -612,7 +607,7 @@ export class GroupQueue {
         groupJids.map((jid) => {
           const key = this.getMutationPauseKey(jid);
           this.getGroup(jid).mutationKey = key;
-          this.mutationBaseKeyAliases.set(this.getMutationBaseJid(jid), key);
+          this.mutationBaseKeyAliases.set(stripVirtualJidSuffix(jid), key);
           return key;
         }),
       ),
@@ -1728,17 +1723,7 @@ export class GroupQueue {
       }
     }
     const completedQueryId = state.queryId;
-    state.queryInFlight = false;
-    state.ipcOwedSinceAt = null;
-    state.queryOpening = null;
-    state.ipcAppendedSinceAt = null;
-    state.backgroundHoldQueryId = null;
-    state.backgroundHoldSince = null;
-    state.queryId = null;
-    state.queryStartedAt = null;
-    state.announcedQueryId = null;
-    state.pendingInterruptQueryId = null;
-    state.currentQueryCoveredMessageIds = new Set();
+    this.clearQueryState(state);
     state.idleSince = Date.now();
     state.idleFromContinuation = options?.preserveIpcDebt === true;
     if (state.closing === 'after_query') this.closeStdin(groupJid);
@@ -1754,6 +1739,21 @@ export class GroupQueue {
     }
     // Work already waiting for a container slot can take this one now.
     if (this.waitingGroups.size > 0) this.reclaimIdleContainerRunner();
+  }
+
+  /** Forget the query a lane was serving: it ended, or its runner did. */
+  private clearQueryState(state: GroupState): void {
+    state.queryInFlight = false;
+    state.ipcOwedSinceAt = null;
+    state.queryOpening = null;
+    state.ipcAppendedSinceAt = null;
+    state.backgroundHoldQueryId = null;
+    state.backgroundHoldSince = null;
+    state.queryId = null;
+    state.queryStartedAt = null;
+    state.announcedQueryId = null;
+    state.pendingInterruptQueryId = null;
+    state.currentQueryCoveredMessageIds = new Set();
   }
 
   getActiveQueryId(groupJid: string): string | null {
@@ -2497,15 +2497,7 @@ export class GroupQueue {
    */
   closeStdin(groupJid: string): void {
     const state = this.resolveActiveState(groupJid);
-    if (!state) return;
-
-    const inputDir = this.resolveIpcInputDir(state);
-    try {
-      fs.mkdirSync(inputDir, { recursive: true });
-      fs.writeFileSync(path.join(inputDir, '_close'), '');
-    } catch {
-      // ignore
-    }
+    if (state) this.writeInputSentinel(state, '_close');
   }
 
   /**
@@ -2690,45 +2682,22 @@ export class GroupQueue {
    * one-answer semantics.
    */
   private writeDrainSentinel(state: ActiveGroupState): boolean {
+    return this.writeInputSentinel(state, '_drain');
+  }
+
+  /** Write an empty control file into the runner's IPC input directory. */
+  private writeInputSentinel(
+    state: ActiveGroupState,
+    name: '_close' | '_drain',
+  ): boolean {
     const inputDir = this.resolveIpcInputDir(state);
     try {
       fs.mkdirSync(inputDir, { recursive: true });
-      fs.writeFileSync(path.join(inputDir, '_drain'), '');
+      fs.writeFileSync(path.join(inputDir, name), '');
       return true;
     } catch {
       return false;
     }
-  }
-
-  /**
-   * Close all active containers/processes so they restart with fresh credentials.
-   * Called after OAuth token refresh to ensure running agents pick up new tokens.
-   */
-  closeAllActiveForCredentialRefresh(): number {
-    let closed = 0;
-    for (const [jid, state] of this.groups) {
-      if (state.active && hasRunnerIpc(state)) {
-        const inputDir = this.resolveIpcInputDir(state);
-        try {
-          fs.mkdirSync(inputDir, { recursive: true });
-          fs.writeFileSync(path.join(inputDir, '_close'), '');
-          closed++;
-          logger.info(
-            { groupJid: jid, groupFolder: state.groupFolder },
-            'Sent close signal for credential refresh',
-          );
-        } catch {
-          // ignore
-        }
-      }
-    }
-    if (closed > 0) {
-      logger.info(
-        { closed },
-        'Closed active containers/processes for credential refresh',
-      );
-    }
-    return closed;
   }
 
   /**
@@ -3243,17 +3212,7 @@ export class GroupQueue {
       state.activeTask = null;
       state.drainSentinelWritten = false;
       state.lastActivityAt = null;
-      state.ipcOwedSinceAt = null;
-      state.queryOpening = null;
-      state.ipcAppendedSinceAt = null;
-      state.backgroundHoldQueryId = null;
-      state.backgroundHoldSince = null;
-      state.queryInFlight = false;
-      state.queryId = null;
-      state.queryStartedAt = null;
-      state.announcedQueryId = null;
-      state.pendingInterruptQueryId = null;
-      state.currentQueryCoveredMessageIds = new Set();
+      this.clearQueryState(state);
       try {
         this.onRunnerQueryTeardownFn?.(groupJid);
       } catch (err) {
@@ -3533,15 +3492,11 @@ export class GroupQueue {
     // 主动写 _close sentinel：runner 的 query() loop 一直在等 IPC 输入，
     // 没有 sentinel 就需要等到 grace 用完再被 SIGTERM/docker stop 强制结束。
     // 写入后 agent 看到 sentinel 自然 break loop、走 finally 清理、conversation
-    // archive 完成。和 closeAllActiveForCredentialRefresh 的策略一致。
+    // archive 完成。
+    // Best effort: a failed write falls back to SIGTERM/docker stop later.
     for (const [, state] of this.groups) {
-      if (!state.active || !hasRunnerIpc(state)) continue;
-      const inputDir = this.resolveIpcInputDir(state);
-      try {
-        fs.mkdirSync(inputDir, { recursive: true });
-        fs.writeFileSync(path.join(inputDir, '_close'), '');
-      } catch {
-        // best effort — fall back to SIGTERM/docker stop later
+      if (state.active && hasRunnerIpc(state)) {
+        this.writeInputSentinel(state, '_close');
       }
     }
 

@@ -191,7 +191,6 @@ interface Scope {
   ownerIsAdmin: boolean;
   /** The turn is the owner's own; otherwise the view is clamped. */
   ownerTurn: boolean;
-  isHome: boolean;
   /** The calling session and its workspace. */
   self: SubAgent;
   own: WorkspaceRef;
@@ -303,7 +302,6 @@ function resolveScope(
     ownerId: owner.id,
     ownerIsAdmin,
     ownerTurn: caller.ownerTurn(inputTurnId),
-    isHome: !!group.is_home,
     self,
     own: {
       jid: self.chat_jid,
@@ -351,7 +349,7 @@ function ownerWorkspaces(scope: Scope): WorkspaceRef[] {
  */
 function workspaceForSpec(scope: Scope, spec: string): WorkspaceRef {
   if (findWorkspaceBySpec([scope.own], spec)) return scope.own;
-  if (!scope.isHome) fail(NOT_FOUND);
+  if (!scope.own.isHome) fail(NOT_FOUND);
   if (!scope.ownerTurn) fail(OWNER_TURN_REQUIRED);
   return findWorkspaceBySpec(ownerWorkspaces(scope), spec) ?? fail(NOT_FOUND);
 }
@@ -626,7 +624,6 @@ function matchesFilter(item: Classified, filter: StateFilter): boolean {
 }
 
 function workspaceSessions(
-  scope: Scope,
   snapshot: Snapshot,
   workspace: WorkspaceRef,
 ): SubAgent[] {
@@ -663,7 +660,7 @@ function sessionList(
 
   let workspaces: WorkspaceRef[];
   if (allWorkspaces) {
-    if (!scope.isHome) fail(NOT_FOUND);
+    if (!scope.own.isHome) fail(NOT_FOUND);
     if (!scope.ownerTurn) fail(OWNER_TURN_REQUIRED);
     workspaces = ownerWorkspaces(scope);
   } else if (workspaceSpec) {
@@ -681,7 +678,7 @@ function sessionList(
       deps,
       scope,
       snapshot,
-      workspaceSessions(scope, snapshot, workspace),
+      workspaceSessions(snapshot, workspace),
     );
     const counts: Record<string, number> = {
       total: classified.length,
@@ -757,14 +754,7 @@ function resolveSession(
   snapshot: Snapshot,
   spec: string,
 ): { agent: SubAgent; workspace: WorkspaceRef } {
-  const inWorkspace = (
-    workspace: WorkspaceRef,
-    sessionSpec: string,
-  ): SubAgent => {
-    const matches = findSessionsBySpec(
-      workspaceSessions(scope, snapshot, workspace),
-      sessionSpec,
-    );
+  const pick = (matches: SubAgent[]): SubAgent => {
     if (matches.length === 0) fail(NOT_FOUND);
     if (matches.length > 1) {
       // Names can come from anyone's messages: they travel as data, which
@@ -785,17 +775,22 @@ function resolveSession(
   // A session name may itself contain a slash: try the whole spec in the
   // calling workspace before reading it as <工作区>/<会话>.
   const direct = findSessionsBySpec(
-    workspaceSessions(scope, snapshot, scope.own),
+    workspaceSessions(snapshot, scope.own),
     spec,
   );
   if (direct.length > 0 || !spec.includes('/')) {
-    return { agent: inWorkspace(scope.own, spec), workspace: scope.own };
+    return { agent: pick(direct), workspace: scope.own };
   }
   const slash = spec.indexOf('/');
   const workspace = workspaceForSpec(scope, spec.slice(0, slash));
   const sessionSpec = spec.slice(slash + 1).trim();
   if (!sessionSpec) fail('请在 / 后写会话短 ID 或名称：<工作区>/<会话>。');
-  return { agent: inWorkspace(workspace, sessionSpec), workspace };
+  return {
+    agent: pick(
+      findSessionsBySpec(workspaceSessions(snapshot, workspace), sessionSpec),
+    ),
+    workspace,
+  };
 }
 
 interface TraceTool {

@@ -118,6 +118,7 @@ function automationDefaults(): Record<string, unknown> {
     sessionInspectDeps: {},
     // processAgentConversation's own: extracted callbacks close over it.
     teamRole: null,
+    flushDeferredReplyCursors: () => {},
     resolveTeamRoute: () => null,
     afterTeamMessageStored: () => {},
     followupCopyIdsOf: () => [],

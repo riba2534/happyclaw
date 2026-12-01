@@ -137,6 +137,7 @@ function host(inputs: Record<string, AgentBuilderPersistedInput>) {
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
   };
   const harness = createRuntimeSourceHarness(globals);
+  harness.install('buildWorkspaceOwnerIdentityLookup');
   harness.install('processTaskIpc');
   /**
    * A signed create naming `turnId`, from a runner whose launch admitted
