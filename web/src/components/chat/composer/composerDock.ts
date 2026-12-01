@@ -25,6 +25,20 @@ export interface ComposerDockApi {
 
 export const ComposerDockContext = createContext<ComposerDockApi | null>(null);
 
+/** The phone dock sits 8px above the safe area, or above the keyboard. */
+export const DOCK_LIFT =
+  'max(calc(var(--safe-bottom, 0px) + 8px), calc(var(--keyboard-height, 0px) + 8px))';
+
+/**
+ * The composer's bottom padding outside the centered layout; the editor's
+ * loading frame (LazyMessageInput) uses it too, so nothing moves on arrival.
+ */
+export function composerPaddingBottom(dock: boolean): string {
+  return dock
+    ? DOCK_LIFT
+    : 'max(0.75rem, var(--safe-bottom, 0px), var(--keyboard-height, 0px))';
+}
+
 /** The composer around this control; null outside one. */
 export function useComposerDock(): ComposerDockApi | null {
   return useContext(ComposerDockContext);

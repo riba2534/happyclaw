@@ -4,6 +4,7 @@ import { BookmarkCheck, Hourglass } from 'lucide-react';
 
 import { memoryPageHref } from '@/features/workspace-memory/model';
 import { memoryReceipts } from '@/features/workspace-memory/receipts';
+import { workspaceJidOf } from '@/lib/session-jid';
 import type { StreamingStep } from '@/lib/stream-steps';
 
 /**
@@ -20,7 +21,7 @@ export function MemoryReceipts({
 }) {
   const receipts = useMemo(() => memoryReceipts(steps), [steps]);
   if (receipts.length === 0) return null;
-  const workspaceJid = groupJid.replace(/#agent:.*$/, '');
+  const workspaceJid = workspaceJidOf(groupJid);
   return (
     <div data-hc-memory-receipts="" className="mt-1 flex flex-wrap gap-1.5">
       {receipts.map((receipt) => {

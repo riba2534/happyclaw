@@ -25,6 +25,7 @@ import type {
   StorageSource,
   StorageSourceMount,
 } from './types.js';
+import { isRecord } from './is-record.js';
 
 const SOURCE_ID_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 // Host names, IPv4 and bare IPv6 addresses; nothing that could end an option.
@@ -42,10 +43,6 @@ export function isStorageSourceMount(
   mount: AdditionalMount,
 ): mount is StorageSourceMount {
   return 'source' in mount;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function optionalString(

@@ -19,6 +19,7 @@ import {
   type CodexVerbosity,
 } from './model-catalog.js';
 import { decodeReasoningSignature } from './reasoning-signature.js';
+import { isRecord } from '../is-record.js';
 
 type Json = Record<string, unknown>;
 
@@ -65,10 +66,6 @@ export interface ResponsesRequest {
    * system prompt as a developer input item.
    */
   instructions?: string;
-}
-
-function isRecord(value: unknown): value is Json {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function contentBlocks(content: unknown): Array<Json> {

@@ -50,7 +50,6 @@ const db = await import('../src/db.js');
 const runtimeConfig = await import('../src/runtime-config.js');
 const quotaObservation = await import('../src/provider-quota-observation.js');
 
-const closeAllActiveForCredentialRefresh = vi.fn(() => 0);
 const drainProviderRunnersForCredentialRefresh = vi.fn(() => 0);
 const app = web.createAppForTest({
   queue: {
@@ -58,7 +57,6 @@ const app = web.createAppForTest({
     listDescendantJids: () => [],
     pauseGroupsForMutation: () => ({ id: 0 }),
     resumeGroupsAfterMutation: vi.fn(),
-    closeAllActiveForCredentialRefresh,
     drainProviderRunnersForCredentialRefresh,
   },
   getRegisteredGroups: () => ({}),
@@ -78,7 +76,6 @@ beforeAll(() => {
 afterEach(() => {
   globalThis.fetch = originalFetch;
   quotaObservation.clearAllProviderQuotaObservations();
-  closeAllActiveForCredentialRefresh.mockClear();
   drainProviderRunnersForCredentialRefresh.mockClear();
 });
 
@@ -531,7 +528,6 @@ describe('Claude provider usage route', () => {
     expect(drainProviderRunnersForCredentialRefresh).toHaveBeenCalledWith(
       provider.id,
     );
-    expect(closeAllActiveForCredentialRefresh).not.toHaveBeenCalled();
     expect(
       runtimeConfig.getProviders().find((item) => item.id === provider.id)
         ?.claudeOAuthCredentials,

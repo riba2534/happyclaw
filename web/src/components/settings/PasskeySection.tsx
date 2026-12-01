@@ -17,7 +17,7 @@ import { ListGroup, ListRow } from '@/components/common/ListRow';
 import { PasswordInput } from '@/components/common/PasswordInput';
 import { api } from '../../api/client';
 import { authErrorCode, authErrorMessage } from '../../lib/auth-errors';
-import { isIpHost } from '../../lib/passkey-host';
+import { passkeyUnavailableReason } from '../../lib/passkey-host';
 import { SettingsSection } from './SettingsLayout';
 import { CodeInput } from './TwoFactorSection';
 
@@ -86,20 +86,13 @@ export function PasskeySection({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const supported =
-    typeof window !== 'undefined' &&
-    typeof window.PublicKeyCredential === 'function';
-  const unavailable = isIpHost(window.location.hostname)
-    ? 'ip_host'
-    : !window.isSecureContext
-      ? 'insecure'
-      : !supported
-        ? 'unsupported'
-        : list?.unavailable_reason === 'ip_host' ||
-            list?.unavailable_reason === 'insecure' ||
-            list?.unavailable_reason === 'not_allowed'
-          ? list.unavailable_reason
-          : null;
+  const unavailable =
+    passkeyUnavailableReason() ??
+    (list?.unavailable_reason === 'ip_host' ||
+    list?.unavailable_reason === 'insecure' ||
+    list?.unavailable_reason === 'not_allowed'
+      ? list.unavailable_reason
+      : null);
   const needsCode =
     mode?.kind === 'add' && (!!list?.two_factor_enabled || codeRequired);
 

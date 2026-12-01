@@ -4,20 +4,8 @@ import { FileEntry, toBase64Url, workspaceFilesUrl } from '../../stores/files';
 import { withBasePath } from '../../utils/url';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/common/IconButton';
+import { OFFICE_EXTENSIONS } from '@/lib/office-extensions';
 import { PreviewDialog } from './PreviewDialog';
-
-// 与后端 office-preview.ts 的 OFFICE_PREVIEW_EXTENSIONS 保持一致
-export const OFFICE_EXTENSIONS = new Set([
-  'doc',
-  'docx',
-  'xls',
-  'xlsx',
-  'ppt',
-  'pptx',
-  'odt',
-  'ods',
-  'odp',
-]);
 
 export function isOfficeFile(name: string): boolean {
   const dot = name.lastIndexOf('.');

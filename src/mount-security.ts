@@ -30,6 +30,7 @@ import type {
   MountAllowlist,
   StorageSource,
 } from './types.js';
+import { isRecord } from './is-record.js';
 
 export const MAX_ADDITIONAL_MOUNTS = 8;
 export const ADDITIONAL_MOUNT_CONTAINER_ROOT = '/workspace/extra';
@@ -61,10 +62,6 @@ const SOCKET_COMPONENT_RE =
   /^(?:docker|podman|containerd|cri-dockerd)(?:[-._][^/]*)?\.sock$/i;
 
 let cachedAllowlistSignature: string | null = null;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function unknownKeys(
   value: Record<string, unknown>,

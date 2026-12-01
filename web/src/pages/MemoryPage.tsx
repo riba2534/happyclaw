@@ -32,6 +32,7 @@ import { api, apiFetch } from '../api/client';
 import { useIsGuest } from '../stores/auth';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
+import { errorMessageOr } from '@/utils/error';
 import { randomUuid } from '@/utils/random-uuid';
 import { createUnsavedNavigationGuard } from '@/utils/unsaved-navigation';
 import { confirmDialog } from '@/stores/confirm';
@@ -136,14 +137,6 @@ function matchesQuery(item: WorkspaceMemoryItem, query: string): boolean {
     !needle ||
     `${item.title ?? ''}\n${item.content}`.toLocaleLowerCase().includes(needle)
   );
-}
-
-function getErrorMessage(error: unknown, fallback: string): string {
-  if (error && typeof error === 'object' && 'message' in error) {
-    const message = (error as { message?: unknown }).message;
-    if (typeof message === 'string' && message.trim()) return message;
-  }
-  return fallback;
 }
 
 function formatTime(value: string | null | undefined): string {
@@ -493,7 +486,7 @@ export function MemoryPage() {
       })
       .catch((error) => {
         if (!cancelled) {
-          setWorkspaceError(getErrorMessage(error, '工作区加载失败'));
+          setWorkspaceError(errorMessageOr(error, '工作区加载失败'));
         }
       })
       .finally(() => {
@@ -569,7 +562,7 @@ export function MemoryPage() {
         ) {
           return;
         }
-        setListError(getErrorMessage(error, '工作区记忆加载失败'));
+        setListError(errorMessageOr(error, '工作区记忆加载失败'));
       } finally {
         if (
           isCurrentWorkspace(workspaceJid, workspaceEpoch) &&
@@ -653,7 +646,7 @@ export function MemoryPage() {
           return;
         }
         setSearchHits([]);
-        toast.error(getErrorMessage(error, '搜索工作区记忆失败'));
+        toast.error(errorMessageOr(error, '搜索工作区记忆失败'));
       } finally {
         if (
           isCurrentWorkspace(workspaceJid, workspaceEpoch) &&
@@ -772,7 +765,7 @@ export function MemoryPage() {
         ) {
           return;
         }
-        toast.error(getErrorMessage(error, '记忆详情加载失败'));
+        toast.error(errorMessageOr(error, '记忆详情加载失败'));
       } finally {
         if (
           isCurrentWorkspace(workspaceJid, workspaceEpoch) &&
@@ -821,7 +814,7 @@ export function MemoryPage() {
       ) {
         return;
       }
-      toast.error(getErrorMessage(error, '修订记录加载失败'));
+      toast.error(errorMessageOr(error, '修订记录加载失败'));
     } finally {
       if (
         isCurrentWorkspace(workspaceJid, workspaceEpoch) &&
@@ -1011,7 +1004,7 @@ export function MemoryPage() {
         toast.error('这条记忆已不在待确认状态，请刷新后查看');
       } else {
         toast.error(
-          getErrorMessage(
+          errorMessageOr(
             error,
             answer === 'confirm' ? '确认记忆失败' : '拒绝记忆失败',
           ),
@@ -1099,7 +1092,7 @@ export function MemoryPage() {
       ) {
         return;
       }
-      toast.error(getErrorMessage(error, '创建工作区记忆失败'));
+      toast.error(errorMessageOr(error, '创建工作区记忆失败'));
     } finally {
       if (createGenerationRef.current === requestGeneration) {
         setCreating(false);
@@ -1165,7 +1158,7 @@ export function MemoryPage() {
       if (nextConflict) {
         setConflict(nextConflict);
       } else {
-        toast.error(getErrorMessage(error, '保存工作区记忆失败'));
+        toast.error(errorMessageOr(error, '保存工作区记忆失败'));
       }
     } finally {
       if (saveGenerationRef.current === requestGeneration) {
@@ -1221,7 +1214,7 @@ export function MemoryPage() {
         setForgetOpen(false);
         setConflict(nextConflict);
       } else {
-        toast.error(getErrorMessage(error, '忘记工作区记忆失败'));
+        toast.error(errorMessageOr(error, '忘记工作区记忆失败'));
       }
     } finally {
       if (forgetGenerationRef.current === requestGeneration) {

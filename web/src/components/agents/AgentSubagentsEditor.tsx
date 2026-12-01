@@ -19,6 +19,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
+import { FormError } from '@/components/common/FormError';
 import { IconButton } from '@/components/common/IconButton';
 import { ListGroup, ListRow } from '@/components/common/ListRow';
 import { SettingsField } from '@/components/settings/SettingsLayout';
@@ -469,14 +470,7 @@ function SubagentDialog({
                 保存智能体后生效；正在运行的会话会在本轮结束后换用新配置。
               </DialogDescription>
             </DialogHeader>
-            {error && (
-              <div
-                role="alert"
-                className="rounded-lg bg-error/10 px-3 py-2 text-body text-error"
-              >
-                {error}
-              </div>
-            )}
+            <FormError message={error} />
             <SettingsField
               label="名称"
               htmlFor="subagent-name"
