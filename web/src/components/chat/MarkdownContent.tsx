@@ -23,6 +23,7 @@ import { downloadFromUrl, downloadTextFile } from '../../utils/download';
 import { ImageLightbox } from './ImageLightbox';
 import { isOfficeFile, OfficePreview } from './OfficePreview';
 import { useFileStore } from '../../stores/files';
+import { workspaceJidOf } from '../../lib/session-jid';
 import {
   decodeMarkdownImagePath,
   resolveMarkdownDownloadHref,
@@ -549,7 +550,7 @@ function MarkdownLink({
   const isPhone = useIsPhone();
   const [preview, setPreview] = useState(false);
   const inPage = href?.startsWith('#') ?? false;
-  const baseJid = groupJid ? groupJid.replace(/#agent:.*$/, '') : '';
+  const baseJid = workspaceJidOf(groupJid ?? '');
   const fileScopeAgentId = useFileStore((s) =>
     baseJid ? s.fileScope[baseJid] : undefined,
   );

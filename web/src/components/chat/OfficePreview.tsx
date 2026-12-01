@@ -146,11 +146,11 @@ export function PdfPreview({
               aria-hidden="true"
               className="size-4 shrink-0 text-muted-foreground"
             />
-            <span className="truncate text-sm font-medium text-foreground">
+            <span className="truncate text-body font-medium text-foreground">
               {file.name}
             </span>
             {extBadge && (
-              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium tracking-wide text-muted-foreground">
+              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-micro font-medium tracking-wide text-muted-foreground">
                 {extBadge}
               </span>
             )}

@@ -80,8 +80,6 @@ import {
 } from './OfficePreview';
 import { ScrollEdgeAffordance } from '../common/ScrollEdgeAffordance';
 
-export { OfficePreview };
-
 interface FilePanelProps {
   groupJid: string;
   onClose?: () => void;
