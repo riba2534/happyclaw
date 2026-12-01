@@ -1,3 +1,4 @@
+import { sessionJidOf } from '../lib/session-jid';
 import type { Message } from '../stores/chat';
 
 const DB_NAME = 'happyclaw-message-snapshots';
@@ -16,10 +17,6 @@ interface AgentMessageSnapshot {
 
 function canUseIndexedDB(): boolean {
   return typeof window !== 'undefined' && 'indexedDB' in window;
-}
-
-function agentSnapshotKey(jid: string, agentId: string): string {
-  return `${jid}#agent:${agentId}`;
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -95,7 +92,7 @@ export async function saveAgentMessageSnapshot(
 ): Promise<void> {
   if (!canUseIndexedDB()) return;
   const snapshot: AgentMessageSnapshot = {
-    key: agentSnapshotKey(jid, agentId),
+    key: sessionJidOf(jid, agentId),
     jid,
     agentId,
     messages: normalizeSnapshotMessages(messages),
@@ -117,7 +114,7 @@ export async function loadAgentMessageSnapshot(
   try {
     const snapshot = await runAgentStore<AgentMessageSnapshot | undefined>(
       'readonly',
-      (store) => store.get(agentSnapshotKey(jid, agentId)),
+      (store) => store.get(sessionJidOf(jid, agentId)),
     );
     if (!snapshot || snapshot.jid !== jid || snapshot.agentId !== agentId) {
       return null;
@@ -137,7 +134,7 @@ export async function deleteAgentMessageSnapshot(
 ): Promise<void> {
   if (!canUseIndexedDB()) return;
   try {
-    await runAgentStore('readwrite', (store) => store.delete(agentSnapshotKey(jid, agentId)));
+    await runAgentStore('readwrite', (store) => store.delete(sessionJidOf(jid, agentId)));
   } catch {
     /* best effort */
   }

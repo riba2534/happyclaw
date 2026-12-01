@@ -18,6 +18,7 @@ import type { AgentInfo, GroupInfo } from '../types';
 import type { ColorScheme, Theme } from '../hooks/useTheme';
 import { SHORTCUTS } from './shortcuts';
 import { compareSessionsForList } from './session-order';
+import { sessionDisplayName } from './session-presentation';
 import { getAgentProfileDisplayName } from '../utils/agent-product';
 import { compareWorkspaces, type GroupEntry } from '../utils/group-utils';
 
@@ -216,7 +217,7 @@ export function buildCommandGroups(
     .slice(0, input.sessionLimit ?? 50)
     .map<CommandItemSpec>(({ jid, group, agent }) => ({
       id: `session:${jid}:${agent.id}`,
-      label: agent.name || '新会话',
+      label: sessionDisplayName(agent),
       hint: workspaceLabel(group),
       keywords: [workspaceLabel(group), agent.latest_message?.content ?? ''],
       icon: Hash,
