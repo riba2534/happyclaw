@@ -2497,15 +2497,7 @@ export class GroupQueue {
    */
   closeStdin(groupJid: string): void {
     const state = this.resolveActiveState(groupJid);
-    if (!state) return;
-
-    const inputDir = this.resolveIpcInputDir(state);
-    try {
-      fs.mkdirSync(inputDir, { recursive: true });
-      fs.writeFileSync(path.join(inputDir, '_close'), '');
-    } catch {
-      // ignore
-    }
+    if (state) this.writeInputSentinel(state, '_close');
   }
 
   /**
@@ -2690,10 +2682,18 @@ export class GroupQueue {
    * one-answer semantics.
    */
   private writeDrainSentinel(state: ActiveGroupState): boolean {
+    return this.writeInputSentinel(state, '_drain');
+  }
+
+  /** Write an empty control file into the runner's IPC input directory. */
+  private writeInputSentinel(
+    state: ActiveGroupState,
+    name: '_close' | '_drain',
+  ): boolean {
     const inputDir = this.resolveIpcInputDir(state);
     try {
       fs.mkdirSync(inputDir, { recursive: true });
-      fs.writeFileSync(path.join(inputDir, '_drain'), '');
+      fs.writeFileSync(path.join(inputDir, name), '');
       return true;
     } catch {
       return false;
@@ -3503,14 +3503,10 @@ export class GroupQueue {
     // 没有 sentinel 就需要等到 grace 用完再被 SIGTERM/docker stop 强制结束。
     // 写入后 agent 看到 sentinel 自然 break loop、走 finally 清理、conversation
     // archive 完成。
+    // Best effort: a failed write falls back to SIGTERM/docker stop later.
     for (const [, state] of this.groups) {
-      if (!state.active || !hasRunnerIpc(state)) continue;
-      const inputDir = this.resolveIpcInputDir(state);
-      try {
-        fs.mkdirSync(inputDir, { recursive: true });
-        fs.writeFileSync(path.join(inputDir, '_close'), '');
-      } catch {
-        // best effort — fall back to SIGTERM/docker stop later
+      if (state.active && hasRunnerIpc(state)) {
+        this.writeInputSentinel(state, '_close');
       }
     }
 
