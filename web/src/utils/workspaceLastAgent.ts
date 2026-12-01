@@ -13,27 +13,28 @@ function safeStorage(): Storage | null {
   }
 }
 
-function readMap(): Record<string, string> {
-  const ls = safeStorage();
-  if (!ls) return {};
+/** The JSON stored under `key`; null when absent or unreadable. */
+function readJson(key: string): unknown {
   try {
-    const raw = ls.getItem(STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed
-      : {};
+    return JSON.parse(safeStorage()?.getItem(key) || 'null');
   } catch {
-    return {};
+    return null;
   }
 }
 
-function writeMap(map: Record<string, string>): void {
+function writeJson(key: string, value: unknown): void {
   try {
-    safeStorage()?.setItem(STORAGE_KEY, JSON.stringify(map));
+    safeStorage()?.setItem(key, JSON.stringify(value));
   } catch {
     /* quota exceeded — ignore */
   }
+}
+
+function readMap(): Record<string, string> {
+  const parsed = readJson(STORAGE_KEY);
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, string>)
+    : {};
 }
 
 export function getWorkspaceLastAgent(jid: string): string | null {
@@ -47,20 +48,17 @@ export interface LastOpenedSession {
 }
 
 export function getLastOpenedSession(): LastOpenedSession | null {
-  const ls = safeStorage();
-  if (!ls) return null;
-  try {
-    const parsed = JSON.parse(ls.getItem(LAST_SESSION_KEY) || 'null');
-    return parsed &&
-      typeof parsed.folder === 'string' &&
-      typeof parsed.sessionId === 'string' &&
-      parsed.folder &&
-      parsed.sessionId
-      ? { folder: parsed.folder, sessionId: parsed.sessionId }
-      : null;
-  } catch {
-    return null;
-  }
+  const parsed = readJson(LAST_SESSION_KEY) as {
+    folder?: unknown;
+    sessionId?: unknown;
+  } | null;
+  return parsed &&
+    typeof parsed.folder === 'string' &&
+    typeof parsed.sessionId === 'string' &&
+    parsed.folder &&
+    parsed.sessionId
+    ? { folder: parsed.folder, sessionId: parsed.sessionId }
+    : null;
 }
 
 /** Remember a session as the one last opened, overall and in its workspace. */
@@ -68,15 +66,6 @@ export function rememberOpenedSession(
   workspace: { jid: string; folder: string },
   sessionId: string,
 ): void {
-  writeMap({ ...readMap(), [workspace.jid]: sessionId });
-  const ls = safeStorage();
-  if (!ls) return;
-  try {
-    ls.setItem(
-      LAST_SESSION_KEY,
-      JSON.stringify({ folder: workspace.folder, sessionId }),
-    );
-  } catch {
-    /* quota exceeded — ignore */
-  }
+  writeJson(STORAGE_KEY, { ...readMap(), [workspace.jid]: sessionId });
+  writeJson(LAST_SESSION_KEY, { folder: workspace.folder, sessionId });
 }
