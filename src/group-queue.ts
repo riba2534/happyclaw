@@ -8,7 +8,7 @@ import { getSystemSettings } from './runtime-config.js';
 import { logger } from './logger.js';
 import { resolveFeishuCliBoundAccountId } from './feishu-cli-runtime.js';
 import { isIpcInputPayloadFilename } from './ipc-delivery-recovery.js';
-import { agentIdOfJid, sessionIpcDir } from './utils.js';
+import { agentIdOfJid, sessionIpcDir, stripVirtualJidSuffix } from './utils.js';
 import {
   BACKGROUND_HOLD_MAX_MS,
   type RunnerRuntime,
@@ -466,11 +466,6 @@ export class GroupQueue {
     return state;
   }
 
-  private getMutationBaseJid(groupJid: string): string {
-    const agentSep = groupJid.indexOf('#agent:');
-    return agentSep >= 0 ? groupJid.slice(0, agentSep) : groupJid;
-  }
-
   /**
    * Every session lane the queue holds for a workspace JID. Unlike
    * listDescendantJids it includes lanes whose only work is an armed retry.
@@ -483,7 +478,7 @@ export class GroupQueue {
   private getMutationPauseKey(groupJid: string): string {
     const stamped = this.groups.get(groupJid)?.mutationKey;
     if (stamped) return stamped;
-    const baseJid = this.getMutationBaseJid(groupJid);
+    const baseJid = stripVirtualJidSuffix(groupJid);
     return (
       this.mutationBaseKeyAliases.get(baseJid) ??
       this.getSerializationKey(baseJid)
@@ -526,7 +521,7 @@ export class GroupQueue {
     for (const jid of groupJids) {
       const key = this.getMutationPauseKey(jid);
       this.getGroup(jid).mutationKey = key;
-      this.mutationBaseKeyAliases.set(this.getMutationBaseJid(jid), key);
+      this.mutationBaseKeyAliases.set(stripVirtualJidSuffix(jid), key);
       let sourceBlocks = this.runtimeSafetyBlocks.get(key);
       if (!sourceBlocks) {
         sourceBlocks = new Map<string, string>();
@@ -612,7 +607,7 @@ export class GroupQueue {
         groupJids.map((jid) => {
           const key = this.getMutationPauseKey(jid);
           this.getGroup(jid).mutationKey = key;
-          this.mutationBaseKeyAliases.set(this.getMutationBaseJid(jid), key);
+          this.mutationBaseKeyAliases.set(stripVirtualJidSuffix(jid), key);
           return key;
         }),
       ),
