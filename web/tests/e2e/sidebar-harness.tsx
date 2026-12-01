@@ -177,6 +177,9 @@ useChatStore.setState({
       kind: 'conversation',
       created_at: new Date().toISOString(),
       last_active_at: new Date().toISOString(),
+      // As the server lists a session nobody has written in yet; a new
+      // conversation reuses only such a session.
+      latest_message: null,
     };
     useChatStore.setState({
       agents: {
