@@ -757,14 +757,7 @@ function resolveSession(
   snapshot: Snapshot,
   spec: string,
 ): { agent: SubAgent; workspace: WorkspaceRef } {
-  const inWorkspace = (
-    workspace: WorkspaceRef,
-    sessionSpec: string,
-  ): SubAgent => {
-    const matches = findSessionsBySpec(
-      workspaceSessions(scope, snapshot, workspace),
-      sessionSpec,
-    );
+  const pick = (matches: SubAgent[]): SubAgent => {
     if (matches.length === 0) fail(NOT_FOUND);
     if (matches.length > 1) {
       // Names can come from anyone's messages: they travel as data, which
@@ -789,13 +782,21 @@ function resolveSession(
     spec,
   );
   if (direct.length > 0 || !spec.includes('/')) {
-    return { agent: inWorkspace(scope.own, spec), workspace: scope.own };
+    return { agent: pick(direct), workspace: scope.own };
   }
   const slash = spec.indexOf('/');
   const workspace = workspaceForSpec(scope, spec.slice(0, slash));
   const sessionSpec = spec.slice(slash + 1).trim();
   if (!sessionSpec) fail('请在 / 后写会话短 ID 或名称：<工作区>/<会话>。');
-  return { agent: inWorkspace(workspace, sessionSpec), workspace };
+  return {
+    agent: pick(
+      findSessionsBySpec(
+        workspaceSessions(scope, snapshot, workspace),
+        sessionSpec,
+      ),
+    ),
+    workspace,
+  };
 }
 
 interface TraceTool {
