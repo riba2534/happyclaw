@@ -10053,12 +10053,7 @@ async function processTaskIpc(
           mutationOperation &&
           hostTurnKind === 'interactive' &&
           isWorkspaceMemoryOwnerTurn({
-            ownerUserId: actor.id,
-            workspaceFolder: sourceGroup,
-            homeFolder: getUserHomeGroup(actor.id)?.folder,
-            registration: (jid) =>
-              registeredGroups[jid] ?? getRegisteredGroup(jid),
-            ownerRegistrations: () => getGroupsByOwner(actor.id),
+            ...buildWorkspaceOwnerIdentityLookup(actor.id, sourceGroup),
             requireActiveOwnerTurn: (isOwnerInput) =>
               activeAgentBuilderTurns.requireExactActiveOwnerHumanTurn(
                 agentBuilderTurnScope(sourceGroup, ipcAgentId),
