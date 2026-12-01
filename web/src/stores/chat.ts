@@ -1256,6 +1256,8 @@ interface ChatState {
   /** By session JID; null once known to be empty. */
   contextUsage: Record<string, ContextUsage | null>;
   loading: boolean;
+  /** The workspace list has been answered (or failed) at least once. */
+  groupsLoaded: boolean;
   error: string | null;
   thinkingCache: Record<string, string>;
   /** Per-message-id duration in ms; rendered as "已思考 Xs" inside ReasoningBlock. */
@@ -3356,6 +3358,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   followUps: {},
   contextUsage: {},
   loading: false,
+  groupsLoaded: false,
   error: null,
   thinkingCache: {},
   thinkingDurationCache: {},
@@ -3421,12 +3424,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
             workspaceRoot: data.workspace_root ?? null,
             currentGroup: nextCurrent,
             loading: false,
+            groupsLoaded: true,
             error: null,
           };
         });
       } catch (err) {
         set({
           loading: false,
+          groupsLoaded: true,
           error: extractErrorMessage(err),
         });
       }
