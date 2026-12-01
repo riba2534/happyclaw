@@ -1,3 +1,4 @@
+import { workspaceJidOf } from '../lib/session-jid';
 import { toBase64Url } from '../stores/files';
 import { withBasePath } from './url';
 
@@ -60,7 +61,7 @@ function workspaceFileUrl(
   groupJid: string,
   agentId?: string,
 ): string {
-  const baseJid = groupJid.replace(/#agent:.*$/, '');
+  const baseJid = workspaceJidOf(groupJid);
   const encoded = toBase64Url(decodeMarkdownImagePath(path));
   const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
   return withBasePath(
@@ -79,17 +80,34 @@ export function resolveMarkdownImageSrc(
   return workspaceFileUrl('download', src, groupJid, agentId);
 }
 
+/** A relative link's path, without its query or fragment; null for others. */
+function relativeLinkPath(href: string): string | null {
+  if (!href || href.startsWith('#') || NON_WORKSPACE_URL.test(href)) {
+    return null;
+  }
+  return href.replace(/[?#].*$/, '') || null;
+}
+
 /**
  * Extract the decoded workspace-relative path for a relative markdown link,
  * or null for in-page anchors, absolute URLs, and root-relative paths.
  */
 export function resolveMarkdownRelativePath(href: string): string | null {
-  if (!href || href.startsWith('#') || NON_WORKSPACE_URL.test(href)) {
-    return null;
-  }
-  const path = href.replace(/[?#].*$/, '');
-  if (!path) return null;
-  return decodeMarkdownImagePath(path);
+  const path = relativeLinkPath(href);
+  return path === null ? null : decodeMarkdownImagePath(path);
+}
+
+/** A relative link as a workspace file URL; other links stay as they are. */
+function workspaceLinkHref(
+  kind: 'download' | 'preview',
+  href: string,
+  groupJid: string | undefined,
+  agentId: string | undefined,
+): string {
+  const path = relativeLinkPath(href);
+  return groupJid && path
+    ? workspaceFileUrl(kind, path, groupJid, agentId)
+    : href;
 }
 
 /**
@@ -103,11 +121,7 @@ export function resolveMarkdownLinkHref(
   groupJid?: string,
   agentId?: string,
 ): string {
-  if (!groupJid || !href || href.startsWith('#')) return href;
-  if (NON_WORKSPACE_URL.test(href)) return href;
-  const path = href.replace(/[?#].*$/, '');
-  if (!path) return href;
-  return workspaceFileUrl('preview', path, groupJid, agentId);
+  return workspaceLinkHref('preview', href, groupJid, agentId);
 }
 
 /**
@@ -119,9 +133,5 @@ export function resolveMarkdownDownloadHref(
   groupJid?: string,
   agentId?: string,
 ): string {
-  if (!groupJid || !href || href.startsWith('#')) return href;
-  if (NON_WORKSPACE_URL.test(href)) return href;
-  const path = href.replace(/[?#].*$/, '');
-  if (!path) return href;
-  return workspaceFileUrl('download', path, groupJid, agentId);
+  return workspaceLinkHref('download', href, groupJid, agentId);
 }
