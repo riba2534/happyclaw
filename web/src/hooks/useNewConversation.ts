@@ -7,7 +7,10 @@ import {
   currentRouteChatFolder,
   findRouteGroupJid,
 } from '../lib/route-workspace';
-import { isNativeManagedSession } from '../lib/session-presentation';
+import {
+  isBindableSession,
+  isNativeManagedSession,
+} from '../lib/session-presentation';
 import type { AgentInfo, GroupInfo } from '../types';
 import { useSessionActions, type NewSessionOptions } from './useSessionActions';
 
@@ -38,7 +41,10 @@ export function newConversationWorkspace(
 
 /**
  * A session a new conversation can reuse instead of piling up blank ones:
- * one nobody has written in yet (the open one first) that only the Web uses.
+ * an ordinary one (no team lane, automation run, native topic or worktree)
+ * the server lists with no message (`latest_message: null`; a row a status
+ * update added has none of the server's fields) and nobody has written in
+ * here since (the open one first), that only the Web uses.
  */
 export function reusableEmptySession(
   sessions: readonly AgentInfo[],
@@ -47,11 +53,12 @@ export function reusableEmptySession(
 ): AgentInfo | null {
   const empty = sessions.filter(
     (session) =>
-      session.kind === 'conversation' &&
-      !session.latest_message &&
+      isBindableSession(session) &&
+      session.latest_message === null &&
       !(loadedMessages[session.id]?.length ?? 0) &&
       !session.automation_id &&
       !isNativeManagedSession(session) &&
+      !session.worktree &&
       !(session.linked_im_groups?.length ?? 0),
   );
   return empty.find((session) => session.id === openId) ?? empty[0] ?? null;
@@ -90,7 +97,8 @@ export function useNewConversation() {
       const group = { jid: targetJid, folder: state.groups[targetJid].folder };
       let reusable: AgentInfo | null = null;
       if (!create) {
-        await state.loadAgents(targetJid);
+        // The server's list, not one updates have added to since.
+        await state.loadAgents(targetJid, { force: true });
         const current = useChatStore.getState();
         reusable = reusableEmptySession(
           current.agents[targetJid] ?? [],
