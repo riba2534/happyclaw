@@ -16,3 +16,12 @@ export function extractErrorMessage(err: unknown): string {
     return (err as ApiError).message;
   return String(err);
 }
+
+/** The message of an unknown catch value, or the fallback when it has none or a blank one. */
+export function errorMessageOr(err: unknown, fallback: string): string {
+  if (typeof err === 'object' && err !== null && 'message' in err) {
+    const message = (err as { message?: unknown }).message;
+    if (typeof message === 'string' && message.trim()) return message;
+  }
+  return fallback;
+}

@@ -25,7 +25,8 @@ import { SettingsField } from '@/components/settings/SettingsLayout';
 import type { Permission, UserPublic } from '../../stores/auth';
 import { useUsersStore, type PermissionTemplate } from '../../stores/users';
 import { authErrorMessage } from '../../lib/auth-errors';
-import { getErrorMessage, PERMISSION_LABELS, samePermissions } from './utils';
+import { errorMessageOr } from '../../utils/error';
+import { PERMISSION_LABELS, samePermissions } from './utils';
 
 type Role = 'admin' | 'member';
 
@@ -135,7 +136,7 @@ export function CreateUserDialog({
       onOpenChange(false);
       await onCreated();
     } catch (err) {
-      setError(getErrorMessage(err, '创建用户失败'));
+      setError(errorMessageOr(err, '创建用户失败'));
     } finally {
       setCreating(false);
     }
@@ -370,7 +371,7 @@ export function EditUserDialog({
       onOpenChange(false);
       await onDone(`用户 ${user.username} 已更新`, true);
     } catch (err) {
-      setError(getErrorMessage(err, '更新用户失败'));
+      setError(errorMessageOr(err, '更新用户失败'));
     } finally {
       setSaving(false);
     }

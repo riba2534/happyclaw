@@ -1,4 +1,4 @@
-import { apiErrorBody } from '../utils/error';
+import { apiErrorBody, errorMessageOr } from '../utils/error';
 
 /**
  * What the password, two-factor and passkey routes mean by their error
@@ -39,9 +39,5 @@ export function authErrorMessage(err: unknown, fallback: string): string {
       : '尝试次数过多，请稍后再试';
   }
   if (code && AUTH_ERROR_MESSAGES[code]) return AUTH_ERROR_MESSAGES[code];
-  const message =
-    typeof err === 'object' && err !== null && 'message' in err
-      ? (err as { message?: unknown }).message
-      : undefined;
-  return typeof message === 'string' && message.trim() ? message : fallback;
+  return errorMessageOr(err, fallback);
 }
