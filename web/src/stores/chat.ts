@@ -1178,12 +1178,30 @@ function clearPendingMessageUsage(
   );
 }
 
+type AuthoredMessage = Pick<Message, 'is_from_me' | 'sender' | 'source_kind'>;
+
+/** The agent's reply: its own message, not a system row or a send_message. */
+function isReplyMessage(message: AuthoredMessage): boolean {
+  return (
+    message.is_from_me &&
+    message.sender !== '__system__' &&
+    message.source_kind !== 'sdk_send_message'
+  );
+}
+
+/** What the agent said through send_message (a proactive utterance). */
+function isUtteranceMessage(message: AuthoredMessage): boolean {
+  return (
+    message.is_from_me &&
+    message.sender !== '__system__' &&
+    message.source_kind === 'sdk_send_message'
+  );
+}
+
 function isUsageAnswer(message: Message, runtimeJid: string): boolean {
   return (
     message.chat_jid === runtimeJid &&
-    message.is_from_me &&
-    message.sender !== '__system__' &&
-    message.source_kind !== 'sdk_send_message' &&
+    isReplyMessage(message) &&
     !!message.turn_id
   );
 }
@@ -4451,14 +4469,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // The conversation starts over, wherever the reset came from (Web, IM,
     // the agent itself): no context until its next turn.
     if (resetsContext) get().setContextUsage(chatJid, agentId, null);
-    const isProactiveUtterance =
-      msg.is_from_me &&
-      msg.sender !== '__system__' &&
-      msg.source_kind === 'sdk_send_message';
-    const isAgentReply =
-      msg.is_from_me &&
-      msg.sender !== '__system__' &&
-      msg.source_kind !== 'sdk_send_message';
+    const isProactiveUtterance = isUtteranceMessage(msg);
+    const isAgentReply = isReplyMessage(msg);
     // A finished reply (not a progress row of a workflow still running).
     const finishesReply =
       isAgentReply &&
@@ -5146,14 +5158,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             snapshotMessages = merged;
             snapshotHasMore = !!s.agentHasMore[agentId];
           }
-          const lastAiMsg = [...data.messages]
-            .reverse()
-            .find(
-              (m) =>
-                m.is_from_me &&
-                m.sender !== '__system__' &&
-                m.source_kind !== 'sdk_send_message',
-            );
+          const lastAiMsg = [...data.messages].reverse().find(isReplyMessage);
           const agentState = s.agentStreaming[agentId];
           const runtimeJid = sessionJidOf(jid, agentId);
           const exactRunActive = !!s.activeRuns[runtimeJid];
@@ -5171,12 +5176,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           const finalizes = !!settlement?.replacesLive;
           const utterance = [...data.messages]
             .reverse()
-            .find(
-              (m) =>
-                m.is_from_me &&
-                m.sender !== '__system__' &&
-                m.source_kind === 'sdk_send_message',
-            );
+            .find(isUtteranceMessage);
           const replyLanded =
             !!utterance &&
             proactiveReplyLanded(s, runtimeJid, agentState, utterance);
