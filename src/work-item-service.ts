@@ -25,6 +25,7 @@ import {
   getChannelMount,
   getMessageChannelTurnContext,
   getRegisteredGroup,
+  getRegisteredGroupNames,
   getUserById,
   getWorkspaceWorkMode,
   listChannelMountsByWorkspace,
@@ -321,16 +322,18 @@ export function resolveTeamRole(
 
 // ── Views and broadcast ────────────────────────────────────────────────
 
-function toView(item: WorkItem): WorkItemView {
+function toView(
+  item: WorkItem,
+  groupName: (jid: string) => string | undefined = (jid) =>
+    getRegisteredGroup(jid)?.name,
+): WorkItemView {
   return {
     ...item,
     stage: deriveWorkStage(item),
-    workspaceName: getRegisteredGroup(item.workspaceJid)?.name ?? '',
+    workspaceName: groupName(item.workspaceJid) ?? '',
     // A delegated item's channel is its delegating session's lane, no chat.
     channelName:
-      item.origin === 'team'
-        ? (getRegisteredGroup(item.channelJid)?.name ?? null)
-        : null,
+      item.origin === 'team' ? (groupName(item.channelJid) ?? null) : null,
     originSessionName: originSessionOf(item)?.name ?? null,
   };
 }
@@ -737,7 +740,18 @@ export function listWorkItemViews(
   workspaceJid: string,
   options?: { status?: WorkItemStatus; limit?: number },
 ): WorkItemView[] {
-  return listWorkItems(workspaceJid, options).map(toView);
+  const items = listWorkItems(workspaceJid, options);
+  // One read for every name the list shows, not two per item.
+  const names = getRegisteredGroupNames([
+    ...new Set(
+      items.flatMap((item) =>
+        item.origin === 'team'
+          ? [item.workspaceJid, item.channelJid]
+          : [item.workspaceJid],
+      ),
+    ),
+  ]);
+  return items.map((item) => toView(item, (jid) => names.get(jid)));
 }
 
 export function getWorkItemDetail(id: string): WorkItemDetail | undefined {
