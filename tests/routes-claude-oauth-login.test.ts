@@ -54,7 +54,6 @@ const db = await import('../src/db.js');
 const runtimeConfig = await import('../src/runtime-config.js');
 const refresh = await import('../src/claude-oauth-refresh.js');
 
-const closeAllActiveForCredentialRefresh = vi.fn(() => 0);
 const drainProviderRunnersForCredentialRefresh = vi.fn(() => 0);
 const app = web.createAppForTest({
   queue: {
@@ -62,7 +61,6 @@ const app = web.createAppForTest({
     listDescendantJids: () => [],
     pauseGroupsForMutation: () => ({ id: 0 }),
     resumeGroupsAfterMutation: vi.fn(),
-    closeAllActiveForCredentialRefresh,
     drainProviderRunnersForCredentialRefresh,
   },
   getRegisteredGroups: () => ({}),
@@ -147,7 +145,6 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   currentUser.id = 'oauth-admin';
   currentUser.username = 'oauth-admin';
-  closeAllActiveForCredentialRefresh.mockClear();
   drainProviderRunnersForCredentialRefresh.mockClear();
   refresh.resetClaudeOAuthRefreshStateForTest();
 });
@@ -440,7 +437,6 @@ describe('POST /claude/oauth/callback', () => {
     expect(drainProviderRunnersForCredentialRefresh).toHaveBeenCalledWith(
       target.id,
     );
-    expect(closeAllActiveForCredentialRefresh).not.toHaveBeenCalled();
     expect(db.getSession('relogin-folder')).toBe('claude-session-1');
     expect(
       runtimeConfig.getProviderById(target.id)?.claudeOAuthCredentials
@@ -475,7 +471,6 @@ describe('POST /claude/oauth/callback', () => {
       ).status,
     ).toBe(200);
     expect(db.getSession('switch-folder')).toBeUndefined();
-    expect(closeAllActiveForCredentialRefresh).not.toHaveBeenCalled();
   });
 
   test('stores a setup-token login and clears stale OAuth credentials', async () => {
@@ -672,7 +667,6 @@ describe('Claude provider credential writes', () => {
     expect(drainProviderRunnersForCredentialRefresh).toHaveBeenCalledWith(
       provider.id,
     );
-    expect(closeAllActiveForCredentialRefresh).not.toHaveBeenCalled();
 
     const toOAuth = await put(secretsUrl, {
       claudeCredentialInput: credentialsFile,
