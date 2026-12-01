@@ -11,6 +11,7 @@ import {
 import {
   DataTable,
   EmptyState,
+  FormError,
   IconButton,
   type DataTableColumn,
 } from '@/components/common';
@@ -43,12 +44,8 @@ import {
   type PermissionTemplateKey,
 } from '../../stores/users';
 import { copyToClipboard as writeToClipboard } from '../../utils/clipboard';
-import {
-  formatDateTime,
-  getErrorMessage,
-  ROLE_LABELS,
-  type TabNotification,
-} from './utils';
+import { errorMessageOr } from '../../utils/error';
+import { formatDateTime, ROLE_LABELS, type TabNotification } from './utils';
 import { RoleBadge } from './UserListTab';
 
 interface InviteCodesTabProps extends TabNotification {
@@ -136,7 +133,7 @@ export function InviteCodesTab({
       setNotice('邀请码已创建');
       await fetchInvites();
     } catch (err) {
-      setCreateError(getErrorMessage(err, '创建邀请码失败'));
+      setCreateError(errorMessageOr(err, '创建邀请码失败'));
     } finally {
       setCreating(false);
     }
@@ -159,7 +156,7 @@ export function InviteCodesTab({
       setNotice('邀请码已删除');
       await fetchInvites();
     } catch (err) {
-      setError(getErrorMessage(err, '删除失败'));
+      setError(errorMessageOr(err, '删除失败'));
     }
   };
 
@@ -285,14 +282,7 @@ export function InviteCodesTab({
               </DialogDescription>
             </DialogHeader>
 
-            {createError && (
-              <div
-                role="alert"
-                className="rounded-lg bg-error/10 px-3 py-2 text-body text-error"
-              >
-                {createError}
-              </div>
-            )}
+            <FormError message={createError} />
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <SettingsField label="角色" htmlFor="invite-role">

@@ -784,7 +784,7 @@ function telegramMessageMeta(
     text?: string;
     caption?: string;
   },
-  topicThreadId: number | undefined = telegramTopicThreadId(message),
+  topicThreadId: number | undefined,
 ): ChannelMessageMeta | undefined {
   if (!topicThreadId) return undefined;
   return {
@@ -795,6 +795,39 @@ function telegramMessageMeta(
     rootId: String(topicThreadId),
     messageId: String(message.message_id),
     text: message.text ?? message.caption,
+  };
+}
+
+/**
+ * Where one inbound message routes, as every message handler reads it: its
+ * Forum topic, the route JID (after the host's normalization), the
+ * conversation JID, the native-context meta and the chat's display name.
+ */
+function telegramInboundRoute(
+  message: Parameters<typeof telegramMessageMeta>[0],
+  chat: {
+    id: number;
+    type: string;
+    is_forum?: boolean;
+    title?: string;
+    first_name?: string;
+    last_name?: string;
+  },
+  normalizeIncomingJid: ((jid: string) => string | null) | undefined,
+) {
+  const chatId = String(chat.id);
+  const topicThreadId = telegramTopicThreadId(message, chat);
+  const baseRouteJid = buildTelegramRouteJid(chatId, topicThreadId);
+  const routeJid = normalizeIncomingJid?.(baseRouteJid) ?? baseRouteJid;
+  return {
+    topicThreadId,
+    routeJid,
+    jid: channelConversationJid(routeJid),
+    messageMeta: telegramMessageMeta(message, topicThreadId),
+    chatName:
+      chat.title ||
+      [chat.first_name, chat.last_name].filter(Boolean).join(' ') ||
+      `Telegram ${chatId}`,
   };
 }
 
@@ -1478,19 +1511,12 @@ export function createTelegramConnection(
             if (isStaleMessage(ctx.message.date, opts.ignoreMessagesBefore))
               return;
 
-            const chatId = String(ctx.chat.id);
-            const topicThreadId = telegramTopicThreadId(ctx.message, ctx.chat);
-            const baseRouteJid = buildTelegramRouteJid(chatId, topicThreadId);
-            const routeJid =
-              opts.normalizeIncomingJid?.(baseRouteJid) ?? baseRouteJid;
-            const jid = channelConversationJid(routeJid);
-            const messageMeta = telegramMessageMeta(ctx.message, topicThreadId);
-            const chatName =
-              ctx.chat.title ||
-              [ctx.chat.first_name, ctx.chat.last_name]
-                .filter(Boolean)
-                .join(' ') ||
-              `Telegram ${chatId}`;
+            const { topicThreadId, routeJid, jid, messageMeta, chatName } =
+              telegramInboundRoute(
+                ctx.message,
+                ctx.chat,
+                opts.normalizeIncomingJid,
+              );
             const senderName =
               [ctx.from?.first_name, ctx.from?.last_name]
                 .filter(Boolean)
@@ -1761,19 +1787,12 @@ export function createTelegramConnection(
             if (isStaleMessage(ctx.message.date, opts.ignoreMessagesBefore))
               return;
 
-            const chatId = String(ctx.chat.id);
-            const topicThreadId = telegramTopicThreadId(ctx.message, ctx.chat);
-            const baseRouteJid = buildTelegramRouteJid(chatId, topicThreadId);
-            const routeJid =
-              opts.normalizeIncomingJid?.(baseRouteJid) ?? baseRouteJid;
-            const jid = channelConversationJid(routeJid);
-            const messageMeta = telegramMessageMeta(ctx.message, topicThreadId);
-            const chatName =
-              ctx.chat.title ||
-              [ctx.chat.first_name, ctx.chat.last_name]
-                .filter(Boolean)
-                .join(' ') ||
-              `Telegram ${chatId}`;
+            const { topicThreadId, routeJid, jid, messageMeta, chatName } =
+              telegramInboundRoute(
+                ctx.message,
+                ctx.chat,
+                opts.normalizeIncomingJid,
+              );
             const senderName =
               [ctx.from?.first_name, ctx.from?.last_name]
                 .filter(Boolean)
@@ -1965,19 +1984,12 @@ export function createTelegramConnection(
             if (isStaleMessage(ctx.message.date, opts.ignoreMessagesBefore))
               return;
 
-            const chatId = String(ctx.chat.id);
-            const topicThreadId = telegramTopicThreadId(ctx.message, ctx.chat);
-            const baseRouteJid = buildTelegramRouteJid(chatId, topicThreadId);
-            const routeJid =
-              opts.normalizeIncomingJid?.(baseRouteJid) ?? baseRouteJid;
-            const jid = channelConversationJid(routeJid);
-            const messageMeta = telegramMessageMeta(ctx.message, topicThreadId);
-            const chatName =
-              ctx.chat.title ||
-              [ctx.chat.first_name, ctx.chat.last_name]
-                .filter(Boolean)
-                .join(' ') ||
-              `Telegram ${chatId}`;
+            const { topicThreadId, routeJid, jid, messageMeta, chatName } =
+              telegramInboundRoute(
+                ctx.message,
+                ctx.chat,
+                opts.normalizeIncomingJid,
+              );
             const senderName =
               [ctx.from?.first_name, ctx.from?.last_name]
                 .filter(Boolean)
@@ -2162,17 +2174,12 @@ export function createTelegramConnection(
             if (isStaleMessage(tgMessage.date, opts.ignoreMessagesBefore))
               return;
 
-            const chatId = String(tgChat.id);
-            const topicThreadId = telegramTopicThreadId(tgMessage, tgChat);
-            const baseRouteJid = buildTelegramRouteJid(chatId, topicThreadId);
-            const routeJid =
-              opts.normalizeIncomingJid?.(baseRouteJid) ?? baseRouteJid;
-            const jid = channelConversationJid(routeJid);
-            const messageMeta = telegramMessageMeta(tgMessage, topicThreadId);
-            const chatName =
-              tgChat.title ||
-              [tgChat.first_name, tgChat.last_name].filter(Boolean).join(' ') ||
-              `Telegram ${chatId}`;
+            const { topicThreadId, routeJid, jid, messageMeta, chatName } =
+              telegramInboundRoute(
+                tgMessage,
+                tgChat,
+                opts.normalizeIncomingJid,
+              );
             const senderName =
               [ctx.from?.first_name, ctx.from?.last_name]
                 .filter(Boolean)

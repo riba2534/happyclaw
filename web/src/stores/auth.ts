@@ -200,7 +200,9 @@ interface LoginResponse {
 
 // Public pages never run checkAuth, so `checking` may still hold its
 // initial true; the signed-in shell must not wait on it.
-function signedInState(data: LoginResponse) {
+function signedInState(
+  data: Pick<LoginResponse, 'user' | 'setupStatus' | 'appearance'>,
+) {
   return {
     authenticated: true,
     user: data.user,
@@ -208,6 +210,14 @@ function signedInState(data: LoginResponse) {
     appearance: data.appearance ?? null,
     initialized: true,
     checking: false,
+  };
+}
+
+/** Signed in, as /api/auth/me reports it (with the deployment mode). */
+function meState(data: MeResponse) {
+  return {
+    ...signedInState(data),
+    deploymentMode: parseDeploymentMode(data.deploymentMode),
   };
 }
 
@@ -344,15 +354,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     });
     discardPrewarms();
     set({
-      authenticated: true,
-      user: data.user,
+      ...signedInState(data),
       ...(deploymentMode
         ? { deploymentMode, deploymentModeSource: 'settings' as const }
         : {}),
-      setupStatus: data.setupStatus ?? null,
-      appearance: data.appearance ?? null,
-      initialized: true,
-      checking: false,
     });
   },
 
@@ -371,16 +376,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         try {
           const res = await prewarm;
           if (res?.ok) {
-            const data = (await res.json()) as MeResponse;
-            set({
-              authenticated: true,
-              user: data.user,
-              deploymentMode: parseDeploymentMode(data.deploymentMode),
-              setupStatus: data.setupStatus ?? null,
-              appearance: data.appearance ?? null,
-              initialized: true,
-              checking: false,
-            });
+            set(meState((await res.json()) as MeResponse));
             return;
           }
           if (res?.status === 401) {
@@ -399,16 +395,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          const data = await api.get<MeResponse>('/api/auth/me');
-          set({
-            authenticated: true,
-            user: data.user,
-            deploymentMode: parseDeploymentMode(data.deploymentMode),
-            setupStatus: data.setupStatus ?? null,
-            appearance: data.appearance ?? null,
-            initialized: true,
-            checking: false,
-          });
+          set(meState(await api.get<MeResponse>('/api/auth/me')));
           return;
         } catch (err) {
           const status =

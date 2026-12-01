@@ -158,6 +158,48 @@ describe('StreamEventProcessor observability mapping', () => {
     expect(processor.getBlockingPendingSdkTaskCount()).toBe(0);
   });
 
+  test('a later level never detaches a Bash the model started in the background', () => {
+    const { processor } = makeProcessor();
+    const level = (tasks: Array<{ task_id: string; task_type: string }>) =>
+      processor.processSystemMessage({
+        type: 'system',
+        subtype: 'background_tasks_changed',
+        tasks,
+      });
+    const bash = { task_id: 'bash-a', task_type: 'local_bash' };
+    const other = { task_id: 'bash-c', task_type: 'local_bash' };
+    // Claude Code 2.1.328: the level entry arrives before task_started.
+    level([bash]);
+    processor.processSystemMessage({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'bash-a',
+      tool_use_id: 'toolu_a',
+      description: 'sleep 30',
+      task_type: 'local_bash',
+      is_backgrounded: true,
+    });
+    expect(processor.getBlockingPendingSdkTaskCount()).toBe(1);
+    // Another background task comes and goes; each level still lists bash-a.
+    level([bash, other]);
+    level([bash]);
+
+    // Still a debt the main Agent must sum up, in the live map as in the
+    // drain, so the result is held instead of tripping the protocol watchdog
+    // (which fires when only the drain still counts it).
+    expect(processor.getBlockingPendingSdkTaskCount()).toBe(1);
+    expect(processor.observeBackgroundResult()).toBe(false);
+
+    // Only task_updated moving a foreground Bash to the background detaches.
+    processor.processSystemMessage({
+      type: 'system',
+      subtype: 'task_updated',
+      task_id: 'bash-a',
+      patch: { status: 'running', is_backgrounded: true },
+    });
+    expect(processor.getBlockingPendingSdkTaskCount()).toBe(0);
+  });
+
   test('maps informational frames to notifications and surfaces turn stops', () => {
     const { processor, outputs } = makeProcessor();
     expect(

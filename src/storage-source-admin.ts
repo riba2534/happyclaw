@@ -174,18 +174,12 @@ function removeShadowedSecrets(
 
 function writeManagedSources(sources: StorageSource[]): void {
   const target = managedStorageSourcesPath();
-  // Replace the file atomically so a reader never sees a partial file.
-  fs.mkdirSync(path.dirname(target), {
-    recursive: true,
-  });
-  const tmp = `${target}.tmp-${process.pid}`;
-  fs.rmSync(tmp, { force: true });
-  fs.writeFileSync(
-    tmp,
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  // Atomic and 0600, so a reader never sees a partial file.
+  writeSecretFile(
+    target,
     `${JSON.stringify({ storageSources: sources }, null, 2)}\n`,
-    { mode: 0o600 },
   );
-  fs.renameSync(tmp, target);
 }
 
 /** Every workspace that mounts a source, keyed by source id. */

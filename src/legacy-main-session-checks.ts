@@ -125,7 +125,9 @@ export interface LegacyMainSessionCheck {
 /**
  * The v88 guarantees (contract I1-I7) plus the history checks the migration
  * report gates on. Read-only. The message count is compared only when the
- * pre-migration count and the report are given.
+ * pre-migration count and the report are given; the migrated sessions'
+ * titles and the time order of their messages only with the report, since
+ * later use changes both.
  */
 export function checkLegacyMainSessionInvariants(
   db: Db,
@@ -279,6 +281,9 @@ export function checkLegacyMainSessionInvariants(
         ),
     )
     .map((w) => ({ sessionId: w.sessionId, missing: 'sessions row' }));
+  // Users rename sessions afterwards (title_source 'manual'), so the title
+  // the migration wrote is checked only on the pass that just migrated.
+  const justMigrated = !!input.report;
   add(
     'I6_legacy_main_session_rows',
     'legacy_main sessions are conversation rows of their workspace, with a chat and their SDK session',
@@ -286,7 +291,7 @@ export function checkLegacyMainSessionInvariants(
       ...legacyRows.filter(
         (row) =>
           row.kind !== 'conversation' ||
-          row.titleSource !== 'auto' ||
+          (justMigrated && row.titleSource !== 'auto') ||
           !row.workspaceFolder ||
           row.folder !== row.workspaceFolder ||
           row.hasChat !== 1,
@@ -349,6 +354,10 @@ export function checkLegacyMainSessionInvariants(
       sessionJid,
     );
     if (unsequenced > 0) sequenceViolations.push({ sessionJid, unsequenced });
+    // Later inputs may carry an earlier timestamp (IM catch-up, platform
+    // clocks, second-resolution dates, reports moved to the ingest tail), so
+    // time order holds only for what the migration itself sequenced.
+    if (!justMigrated) continue;
     const outOfOrder = prep(
       db,
       `SELECT id FROM (
@@ -366,7 +375,9 @@ export function checkLegacyMainSessionInvariants(
   }
   add(
     'session_sequences_monotonic',
-    'Every legacy_main message has a sequence, in time order',
+    justMigrated
+      ? 'Every legacy_main message has a sequence, in time order'
+      : 'Every legacy_main message has a sequence',
     sequenceViolations,
   );
 

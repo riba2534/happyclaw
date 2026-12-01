@@ -1,11 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isRecord } from './is-record.js';
 
 export type McpServerMap = Record<string, Record<string, unknown>>;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
 
 /** Read only the MCP declaration from a Claude settings/.mcp.json file. */
 export function readMcpServersFile(filePath: string): McpServerMap {

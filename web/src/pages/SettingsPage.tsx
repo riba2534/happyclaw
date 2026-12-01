@@ -22,7 +22,10 @@ import { PageContainer } from '@/components/common/PageContainer';
 import { useAuthStore } from '../stores/auth';
 import { NavDrawerButton } from '../components/layout/NavDrawer';
 import { useIsPhone } from '../components/layout/phone';
-import { SettingsNav } from '../components/settings/SettingsNav';
+import {
+  SettingsNav,
+  isAdminOnlySettingsTab,
+} from '../components/settings/SettingsNav';
 import { ClaudeProviderSection } from '../components/settings/ClaudeProviderSection';
 import { RegistrationSection } from '../components/settings/RegistrationSection';
 import { ProfileSection } from '../components/settings/ProfileSection';
@@ -148,12 +151,7 @@ export function SettingsPage() {
       }
       if (SYSTEM_TABS.includes(raw) && !canManageSystemConfig)
         return defaultTab;
-      if (
-        (raw === 'main-agent' ||
-          raw === 'host-integration' ||
-          raw === 'storage-sources') &&
-        currentUser?.role !== 'admin'
-      ) {
+      if (isAdminOnlySettingsTab(raw) && currentUser?.role !== 'admin') {
         return defaultTab;
       }
       if (singleUserHost && isSingleUserHostHiddenTab(raw)) return defaultTab;

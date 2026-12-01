@@ -611,6 +611,14 @@ export async function checkClaudeAccount(
 
 // ─── Model lists ───────────────────────────────────────────────
 
+/** A read of an upstream list that did not produce the list. */
+interface UpstreamReadFailure {
+  ok: false;
+  code: ProviderErrorCode;
+  status: number | null;
+  message: string;
+}
+
 export type ModelDiscoveryResult =
   | {
       ok: true;
@@ -620,12 +628,27 @@ export type ModelDiscoveryResult =
       /** What the list says the endpoint is (only magpie labels its rows). */
       gateway: ProviderGateway | null;
     }
-  | {
-      ok: false;
-      code: ProviderErrorCode;
-      status: number | null;
-      message: string;
-    };
+  | UpstreamReadFailure;
+
+/**
+ * The failure an upstream's error answer reads as, its message redacted of
+ * the credential and custom header values the request carried.
+ */
+function failedRead(
+  answer: UpstreamAnswer,
+  input: { credential: string; customHeaders?: string },
+): UpstreamReadFailure {
+  const probe = answerProbe(answer, [
+    input.credential,
+    ...customHeaderValues(input.customHeaders),
+  ]);
+  return {
+    ok: false,
+    code: probe.code!,
+    status: answer.status,
+    message: probe.message!,
+  };
+}
 
 /** A successful answer's JSON body as `parse` reads it, else null. */
 function parseJsonAnswer<T>(
@@ -699,18 +722,7 @@ export async function discoverEndpointModels(
       !isMagpieModelList(reread) ||
       reread.some((model) => isMagpieAliasModelId(model.id))
     ) {
-      if (!second.ok) {
-        const probe = answerProbe(second, [
-          input.credential,
-          ...customHeaderValues(input.customHeaders),
-        ]);
-        return {
-          ok: false,
-          code: probe.code!,
-          status: second.status,
-          message: probe.message!,
-        };
-      }
+      if (!second.ok) return failedRead(second, input);
       return {
         ok: false,
         code: 'UNKNOWN',
@@ -737,16 +749,10 @@ export async function discoverEndpointModels(
       message: '返回的内容不是模型列表',
     };
   }
-  const probe = answerProbe(answer, [
-    input.credential,
-    ...customHeaderValues(input.customHeaders),
-  ]);
-  return {
-    ok: false,
-    code: answer.status === 404 ? 'ENDPOINT_NOT_FOUND' : probe.code!,
-    status: answer.status,
-    message: probe.message!,
-  };
+  const failure = failedRead(answer, input);
+  return answer.status === 404
+    ? { ...failure, code: 'ENDPOINT_NOT_FOUND' }
+    : failure;
 }
 
 /** Official API key: Anthropic's own list. */
@@ -769,12 +775,7 @@ export function discoverAnthropicModels(
 
 export type MagpieQuotasResult =
   | { ok: true; accounts: MagpieQuotaAccount[] }
-  | {
-      ok: false;
-      code: ProviderErrorCode;
-      status: number | null;
-      message: string;
-    };
+  | UpstreamReadFailure;
 
 /** Where a magpie at `baseUrl` reports its accounts' usage. */
 function magpieQuotasUrl(baseUrl: string): string {
@@ -818,14 +819,5 @@ export async function fetchMagpieQuotas(
       message: '返回的内容不是 magpie 额度列表',
     };
   }
-  const probe = answerProbe(answer, [
-    input.credential,
-    ...customHeaderValues(input.customHeaders),
-  ]);
-  return {
-    ok: false,
-    code: probe.code!,
-    status: answer.status,
-    message: probe.message!,
-  };
+  return failedRead(answer, input);
 }

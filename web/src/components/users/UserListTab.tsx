@@ -42,12 +42,8 @@ import {
   EditUserDialog,
   ResetPasswordDialog,
 } from './UserDialogs';
-import {
-  formatDateTime,
-  getErrorMessage,
-  ROLE_LABELS,
-  type TabNotification,
-} from './utils';
+import { errorMessageOr } from '../../utils/error';
+import { formatDateTime, ROLE_LABELS, type TabNotification } from './utils';
 
 interface UserListTabProps extends TabNotification {
   currentUser: UserPublic | null;
@@ -185,7 +181,7 @@ export function UserListTab({
       setNotice(`用户 ${user.username} 状态已更新`);
       await fetchUsers(query);
     } catch (err) {
-      setError(getErrorMessage(err, '更新状态失败'));
+      setError(errorMessageOr(err, '更新状态失败'));
     }
   };
 
@@ -202,7 +198,7 @@ export function UserListTab({
       setNotice(`用户 ${user.username} 已删除`);
       await fetchUsers(query);
     } catch (err) {
-      setError(getErrorMessage(err, '删除失败'));
+      setError(errorMessageOr(err, '删除失败'));
     }
   };
 
@@ -212,7 +208,7 @@ export function UserListTab({
       setNotice(`用户 ${user.username} 已恢复为禁用状态`);
       await fetchUsers(query);
     } catch (err) {
-      setError(getErrorMessage(err, '恢复失败'));
+      setError(errorMessageOr(err, '恢复失败'));
     }
   };
 
@@ -228,7 +224,7 @@ export function UserListTab({
       await revokeUserSessions(user.id);
       setNotice(`已撤销 ${user.username} 的全部会话`);
     } catch (err) {
-      setError(getErrorMessage(err, '操作失败'));
+      setError(errorMessageOr(err, '操作失败'));
     }
   };
 
@@ -245,7 +241,7 @@ export function UserListTab({
       setNotice(`已重置 ${user.username} 的二次验证`);
       await fetchUsers(query);
     } catch (err) {
-      setError(getErrorMessage(err, '操作失败'));
+      setError(errorMessageOr(err, '操作失败'));
     }
   };
 
@@ -262,7 +258,7 @@ export function UserListTab({
       setNotice(`已撤销 ${user.username} 的通行密钥`);
       await fetchUsers(query);
     } catch (err) {
-      setError(getErrorMessage(err, '操作失败'));
+      setError(errorMessageOr(err, '操作失败'));
     }
   };
 

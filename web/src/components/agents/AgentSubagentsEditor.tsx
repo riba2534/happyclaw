@@ -19,11 +19,13 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
+import { FormError } from '@/components/common/FormError';
 import { IconButton } from '@/components/common/IconButton';
 import { ListGroup, ListRow } from '@/components/common/ListRow';
 import { SettingsField } from '@/components/settings/SettingsLayout';
 import { selectableEfforts } from '@/components/settings/AgentModelSelect';
 import { effortLabel } from '@/components/settings/model-connections';
+import { MODEL_EFFORTS } from '@/lib/model-providers';
 import { confirmDialog } from '@/stores/confirm';
 import type {
   AgentSubagentDefinition,
@@ -45,13 +47,6 @@ const RESERVED = new Set([
 ]);
 const MAX_DEFINITIONS = 20;
 const CONCURRENCY_CHOICES = [1, 2, 3, 5, 8, 10, 15, 20];
-const EFFORTS: SubagentEffortLevel[] = [
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-];
 /** As the server checks a tool rule (SUBAGENT_TOOL_RE in agent-subagents.ts). */
 const TOOL_RE = /^[A-Za-z][\w.*-]*(?:\([^,\r\n\0]*\))?$/;
 const MAX_TOOL_CHARS = 200;
@@ -104,10 +99,10 @@ export function subagentEffortChoices(model: ConnectionModel | undefined): {
   efforts: SubagentEffortLevel[];
   unverified: boolean;
 } {
-  if (!model) return { efforts: EFFORTS, unverified: false };
+  if (!model) return { efforts: [...MODEL_EFFORTS], unverified: false };
   const { efforts, unverified } = selectableEfforts(model);
   return {
-    efforts: EFFORTS.filter((effort) => efforts.includes(effort)),
+    efforts: MODEL_EFFORTS.filter((effort) => efforts.includes(effort)),
     unverified,
   };
 }
@@ -475,14 +470,7 @@ function SubagentDialog({
                 保存智能体后生效；正在运行的会话会在本轮结束后换用新配置。
               </DialogDescription>
             </DialogHeader>
-            {error && (
-              <div
-                role="alert"
-                className="rounded-lg bg-error/10 px-3 py-2 text-body text-error"
-              >
-                {error}
-              </div>
-            )}
+            <FormError message={error} />
             <SettingsField
               label="名称"
               htmlFor="subagent-name"

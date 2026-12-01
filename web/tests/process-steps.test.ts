@@ -124,25 +124,25 @@ describe('describeGroup', () => {
       tool('d', 'Grep'),
       tool('e', 'Glob'),
     ]);
-    expect(summary).toEqual({ files: 3, searches: 2, running: 0, failed: 0 });
+    expect(summary).toEqual({ files: 3, searches: 2, running: 0 });
     expect(describeGroup(summary)).toBe('已浏览 3 个文件 · 搜索 2 次');
   });
 
   it('reads right with only one of the two', () => {
-    expect(
-      describeGroup({ files: 4, searches: 0, running: 0, failed: 0 }),
-    ).toBe('已浏览 4 个文件');
-    expect(
-      describeGroup({ files: 0, searches: 2, running: 0, failed: 0 }),
-    ).toBe('已搜索 2 次');
+    expect(describeGroup({ files: 4, searches: 0, running: 0 })).toBe(
+      '已浏览 4 个文件',
+    );
+    expect(describeGroup({ files: 0, searches: 2, running: 0 })).toBe(
+      '已搜索 2 次',
+    );
   });
 
-  it('is in the present tense while a call is running, and counts the failures', () => {
+  it('is in the present tense while a call is running', () => {
     const summary = summarizeGroup([
       tool('a', 'Read', { status: 'error' }),
       tool('b', 'Read', { status: 'running' }),
     ]);
-    expect(summary).toMatchObject({ running: 1, failed: 1 });
+    expect(summary).toMatchObject({ running: 1 });
     expect(describeGroup(summary)).toBe('正在浏览 2 个文件');
   });
 });

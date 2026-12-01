@@ -83,7 +83,7 @@ function buildInjectHarness() {
     hasEarlierCursorMessage,
     resolveMessageCursorSequence: db.resolveMessageCursorSequence,
     completeOutOfBandMessage: vi.fn(),
-    completeOutOfBandMessages: vi.fn(),
+    completeOutOfBandCursors: vi.fn(),
     listQueuedFollowUps: db.listQueuedFollowUps,
     listQueuedAutomationFollowUps: db.listQueuedAutomationFollowUps,
     getQueuedFollowUp: db.getQueuedFollowUp,
@@ -222,7 +222,7 @@ describe('injectPreparedFollowUp restores promoting siblings on cancel', () => {
       true,
     );
     expect(globals.completeOutOfBandMessage).not.toHaveBeenCalled();
-    expect(globals.completeOutOfBandMessages).not.toHaveBeenCalled();
+    expect(globals.completeOutOfBandCursors).not.toHaveBeenCalled();
     expect(db.getQueuedFollowUp(CHAT_JID, 'd-keep')?.delivery_status).toBe(
       'queued',
     );

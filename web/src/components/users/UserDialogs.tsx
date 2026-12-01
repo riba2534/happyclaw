@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { FormError } from '@/components/common/FormError';
 import { PasswordInput } from '@/components/common/PasswordInput';
 import { Label } from '@/components/ui/label';
 import {
@@ -24,21 +25,10 @@ import { SettingsField } from '@/components/settings/SettingsLayout';
 import type { Permission, UserPublic } from '../../stores/auth';
 import { useUsersStore, type PermissionTemplate } from '../../stores/users';
 import { authErrorMessage } from '../../lib/auth-errors';
-import { getErrorMessage, PERMISSION_LABELS, samePermissions } from './utils';
+import { errorMessageOr } from '../../utils/error';
+import { PERMISSION_LABELS, samePermissions } from './utils';
 
 type Role = 'admin' | 'member';
-
-function FormError({ message }: { message: string | null }) {
-  if (!message) return null;
-  return (
-    <div
-      role="alert"
-      className="rounded-lg bg-error/10 px-3 py-2 text-body text-error"
-    >
-      {message}
-    </div>
-  );
-}
 
 function PermissionChecklist({
   idPrefix,
@@ -146,7 +136,7 @@ export function CreateUserDialog({
       onOpenChange(false);
       await onCreated();
     } catch (err) {
-      setError(getErrorMessage(err, '创建用户失败'));
+      setError(errorMessageOr(err, '创建用户失败'));
     } finally {
       setCreating(false);
     }
@@ -381,7 +371,7 @@ export function EditUserDialog({
       onOpenChange(false);
       await onDone(`用户 ${user.username} 已更新`, true);
     } catch (err) {
-      setError(getErrorMessage(err, '更新用户失败'));
+      setError(errorMessageOr(err, '更新用户失败'));
     } finally {
       setSaving(false);
     }
