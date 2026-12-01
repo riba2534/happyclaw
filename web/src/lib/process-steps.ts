@@ -200,7 +200,6 @@ export interface GroupSummary {
   /** Searches made (by content or by name). */
   searches: number;
   running: number;
-  failed: number;
 }
 
 export function summarizeGroup(steps: readonly StreamingStep[]): GroupSummary {
@@ -208,13 +207,11 @@ export function summarizeGroup(steps: readonly StreamingStep[]): GroupSummary {
     files: 0,
     searches: 0,
     running: 0,
-    failed: 0,
   };
   for (const step of steps) {
     if (step.toolName && BROWSE_TOOLS.has(step.toolName)) summary.files += 1;
     else summary.searches += 1;
     if (step.status === 'running') summary.running += 1;
-    if (step.status === 'error') summary.failed += 1;
   }
   return summary;
 }
