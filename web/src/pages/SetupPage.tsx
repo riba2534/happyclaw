@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { ChevronRight, Loader2 } from 'lucide-react';
+import { FormError } from '../components/common/FormError';
 import { PasswordInput } from '../components/common/PasswordInput';
 import { LogoLoading } from '../components/common/LogoLoading';
 import {
@@ -189,14 +190,7 @@ function CreateAdminStep({
     >
       <SettingsGroup>
         <form onSubmit={handleFormSubmit} className="space-y-4 p-4">
-          {error && (
-            <div
-              role="alert"
-              className="rounded-lg bg-error/10 px-3 py-2 text-body text-error"
-            >
-              {error}
-            </div>
-          )}
+          <FormError message={error} />
 
           <SettingsField label="用户名" htmlFor="setup-username">
             <Input

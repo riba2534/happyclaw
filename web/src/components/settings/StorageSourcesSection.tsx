@@ -27,6 +27,7 @@ import {
 } from '@/components/ui/native-select';
 import { Switch } from '@/components/ui/switch';
 import { EmptyState } from '@/components/common/EmptyState';
+import { FormError } from '@/components/common/FormError';
 import { IconButton } from '@/components/common/IconButton';
 import { ListGroup, ListRow } from '@/components/common/ListRow';
 import { ResponsiveMenu } from '@/components/common/ResponsiveMenu';
@@ -242,14 +243,7 @@ function StorageSourceDialog({
             </DialogDescription>
           </DialogHeader>
 
-          {error && (
-            <div
-              role="alert"
-              className="rounded-lg bg-error/10 px-3 py-2 text-body text-error"
-            >
-              {error}
-            </div>
-          )}
+          <FormError message={error} />
 
           {creating && (
             <SegmentedControl

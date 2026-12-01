@@ -11,6 +11,7 @@ import {
 import {
   DataTable,
   EmptyState,
+  FormError,
   IconButton,
   type DataTableColumn,
 } from '@/components/common';
@@ -285,14 +286,7 @@ export function InviteCodesTab({
               </DialogDescription>
             </DialogHeader>
 
-            {createError && (
-              <div
-                role="alert"
-                className="rounded-lg bg-error/10 px-3 py-2 text-body text-error"
-              >
-                {createError}
-              </div>
-            )}
+            <FormError message={createError} />
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <SettingsField label="角色" htmlFor="invite-role">

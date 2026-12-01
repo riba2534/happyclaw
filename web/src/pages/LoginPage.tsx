@@ -8,6 +8,7 @@ import { extractErrorMessage } from '../utils/error';
 import { authErrorCode, authErrorMessage } from '../lib/auth-errors';
 import { isIpHost } from '../lib/passkey-host';
 import { Input } from '@/components/ui/input';
+import { FormError } from '@/components/common/FormError';
 import { PasswordInput } from '@/components/common/PasswordInput';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -312,14 +313,7 @@ export function LoginPage() {
                   : '创建你的账户'}
             </p>
 
-            {error && (
-              <div
-                role="alert"
-                className="mt-5 rounded-lg bg-error/10 px-3 py-2 text-body text-error"
-              >
-                {error}
-              </div>
-            )}
+            <FormError message={error} className="mt-5" />
 
             {/* ── Login form ── */}
             {tab === 'login' && mfaChallenge && (
