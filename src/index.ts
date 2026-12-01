@@ -1347,25 +1347,44 @@ function completeOutOfBandMessage(jid: string, candidate: MessageCursor): void {
   }
 }
 
+/** Complete stored inputs (rows carrying their own `ingest_sequence`) out of
+ * band, in ingest order. A cursor names its position `sequence` instead, so
+ * this signature refuses one; pass cursors to completeOutOfBandCursors. */
 function completeOutOfBandMessages(
   jid: string,
-  messages: Array<{ timestamp: string; id: string; ingest_sequence?: number }>,
+  messages: ReadonlyArray<{
+    timestamp: string;
+    id: string;
+    ingest_sequence?: number;
+    sequence?: never;
+  }>,
 ): void {
-  const ordered = [...messages].sort((a, b) => {
-    if (a.ingest_sequence !== undefined && b.ingest_sequence !== undefined) {
-      return a.ingest_sequence - b.ingest_sequence;
+  completeOutOfBandCursors(
+    jid,
+    messages.map((message) => ({
+      timestamp: message.timestamp,
+      id: message.id,
+      sequence: message.ingest_sequence,
+    })),
+  );
+}
+
+/** Complete cursors out of band, in ingest order. A stored row names its
+ * position `ingest_sequence` instead, so this signature refuses one; pass rows
+ * to completeOutOfBandMessages. */
+function completeOutOfBandCursors(
+  jid: string,
+  cursors: ReadonlyArray<MessageCursor & { ingest_sequence?: never }>,
+): void {
+  const ordered = [...cursors].sort((a, b) => {
+    if (a.sequence !== undefined && b.sequence !== undefined) {
+      return a.sequence - b.sequence;
     }
     return a.timestamp === b.timestamp
       ? a.id.localeCompare(b.id)
       : a.timestamp.localeCompare(b.timestamp);
   });
-  for (const message of ordered) {
-    completeOutOfBandMessage(jid, {
-      timestamp: message.timestamp,
-      id: message.id,
-      sequence: message.ingest_sequence,
-    });
-  }
+  for (const cursor of ordered) completeOutOfBandMessage(jid, cursor);
 }
 
 function flushDeferredOutOfBandMessages(jid: string): void {
@@ -2199,7 +2218,7 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
       // The active main/agent admission map now owns terminal cleanup.
       prePublishedIndicatorOwners = [];
       if (deferredFollowUpReplyCursors.length > 0) {
-        completeOutOfBandMessages(chatJid, deferredFollowUpReplyCursors);
+        completeOutOfBandCursors(chatJid, deferredFollowUpReplyCursors);
       }
     } else {
       void clearUntrackedBatchAckReactions(
@@ -2216,7 +2235,7 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
         !hasSurvivingAgentSibling &&
         deferredFollowUpReplyCursors.length > 0
       ) {
-        completeOutOfBandMessages(chatJid, deferredFollowUpReplyCursors);
+        completeOutOfBandCursors(chatJid, deferredFollowUpReplyCursors);
       }
       broadcastFollowUpUpdate(chatJid);
       queue.releaseQueryReservation(chatJid, reservedRunId, true);
@@ -11321,7 +11340,7 @@ async function processAgentConversation(
   const deferredReplyCursors: MessageCursor[] = [];
   const flushDeferredReplyCursors = (): void => {
     if (deferredReplyCursors.length === 0) return;
-    completeOutOfBandMessages(virtualChatJid, deferredReplyCursors.splice(0));
+    completeOutOfBandCursors(virtualChatJid, deferredReplyCursors.splice(0));
   };
   {
     const fallbackExpandCtx = buildExpandContext(
