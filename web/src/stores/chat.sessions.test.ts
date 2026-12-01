@@ -190,6 +190,69 @@ describe('deleting a session', () => {
   });
 });
 
+describe('a workspace whose sessions the server has not listed', () => {
+  const OTHER = 'web:other';
+  const status = (id: string, resultSummary?: string) =>
+    useChatStore
+      .getState()
+      .handleAgentStatus(
+        OTHER,
+        id,
+        'running',
+        id,
+        '',
+        resultSummary,
+        'conversation',
+      );
+
+  it('keeps no list made up from status updates, so the first load still asks the server', async () => {
+    status('s9');
+    status('s8', '__removed__');
+    expect(useChatStore.getState().agents[OTHER]).toBeUndefined();
+
+    apiGetMock.mockResolvedValueOnce({
+      agents: [session('s7'), session('s8'), session('s9')],
+    });
+    await useChatStore.getState().loadAgents(OTHER);
+    expect(apiGetMock).toHaveBeenCalledWith('/api/groups/web%3Aother/agents');
+    expect(useChatStore.getState().agents[OTHER].map((s) => s.id)).toEqual([
+      's7',
+      's8',
+      's9',
+    ]);
+    // Listed, it follows the updates.
+    status('s9');
+    expect(
+      useChatStore.getState().agents[OTHER].find((s) => s.id === 's9')?.status,
+    ).toBe('running');
+    status('s8', '__removed__');
+    expect(useChatStore.getState().agents[OTHER].map((s) => s.id)).toEqual([
+      's7',
+      's9',
+    ]);
+  });
+
+  it('keeps no list made up from a session created, renamed or pinned there', async () => {
+    apiPostMock.mockResolvedValueOnce({ session: session('s9') });
+    apiPatchMock.mockResolvedValue({ success: true, pinned_at: null });
+    expect(
+      (await useChatStore.getState().createConversation(OTHER, ''))?.id,
+    ).toBe('s9');
+    await useChatStore.getState().renameConversation(OTHER, 's9', '新名字');
+    await useChatStore.getState().pinSession(OTHER, 's9', true);
+    expect(useChatStore.getState().agents[OTHER]).toBeUndefined();
+
+    // A listed workspace takes the new session in.
+    apiPostMock.mockResolvedValueOnce({ session: session('s3') });
+    await useChatStore.getState().createConversation(JID, '');
+    expect(useChatStore.getState().agents[JID].map((s) => s.id)).toEqual([
+      's1',
+      's2',
+      's3',
+    ]);
+  });
+});
+
 describe('every conversation is a session', () => {
   it('ignores a message or stream event that names no session', () => {
     const before = useChatStore.getState();

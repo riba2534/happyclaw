@@ -1293,7 +1293,11 @@ interface ChatState {
   settledStreaming: Record<string, StreamingState>;
   /** Per-group lock: true while clearHistory is in-flight, prevents race re-injection */
   clearing: Record<string, boolean>;
-  /** A workspace's sessions (and its running task/spawn agents), by workspace JID. */
+  /**
+   * A workspace's sessions (and its running spawn agents), by workspace JID;
+   * absent until the server listed them (`loadAgents`), and kept current by
+   * the updates that follow.
+   */
   agents: Record<string, AgentInfo[]>;
   /** A session's live reply, by session id. */
   agentStreaming: Record<string, StreamingState>;
@@ -2335,6 +2339,22 @@ function withoutKey<V>(
   return next;
 }
 
+/**
+ * `agents` with a workspace's session list changed by `update`; unchanged
+ * while the server has not listed that workspace yet. A list made up from
+ * status updates or a creation alone would pass for the server's: it is
+ * what `loadAgents` caches on and what the chat takes as the workspace's
+ * sessions.
+ */
+function withSessionList(
+  s: Pick<ChatState, 'agents'>,
+  jid: string,
+  update: (sessions: AgentInfo[]) => AgentInfo[],
+): Record<string, AgentInfo[]> {
+  const sessions = s.agents[jid];
+  return sessions ? { ...s.agents, [jid]: update(sessions) } : s.agents;
+}
+
 /** The state of one session, let go: it was deleted or removed. */
 function withoutSession(
   s: ChatState,
@@ -2342,10 +2362,9 @@ function withoutSession(
   agentId: string,
 ): Partial<ChatState> {
   return {
-    agents: {
-      ...s.agents,
-      [jid]: (s.agents[jid] || []).filter((a) => a.id !== agentId),
-    },
+    agents: withSessionList(s, jid, (sessions) =>
+      sessions.filter((a) => a.id !== agentId),
+    ),
     pendingMessageUsage: clearPendingMessageUsage(
       s.pendingMessageUsage,
       jid,
@@ -4640,9 +4659,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return;
     }
     set((s) => {
-      const existing = s.agents[chatJid] || [];
-      const idx = existing.findIndex((a) => a.id === agentId);
-      const previous = idx >= 0 ? existing[idx] : undefined;
+      const previous = s.agents[chatJid]?.find((a) => a.id === agentId);
       const resolvedKind = kind || previous?.kind;
       // Sessions and spawned agents are listed; SDK tasks show in the stream.
       if (!resolvedKind || resolvedKind === 'task') return s;
@@ -4665,10 +4682,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
             : previous?.title_generating,
         ...(worktree ? { worktree } : {}),
       };
-      const updated =
-        idx >= 0
-          ? existing.map((a, i) => (i === idx ? agentInfo : a))
-          : [...existing, agentInfo];
 
       // Spawn agents are fire-and-forget: auto-remove from frontend state after completion
       if (
@@ -4682,7 +4695,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const exactAgentRunActive =
         !!s.activeRuns[sessionJidOf(chatJid, agentId)];
       return {
-        agents: { ...s.agents, [chatJid]: updated },
+        agents: withSessionList(s, chatJid, (sessions) =>
+          previous
+            ? sessions.map((a) => (a.id === agentId ? agentInfo : a))
+            : [...sessions, agentInfo],
+        ),
         agentStreaming:
           status !== 'running' && !exactAgentRunActive
             ? withoutKey(s.agentStreaming, agentId)
@@ -4765,12 +4782,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
         ? data.pinned_at || new Date().toISOString()
         : null;
       set((s) => ({
-        agents: {
-          ...s.agents,
-          [jid]: (s.agents[jid] || []).map((agent) =>
+        agents: withSessionList(s, jid, (sessions) =>
+          sessions.map((agent) =>
             agent.id === agentId ? { ...agent, pinned_at: pinnedAt } : agent,
           ),
-        },
+        ),
       }));
       return true;
     } catch (err) {
@@ -4832,24 +4848,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
       );
       const created = data.session ?? data.agent;
       if (!created) throw new Error('创建会话失败');
-      set((s) => {
-        const existing = s.agents[jid] || [];
-        // WS agent_status broadcast may have already added it, without the
-        // worktree only the creation response carries.
-        if (existing.some((a) => a.id === created.id)) {
-          return {
-            agents: {
-              ...s.agents,
-              [jid]: existing.map((a) =>
+      // WS agent_status broadcast may have already added it, without the
+      // worktree only the creation response carries.
+      set((s) => ({
+        agents: withSessionList(s, jid, (sessions) =>
+          sessions.some((a) => a.id === created.id)
+            ? sessions.map((a) =>
                 a.id === created.id
                   ? { ...a, worktree: created.worktree ?? null }
                   : a,
-              ),
-            },
-          };
-        }
-        return { agents: { ...s.agents, [jid]: [...existing, created] } };
-      });
+              )
+            : [...sessions, created],
+        ),
+      }));
       return created;
     } catch (err) {
       set({ error: extractErrorMessage(err) });
@@ -4863,12 +4874,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
         `/api/groups/${encodeURIComponent(jid)}/sessions/${agentId}`,
         { name },
       );
-      set((s) => {
-        const agents = (s.agents[jid] || []).map((a) =>
-          a.id === agentId ? { ...a, name } : a,
-        );
-        return { agents: { ...s.agents, [jid]: agents } };
-      });
+      set((s) => ({
+        agents: withSessionList(s, jid, (sessions) =>
+          sessions.map((a) => (a.id === agentId ? { ...a, name } : a)),
+        ),
+      }));
       return true;
     } catch {
       return false;

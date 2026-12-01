@@ -176,6 +176,7 @@ describe('session worktrees in the chat store', () => {
       broken_reason: null,
     };
     // Another tab created the session: this tab only sees the broadcast.
+    useChatStore.setState({ agents: { [JID]: [] } });
     useChatStore
       .getState()
       .handleAgentStatus(
