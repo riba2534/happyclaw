@@ -168,15 +168,10 @@ async function apiRequest(
   try {
     parsed = JSON.parse(text);
   } catch {
-    if (statusCode && statusCode >= 400) {
-      throw dingTalkCardApiError(
-        `DingTalk Card API ${label} HTTP failed (${statusCode}): ${text}`,
-        statusCode,
-      );
-    }
-    return {};
+    parsed = undefined;
   }
 
+  // Not JSON, or JSON that is not an object.
   if (typeof parsed !== 'object' || parsed === null) {
     if (statusCode && statusCode >= 400) {
       throw dingTalkCardApiError(

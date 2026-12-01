@@ -3,15 +3,35 @@
 # Called by `make build` and `make sync-types`.
 # Only copies when content differs, to avoid unnecessary timestamp changes
 # that would trigger redundant incremental builds.
+#
+# With --check (scripts/check-stream-event-sync.sh) nothing is copied: every
+# copy is compared with its source and any drift fails, so the list below is
+# the only list of shared copies.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-# Copy file only if content differs
+CHECK=0
+if [ "${1:-}" = "--check" ]; then
+  CHECK=1
+fi
+FAIL=0
+
+# Copy file only if content differs (or, with --check, report the drift)
 sync_file() {
   local src="$1" target="$2"
-  if [ ! -f "$target" ] || ! cmp -s "$src" "$target"; then
+  if [ "$CHECK" -eq 1 ]; then
+    if [ ! -f "$target" ]; then
+      echo "MISSING: $target"
+      echo "  Run 'make sync-types' to generate it."
+      FAIL=1
+    elif ! cmp -s "$src" "$target"; then
+      echo "OUT OF SYNC: $target"
+      diff "$src" "$target" || true
+      FAIL=1
+    fi
+  elif [ ! -f "$target" ] || ! cmp -s "$src" "$target"; then
     cp "$src" "$target"
   fi
 }
@@ -88,3 +108,13 @@ for target in \
 ; do
   sync_file "$ROOT/shared/work-items.ts" "$target"
 done
+
+if [ "$CHECK" -eq 1 ]; then
+  if [ "$FAIL" -eq 0 ]; then
+    echo "All shared type copies are in sync."
+  else
+    echo ""
+    echo "Fix: run 'make sync-types' to re-sync from shared/"
+    exit 1
+  fi
+fi

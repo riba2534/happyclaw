@@ -755,11 +755,10 @@ export function setTaskStepStatus(
   }
   const clearOutcome = status !== 'error' && step.outcome !== undefined;
   if (Object.keys(patch).length === 0 && !clearOutcome) return list;
-  if (!clearOutcome) return replaceAt(list, index, patch);
-  const { outcome: _outcome, ...rest } = step;
-  const steps = list.steps.slice();
-  steps[index] = { ...rest, ...patch };
-  return { steps, dropped: list.dropped };
+  const next = replaceAt(list, index, patch);
+  // replaceAt copied the step, so the list's own step keeps its outcome.
+  if (clearOutcome) delete next.steps[index].outcome;
+  return next;
 }
 
 // ── the end of a reply ──────────────────────────────────────────────────
