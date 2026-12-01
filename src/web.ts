@@ -936,8 +936,7 @@ async function handleAgentConversationMessage(
       : undefined;
   const activeRunId = deps.queue.getActiveQueryId(virtualChatJid);
   const effectiveFollowUpBehavior: FollowUpMode = followUpBehavior;
-  // Keep steering durable across the SDK interrupt boundary, exactly like the
-  // workspace chat path above.
+  // Keep steering durable across the SDK interrupt boundary.
   const queueForLater = !!activeRunId;
   const deliveryStatus = activeRunId ? 'queued' : null;
 
