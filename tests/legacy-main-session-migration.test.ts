@@ -1155,6 +1155,34 @@ describe('v88 legacy main session migration', () => {
     expect(checks.filter((c) => c.ok).map((c) => c.id)).toEqual([]);
   });
 
+  test('checks without the report accept what users and channels do after the migration', () => {
+    buildV87(seedRich);
+    const report = db.initDatabase().legacyMainSessions!;
+    db.closeDatabase();
+    const conn = new Database(databasePath);
+    const homeId = mappedSession(conn, HOME)!;
+    conn.exec(`
+      UPDATE agents SET title_source = 'manual' WHERE id = '${homeId}';
+      INSERT INTO messages (id, chat_jid, content, timestamp, is_from_me)
+        VALUES ('late-im', '${HOME}#agent:${homeId}', 'x', '${T(0)}', 0);
+    `);
+    const live = verify.checkLegacyMainSessionInvariants(conn, {
+      expectedSchemaVersion: db.CURRENT_SCHEMA_VERSION,
+    });
+    const justMigrated = verify.checkLegacyMainSessionInvariants(conn, {
+      expectedSchemaVersion: db.CURRENT_SCHEMA_VERSION,
+      report,
+    });
+    conn.close();
+    // A rename and an input that arrives after a later-stamped one are normal.
+    expect(live.filter((c) => !c.ok)).toEqual([]);
+    // Right after the migration neither can have happened yet.
+    expect(justMigrated.filter((c) => !c.ok).map((c) => c.id)).toEqual([
+      'I6_legacy_main_session_rows',
+      'session_sequences_monotonic',
+    ]);
+  });
+
   test('the report script migrates a copy and exits non-zero on a failed check', () => {
     const runOn = (seed: (conn: Conn) => void, name: string) => {
       buildV87(seed);

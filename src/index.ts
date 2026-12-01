@@ -419,6 +419,7 @@ import {
   OWNER_REQUIRED_IM_COMMANDS,
   TRUSTED_OWNER_GROUP_IM_COMMAND_REJECTION,
   type BoundChatTarget,
+  type ImOwnerCheckOptions,
   type WorkspaceInfo,
 } from './im-command-utils.js';
 import { runModelCommand } from './im-model-command.js';
@@ -1347,25 +1348,44 @@ function completeOutOfBandMessage(jid: string, candidate: MessageCursor): void {
   }
 }
 
+/** Complete stored inputs (rows carrying their own `ingest_sequence`) out of
+ * band, in ingest order. A cursor names its position `sequence` instead, so
+ * this signature refuses one; pass cursors to completeOutOfBandCursors. */
 function completeOutOfBandMessages(
   jid: string,
-  messages: Array<{ timestamp: string; id: string; ingest_sequence?: number }>,
+  messages: ReadonlyArray<{
+    timestamp: string;
+    id: string;
+    ingest_sequence?: number;
+    sequence?: never;
+  }>,
 ): void {
-  const ordered = [...messages].sort((a, b) => {
-    if (a.ingest_sequence !== undefined && b.ingest_sequence !== undefined) {
-      return a.ingest_sequence - b.ingest_sequence;
+  completeOutOfBandCursors(
+    jid,
+    messages.map((message) => ({
+      timestamp: message.timestamp,
+      id: message.id,
+      sequence: message.ingest_sequence,
+    })),
+  );
+}
+
+/** Complete cursors out of band, in ingest order. A stored row names its
+ * position `ingest_sequence` instead, so this signature refuses one; pass rows
+ * to completeOutOfBandMessages. */
+function completeOutOfBandCursors(
+  jid: string,
+  cursors: ReadonlyArray<MessageCursor & { ingest_sequence?: never }>,
+): void {
+  const ordered = [...cursors].sort((a, b) => {
+    if (a.sequence !== undefined && b.sequence !== undefined) {
+      return a.sequence - b.sequence;
     }
     return a.timestamp === b.timestamp
       ? a.id.localeCompare(b.id)
       : a.timestamp.localeCompare(b.timestamp);
   });
-  for (const message of ordered) {
-    completeOutOfBandMessage(jid, {
-      timestamp: message.timestamp,
-      id: message.id,
-      sequence: message.ingest_sequence,
-    });
-  }
+  for (const cursor of ordered) completeOutOfBandMessage(jid, cursor);
 }
 
 function flushDeferredOutOfBandMessages(jid: string): void {
@@ -2199,7 +2219,7 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
       // The active main/agent admission map now owns terminal cleanup.
       prePublishedIndicatorOwners = [];
       if (deferredFollowUpReplyCursors.length > 0) {
-        completeOutOfBandMessages(chatJid, deferredFollowUpReplyCursors);
+        completeOutOfBandCursors(chatJid, deferredFollowUpReplyCursors);
       }
     } else {
       void clearUntrackedBatchAckReactions(
@@ -2216,7 +2236,7 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
         !hasSurvivingAgentSibling &&
         deferredFollowUpReplyCursors.length > 0
       ) {
-        completeOutOfBandMessages(chatJid, deferredFollowUpReplyCursors);
+        completeOutOfBandCursors(chatJid, deferredFollowUpReplyCursors);
       }
       broadcastFollowUpUpdate(chatJid);
       queue.releaseQueryReservation(chatJid, reservedRunId, true);
@@ -5272,6 +5292,26 @@ function isVerifiedImWorkspaceOwner(
   );
 }
 
+/**
+ * How checkImOwnerCommand treats this sender in this chat: a direct chat, or a
+ * group sender the host verified as the workspace owner. Slash commands and
+ * runtime controls (/clear, /fresh) both gate through this, so the two keep
+ * one owner boundary.
+ */
+function imOwnerCheckOptions(
+  chatJid: string,
+  group: RegisteredGroup | undefined,
+  senderImId: string | undefined,
+  chatType?: string,
+): ImOwnerCheckOptions {
+  const isDirect = isDirectImConversation(chatJid, group, chatType);
+  return {
+    isDirect,
+    isVerifiedWorkspaceOwner:
+      !isDirect && isVerifiedImWorkspaceOwner(chatJid, group, senderImId),
+  };
+}
+
 function checkGroupOwnerOnlyRead(
   cmd: string,
   chatJid: string,
@@ -5352,18 +5392,13 @@ async function handleCommand(
     );
   }
 
-  const isDirect = isDirectImConversation(
+  const ownerOptions = imOwnerCheckOptions(
     chatJid,
     group,
+    senderImId,
     messageMeta?.chatType,
   );
-  const isVerifiedWorkspaceOwner =
-    !isDirect && isVerifiedImWorkspaceOwner(chatJid, group, senderImId);
-
-  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId, {
-    isDirect,
-    isVerifiedWorkspaceOwner,
-  });
+  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId, ownerOptions);
   if (!ownerCheck.ok) {
     return `⚠️ ${ownerCheck.reason}`;
   }
@@ -5373,7 +5408,7 @@ async function handleCommand(
     group,
     senderImId,
     messageMeta?.chatType,
-    isVerifiedWorkspaceOwner,
+    ownerOptions.isVerifiedWorkspaceOwner,
   );
   if (groupReadRejection) return groupReadRejection;
 
@@ -11321,7 +11356,7 @@ async function processAgentConversation(
   const deferredReplyCursors: MessageCursor[] = [];
   const flushDeferredReplyCursors = (): void => {
     if (deferredReplyCursors.length === 0) return;
-    completeOutOfBandMessages(virtualChatJid, deferredReplyCursors.splice(0));
+    completeOutOfBandCursors(virtualChatJid, deferredReplyCursors.splice(0));
   };
   {
     const fallbackExpandCtx = buildExpandContext(
@@ -17597,7 +17632,12 @@ function checkRuntimeControlOwner(
       'Auto-claimed DM owner on first runtime control command',
     );
   }
-  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId);
+  const ownerCheck = checkImOwnerCommand(
+    cmd,
+    group,
+    senderImId,
+    imOwnerCheckOptions(sourceJid, group, senderImId, chatType),
+  );
   return ownerCheck.ok ? null : `⚠️ ${ownerCheck.reason}`;
 }
 

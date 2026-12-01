@@ -185,7 +185,8 @@ active 的 admin 可以为自己创建只读访客（`role=guest`），并授权
 - `PATCH /api/groups/:jid/agent-profile`
 - `POST /api/groups/:jid/stop`
 - `POST /api/groups/:jid/interrupt`
-- `POST /api/groups/:jid/reset-session`
+- `POST /api/groups/:jid/reset-session`，与 `/clear` 同一重置（停止该会话的 Runner、结束它排队的自动化运行、
+  排队中的派发回报排到重置之后），只接受普通会话（`kind='conversation'`），其他会话 404
 - `GET|PUT /api/groups/:jid/model-selection`，聊天输入框的会话级模型与推理档位选择
 - `GET /api/groups/:jid/model-options`，还没有会话时可选的模型（新建会话、自动化表单）
 - `GET /api/groups/:jid/context-usage`，会话当前的上下文占用（输入框旁的圆环）

@@ -111,6 +111,7 @@ function commandLane(groups: Record<string, any>) {
     'GROUP_OWNER_ONLY_READ_IM_COMMANDS',
     'learnFeishuDirectChat',
     'isDirectImConversation',
+    'imOwnerCheckOptions',
     'checkGroupOwnerOnlyRead',
     'handleCommand',
   ]) {
@@ -723,6 +724,9 @@ function runtimeControlLane(groups: Record<string, any>) {
   for (const name of [
     'learnFeishuDirectChat',
     'isDirectImConversation',
+    'buildWorkspaceOwnerIdentityLookup',
+    'isVerifiedImWorkspaceOwner',
+    'imOwnerCheckOptions',
     'resolveRuntimeControlTarget',
     'checkRuntimeControlOwner',
     'channelTurnScopeForInput',
