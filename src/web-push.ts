@@ -482,7 +482,20 @@ export async function deliverToUser(
   payload: WebPushPayload,
   deps: PushDeliveryDeps = defaultDeliveryDeps,
 ): Promise<PushDeliverySummary> {
-  const subscriptions = deps.listSubscriptions(userId);
+  return deliverToSubscriptions(
+    userId,
+    deps.listSubscriptions(userId),
+    payload,
+    deps,
+  );
+}
+
+async function deliverToSubscriptions(
+  userId: string,
+  subscriptions: WebPushSubscription[],
+  payload: WebPushPayload,
+  deps: PushDeliveryDeps,
+): Promise<PushDeliverySummary> {
   const summary: PushDeliverySummary = {
     attempted: subscriptions.length,
     delivered: 0,
@@ -559,8 +572,14 @@ export async function notifyWebTurn(
     ) {
       return null;
     }
-    if (deps.listSubscriptions(userId).length === 0) return null;
-    return await deliverToUser(userId, buildPushPayload(notice), deps);
+    const subscriptions = deps.listSubscriptions(userId);
+    if (subscriptions.length === 0) return null;
+    return await deliverToSubscriptions(
+      userId,
+      subscriptions,
+      buildPushPayload(notice),
+      deps,
+    );
   } catch (err) {
     logger.warn({ err }, 'Web push notification failed');
     return null;
