@@ -179,7 +179,10 @@ import {
   useOpenedOnce,
 } from '../../lib/preloaded-component';
 import { useShellStore } from '../../stores/shell';
-import { buildConversationSessions } from '../../lib/session-presentation';
+import {
+  buildConversationSessions,
+  sessionDisplayName,
+} from '../../lib/session-presentation';
 import { showToast } from '../../utils/toast';
 import {
   getWorkspaceLastAgent,
@@ -661,7 +664,6 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
       ),
     [agents, activeQueryIds],
   );
-  const currentContextName = activeAgent?.name || '新会话';
   // Loaded and nothing to show yet: the conversation opens on its empty
   // state, with the composer centred between heading and starters on a wide
   // screen with a mouse. A touch screen of any size (a phone, a landscape
@@ -1429,14 +1431,14 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
                   </button>
                 }
               />
-              {sessionId && (
+              {activeAgent && (
                 <>
                   <ChevronRight
                     className="hidden size-3.5 shrink-0 text-faint-foreground sm:block"
                     aria-hidden="true"
                   />
                   <h2 className="truncate px-1 font-medium text-foreground phone:font-semibold">
-                    {currentContextName}
+                    {sessionDisplayName(activeAgent)}
                   </h2>
                   {activeWorktree && (
                     <WorktreeBranchTag
