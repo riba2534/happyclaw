@@ -130,7 +130,7 @@ export async function executeSessionReset(
   deps: CommandDeps,
   agentId: string,
   opts?: SessionResetOptions,
-): Promise<void> {
+): Promise<{ dividerMessageId: string }> {
   const targetJid = `${baseChatJid}#agent:${agentId}`;
   const mode: SessionResetMode = opts?.mode === 'fresh' ? 'fresh' : 'clear';
   const dividerContent =
@@ -183,6 +183,7 @@ export async function executeSessionReset(
       ? 'Session reset via zero-summary fresh window'
       : 'Session reset via /clear command',
   );
+  return { dividerMessageId };
 }
 
 export async function executeFreshWindowReset(
