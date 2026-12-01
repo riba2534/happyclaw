@@ -2862,10 +2862,16 @@ const NON_AGENT_TASK_TYPES = new Set(['local_bash', 'monitor', 'mcp_task']);
 /** A task_notification's status: done, stopped (killed by a stop), or failed. */
 function taskStatusOfNotification(
   status: string | undefined,
-): StreamingTaskRuntimeState['status'] {
+): 'completed' | 'stopped' | 'error' {
   if (status === 'completed') return 'completed';
   return status === 'stopped' || status === 'killed' ? 'stopped' : 'error';
 }
+
+/** How the notice of a background task's end words it. */
+const BACKGROUND_TASK_END_LABELS: Record<
+  ReturnType<typeof taskStatusOfNotification>,
+  string
+> = { completed: '已完成', stopped: '已停止', error: '失败' };
 
 function stepStatusOfTask(
   status: StreamingTaskRuntimeState['status'],
@@ -4428,7 +4434,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         event.taskSummary ||
         '后台任务'
       ).slice(0, 60);
-      const status = event.taskStatus === 'completed' ? '已完成' : '失败';
+      const status =
+        BACKGROUND_TASK_END_LABELS[taskStatusOfNotification(event.taskStatus)];
       if (typeof document === 'undefined' || !document.hidden) {
         showToast(`${desc} ${status}`, event.taskSummary);
       }
