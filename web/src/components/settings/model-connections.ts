@@ -12,6 +12,7 @@ import {
 import { api } from '../../api/client';
 import { formatSessionTime } from '../../lib/session-presentation';
 import { confirmDialog } from '../../stores/confirm';
+import { apiErrorBody } from '../../utils/error';
 import type { UnifiedProviderPublic } from './types';
 
 /**
@@ -324,17 +325,9 @@ export async function confirmProtocolChange(
   });
 }
 
-/** The `{ code, ... }` body a refused request answered with, if any. */
-function errorBody(err: unknown): Record<string, unknown> | null {
-  const body = (err as { body?: unknown } | null)?.body;
-  return body && typeof body === 'object'
-    ? (body as Record<string, unknown>)
-    : null;
-}
-
 /** Agents named by a 409 MODEL_IN_USE answer, if that is what this is. */
 export function modelInUseAgents(err: unknown): string[] | null {
-  const body = errorBody(err);
+  const body = apiErrorBody(err);
   if (body?.code !== 'MODEL_IN_USE' || !Array.isArray(body.agents)) return null;
   return body.agents
     .map((agent) =>
@@ -347,14 +340,14 @@ export function modelInUseAgents(err: unknown): string[] | null {
 
 /** Copy for a connection write the server refused for a known reason. */
 export function connectionWriteErrorMessage(err: unknown): string | null {
-  return errorBody(err)?.code === 'MAGPIE_MODELS_REQUIRED'
+  return apiErrorBody(err)?.code === 'MAGPIE_MODELS_REQUIRED'
     ? 'magpie 连接至少要有一个模型：magpie 没有默认模型。'
     : null;
 }
 
 /** Copy for a model or effort pick the server refused, else null. */
 export function modelBindingErrorMessage(err: unknown): string | null {
-  switch (errorBody(err)?.code) {
+  switch (apiErrorBody(err)?.code) {
     case 'MODEL_NOT_IN_CONNECTION':
       return '所选模型已不在该模型配置的模型列表里，请重新选择模型';
     case 'EFFORT_NOT_SUPPORTED':
