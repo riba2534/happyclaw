@@ -47,7 +47,7 @@ import {
   startOfLocalDay,
   type ChatDateLabel,
 } from '../../lib/chat-date-label';
-import { useAuthStore } from '../../stores/auth';
+import { useAuthStore, useIsGuest } from '../../stores/auth';
 import type { InteractionMode } from '../../types';
 import type { WorkMode } from '../../work-items';
 import { sessionJidOf } from '../../lib/session-jid';
@@ -194,6 +194,7 @@ export const MessageList = memo(function MessageList({
     [allAgentsForSpawn, runtimeJid],
   );
   const appearance = useAuthStore((state) => state.appearance);
+  const isGuest = useIsGuest();
   const agentIdentity = resolveAgentDisplayIdentity({
     agentName,
     avatarUrl: agentAvatarUrl,
@@ -1532,7 +1533,8 @@ export const MessageList = memo(function MessageList({
               ))}
             </div>
 
-            {workMode === 'multi' && (
+            {/* Work items are the owner's: a guest is refused them. */}
+            {workMode === 'multi' && !isGuest && (
               <DelegatedTaskCards
                 groupJid={groupJid}
                 sessionId={agentId}
