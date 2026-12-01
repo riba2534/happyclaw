@@ -147,6 +147,7 @@ import {
   subagentIdentity,
 } from './agent-subagents.js';
 import { keyPrefixRange } from './sql-key-prefix.js';
+import { ensureColumn as ensureColumnIn } from './sqlite-columns.js';
 import {
   clearAgentSessionHistoryReinjections,
   clearFolderRuntimeState,
@@ -366,22 +367,12 @@ interface StoredMessageMeta {
   automationRunId?: string | null;
 }
 
-function hasColumn(tableName: string, columnName: string): boolean {
-  const columns = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
-    name: string;
-  }>;
-  return columns.some((column) => column.name === columnName);
-}
-
 function ensureColumn(
   tableName: string,
   columnName: string,
   sqlTypeWithDefault: string,
 ): void {
-  if (hasColumn(tableName, columnName)) return;
-  db.exec(
-    `ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${sqlTypeWithDefault}`,
-  );
+  ensureColumnIn(db, tableName, columnName, sqlTypeWithDefault);
 }
 
 function assertSchema(
