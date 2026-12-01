@@ -30,6 +30,7 @@ import {
   canonicalizeGitHubSkillUrl,
   SkillUrlRefusedError,
 } from '../skill-import-service.js';
+import { isRecord } from '../is-record.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -182,15 +183,11 @@ function writeWorkspaceSettings(
   }
 }
 
-function isPlainRecord(val: unknown): val is Record<string, unknown> {
-  return typeof val === 'object' && val !== null && !Array.isArray(val);
-}
-
 /** The `mcpServers` object of settings.json, or an empty one. */
 function settingsMcpServers(
   settings: Record<string, unknown>,
 ): Record<string, unknown> {
-  return isPlainRecord(settings.mcpServers) ? settings.mcpServers : {};
+  return isRecord(settings.mcpServers) ? settings.mcpServers : {};
 }
 
 /**
@@ -206,7 +203,7 @@ function metaFromSettingsServer(entry: Record<string, unknown>): McpServerMeta {
       ? {
           type: entry.type as 'http' | 'sse',
           url: entry.url as string,
-          ...(isPlainRecord(entry.headers)
+          ...(isRecord(entry.headers)
             ? { headers: entry.headers as Record<string, string> }
             : {}),
         }
@@ -215,7 +212,7 @@ function metaFromSettingsServer(entry: Record<string, unknown>): McpServerMeta {
           ...(Array.isArray(entry.args)
             ? { args: entry.args as string[] }
             : {}),
-          ...(isPlainRecord(entry.env)
+          ...(isRecord(entry.env)
             ? { env: entry.env as Record<string, string> }
             : {}),
         }),
@@ -240,7 +237,7 @@ function syncMcpToSettings(
   // are in metadata are rebuilt below, so disabled ones stay removed.
   for (const [id, server] of Object.entries(settingsMcpServers(settings))) {
     if (Object.hasOwn(meta.mcpServers, id) || id === removedId) continue;
-    if (!isPlainRecord(server)) continue;
+    if (!isRecord(server)) continue;
     mcpServers[id] = server;
   }
 
@@ -571,7 +568,7 @@ workspaceConfigRoutes.get(
     // From settings.json (not in metadata = externally added)
     for (const [id, entry] of Object.entries(settingsMcp)) {
       if (Object.hasOwn(meta.mcpServers, id)) continue; // already covered
-      if (!isPlainRecord(entry)) continue;
+      if (!isRecord(entry)) continue;
       servers.push({ id, ...metaFromSettingsServer(entry) });
     }
 
@@ -688,7 +685,7 @@ workspaceConfigRoutes.patch(
       const settingsEntry = Object.hasOwn(settingsMcp, id)
         ? settingsMcp[id]
         : undefined;
-      if (!isPlainRecord(settingsEntry)) {
+      if (!isRecord(settingsEntry)) {
         return c.json({ error: 'Server not found' }, 404);
       }
       // Import from settings into metadata

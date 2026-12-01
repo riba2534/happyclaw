@@ -10,8 +10,7 @@
 // 上下文预算和 message_start 的输入预估，不用于计费。
 
 import type { ResponsesRequest } from './convert-request.js';
-
-type Json = Record<string, unknown>;
+import { isRecord } from '../is-record.js';
 
 /** Flat allowance for each image or file part; their real cost is unknown here. */
 const ATTACHMENT_TOKEN_ESTIMATE = 1_000;
@@ -22,10 +21,6 @@ const PROSE_CHARS_PER_TOKEN = 4;
 const CODE_CHARS_PER_TOKEN = 3.2;
 /** Share of ASCII punctuation above which text reads as JSON/code. */
 const CODE_SYMBOL_DENSITY = 0.1;
-
-function isRecord(value: unknown): value is Json {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function isAsciiSymbol(code: number): boolean {
   return (

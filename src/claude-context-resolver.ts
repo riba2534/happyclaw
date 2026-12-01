@@ -15,6 +15,7 @@ import {
   type EffectiveSkillLayer,
   type ManagedSkillPolicy,
 } from './effective-skill-resolver.js';
+import { isRecord } from './is-record.js';
 
 /**
  * Native Claude Code capability directories that belong to the user config
@@ -157,10 +158,6 @@ function removePath(p: string): void {
   }
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
 function mergeSettings(
   base: Record<string, unknown>,
   overlay: Record<string, unknown>,
@@ -169,7 +166,7 @@ function mergeSettings(
   for (const [key, value] of Object.entries(overlay)) {
     const previous = merged[key];
     merged[key] =
-      isPlainRecord(previous) && isPlainRecord(value)
+      isRecord(previous) && isRecord(value)
         ? mergeSettings(previous, value)
         : value;
   }
@@ -197,14 +194,14 @@ export function loadHostClaudeSettings(
     if (!exists(settingsFile)) continue;
     try {
       const parsed = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
-      if (isPlainRecord(parsed)) merged = mergeSettings(merged, parsed);
+      if (isRecord(parsed)) merged = mergeSettings(merged, parsed);
     } catch {
       // Invalid native settings are surfaced by Claude Code when used
       // directly. HappyClaw skips the invalid layer to keep startup usable.
     }
   }
   for (const key of CLAUDE_CREDENTIAL_SETTING_KEYS) delete merged[key];
-  if (isPlainRecord(merged.env)) {
+  if (isRecord(merged.env)) {
     const env = { ...merged.env };
     for (const key of HAPPYCLAW_OWNED_CLAUDE_ENV_KEYS) delete env[key];
     merged.env = env;
