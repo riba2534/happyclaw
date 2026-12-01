@@ -292,7 +292,14 @@ export class StreamEventProcessor {
     {
       description: string;
       taskType?: string;
-      isBackgrounded: boolean;
+      /**
+       * A foreground local_bash moved to the background (task_updated
+       * patch.is_backgrounded): it may outlive the turn and holds nothing.
+       * Set only by detachBackgroundBash, which marks the drain the same way;
+       * a level listing the task never sets it, because a Bash started with
+       * run_in_background is a debt the main Agent must sum up.
+       */
+      detached: boolean;
       /** Launched by a sub-agent rather than the main Agent. */
       launchedBySubAgent: boolean;
     }
@@ -1511,7 +1518,7 @@ export class StreamEventProcessor {
             typeof message.task_type === 'string'
               ? message.task_type
               : undefined,
-          isBackgrounded: false,
+          detached: false,
           launchedBySubAgent:
             subAgentOwned || typeof message.parent_task_id === 'string',
         });
@@ -1581,9 +1588,8 @@ export class StreamEventProcessor {
         this.recordTaskBackground(message.task_id, true);
       }
       if (pending && message.patch?.is_backgrounded === true) {
-        pending.isBackgrounded = true;
         if (pending.taskType === 'local_bash') {
-          this.backgroundDrain.markNonBlocking(message.task_id);
+          this.detachBackgroundBash(message.task_id, pending);
         } else {
           this.backgroundDrain.markBackground(message.task_id);
         }
@@ -1647,11 +1653,10 @@ export class StreamEventProcessor {
           this.pendingSdkTasks.set(task.task_id, {
             description: task.description || task.task_id,
             taskType: task.task_type,
-            isBackgrounded: true,
+            detached: false,
             launchedBySubAgent,
           });
         } else {
-          existing.isBackgrounded = true;
           existing.taskType ??= task.task_type;
           existing.launchedBySubAgent ||= launchedBySubAgent;
         }
@@ -2664,10 +2669,19 @@ export class StreamEventProcessor {
   getBlockingPendingSdkTaskCount(): number {
     let count = 0;
     for (const pending of this.pendingSdkTasks.values()) {
-      if (!(pending.taskType === 'local_bash' && pending.isBackgrounded))
-        count++;
+      if (!pending.detached) count++;
     }
     return count;
+  }
+
+  /** The one place a Bash becomes detached, in the live map and the drain
+   * alike, so the two never disagree about whether it holds the result. */
+  private detachBackgroundBash(
+    taskId: string,
+    pending: { detached: boolean },
+  ): void {
+    pending.detached = true;
+    this.backgroundDrain.markNonBlocking(taskId);
   }
 
   /** Notification completions which the main Agent has not yet consumed. */
