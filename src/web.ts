@@ -540,6 +540,23 @@ function requeueStoredWebInput(
   );
 }
 
+/** Store and broadcast a system notice (a failed /clear or /fresh) in `jid`. */
+function postSystemNotice(jid: string, content: string): void {
+  const id = crypto.randomUUID();
+  const timestamp = new Date().toISOString();
+  ensureChatExists(jid);
+  storeMessageDirect(id, jid, '__system__', 'system', content, timestamp, true);
+  broadcastNewMessage(jid, {
+    id,
+    chat_jid: jid,
+    sender: '__system__',
+    sender_name: 'system',
+    content,
+    timestamp,
+    is_from_me: true,
+  });
+}
+
 /** Run `/clear` or `/fresh [notes]`; failures post a system message. */
 async function runSessionResetCommand(
   chatJid: string,
@@ -586,30 +603,12 @@ async function runSessionResetCommand(
       { chatJid, err },
       freshCommand ? '/fresh command failed' : '/clear command failed',
     );
-    const failure = freshCommand
-      ? SESSION_FRESH_WINDOW_FAILURE_MESSAGE
-      : SESSION_RESET_FAILURE_MESSAGE;
-    const errId = crypto.randomUUID();
-    const errTs = new Date().toISOString();
-    ensureChatExists(chatJid);
-    storeMessageDirect(
-      errId,
+    postSystemNotice(
       chatJid,
-      '__system__',
-      'system',
-      failure,
-      errTs,
-      true,
+      freshCommand
+        ? SESSION_FRESH_WINDOW_FAILURE_MESSAGE
+        : SESSION_RESET_FAILURE_MESSAGE,
     );
-    broadcastNewMessage(chatJid, {
-      id: errId,
-      chat_jid: chatJid,
-      sender: '__system__',
-      sender_name: 'system',
-      content: failure,
-      timestamp: errTs,
-      is_from_me: true,
-    });
     return {
       status: 500,
       body: { error: freshCommand ? '零摘要换窗失败' : '清除上下文失败' },
@@ -1930,7 +1929,6 @@ function setupWebSocket(server: any): WebSocketServer {
               sendWsError('Only the workspace owner can run /clear', chatJid);
               return;
             }
-            const errorTargetJid = sessionJid;
             try {
               await executeSessionReset(
                 chatJid,
@@ -1944,27 +1942,7 @@ function setupWebSocket(server: any): WebSocketServer {
               );
             } catch (err) {
               logger.error({ chatJid, agentId, err }, '/clear command failed');
-              const errId = crypto.randomUUID();
-              const errTs = new Date().toISOString();
-              ensureChatExists(errorTargetJid);
-              storeMessageDirect(
-                errId,
-                errorTargetJid,
-                '__system__',
-                'system',
-                SESSION_RESET_FAILURE_MESSAGE,
-                errTs,
-                true,
-              );
-              broadcastNewMessage(errorTargetJid, {
-                id: errId,
-                chat_jid: errorTargetJid,
-                sender: '__system__',
-                sender_name: 'system',
-                content: SESSION_RESET_FAILURE_MESSAGE,
-                timestamp: errTs,
-                is_from_me: true,
-              });
+              postSystemNotice(sessionJid, SESSION_RESET_FAILURE_MESSAGE);
             }
             return;
           }
@@ -1981,7 +1959,6 @@ function setupWebSocket(server: any): WebSocketServer {
               sendWsError('Only the workspace owner can run /fresh', chatJid);
               return;
             }
-            const errorTargetJid = sessionJid;
             try {
               const snapshot = await captureWorkspaceSnapshot(
                 resolveWorkspaceProjectRoot(targetGroup, { agentId }),
@@ -2002,27 +1979,10 @@ function setupWebSocket(server: any): WebSocketServer {
               );
             } catch (err) {
               logger.error({ chatJid, agentId, err }, '/fresh command failed');
-              const errId = crypto.randomUUID();
-              const errTs = new Date().toISOString();
-              ensureChatExists(errorTargetJid);
-              storeMessageDirect(
-                errId,
-                errorTargetJid,
-                '__system__',
-                'system',
+              postSystemNotice(
+                sessionJid,
                 SESSION_FRESH_WINDOW_FAILURE_MESSAGE,
-                errTs,
-                true,
               );
-              broadcastNewMessage(errorTargetJid, {
-                id: errId,
-                chat_jid: errorTargetJid,
-                sender: '__system__',
-                sender_name: 'system',
-                content: SESSION_FRESH_WINDOW_FAILURE_MESSAGE,
-                timestamp: errTs,
-                is_from_me: true,
-              });
             }
             return;
           }
