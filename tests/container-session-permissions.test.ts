@@ -1250,12 +1250,14 @@ describe.skipIf(!integrationImageAvailable)(
       ).toBe('660:single');
     }, 30_000);
 
-    test('a cold startup scan loses no entry or directory created while it runs', () => {
+    test('a cold startup scan loses no entry or directory created while it runs', ({
+      skip,
+    }) => {
       const result = runHelper(`
             mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
-            # The watcher scans twice once it has changed an eighth of the
-            # queue limit; 60600 cold entries reach that up to this limit.
-            if [ "$(cat /proc/sys/fs/inotify/max_queued_events)" -gt 480000 ]; then
+            # The marks below are sized for the default queue: a larger one
+            # does not overflow where this test expects it to.
+            if [ "$(cat /proc/sys/fs/inotify/max_queued_events)" -gt 16384 ]; then
               printf large-queue
               exit 0
             fi
@@ -1269,7 +1271,8 @@ describe.skipIf(!integrationImageAvailable)(
                 read -r progress 2>/dev/null </run/happyclaw-session-watcher.progress || true
                 [ -n "$progress" ] && [ "$progress" -ge "$1" ] && break
                 [ -e /run/happyclaw-session-watcher.ready ] && break
-                kill -0 "$watcher_pid"
+                # errexit is off inside a command substitution.
+                kill -0 "$watcher_pid" 2>/dev/null || break
                 sleep 0.005
               done
               [ -e /run/happyclaw-session-watcher.ready ] && echo after-ready || echo during-scan
@@ -1311,9 +1314,11 @@ describe.skipIf(!integrationImageAvailable)(
             wait "$watcher_pid"
             printf '%s:%s:%s' "$first" "$second" "$modes"
           `);
-      if (result !== 'large-queue') {
-        expect(result).toBe('during-scan:during-scan:660:660:660');
-      }
+      skip(
+        result === 'large-queue',
+        'fs.inotify.max_queued_events is above the default 16384',
+      );
+      expect(result).toBe('during-scan:during-scan:660:660:660');
     }, 120_000);
 
     test('the readiness wait writes nothing to stderr before the first heartbeat', () => {

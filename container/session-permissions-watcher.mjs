@@ -147,7 +147,7 @@ let stopping = false;
 let periodicTimer;
 let startupProgress = 0;
 let reportingProgress = false;
-// Entries the startup scan had to chown or chmod.
+// Entries the startup scan set out to chown or chmod.
 let startupMutations = 0;
 
 function reportProgress() {
@@ -324,11 +324,13 @@ function normalizeDescriptor(fd, root, required = false) {
   try {
     // Every mutation is descriptor-based. An Agent may rename or replace the
     // directory entry, but it cannot redirect fchown/fchmod outside this fd.
-    if (ownershipChanged) fs.fchownSync(fd, desiredUid, desiredGid);
-    if (ownershipChanged || modeChanged) fs.fchmodSync(fd, mode);
+    // Counted before the calls: a chown that lands has raised its events even
+    // when the chmod after it is refused.
     if (reportingProgress && (ownershipChanged || modeChanged)) {
       startupMutations += 1;
     }
+    if (ownershipChanged) fs.fchownSync(fd, desiredUid, desiredGid);
+    if (ownershipChanged || modeChanged) fs.fchmodSync(fd, mode);
   } catch (error) {
     if (!isReadonlyError(error) || required) throw error;
   }
@@ -657,22 +659,28 @@ try {
   // default), and the kernel then drops every later event without an error.
   // An entry created meanwhile stays unnormalized, and a directory created
   // meanwhile is never watched. So past the budget, drop the watches, let the
-  // event loop empty the queue (setImmediate runs after the poll phase that
-  // reads it), then register and scan again. That scan has little left to
-  // change, so its own events fit.
+  // event loop empty the queue, then register and scan again. That scan finds
+  // the tree normalized, so its own events fit unless something else is
+  // filling the tree at the same moment; the periodic rescan covers that, as
+  // it always has.
   reportingProgress = true;
   watchAndScan();
   if (startupMutations < startupMutationBudget()) {
     becomeReady();
   } else {
     closeWatches();
+    // Two turns of the loop: an immediate queued from inside a poll callback
+    // runs before the next poll, and only a poll reads the queue. The second
+    // one always has a full poll behind it.
     setImmediate(() => {
-      try {
-        watchAndScan();
-        becomeReady();
-      } catch (error) {
-        failClosed(error);
-      }
+      setImmediate(() => {
+        try {
+          watchAndScan();
+          becomeReady();
+        } catch (error) {
+          failClosed(error);
+        }
+      });
     });
   }
 } catch (error) {
