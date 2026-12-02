@@ -11,6 +11,14 @@ import { createBoundedRescanScheduler } from './session-permissions-rescan-queue
 
 const READY_FILE = '/run/happyclaw-session-watcher.ready';
 const FAILED_FILE = '/run/happyclaw-session-watcher.failed';
+// Startup heartbeat: the entrypoint keeps waiting while this file advances, so
+// readiness scales with the tree size instead of a fixed wall-clock budget.
+const PROGRESS_FILE = '/run/happyclaw-session-watcher.progress';
+const PROGRESS_EVERY = 1024;
+const MAX_QUEUED_EVENTS_FILE = '/proc/sys/fs/inotify/max_queued_events';
+// A chown or a chmod raises one event on the entry's own watch and one on its
+// parent's, so normalizing a single entry can queue four.
+const EVENTS_PER_MUTATION = 4;
 const RESCAN_INTERVAL_MS = 30_000;
 const MAX_RECOVERY_FAILURES = 3;
 const OPEN_FLAGS =
@@ -137,6 +145,19 @@ const reportedStaleEntries = new Set();
 const recoveryFailures = new Map();
 let stopping = false;
 let periodicTimer;
+let startupProgress = 0;
+let reportingProgress = false;
+// Entries the startup scan set out to chown or chmod.
+let startupMutations = 0;
+
+function reportProgress() {
+  if (!reportingProgress) return;
+  startupProgress += 1;
+  if (startupProgress % PROGRESS_EVERY !== 0) return;
+  try {
+    fs.writeFileSync(PROGRESS_FILE, `${startupProgress}\n`, { mode: 0o600 });
+  } catch {}
+}
 
 function isReadonlyError(error) {
   return error && (error.code === 'EROFS' || error.code === 'ENOTSUP');
@@ -263,6 +284,7 @@ function inspectDescriptorBoundary(fd, root) {
 }
 
 function normalizeDescriptor(fd, root, required = false) {
+  reportProgress();
   const { stat, outsideRootMount } = inspectDescriptorBoundary(fd, root);
   if (outsideRootMount) return { stat, outsideRootMount: true };
   const mode = secureMode(stat, root);
@@ -302,6 +324,11 @@ function normalizeDescriptor(fd, root, required = false) {
   try {
     // Every mutation is descriptor-based. An Agent may rename or replace the
     // directory entry, but it cannot redirect fchown/fchmod outside this fd.
+    // Counted before the calls: a chown that lands has raised its events even
+    // when the chmod after it is refused.
+    if (reportingProgress && (ownershipChanged || modeChanged)) {
+      startupMutations += 1;
+    }
     if (ownershipChanged) fs.fchownSync(fd, desiredUid, desiredGid);
     if (ownershipChanged || modeChanged) fs.fchmodSync(fd, mode);
   } catch (error) {
@@ -469,6 +496,13 @@ function openEventTarget(root, components) {
   }
 }
 
+function closeWatches() {
+  for (const watcher of watchers.values()) watcher.close();
+  watchers.clear();
+  for (const scheduler of rescanSchedulers.values()) scheduler.stop();
+  rescanSchedulers.clear();
+}
+
 function failClosed(error) {
   if (stopping) return;
   stopping = true;
@@ -477,10 +511,7 @@ function failClosed(error) {
       mode: 0o600,
     });
   } catch {}
-  for (const watcher of watchers.values()) watcher.close();
-  watchers.clear();
-  for (const scheduler of rescanSchedulers.values()) scheduler.stop();
-  rescanSchedulers.clear();
+  closeWatches();
   if (periodicTimer) clearInterval(periodicTimer);
   closeRoots();
   try {
@@ -560,10 +591,7 @@ function stop() {
   if (stopping) return;
   stopping = true;
   if (periodicTimer) clearInterval(periodicTimer);
-  for (const watcher of watchers.values()) watcher.close();
-  watchers.clear();
-  for (const scheduler of rescanSchedulers.values()) scheduler.stop();
-  rescanSchedulers.clear();
+  closeWatches();
   try {
     normalizeAll();
     closeRoots();
@@ -577,17 +605,30 @@ function stop() {
   }
 }
 
-try {
-  initializeRoots();
-  normalizeAll();
-  if (process.argv.includes('--once') || oneShotOperationCount > 0) {
-    closeRoots();
-    process.exit(0);
+// How many entries the startup scan may change before its own events could
+// fill half of the kernel queue. Zero, when the limit cannot be read, sends
+// every startup through the second scan.
+function startupMutationBudget() {
+  let text;
+  try {
+    text = fs.readFileSync(MAX_QUEUED_EVENTS_FILE, 'utf8');
+  } catch {
+    return 0;
   }
+  const limit = Number(text.trim());
+  if (!Number.isSafeInteger(limit) || limit <= 0) return 0;
+  return Math.floor(limit / (2 * EVENTS_PER_MUTATION));
+}
+
+function watchAndScan() {
   for (const root of roots) {
     if (root.active) startWatch(root);
   }
   normalizeAll();
+}
+
+function becomeReady() {
+  reportingProgress = false;
   fs.writeFileSync(READY_FILE, 'ready\n', { mode: 0o600 });
   periodicTimer = setInterval(() => {
     try {
@@ -599,6 +640,49 @@ try {
   periodicTimer.unref();
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
+}
+
+try {
+  initializeRoots();
+  if (process.argv.includes('--once') || oneShotOperationCount > 0) {
+    normalizeAll();
+    closeRoots();
+    process.exit(0);
+  }
+  // Register the watches first, then scan once. An entry created while the
+  // scan runs raises an event that waits in the kernel queue, so a scan before
+  // registration would only repeat this one and double startup time.
+  //
+  // That holds only while the queue has room. The scan's own fchown and fchmod
+  // calls raise events too, and nothing reads the queue until the scan
+  // returns: a cold tree fills it (fs.inotify.max_queued_events, 16384 by
+  // default), and the kernel then drops every later event without an error.
+  // An entry created meanwhile stays unnormalized, and a directory created
+  // meanwhile is never watched. So past the budget, drop the watches, let the
+  // event loop empty the queue, then register and scan again. That scan finds
+  // the tree normalized, so its own events fit unless something else is
+  // filling the tree at the same moment; the periodic rescan covers that, as
+  // it always has.
+  reportingProgress = true;
+  watchAndScan();
+  if (startupMutations < startupMutationBudget()) {
+    becomeReady();
+  } else {
+    closeWatches();
+    // Two turns of the loop: an immediate queued from inside a poll callback
+    // runs before the next poll, and only a poll reads the queue. The second
+    // one always has a full poll behind it.
+    setImmediate(() => {
+      setImmediate(() => {
+        try {
+          watchAndScan();
+          becomeReady();
+        } catch (error) {
+          failClosed(error);
+        }
+      });
+    });
+  }
 } catch (error) {
   failClosed(error);
 }
