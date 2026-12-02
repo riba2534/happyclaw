@@ -143,6 +143,8 @@ let stopping = false;
 let periodicTimer;
 let startupProgress = 0;
 let reportingProgress = false;
+// Entries the startup scan had to chown or chmod; see the rescan after READY.
+let startupMutations = 0;
 
 function reportProgress() {
   if (!reportingProgress) return;
@@ -320,6 +322,9 @@ function normalizeDescriptor(fd, root, required = false) {
     // directory entry, but it cannot redirect fchown/fchmod outside this fd.
     if (ownershipChanged) fs.fchownSync(fd, desiredUid, desiredGid);
     if (ownershipChanged || modeChanged) fs.fchmodSync(fd, mode);
+    if (reportingProgress && (ownershipChanged || modeChanged)) {
+      startupMutations += 1;
+    }
   } catch (error) {
     if (!isReadonlyError(error) || required) throw error;
   }
@@ -600,9 +605,9 @@ try {
     closeRoots();
     process.exit(0);
   }
-  // Register the watches first, then scan once. Any change made while the
-  // scan runs is queued by the watcher and rescanned afterwards, so a scan
-  // before registration would only repeat this one and double startup time.
+  // Register the watches first, then scan once. An entry created while the
+  // scan runs raises an event that waits in the kernel queue, so a scan before
+  // registration would only repeat this one and double startup time.
   reportingProgress = true;
   for (const root of roots) {
     if (root.active) startWatch(root);
@@ -610,6 +615,15 @@ try {
   normalizeAll();
   reportingProgress = false;
   fs.writeFileSync(READY_FILE, 'ready\n', { mode: 0o600 });
+  // The scan's own fchown and fchmod calls raise events as well, and nothing
+  // reads the queue until the scan returns. A cold tree fills it
+  // (fs.inotify.max_queued_events, 16384 by default) and the kernel then drops
+  // every later event without an error, including the one for an entry
+  // created in a root the scan had already left. One full rescan per root
+  // after readiness picks those up; a scan that changed nothing needs none.
+  if (startupMutations > 0) {
+    for (const scheduler of rescanSchedulers.values()) scheduler.enqueueFull();
+  }
   periodicTimer = setInterval(() => {
     try {
       normalizeAll();

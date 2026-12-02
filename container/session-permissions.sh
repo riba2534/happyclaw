@@ -257,7 +257,9 @@ happyclaw_start_session_permission_watcher() {
   local idle=0 progress last_progress=
   for ((attempt = 0; attempt < 30000 && idle < 500; attempt++)); do
     progress=
-    read -r progress </run/happyclaw-session-watcher.progress 2>/dev/null || true
+    # 2>/dev/null comes first: bash applies redirections left to right, and
+    # the heartbeat file does not exist until the first 1024 entries.
+    read -r progress 2>/dev/null </run/happyclaw-session-watcher.progress || true
     if [ "$progress" != "$last_progress" ]; then
       last_progress=$progress
       idle=0

@@ -1249,6 +1249,57 @@ describe.skipIf(!integrationImageAvailable)(
       ).toBe('660:single');
     }, 30_000);
 
+    test('a cold startup scan keeps entries created in a root it already left', () => {
+      expect(
+        runHelper(`
+            mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
+            # More cold entries than fs.inotify.max_queued_events (16384 by
+            # default): normalizing them fills the queue while the scan runs.
+            node -e "const fs=require('fs'); for(let d=0;d<600;d++){fs.mkdirSync('/workspace/group/d'+d); for(let f=0;f<100;f++) fs.writeFileSync('/workspace/group/d'+d+'/f'+f,'',{mode:0o600})}"
+            node /app/session-permissions-watcher.mjs &
+            watcher_pid=$!
+            # .claude is scanned before group. Create the file once the group
+            # scan has changed more entries than the queue holds.
+            for attempt in $(seq 1 12000); do
+              progress=
+              read -r progress 2>/dev/null </run/happyclaw-session-watcher.progress || true
+              [ -n "$progress" ] && [ "$progress" -ge 20480 ] && break
+              kill -0 "$watcher_pid"
+              sleep 0.005
+            done
+            install -m 0600 /dev/null /home/node/.claude/late.jsonl
+            created=$([ -e /run/happyclaw-session-watcher.ready ] && echo after-ready || echo during-scan)
+            for attempt in $(seq 1 3000); do
+              [ -e /run/happyclaw-session-watcher.ready ] && break
+              kill -0 "$watcher_pid"
+              sleep 0.02
+            done
+            # The periodic rescan would repair it after 30 s; allow 5 s.
+            for attempt in $(seq 1 250); do
+              [ "$(stat -c %a /home/node/.claude/late.jsonl)" = 660 ] && break
+              sleep 0.02
+            done
+            mode=$(stat -c %a /home/node/.claude/late.jsonl)
+            kill "$watcher_pid"
+            wait "$watcher_pid"
+            printf '%s:%s' "$created" "$mode"
+          `),
+      ).toBe('during-scan:660');
+    }, 120_000);
+
+    test('the readiness wait writes nothing to stderr before the first heartbeat', () => {
+      expect(
+        runHelper(`
+            mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
+            HAPPYCLAW_HOST_IDENTITY_MODE=rootless
+            happyclaw_configure_node_identity
+            happyclaw_start_session_permission_watcher 2>/tmp/readiness-stderr
+            happyclaw_stop_session_permission_watcher
+            printf 'stderr:%s' "$(cat /tmp/readiness-stderr)"
+          `),
+      ).toBe('stderr:');
+    });
+
     test('normalizes a 10000-file session in bounded startup time', () => {
       const elapsed = Number(
         runHelper(`
