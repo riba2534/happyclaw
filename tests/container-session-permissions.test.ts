@@ -1224,13 +1224,14 @@ describe.skipIf(!integrationImageAvailable)(
       ).toBe('660:660:stopped');
     }, 20_000);
 
-    test('watcher heartbeats startup progress and scans the tree once', () => {
+    test('watcher heartbeats startup progress and scans a settled tree once', () => {
       expect(
         runHelper(`
             mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
             mkdir -p /workspace/group/bulk
             for i in $(seq 1 3000); do : > /workspace/group/bulk/f$i; done
             chmod 0600 /workspace/group/bulk/f*
+            node /app/session-permissions-watcher.mjs --once
             node /app/session-permissions-watcher.mjs &
             watcher_pid=$!
             for attempt in $(seq 1 1000); do
@@ -1249,42 +1250,70 @@ describe.skipIf(!integrationImageAvailable)(
       ).toBe('660:single');
     }, 30_000);
 
-    test('a cold startup scan keeps entries created in a root it already left', () => {
-      expect(
-        runHelper(`
+    test('a cold startup scan loses no entry or directory created while it runs', () => {
+      const result = runHelper(`
             mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
-            # More cold entries than fs.inotify.max_queued_events (16384 by
-            # default): normalizing them fills the queue while the scan runs.
+            # The watcher scans twice once it has changed an eighth of the
+            # queue limit; 60600 cold entries reach that up to this limit.
+            if [ "$(cat /proc/sys/fs/inotify/max_queued_events)" -gt 480000 ]; then
+              printf large-queue
+              exit 0
+            fi
             node -e "const fs=require('fs'); for(let d=0;d<600;d++){fs.mkdirSync('/workspace/group/d'+d); for(let f=0;f<100;f++) fs.writeFileSync('/workspace/group/d'+d+'/f'+f,'',{mode:0o600})}"
             node /app/session-permissions-watcher.mjs &
             watcher_pid=$!
-            # .claude is scanned before group. Create the file once the group
-            # scan has changed more entries than the queue holds.
-            for attempt in $(seq 1 12000); do
-              progress=
-              read -r progress 2>/dev/null </run/happyclaw-session-watcher.progress || true
-              [ -n "$progress" ] && [ "$progress" -ge 20480 ] && break
-              kill -0 "$watcher_pid"
-              sleep 0.005
-            done
+            wait_for_progress() {
+              local progress attempt
+              for attempt in $(seq 1 12000); do
+                progress=
+                read -r progress 2>/dev/null </run/happyclaw-session-watcher.progress || true
+                [ -n "$progress" ] && [ "$progress" -ge "$1" ] && break
+                [ -e /run/happyclaw-session-watcher.ready ] && break
+                kill -0 "$watcher_pid"
+                sleep 0.005
+              done
+              [ -e /run/happyclaw-session-watcher.ready ] && echo after-ready || echo during-scan
+            }
+            # .claude is scanned before group. By 20480 entries the first scan
+            # has raised more events than the default queue (16384) holds, so
+            # these two creations are dropped by the kernel. The directory
+            # already has its final owner and mode: no later repair touches it,
+            # and only a fresh registration starts watching it.
+            first=$(wait_for_progress 20480)
             install -m 0600 /dev/null /home/node/.claude/late.jsonl
-            created=$([ -e /run/happyclaw-session-watcher.ready ] && echo after-ready || echo during-scan)
+            install -d -o 0 -g "$(id -g node)" -m 2770 /home/node/.claude/late-dir
+            # 81920 is a third of the way into the second scan, past .claude.
+            second=$(wait_for_progress 81920)
+            install -m 0600 /dev/null /home/node/.claude/later.jsonl
             for attempt in $(seq 1 3000); do
               [ -e /run/happyclaw-session-watcher.ready ] && break
               kill -0 "$watcher_pid"
               sleep 0.02
             done
-            # The periodic rescan would repair it after 30 s; allow 5 s.
-            for attempt in $(seq 1 250); do
-              [ "$(stat -c %a /home/node/.claude/late.jsonl)" = 660 ] && break
+            # A dropped event leaves this file to the periodic rescan 30 s
+            # later. Look before anything else touches the tree: a later
+            # event in the same root can repair it by accident.
+            for attempt in $(seq 1 150); do
+              [ "$(stat -c %a /home/node/.claude/later.jsonl)" = 660 ] && break
               sleep 0.02
             done
-            mode=$(stat -c %a /home/node/.claude/late.jsonl)
+            modes="$(stat -c %a /home/node/.claude/late.jsonl):$(stat -c %a /home/node/.claude/later.jsonl)"
+            # Long after any repair scan, so only a watch on late-dir can
+            # report the new file.
+            sleep 2
+            install -m 0600 /dev/null /home/node/.claude/late-dir/inside.jsonl
+            for attempt in $(seq 1 250); do
+              [ "$(stat -c %a /home/node/.claude/late-dir/inside.jsonl)" = 660 ] && break
+              sleep 0.02
+            done
+            modes="$modes:$(stat -c %a /home/node/.claude/late-dir/inside.jsonl)"
             kill "$watcher_pid"
             wait "$watcher_pid"
-            printf '%s:%s' "$created" "$mode"
-          `),
-      ).toBe('during-scan:660');
+            printf '%s:%s:%s' "$first" "$second" "$modes"
+          `);
+      if (result !== 'large-queue') {
+        expect(result).toBe('during-scan:during-scan:660:660:660');
+      }
     }, 120_000);
 
     test('the readiness wait writes nothing to stderr before the first heartbeat', () => {

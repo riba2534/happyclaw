@@ -15,6 +15,10 @@ const FAILED_FILE = '/run/happyclaw-session-watcher.failed';
 // readiness scales with the tree size instead of a fixed wall-clock budget.
 const PROGRESS_FILE = '/run/happyclaw-session-watcher.progress';
 const PROGRESS_EVERY = 1024;
+const MAX_QUEUED_EVENTS_FILE = '/proc/sys/fs/inotify/max_queued_events';
+// A chown or a chmod raises one event on the entry's own watch and one on its
+// parent's, so normalizing a single entry can queue four.
+const EVENTS_PER_MUTATION = 4;
 const RESCAN_INTERVAL_MS = 30_000;
 const MAX_RECOVERY_FAILURES = 3;
 const OPEN_FLAGS =
@@ -143,7 +147,7 @@ let stopping = false;
 let periodicTimer;
 let startupProgress = 0;
 let reportingProgress = false;
-// Entries the startup scan had to chown or chmod; see the rescan after READY.
+// Entries the startup scan had to chown or chmod.
 let startupMutations = 0;
 
 function reportProgress() {
@@ -490,6 +494,13 @@ function openEventTarget(root, components) {
   }
 }
 
+function closeWatches() {
+  for (const watcher of watchers.values()) watcher.close();
+  watchers.clear();
+  for (const scheduler of rescanSchedulers.values()) scheduler.stop();
+  rescanSchedulers.clear();
+}
+
 function failClosed(error) {
   if (stopping) return;
   stopping = true;
@@ -498,10 +509,7 @@ function failClosed(error) {
       mode: 0o600,
     });
   } catch {}
-  for (const watcher of watchers.values()) watcher.close();
-  watchers.clear();
-  for (const scheduler of rescanSchedulers.values()) scheduler.stop();
-  rescanSchedulers.clear();
+  closeWatches();
   if (periodicTimer) clearInterval(periodicTimer);
   closeRoots();
   try {
@@ -581,10 +589,7 @@ function stop() {
   if (stopping) return;
   stopping = true;
   if (periodicTimer) clearInterval(periodicTimer);
-  for (const watcher of watchers.values()) watcher.close();
-  watchers.clear();
-  for (const scheduler of rescanSchedulers.values()) scheduler.stop();
-  rescanSchedulers.clear();
+  closeWatches();
   try {
     normalizeAll();
     closeRoots();
@@ -598,32 +603,31 @@ function stop() {
   }
 }
 
-try {
-  initializeRoots();
-  if (process.argv.includes('--once') || oneShotOperationCount > 0) {
-    normalizeAll();
-    closeRoots();
-    process.exit(0);
+// How many entries the startup scan may change before its own events could
+// fill half of the kernel queue. Zero, when the limit cannot be read, sends
+// every startup through the second scan.
+function startupMutationBudget() {
+  let text;
+  try {
+    text = fs.readFileSync(MAX_QUEUED_EVENTS_FILE, 'utf8');
+  } catch {
+    return 0;
   }
-  // Register the watches first, then scan once. An entry created while the
-  // scan runs raises an event that waits in the kernel queue, so a scan before
-  // registration would only repeat this one and double startup time.
-  reportingProgress = true;
+  const limit = Number(text.trim());
+  if (!Number.isSafeInteger(limit) || limit <= 0) return 0;
+  return Math.floor(limit / (2 * EVENTS_PER_MUTATION));
+}
+
+function watchAndScan() {
   for (const root of roots) {
     if (root.active) startWatch(root);
   }
   normalizeAll();
+}
+
+function becomeReady() {
   reportingProgress = false;
   fs.writeFileSync(READY_FILE, 'ready\n', { mode: 0o600 });
-  // The scan's own fchown and fchmod calls raise events as well, and nothing
-  // reads the queue until the scan returns. A cold tree fills it
-  // (fs.inotify.max_queued_events, 16384 by default) and the kernel then drops
-  // every later event without an error, including the one for an entry
-  // created in a root the scan had already left. One full rescan per root
-  // after readiness picks those up; a scan that changed nothing needs none.
-  if (startupMutations > 0) {
-    for (const scheduler of rescanSchedulers.values()) scheduler.enqueueFull();
-  }
   periodicTimer = setInterval(() => {
     try {
       normalizeAll();
@@ -634,6 +638,43 @@ try {
   periodicTimer.unref();
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
+}
+
+try {
+  initializeRoots();
+  if (process.argv.includes('--once') || oneShotOperationCount > 0) {
+    normalizeAll();
+    closeRoots();
+    process.exit(0);
+  }
+  // Register the watches first, then scan once. An entry created while the
+  // scan runs raises an event that waits in the kernel queue, so a scan before
+  // registration would only repeat this one and double startup time.
+  //
+  // That holds only while the queue has room. The scan's own fchown and fchmod
+  // calls raise events too, and nothing reads the queue until the scan
+  // returns: a cold tree fills it (fs.inotify.max_queued_events, 16384 by
+  // default), and the kernel then drops every later event without an error.
+  // An entry created meanwhile stays unnormalized, and a directory created
+  // meanwhile is never watched. So past the budget, drop the watches, let the
+  // event loop empty the queue (setImmediate runs after the poll phase that
+  // reads it), then register and scan again. That scan has little left to
+  // change, so its own events fit.
+  reportingProgress = true;
+  watchAndScan();
+  if (startupMutations < startupMutationBudget()) {
+    becomeReady();
+  } else {
+    closeWatches();
+    setImmediate(() => {
+      try {
+        watchAndScan();
+        becomeReady();
+      } catch (error) {
+        failClosed(error);
+      }
+    });
+  }
 } catch (error) {
   failClosed(error);
 }
