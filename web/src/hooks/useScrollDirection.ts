@@ -134,14 +134,3 @@ export function useShellScrollState(
 
   return state;
 }
-
-/**
- * Compatibility view of {@link useShellScrollState}: `down` while compact,
- * `up` once revealed, `null` near the top.
- */
-export function useScrollDirection(
-  scrollRef?: React.RefObject<HTMLElement | null>,
-): 'up' | 'down' | null {
-  const state = useShellScrollState(scrollRef);
-  return state === 'compact' ? 'down' : state === 'revealed' ? 'up' : null;
-}

@@ -46,14 +46,24 @@ function openFenceAfter(text: string): OpenFence | null {
 
 const MAX_REOPENED_FENCE_INFO = 32;
 
-function fenceOpener(fence: OpenFence): string {
-  const trimmed = fence.info.trimStart();
+/**
+ * The info string a fence reopened in the next chunk repeats: leading blanks
+ * trimmed, capped at MAX_REOPENED_FENCE_INFO characters and never cut between
+ * the two UTF-16 halves of an astral character. Also used by the Feishu card
+ * splitter.
+ */
+export function reopenedFenceInfo(info: string): string {
+  const trimmed = info.trimStart();
   let end = Math.min(trimmed.length, MAX_REOPENED_FENCE_INFO);
   if (end > 0) {
     const code = trimmed.charCodeAt(end - 1);
     if (code >= 0xd800 && code <= 0xdbff) end -= 1;
   }
-  return `${fence.indent}${fence.marker}${trimmed.slice(0, end)}\n`;
+  return trimmed.slice(0, end);
+}
+
+function fenceOpener(fence: OpenFence): string {
+  return `${fence.indent}${fence.marker}${reopenedFenceInfo(fence.info)}\n`;
 }
 
 /**

@@ -582,5 +582,10 @@ export interface WorkspaceDeleteImpact {
   has_channel_bindings: boolean;
   channel_binding_count: number;
   bound_sessions: WorkspaceDeleteBindingSession[];
+  /**
+   * Chats bound to the workspace itself rather than a session: topic groups
+   * (Feishu topic groups, Telegram forums) routing each topic to a session.
+   */
+  bound_main_im_groups: WorkspaceDeleteBindingGroup[];
   bound_thread_contexts: WorkspaceDeleteThreadContext[];
 }

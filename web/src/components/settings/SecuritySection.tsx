@@ -247,7 +247,11 @@ export function SecuritySection() {
 
       {user?.role !== 'guest' && (
         <TwoFactorSection
-          onChanged={() => setLoginFactorsVersion((version) => version + 1)}
+          onChanged={() => {
+            setLoginFactorsVersion((version) => version + 1);
+            // Turning it on signs every other device out.
+            void loadSessions();
+          }}
         />
       )}
       {user?.role !== 'guest' && (

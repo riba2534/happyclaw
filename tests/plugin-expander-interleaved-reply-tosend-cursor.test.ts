@@ -182,6 +182,7 @@ function buildColdStartHost(opts: {
     'flushDeferredOutOfBandMessages',
     'completeOutOfBandMessage',
     'completeOutOfBandMessages',
+    'completeOutOfBandCursors',
     'createIpcDeliveryTarget',
     'processAgentConversation',
   ]) {

@@ -2712,23 +2712,40 @@ export function recordProviderTest(
   record: ProviderTestRecord,
   authMode?: ProviderAuthMode,
 ): UnifiedProvider | null {
-  const state = readStoredStateV4();
-  if (!state) return null;
-  const idx = state.providers.findIndex((provider) => provider.id === id);
-  if (idx < 0) return null;
-  const current = state.providers[idx];
-  if (testedConnectionIdentity(current) !== testedConnectionIdentity(tested)) {
-    return null;
-  }
-  state.providers[idx] = {
+  return rewriteCheckedProvider(id, tested, (current) => ({
     ...current,
     lastTest: record,
     ...(authMode && !current.anthropicAuthMode
       ? { anthropicAuthMode: authMode }
       : {}),
-  };
+  }));
+}
+
+/**
+ * Replace a stored connection with what `rewrite` derives from it, read and
+ * written in one go, unless its endpoint or credential changed since
+ * `checked` was read (the result describes the old ones) or `rewrite`
+ * returns null. Returns the stored connection, or null when nothing was
+ * written.
+ */
+function rewriteCheckedProvider(
+  id: string,
+  checked: UnifiedProvider,
+  rewrite: (current: UnifiedProvider) => UnifiedProvider | null,
+): UnifiedProvider | null {
+  const state = readStoredStateV4();
+  if (!state) return null;
+  const idx = state.providers.findIndex((provider) => provider.id === id);
+  if (idx < 0) return null;
+  const current = state.providers[idx];
+  if (testedConnectionIdentity(current) !== testedConnectionIdentity(checked)) {
+    return null;
+  }
+  const next = rewrite(current);
+  if (!next) return null;
+  state.providers[idx] = next;
   writeStoredStateV4(state);
-  return state.providers[idx];
+  return next;
 }
 
 /** A magpie connection must offer a model: the gateway has no default. */
@@ -2766,34 +2783,26 @@ export function recordProviderCatalog(
   checked: UnifiedProvider,
   build: (current: UnifiedProvider) => ProviderCatalogUpdate | null,
 ): UnifiedProvider | null {
-  const state = readStoredStateV4();
-  if (!state) return null;
-  const idx = state.providers.findIndex((provider) => provider.id === id);
-  if (idx < 0) return null;
-  const current = state.providers[idx];
-  if (testedConnectionIdentity(current) !== testedConnectionIdentity(checked)) {
-    return null;
-  }
-  const update = build(current);
-  if (!update) return null;
-  const next: UnifiedProvider = { ...current };
-  if (update.models) {
+  return rewriteCheckedProvider(id, checked, (current) => {
+    const update = build(current);
+    if (!update) return null;
+    const next: UnifiedProvider = { ...current };
+    if (update.models) {
+      Object.assign(
+        next,
+        connectionListFields({ ...next, models: update.models }),
+      );
+    }
     Object.assign(
       next,
-      connectionListFields({ ...next, models: update.models }),
+      gatewayFields({
+        ...next,
+        gateway: update.gateway ?? next.gateway,
+        catalog: update.catalog,
+      }),
     );
-  }
-  Object.assign(
-    next,
-    gatewayFields({
-      ...next,
-      gateway: update.gateway ?? next.gateway,
-      catalog: update.catalog,
-    }),
-  );
-  state.providers[idx] = next;
-  writeStoredStateV4(state);
-  return next;
+    return next;
+  });
 }
 
 export function createProvider(input: {

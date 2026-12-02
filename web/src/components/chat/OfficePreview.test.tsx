@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { toBase64Url, useFileStore, type FileEntry } from '../../stores/files';
-import { OfficePreview } from './FilePanel';
+import { OfficePreview } from './OfficePreview';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }

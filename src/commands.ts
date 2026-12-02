@@ -78,7 +78,9 @@ export const SESSION_FRESH_WINDOW_FAILURE_MESSAGE =
 export const FRESH_WINDOW_SUCCESS_REPLY = '已开启新上下文窗口（零摘要换窗）✓';
 export const FRESH_WINDOW_FAILURE_REPLY = '零摘要换窗失败，请稍后重试';
 
-function storeSystemMessage(
+/** Store a system message on `targetJid` and broadcast it; returns its id. */
+function postSystemMessage(
+  deps: CommandDeps,
   targetJid: string,
   content: string,
   timestamp: string,
@@ -95,17 +97,6 @@ function storeSystemMessage(
     timestamp,
     isFromMe,
   );
-  return messageId;
-}
-
-function broadcastSystemMessage(
-  deps: CommandDeps,
-  targetJid: string,
-  messageId: string,
-  content: string,
-  timestamp: string,
-  isFromMe: boolean,
-): void {
   deps.broadcast(targetJid, {
     id: messageId,
     chat_jid: targetJid,
@@ -115,6 +106,7 @@ function broadcastSystemMessage(
     timestamp,
     is_from_me: isFromMe,
   });
+  return messageId;
 }
 
 function cursorForStoredMessage(
@@ -138,7 +130,7 @@ export async function executeSessionReset(
   deps: CommandDeps,
   agentId: string,
   opts?: SessionResetOptions,
-): Promise<void> {
+): Promise<{ dividerMessageId: string }> {
   const targetJid = `${baseChatJid}#agent:${agentId}`;
   const mode: SessionResetMode = opts?.mode === 'fresh' ? 'fresh' : 'clear';
   const dividerContent =
@@ -161,16 +153,9 @@ export async function executeSessionReset(
   // 4. Insert a divider and advance the session's cursor past it.
   const dividerDate = new Date();
   const timestamp = dividerDate.toISOString();
-  const dividerMessageId = storeSystemMessage(
-    targetJid,
-    dividerContent,
-    timestamp,
-    true,
-  );
-  broadcastSystemMessage(
+  const dividerMessageId = postSystemMessage(
     deps,
     targetJid,
-    dividerMessageId,
     dividerContent,
     timestamp,
     true,
@@ -186,20 +171,7 @@ export async function executeSessionReset(
   const handoff = opts?.handoff?.trim();
   if (mode === 'fresh' && handoff) {
     const handoffTimestamp = new Date(dividerDate.getTime() + 1).toISOString();
-    const handoffMessageId = storeSystemMessage(
-      targetJid,
-      handoff,
-      handoffTimestamp,
-      false,
-    );
-    broadcastSystemMessage(
-      deps,
-      targetJid,
-      handoffMessageId,
-      handoff,
-      handoffTimestamp,
-      false,
-    );
+    postSystemMessage(deps, targetJid, handoff, handoffTimestamp, false);
   }
 
   // 6. Inputs a stop keeps (a delegated item's report) come after it.
@@ -211,6 +183,7 @@ export async function executeSessionReset(
       ? 'Session reset via zero-summary fresh window'
       : 'Session reset via /clear command',
   );
+  return { dividerMessageId };
 }
 
 export async function executeFreshWindowReset(

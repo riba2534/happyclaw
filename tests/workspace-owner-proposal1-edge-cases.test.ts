@@ -225,6 +225,7 @@ describe('2. Cross-workspace IM commands reject explicit group grabs and trust v
       'GROUP_OWNER_ONLY_READ_IM_COMMANDS',
       'learnFeishuDirectChat',
       'isDirectImConversation',
+      'imOwnerCheckOptions',
       'checkGroupOwnerOnlyRead',
       'handleCommand',
     ]) {
@@ -347,6 +348,92 @@ describe('2. Cross-workspace IM commands reject explicit group grabs and trust v
     expect(await l.run(quarantinedGroup, 'bind ws-b', '111')).toContain('⚠️');
   });
 
+  test("runtime-control /clear and /fresh share the slash commands' verified-owner gate", () => {
+    const unownedGroup = 'telegram:-1002#account:tg-a';
+    const squattedGroup = 'telegram:-1003#account:tg-a';
+    const quarantinedGroup = 'telegram:-1004#account:tg-a';
+    const groups: Record<string, any> = {
+      'web:home': {
+        name: 'Home',
+        folder: 'home-owner',
+        is_home: true,
+        created_by: 'owner-1',
+      },
+      'telegram:111#account:tg-a': {
+        name: 'Owner DM',
+        folder: 'home-owner',
+        created_by: 'owner-1',
+        channel_account_id: 'tg-a',
+        owner_im_id: '111',
+        owner_claim_source: 'trusted_direct',
+      },
+      [unownedGroup]: {
+        name: 'Unowned Group',
+        folder: 'ws-b',
+        created_by: 'owner-1',
+        channel_account_id: 'tg-a',
+      },
+      [squattedGroup]: {
+        name: 'Squatted Group',
+        folder: 'ws-b',
+        created_by: 'owner-1',
+        channel_account_id: 'tg-a',
+        owner_im_id: '999',
+        owner_claim_source: 'explicit',
+      },
+      [quarantinedGroup]: {
+        name: 'Quarantined Group',
+        folder: 'ws-b',
+        created_by: 'owner-1',
+        channel_account_id: 'tg-a',
+        owner_claim_source: 'transfer_reset',
+      },
+    };
+    const globals: Record<string, any> = {
+      logger,
+      registeredGroups: groups,
+      getRegisteredGroup: (jid: string) => groups[jid],
+      getUserHomeGroup: (userId: string) => {
+        const entry = Object.entries(groups).find(
+          ([, g]) => g.created_by === userId && g.is_home,
+        );
+        return entry ? { jid: entry[0], ...entry[1] } : undefined;
+      },
+      getGroupsByOwner: (userId: string) =>
+        Object.entries(groups)
+          .filter(([, g]) => g.created_by === userId)
+          .map(([jid, g]) => ({ jid, ...g })),
+      checkImOwnerCommand,
+      isDirectMessageJid,
+      isWorkspaceOwnerImSender,
+      resolveChannelConversationKind,
+      channelConversationJid,
+      claimOwner,
+      persistGroupUpdate: vi.fn(),
+    };
+    const harness = createRuntimeSourceHarness(globals);
+    for (const name of [
+      'buildWorkspaceOwnerIdentityLookup',
+      'isVerifiedImWorkspaceOwner',
+      'isDirectImConversation',
+      'imOwnerCheckOptions',
+      'checkRuntimeControlOwner',
+    ]) {
+      harness.install(name);
+    }
+    const check = (cmd: 'clear' | 'fresh', jid: string, sender: string) =>
+      globals.checkRuntimeControlOwner(cmd, jid, sender) as string | null;
+
+    // The real owner, verified through the Home DM, as with `/clear`.
+    expect(check('clear', unownedGroup, '111')).toBeNull();
+    expect(check('fresh', unownedGroup, '111')).toBeNull();
+    expect(check('clear', squattedGroup, '111')).toBeNull();
+    // Nobody else gains anything, and a quarantined group stays closed.
+    expect(check('clear', unownedGroup, '999')).toContain('⚠️');
+    expect(check('clear', quarantinedGroup, '111')).toContain('⚠️');
+    expect(globals.persistGroupUpdate).not.toHaveBeenCalled();
+  });
+
   test('checkImOwnerCommand unit behavior for explicit vs trusted sources', () => {
     expect(
       checkImOwnerCommand(
@@ -403,6 +490,8 @@ describe('3 & 4. DM auto-claim and Feishu /allow backfill record trusted provena
     };
     const harness = createRuntimeSourceHarness(globals);
     harness.install('isDirectImConversation');
+    harness.install('isVerifiedImWorkspaceOwner');
+    harness.install('imOwnerCheckOptions');
     harness.install('checkRuntimeControlOwner');
 
     expect(

@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 
-import { PageContainer } from '@/components/common';
+import { FormError, PageContainer } from '@/components/common';
 import { AddModelWizard } from '@/components/settings/AddModelWizard';
 import {
   SettingsField,
@@ -108,14 +108,7 @@ export function SetupProvidersPage() {
           </p>
         </header>
 
-        {error && (
-          <div
-            role="alert"
-            className="rounded-lg bg-error/10 px-3 py-2 text-body text-error"
-          >
-            {error}
-          </div>
-        )}
+        <FormError message={error} />
 
         <SettingsSection
           title="模型连接"

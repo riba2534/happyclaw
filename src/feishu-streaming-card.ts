@@ -62,6 +62,7 @@ import {
   definitiveFeishuPreAcceptanceFailure,
 } from './feishu-capability.js';
 import { PartialChannelDeliveryError } from './im-delivery-progress.js';
+import { reopenedFenceInfo } from './markdown-fence-split.js';
 import {
   explicitImDeliveryPhase,
   ImDeliveryPhaseError,
@@ -448,8 +449,6 @@ function surrogateSafeIndex(text: string, index: number): number {
   return index > 0 && code >= 0xd800 && code <= 0xdbff ? index - 1 : index;
 }
 
-const MAX_REOPENED_FENCE_INFO = 32;
-
 /**
  * Split text respecting fenced code block boundaries — never truncates inside
  * a code block without properly closing/reopening the fence.
@@ -494,19 +493,11 @@ export function splitCodeBlockSafe(text: string, maxLen: number): string[] {
           markerPos >= 0
             ? block.opener.slice(0, markerPos + block.marker.length)
             : block.marker;
-        const info = (
+        const info =
           markerPos >= 0
             ? block.opener.slice(markerPos + block.marker.length)
-            : ''
-        ).trimStart();
-        const cappedInfo = info.slice(
-          0,
-          surrogateSafeIndex(
-            info,
-            Math.min(info.length, MAX_REOPENED_FENCE_INFO),
-          ),
-        );
-        const reopened = `${prefix}${cappedInfo}`;
+            : '';
+        const reopened = `${prefix}${reopenedFenceInfo(info)}`;
         const nextRemaining = `${reopened}\n${tail}`;
         remaining =
           tail && nextRemaining.length < remaining.length

@@ -19,7 +19,8 @@ import {
 } from '@/components/ui/native-select';
 import { cn } from '@/lib/utils';
 import { useUsersStore, type AuditLogEntry } from '../../stores/users';
-import { formatDateTime, getErrorMessage } from './utils';
+import { formatDateTime } from './utils';
+import { errorMessageOr } from '../../utils/error';
 import { withBasePath } from '../../utils/url';
 
 const EVENT_TYPE_LABELS: Record<string, string> = {
@@ -86,7 +87,7 @@ export function AuditLogTab({ setError }: AuditLogTabProps) {
         offset: nextPage * nextLimit,
       });
     } catch (err) {
-      setError(getErrorMessage(err, '加载审计日志失败'));
+      setError(errorMessageOr(err, '加载审计日志失败'));
     }
   };
 

@@ -1,4 +1,5 @@
 import type { ResultUsagePayload } from './result-usage.js';
+import type { StreamEvent } from './stream-event.types.js';
 
 interface TokenSnapshot {
   inputTokens: number;
@@ -268,18 +269,11 @@ export interface StreamGeneration {
 
 /**
  * What the calls finished since the last result add up to, for the live
- * display only: the ledger still settles at the result. Each call counts
- * once, when the message_delta with its stop_reason arrives.
+ * display only (the `usage_progress` event): the ledger still settles at the
+ * result. Each call counts once, when the message_delta with its stop_reason
+ * arrives.
  */
-export interface UsageProgress {
-  calls: number;
-  inputTokens: number;
-  cacheReadInputTokens: number;
-  cacheCreationInputTokens: number;
-  outputTokens: number;
-  streamOutputTokens: number;
-  streamMs: number;
-}
+export type UsageProgress = NonNullable<StreamEvent['usageProgress']>;
 
 function addGeneration(
   target: StreamGeneration,

@@ -1031,6 +1031,8 @@ export type WsMessageOut =
       prompt: string;
       resultSummary?: string;
       titleGenerating?: boolean;
+      /** A /sw task: the session runtime JID that started it. */
+      spawnedFromJid?: string;
       /** Present for a session that owns a git worktree. */
       worktree?: SessionWorktreeInfo;
     }

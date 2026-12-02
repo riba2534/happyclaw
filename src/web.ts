@@ -540,6 +540,31 @@ function requeueStoredWebInput(
   );
 }
 
+/**
+ * Store and broadcast a system notice (a failed /clear or /fresh) in a
+ * session: the workspace JID is no session's chat, so nobody would see it.
+ */
+function postSystemNotice(
+  chatJid: string,
+  agentId: string,
+  content: string,
+): void {
+  const jid = `${chatJid}#agent:${agentId}`;
+  const id = crypto.randomUUID();
+  const timestamp = new Date().toISOString();
+  ensureChatExists(jid);
+  storeMessageDirect(id, jid, '__system__', 'system', content, timestamp, true);
+  broadcastNewMessage(jid, {
+    id,
+    chat_jid: jid,
+    sender: '__system__',
+    sender_name: 'system',
+    content,
+    timestamp,
+    is_from_me: true,
+  });
+}
+
 /** Run `/clear` or `/fresh [notes]`; failures post a system message. */
 async function runSessionResetCommand(
   chatJid: string,
@@ -586,30 +611,13 @@ async function runSessionResetCommand(
       { chatJid, err },
       freshCommand ? '/fresh command failed' : '/clear command failed',
     );
-    const failure = freshCommand
-      ? SESSION_FRESH_WINDOW_FAILURE_MESSAGE
-      : SESSION_RESET_FAILURE_MESSAGE;
-    const errId = crypto.randomUUID();
-    const errTs = new Date().toISOString();
-    ensureChatExists(chatJid);
-    storeMessageDirect(
-      errId,
+    postSystemNotice(
       chatJid,
-      '__system__',
-      'system',
-      failure,
-      errTs,
-      true,
+      agentId,
+      freshCommand
+        ? SESSION_FRESH_WINDOW_FAILURE_MESSAGE
+        : SESSION_RESET_FAILURE_MESSAGE,
     );
-    broadcastNewMessage(chatJid, {
-      id: errId,
-      chat_jid: chatJid,
-      sender: '__system__',
-      sender_name: 'system',
-      content: failure,
-      timestamp: errTs,
-      is_from_me: true,
-    });
     return {
       status: 500,
       body: { error: freshCommand ? '零摘要换窗失败' : '清除上下文失败' },
@@ -937,8 +945,7 @@ async function handleAgentConversationMessage(
       : undefined;
   const activeRunId = deps.queue.getActiveQueryId(virtualChatJid);
   const effectiveFollowUpBehavior: FollowUpMode = followUpBehavior;
-  // Keep steering durable across the SDK interrupt boundary, exactly like the
-  // workspace chat path above.
+  // Keep steering durable across the SDK interrupt boundary.
   const queueForLater = !!activeRunId;
   const deliveryStatus = activeRunId ? 'queued' : null;
 
@@ -1930,7 +1937,6 @@ function setupWebSocket(server: any): WebSocketServer {
               sendWsError('Only the workspace owner can run /clear', chatJid);
               return;
             }
-            const errorTargetJid = sessionJid;
             try {
               await executeSessionReset(
                 chatJid,
@@ -1944,27 +1950,7 @@ function setupWebSocket(server: any): WebSocketServer {
               );
             } catch (err) {
               logger.error({ chatJid, agentId, err }, '/clear command failed');
-              const errId = crypto.randomUUID();
-              const errTs = new Date().toISOString();
-              ensureChatExists(errorTargetJid);
-              storeMessageDirect(
-                errId,
-                errorTargetJid,
-                '__system__',
-                'system',
-                SESSION_RESET_FAILURE_MESSAGE,
-                errTs,
-                true,
-              );
-              broadcastNewMessage(errorTargetJid, {
-                id: errId,
-                chat_jid: errorTargetJid,
-                sender: '__system__',
-                sender_name: 'system',
-                content: SESSION_RESET_FAILURE_MESSAGE,
-                timestamp: errTs,
-                is_from_me: true,
-              });
+              postSystemNotice(chatJid, agentId, SESSION_RESET_FAILURE_MESSAGE);
             }
             return;
           }
@@ -1981,7 +1967,6 @@ function setupWebSocket(server: any): WebSocketServer {
               sendWsError('Only the workspace owner can run /fresh', chatJid);
               return;
             }
-            const errorTargetJid = sessionJid;
             try {
               const snapshot = await captureWorkspaceSnapshot(
                 resolveWorkspaceProjectRoot(targetGroup, { agentId }),
@@ -2002,27 +1987,11 @@ function setupWebSocket(server: any): WebSocketServer {
               );
             } catch (err) {
               logger.error({ chatJid, agentId, err }, '/fresh command failed');
-              const errId = crypto.randomUUID();
-              const errTs = new Date().toISOString();
-              ensureChatExists(errorTargetJid);
-              storeMessageDirect(
-                errId,
-                errorTargetJid,
-                '__system__',
-                'system',
+              postSystemNotice(
+                chatJid,
+                agentId,
                 SESSION_FRESH_WINDOW_FAILURE_MESSAGE,
-                errTs,
-                true,
               );
-              broadcastNewMessage(errorTargetJid, {
-                id: errId,
-                chat_jid: errorTargetJid,
-                sender: '__system__',
-                sender_name: 'system',
-                content: SESSION_FRESH_WINDOW_FAILURE_MESSAGE,
-                timestamp: errTs,
-                is_from_me: true,
-              });
             }
             return;
           }
@@ -3731,8 +3700,12 @@ export function broadcastAgentStatus(
   titleGenerating?: boolean,
 ): void {
   const jid = normalizeHomeJid(chatJid);
-  // Resolve kind from DB if not provided
-  const resolvedKind = kind || getAgent(agentId)?.kind;
+  // Resolve kind from DB if not provided; a /sw task also names the session
+  // that started it, whose transcript streams it.
+  const stored = kind && kind !== 'spawn' ? undefined : getAgent(agentId);
+  const resolvedKind = kind || stored?.kind;
+  const spawnedFromJid =
+    resolvedKind === 'spawn' ? stored?.spawned_from_jid : undefined;
   // Every tab learns a session's worktree branch from its status updates.
   const worktree =
     resultSummary === '__removed__'
@@ -3748,6 +3721,7 @@ export function broadcastAgentStatus(
     prompt,
     resultSummary,
     titleGenerating,
+    ...(spawnedFromJid ? { spawnedFromJid } : {}),
     ...(worktree ? { worktree } : {}),
   };
   // Guests see sessions, not their git worktrees (git review is denied).

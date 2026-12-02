@@ -1,4 +1,4 @@
-import { AlertTriangle, ChevronRight, ExternalLink } from 'lucide-react';
+import { ChevronRight, ExternalLink } from 'lucide-react';
 import { SegmentedControl } from '@/components/common/SegmentedControl';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -11,10 +11,10 @@ import {
   FEISHU_BRAND_OPTIONS,
   feishuBrandOf,
   feishuSetupGuide,
-  PAIRING_OWNER_RISK_NOTE,
   providerDefinition,
   type ChannelSetupGuide,
 } from '../../../utils/channel-accounts';
+import { PairingOwnerRiskNote } from '../PairingSection';
 
 interface ProviderConnectionFieldsProps {
   provider: ChannelProvider;
@@ -239,15 +239,7 @@ function ProviderSetupGuide({
         <span className="font-medium text-foreground">创建后：</span>
         {guide.nextStep}
       </p>
-      {pairing && (
-        <p className="mt-1.5 flex items-start gap-1.5 text-caption leading-5 text-warning">
-          <AlertTriangle
-            aria-hidden="true"
-            className="mt-0.5 size-3.5 shrink-0"
-          />
-          {PAIRING_OWNER_RISK_NOTE}
-        </p>
-      )}
+      {pairing && <PairingOwnerRiskNote className="mt-1.5" />}
     </section>
   );
 }

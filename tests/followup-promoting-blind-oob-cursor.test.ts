@@ -58,11 +58,14 @@ function seedQueued(
   chatJid: string,
   id: string,
   content: string,
+  timestamp?: string,
 ): { id: string; ts: string } {
   seqCounter += 1;
-  const ts = new Date(
-    Date.parse('2026-10-12T08:00:00.000Z') + seqCounter * 1000,
-  ).toISOString();
+  const ts =
+    timestamp ??
+    new Date(
+      Date.parse('2026-10-12T08:00:00.000Z') + seqCounter * 1000,
+    ).toISOString();
   db.storeMessageDirect(id, chatJid, 'user-1', 'User', content, ts, false, {
     meta: {
       deliveryMode: 'queue',
@@ -170,6 +173,7 @@ function buildFollowUpHost(sendResult: 'sent' | 'no_active') {
     'flushDeferredOutOfBandMessages',
     'completeOutOfBandMessage',
     'completeOutOfBandMessages',
+    'completeOutOfBandCursors',
     'completeFollowUpReply',
     'releaseFollowUpToColdReader',
     'injectPreparedFollowUp',
@@ -287,5 +291,58 @@ describe('defer follow-up OOB cursors past pending toSend', () => {
     // Committed cursor must stay behind the still-queued earlier message.
     expect(host.lastCommittedCursor[chatJid]).toBeUndefined();
     expect(host.lastAgentTimestamp[chatJid]?.id).toBe(mLater.id);
+  });
+  test('sent: deferred reply cursors keep their resolved positions and complete in ingest order', async () => {
+    const chatJid = 'web:test-1078-5#agent:a1';
+    db.ensureChatExists(chatJid);
+    seedQueued(chatJid, 'u1078-o-hello', 'hello');
+    // IM inputs carry platform timestamps, which need not follow the order
+    // the host ingested them in.
+    const mFirst = seedQueued(
+      chatJid,
+      'u1078-o-first',
+      '/first',
+      '2026-10-12T09:00:02.000Z',
+    );
+    const mSecond = seedQueued(
+      chatJid,
+      'u1078-o-second',
+      '/second',
+      '2026-10-12T09:00:01.000Z',
+    );
+    const sequenceOf = (message: { id: string; ts: string }) =>
+      db.resolveMessageCursorSequence(
+        { timestamp: message.ts, id: message.id },
+        chatJid,
+      ).sequence;
+
+    const host = buildFollowUpHost('sent');
+    const completed: MessageCursor[] = [];
+    const complete = host.globals.completeOutOfBandMessage as (
+      jid: string,
+      cursor: MessageCursor,
+    ) => void;
+    host.globals.completeOutOfBandMessage = (
+      jid: string,
+      cursor: MessageCursor,
+    ) => {
+      completed.push({ ...cursor });
+      complete(jid, cursor);
+    };
+    host.queue.sendMessage.mockImplementation(() => {
+      completed.length = 0;
+      return 'sent';
+    });
+    await host.dispatchNextQueuedFollowUp(chatJid);
+
+    expect(completed).toEqual([
+      { timestamp: mFirst.ts, id: mFirst.id, sequence: sequenceOf(mFirst) },
+      {
+        timestamp: mSecond.ts,
+        id: mSecond.id,
+        sequence: sequenceOf(mSecond),
+      },
+    ]);
+    expect(host.lastAgentTimestamp[chatJid]?.id).toBe(mSecond.id);
   });
 });

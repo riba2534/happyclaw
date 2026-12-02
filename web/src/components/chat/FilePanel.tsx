@@ -74,13 +74,11 @@ import { PreviewDialog } from './PreviewDialog';
 import {
   buildPreviewUrl,
   MediaOverlay,
-  OFFICE_EXTENSIONS,
   OfficePreview,
   PdfPreview,
 } from './OfficePreview';
+import { OFFICE_EXTENSIONS } from '@/lib/office-extensions';
 import { ScrollEdgeAffordance } from '../common/ScrollEdgeAffordance';
-
-export { OfficePreview };
 
 interface FilePanelProps {
   groupJid: string;

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { api } from '../api/client';
+import { errorMessageOr } from '../utils/error';
 import { registerUserScopedReset } from './user-scope';
 
 /** A workspace a guest can be (or is) granted read access to. */
@@ -52,14 +53,6 @@ interface GuestsState {
   reset: () => void;
 }
 
-function errorMessage(err: unknown, fallback: string): string {
-  if (typeof err === 'object' && err !== null && 'message' in err) {
-    const message = (err as { message?: unknown }).message;
-    if (typeof message === 'string' && message.trim()) return message;
-  }
-  return fallback;
-}
-
 const INITIAL = {
   guests: [] as GuestAccount[],
   grantableWorkspaces: [] as GuestWorkspaceRef[],
@@ -99,7 +92,7 @@ export const useGuestsStore = create<GuestsState>((set) => ({
         loaded: true,
       });
     } catch (err) {
-      set({ loading: false, error: errorMessage(err, '访客列表加载失败') });
+      set({ loading: false, error: errorMessageOr(err, '访客列表加载失败') });
     }
   },
 

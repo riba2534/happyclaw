@@ -1,6 +1,7 @@
 import { api } from '../api/client';
 import { effortLabel } from '../components/settings/model-connections';
 import { registerUserScopedReset } from '../stores/user-scope';
+import { MODEL_EFFORTS } from './model-providers';
 
 // A model choice made before any conversation exists: a new session's, or
 // the one an automation gives the sessions its runs go to. The options come
@@ -81,9 +82,6 @@ export interface ChoiceModel {
   effortsUnverified: boolean;
 }
 
-/** Every effort a model nothing is known about may be given. */
-const UNVERIFIED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-
 // ─── Loading ──────────────────────────────────────────────────────────
 
 const loaded = new Map<string, Promise<WorkspaceModelOptions>>();
@@ -159,7 +157,8 @@ export function connectionModels(option: ModelConnectionOption): ChoiceModel[] {
     return {
       id: entry.id,
       label: entry.displayName || entry.id,
-      efforts: unknown ? UNVERIFIED_EFFORTS : (entry.efforts ?? []),
+      // A model nothing is known about may be given every effort.
+      efforts: unknown ? [...MODEL_EFFORTS] : (entry.efforts ?? []),
       defaultEffort: entry.defaultEffort ?? null,
       effortsUnverified: unknown,
     };

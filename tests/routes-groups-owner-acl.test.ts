@@ -80,6 +80,7 @@ const webContext = await import('../src/web-context.js');
 const agentProfileRuntime = await import('../src/agent-profile-runtime.js');
 const runtimeConfig = await import('../src/runtime-config.js');
 const { GroupQueue } = await import('../src/group-queue.js');
+const commands = await import('../src/commands.js');
 
 const groupRoutes = groupRoutesModule.default;
 const agentProfileRoutes = agentProfileRoutesModule.default;
@@ -330,6 +331,115 @@ describe('POST /:jid/reset-session names a session', () => {
     } finally {
       db.deleteRegisteredGroup(jid);
     }
+  });
+});
+
+describe('POST /:jid/reset-session resets like /clear', () => {
+  const jid = 'web:reset-shared';
+  const folder = 'reset-shared';
+
+  function seedSession(id: string, kind: 'conversation' | 'spawn'): void {
+    db.createAgent({
+      id,
+      group_folder: folder,
+      chat_jid: jid,
+      name: id,
+      prompt: '',
+      status: 'idle',
+      kind,
+      created_by: OWNER_ID,
+      created_at: new Date().toISOString(),
+      completed_at: null,
+      result_summary: null,
+      last_im_jid: null,
+      spawned_from_jid: null,
+    });
+  }
+
+  function reset(agentId: string) {
+    return groupRoutes.request(`/${encodeURIComponent(jid)}/reset-session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentId }),
+    });
+  }
+
+  let stopGroup: ReturnType<typeof vi.fn>;
+  let setLastAgentTimestamp: ReturnType<typeof vi.fn>;
+  let broadcastNewMessage: ReturnType<typeof vi.fn>;
+  let afterReset: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    db.setRegisteredGroup(jid, {
+      name: 'Reset',
+      folder,
+      added_at: new Date().toISOString(),
+      executionMode: 'container',
+      created_by: OWNER_ID,
+    } as any);
+    stopGroup = vi.fn(async () => {});
+    setLastAgentTimestamp = vi.fn();
+    broadcastNewMessage = vi.fn();
+    afterReset = vi.fn();
+    commands.setAfterSessionReset(afterReset);
+    webContext.setWebDeps({
+      getRegisteredGroups: () => webDepsCache,
+      queue: { stopGroup },
+      setLastAgentTimestamp,
+      broadcastNewMessage,
+    } as unknown as Parameters<typeof webContext.setWebDeps>[0]);
+    asUser(OWNER_ID, 'member');
+  });
+
+  afterEach(() => {
+    commands.setAfterSessionReset(null);
+    webContext.setWebDeps({
+      getRegisteredGroups: () => webDepsCache,
+    } as unknown as Parameters<typeof webContext.setWebDeps>[0]);
+    db.deleteGroupData(jid, folder);
+  });
+
+  test('a conversation session goes through the shared reset and its hook', async () => {
+    seedSession('reset-conv', 'conversation');
+    const lane = `${jid}#agent:reset-conv`;
+
+    const res = await reset('reset-conv');
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      dividerMessageId: string;
+    };
+    expect(body.success).toBe(true);
+    expect(stopGroup).toHaveBeenCalledWith(lane, { force: true });
+    // What follows a reset (queued delegated reports moved past the divider)
+    // runs for this lane, after the cursor moved.
+    expect(afterReset).toHaveBeenCalledWith(lane);
+    expect(setLastAgentTimestamp).toHaveBeenCalledWith(lane, {
+      timestamp: expect.any(String),
+      id: body.dividerMessageId,
+      sequence: expect.any(Number),
+    });
+    expect(setLastAgentTimestamp.mock.invocationCallOrder[0]).toBeLessThan(
+      afterReset.mock.invocationCallOrder[0],
+    );
+    expect(broadcastNewMessage.mock.calls[0].slice(0, 2)).toEqual([
+      lane,
+      expect.objectContaining({
+        id: body.dividerMessageId,
+        content: 'context_reset',
+      }),
+    ]);
+  });
+
+  test('a session that is not a conversation is not found and nothing stops', async () => {
+    seedSession('reset-spawn', 'spawn');
+
+    const res = await reset('reset-spawn');
+
+    expect(res.status).toBe(404);
+    expect(stopGroup).not.toHaveBeenCalled();
+    expect(afterReset).not.toHaveBeenCalled();
   });
 });
 

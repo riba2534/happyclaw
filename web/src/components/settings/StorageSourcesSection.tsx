@@ -27,12 +27,14 @@ import {
 } from '@/components/ui/native-select';
 import { Switch } from '@/components/ui/switch';
 import { EmptyState } from '@/components/common/EmptyState';
+import { FormError } from '@/components/common/FormError';
 import { IconButton } from '@/components/common/IconButton';
 import { ListGroup, ListRow } from '@/components/common/ListRow';
 import { ResponsiveMenu } from '@/components/common/ResponsiveMenu';
 import { SegmentedControl } from '@/components/common/SegmentedControl';
 import { cn } from '@/lib/utils';
 import { confirmDialog } from '../../stores/confirm';
+import { apiErrorBody } from '../../utils/error';
 import {
   createStorageSource,
   deleteStorageSource,
@@ -141,7 +143,7 @@ function toPayload(draft: Draft, hadPassword: boolean): StorageSourceSave {
 
 /** The read-write user count when the server refused to revoke it. */
 function readWriteInUse(err: unknown): number | null {
-  const body = (err as { body?: Record<string, unknown> } | null)?.body;
+  const body = apiErrorBody(err);
   if (body?.code !== 'STORAGE_SOURCE_READ_WRITE_IN_USE') return null;
   return typeof body.readWriteUsedBy === 'number' ? body.readWriteUsedBy : 1;
 }
@@ -241,14 +243,7 @@ function StorageSourceDialog({
             </DialogDescription>
           </DialogHeader>
 
-          {error && (
-            <div
-              role="alert"
-              className="rounded-lg bg-error/10 px-3 py-2 text-body text-error"
-            >
-              {error}
-            </div>
-          )}
+          <FormError message={error} />
 
           {creating && (
             <SegmentedControl

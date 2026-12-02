@@ -54,6 +54,7 @@ import { useDisplayMode } from '../../hooks/useDisplayMode';
 import { useStreamLayout } from '../../hooks/useStreamLayout';
 import { extractThinkingTitle } from '../../lib/thinking-text';
 import { normalizeInteractionMode } from '../../lib/interaction-mode';
+import { workspaceJidOf } from '../../lib/session-jid';
 import {
   isProgressStep,
   normalizeProcessVisibility,
@@ -391,8 +392,14 @@ export const MessageBubble = memo(
     const [openOnLoad, setOpenOnLoad] = useState<
       'thinking' | 'trace' | 'process' | null
     >(null);
+    // The workspace of the message's session, worked out once per render
+    // rather than in every selector call (each store update runs them all).
+    // Markdown renders against it too: the same base JID the stream rendered
+    // with, so its blocks' rendered trees are reused (links resolve against
+    // the workspace either way).
+    const workspaceJid = workspaceJidOf(message.chat_jid);
     const process = useChatStore((s) => {
-      const group = s.groups[message.chat_jid.replace(/#agent:.*$/, '')];
+      const group = s.groups[workspaceJid];
       return normalizeInteractionMode(group?.interaction_mode) === 'proactive'
         ? normalizeProcessVisibility(group?.process_visibility)
         : 'full';
@@ -400,10 +407,8 @@ export const MessageBubble = memo(
     // A proactive workspace never shows what a tool returned, at any level.
     const proactive = useChatStore(
       (s) =>
-        normalizeInteractionMode(
-          s.groups[message.chat_jid.replace(/#agent:.*$/, '')]
-            ?.interaction_mode,
-        ) === 'proactive',
+        normalizeInteractionMode(s.groups[workspaceJid]?.interaction_mode) ===
+        'proactive',
     );
     const loadTurnTrace = useChatStore((s) => s.loadTurnTrace);
     // At the hidden level only the progress the Agent sent is shown of what
@@ -510,9 +515,6 @@ export const MessageBubble = memo(
 
     // Check if content is empty (only whitespace) and we have images
     const hasOnlyImages = !presentedContent.trim() && images.length > 0;
-    // Same base JID the stream rendered with, so its blocks' rendered trees
-    // are reused (links resolve against the workspace either way).
-    const markdownJid = message.chat_jid.replace(/#agent:.*$/, '');
     const executionTrace = processShown &&
       !settledSteps &&
       traceEvents &&
@@ -537,7 +539,7 @@ export const MessageBubble = memo(
           mode="settled"
           steps={settledSteps.steps}
           stepsDropped={settledSteps.dropped}
-          groupJid={markdownJid}
+          groupJid={workspaceJid}
           commentary={process === 'full'}
           thinkingText={process === 'full'}
           durationMs={thinkingDurationMs}
@@ -804,7 +806,7 @@ export const MessageBubble = memo(
               title={thinkingTitle}
               durationMs={thinkingDurationMs}
               withheld={process !== 'full'}
-              groupJid={markdownJid}
+              groupJid={workspaceJid}
               defaultExpanded={openThinking}
             />
           )}
@@ -836,7 +838,7 @@ export const MessageBubble = memo(
               {isAI ? (
                 <FinalMarkdown
                   content={presentedContent}
-                  groupJid={markdownJid}
+                  groupJid={workspaceJid}
                   variant="chat"
                 />
               ) : automationOrigin ? (
@@ -964,7 +966,7 @@ export const MessageBubble = memo(
               title={thinkingTitle}
               durationMs={thinkingDurationMs}
               withheld={process !== 'full'}
-              groupJid={markdownJid}
+              groupJid={workspaceJid}
               defaultExpanded={openThinking}
             />
           )}
@@ -990,7 +992,7 @@ export const MessageBubble = memo(
             <div className={REPLY_BODY_CLASS} {...pressToOpenMenu}>
               <FinalMarkdown
                 content={presentedContent}
-                groupJid={markdownJid}
+                groupJid={workspaceJid}
                 variant="chat"
               />
             </div>

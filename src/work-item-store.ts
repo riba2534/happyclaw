@@ -23,6 +23,7 @@ import {
   type WorkReportState,
   type WorkStrength,
 } from './work-items.js';
+import { ensureColumn } from './sqlite-columns.js';
 
 interface SqliteRunResult {
   changes: number;
@@ -189,19 +190,6 @@ export function initWorkItemStore(db: SqliteDatabase | null): void {
     CREATE INDEX IF NOT EXISTS idx_work_items_origin_agent
       ON work_items(origin_agent_id, status);
   `);
-}
-
-function ensureColumn(
-  db: SqliteDatabase,
-  table: string,
-  column: string,
-  definition: string,
-): void {
-  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as {
-    name: string;
-  }[];
-  if (columns.some((entry) => entry.name === column)) return;
-  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
 // ── Team mode settings ─────────────────────────────────────────────────

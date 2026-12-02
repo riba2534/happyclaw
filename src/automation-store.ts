@@ -14,6 +14,7 @@ import type {
   AutomationRunStatus,
   AutomationRunTrigger,
 } from './automation.js';
+import { ensureColumn } from './sqlite-columns.js';
 
 interface SqliteRunResult {
   changes: number;
@@ -136,19 +137,6 @@ export function initAutomationStore(db: SqliteDatabase | null): void {
   ensureColumn(db, 'automations', 'model_config_id', 'TEXT');
   ensureColumn(db, 'automations', 'model', 'TEXT');
   ensureColumn(db, 'automations', 'reasoning_effort', 'TEXT');
-}
-
-function ensureColumn(
-  db: SqliteDatabase,
-  table: string,
-  column: string,
-  definition: string,
-): void {
-  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as {
-    name: string;
-  }[];
-  if (columns.some((entry) => entry.name === column)) return;
-  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
 export function inAutomationTransaction<T>(fn: () => T): T {

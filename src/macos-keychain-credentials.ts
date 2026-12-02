@@ -585,7 +585,17 @@ export class MacosKeychainCredentialStore {
       }
 
       const existingFingerprint = oauthFingerprint(existingOauth);
-      if (!ownership) {
+      // Nothing confirms what HappyClaw last wrote here: there is no
+      // ownership item yet, or this provider holds it without a fingerprint
+      // because a switch to it records the owner before writing the token
+      // and that write did not finish (the item still holds the previous
+      // account's token). remove() strips the token before it clears the
+      // fingerprint, so what it leaves takes the no-OAuth branch above.
+      if (
+        !ownership ||
+        (ownership.providerId === options.providerId &&
+          ownership.credentialFingerprint === null)
+      ) {
         if (oauthEqual(existingOauth, desired)) {
           await this.writeOwnership(
             service,
@@ -596,8 +606,9 @@ export class MacosKeychainCredentialStore {
         }
         if (!sharesCredentialLineage(existingOauth, desired)) {
           // No ownership item means this is the first reconcile after the
-          // upgrade that introduced ownership tracking, so an unrelated
-          // credential is the expected state rather than a suspicious one.
+          // upgrade that introduced ownership tracking, and an unconfirmed
+          // one an interrupted switch, so an unrelated credential is the
+          // expected state rather than a suspicious one.
           //
           // Failing closed here is unrecoverable for a multi-account provider
           // pool: the item holds whichever account was seeded last, the pool
@@ -608,9 +619,8 @@ export class MacosKeychainCredentialStore {
           // There is also no third party to protect. The service name is
           // derived from HappyClaw's own CLAUDE_CONFIG_DIR, so HappyClaw is the
           // only writer of that item. Adopt the selected provider and record
-          // ownership; this is a one-shot migration that reproduces the
-          // pre-ownership behaviour, and every later reconcile takes the
-          // rotation-aware branches below.
+          // ownership once, as before ownership tracking; every later
+          // reconcile takes the rotation-aware branches below.
           const migrated = mergeClaudeKeychainPayload(existingJson, desired);
           if (migrated !== null) await this.write(service, migrated);
           await this.writeOwnership(

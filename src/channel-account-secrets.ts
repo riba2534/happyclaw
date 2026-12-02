@@ -5,11 +5,14 @@ import { DATA_DIR } from './config.js';
 
 export type ChannelAccountSecret = Record<string, string | undefined>;
 
-interface EncryptedSecretFile {
-  version: 1;
+interface Sealed {
   iv: string;
   tag: string;
   data: string;
+}
+
+interface EncryptedSecretFile extends Sealed {
+  version: 1;
   updated_at: string;
 }
 
@@ -73,22 +76,38 @@ export function channelAccountSecretRef(accountId: string): string {
   return `channel-account:${accountId}`;
 }
 
+/** AES-256-GCM under the shared key; each part base64. */
+function encrypt(plain: string): Sealed {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getOrCreateKey(), iv);
+  const data = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  return {
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    data: data.toString('base64'),
+  };
+}
+
+function decrypt(sealed: Sealed): string {
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm',
+    getOrCreateKey(),
+    Buffer.from(sealed.iv, 'base64'),
+  );
+  decipher.setAuthTag(Buffer.from(sealed.tag, 'base64'));
+  return Buffer.concat([
+    decipher.update(Buffer.from(sealed.data, 'base64')),
+    decipher.final(),
+  ]).toString('utf8');
+}
+
 export function saveChannelAccountSecret(
   secretRef: string,
   secret: ChannelAccountSecret,
 ): void {
-  const key = getOrCreateKey();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const encrypted = Buffer.concat([
-    cipher.update(JSON.stringify(secret), 'utf8'),
-    cipher.final(),
-  ]);
   const payload: EncryptedSecretFile = {
     version: 1,
-    iv: iv.toString('base64'),
-    tag: cipher.getAuthTag().toString('base64'),
-    data: encrypted.toString('base64'),
+    ...encrypt(JSON.stringify(secret)),
     updated_at: new Date().toISOString(),
   };
   atomicSecretWrite(
@@ -106,18 +125,7 @@ export function loadChannelAccountSecret(
     fs.readFileSync(filePath, 'utf8'),
   ) as EncryptedSecretFile;
   if (payload.version !== 1) throw new Error('Unsupported secret version');
-  const decipher = crypto.createDecipheriv(
-    'aes-256-gcm',
-    getOrCreateKey(),
-    Buffer.from(payload.iv, 'base64'),
-  );
-  decipher.setAuthTag(Buffer.from(payload.tag, 'base64'));
-  return JSON.parse(
-    Buffer.concat([
-      decipher.update(Buffer.from(payload.data, 'base64')),
-      decipher.final(),
-    ]).toString('utf8'),
-  ) as ChannelAccountSecret;
+  return JSON.parse(decrypt(payload)) as ChannelAccountSecret;
 }
 
 export function deleteChannelAccountSecret(secretRef: string): void {
@@ -133,15 +141,8 @@ export function hasChannelAccountSecret(secretRef: string): boolean {
  * channel account files (AES-256-GCM): `v1:<iv>:<tag>:<data>`, base64.
  */
 export function sealSecret(plain: string): string {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', getOrCreateKey(), iv);
-  const data = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
-  return [
-    'v1',
-    iv.toString('base64'),
-    cipher.getAuthTag().toString('base64'),
-    data.toString('base64'),
-  ].join(':');
+  const { iv, tag, data } = encrypt(plain);
+  return ['v1', iv, tag, data].join(':');
 }
 
 export function openSecret(sealed: string): string {
@@ -149,14 +150,5 @@ export function openSecret(sealed: string): string {
   if (version !== 'v1' || !iv || !tag || data === undefined) {
     throw new Error('Unsupported sealed secret');
   }
-  const decipher = crypto.createDecipheriv(
-    'aes-256-gcm',
-    getOrCreateKey(),
-    Buffer.from(iv, 'base64'),
-  );
-  decipher.setAuthTag(Buffer.from(tag, 'base64'));
-  return Buffer.concat([
-    decipher.update(Buffer.from(data, 'base64')),
-    decipher.final(),
-  ]).toString('utf8');
+  return decrypt({ iv, tag, data });
 }

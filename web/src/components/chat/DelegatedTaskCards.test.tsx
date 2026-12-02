@@ -3,7 +3,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock('../../api/client', () => ({ api }));
@@ -12,7 +12,6 @@ vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 const { DelegatedTaskCards } = await import('./DelegatedTaskCards');
 const { useWorkItemsStore } = await import('../../stores/work-items');
 const { useConfirmStore } = await import('../../stores/confirm');
-const { useAuthStore } = await import('../../stores/auth');
 import type { WorkItemView } from '../../work-items';
 
 (
@@ -70,12 +69,6 @@ const ended = (
 
 let root: Root | null = null;
 
-function setUser(role: 'member' | 'guest') {
-  useAuthStore.setState({
-    user: { id: 'u', role, permissions: [] },
-  } as never);
-}
-
 async function render(items: WorkItemView[], personWroteAt = 0) {
   useWorkItemsStore.setState({
     items: Object.fromEntries(items.map((entry) => [entry.id, entry])),
@@ -104,8 +97,6 @@ const button = (text: string, scope: ParentNode = document) =>
   [...scope.querySelectorAll('button')].find(
     (entry) => entry.textContent?.trim() === text,
   ) as HTMLButtonElement | undefined;
-
-beforeEach(() => setUser('member'));
 
 afterEach(async () => {
   if (root) await act(async () => root?.unmount());
@@ -170,13 +161,5 @@ describe('delegated task cards', () => {
     await act(async () => useConfirmStore.getState().settle(true));
     expect(api.post).toHaveBeenCalledWith('/api/work-items/wi-1/stop');
     expect(rows()[0].textContent).toContain('已停止');
-  });
-
-  test('a guest reads the tasks and has no stop', async () => {
-    setUser('guest');
-    await render([item(1)]);
-    expect(rows()[0].textContent).toContain('进行中');
-    expect(button('查看', rows()[0])).toBeDefined();
-    expect(button('停止')).toBeUndefined();
   });
 });

@@ -51,7 +51,6 @@ import {
   withoutUsageForGuest,
 } from '../guest-access.js';
 import {
-  clearSessionChannelOwner,
   getRegisteredGroup,
   setRegisteredGroup,
   deleteRegisteredGroup,
@@ -60,7 +59,6 @@ import {
   getJidsByFolder,
   getChannelMount,
   updateChatName,
-  deleteSession,
   deleteWorkspaceSessions,
   deleteChatHistory,
   rebuildWorkspacePersistentState,
@@ -92,7 +90,6 @@ import {
   getWorkspaceAgentProfileId,
   getWorkspaceInteractionMode,
   setWorkspaceInteractionMode,
-  getWorkspaceProcessVisibility,
   setWorkspaceProcessVisibility,
   getWorkspaceModes,
   getWorkspaceWorkMode,
@@ -121,7 +118,6 @@ import {
   saveSessionModelChoice,
 } from '../session-model-service.js';
 import { clearTargetAgentBindingsForDeletedAgents } from '../im-context-isolation.js';
-import { notifyConversationContextCleared } from '../context-usage-events.js';
 import { readSessionContextUsage } from '../session-context-usage.js';
 import { getChannelType } from '../im-channel.js';
 import { buildUnmountUpdate } from '../channel-mount-service.js';
@@ -559,7 +555,7 @@ import {
   getAutomationService,
   presentAutomationMessage,
 } from '../automation-run-ledger.js';
-import { clearSessionFiles } from '../session-files.js';
+import { executeSessionReset } from '../commands.js';
 export { removeFlowArtifacts };
 
 class WorkspaceMissingDuringMigrationError extends Error {
@@ -1796,9 +1792,7 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   return c.json({
     success: true,
     pinned_at,
-    interaction_mode: getWorkspaceInteractionMode(existing.folder),
-    process_visibility: getWorkspaceProcessVisibility(existing.folder),
-    work_mode: getWorkspaceWorkMode(existing.folder),
+    ...getWorkspaceModes(existing.folder),
   });
 });
 
@@ -2381,108 +2375,32 @@ groupRoutes.post('/:jid/reset-session', authMiddleware, async (c) => {
     return c.json({ error: 'Session required', code: 'session_required' }, 400);
   }
   const agent = getAgent(agentId);
-  if (!agent || agent.chat_jid !== jid) {
+  if (!agent || agent.kind !== 'conversation' || agent.chat_jid !== jid) {
     return c.json({ error: 'Agent not found' }, 404);
   }
 
-  // 1. Stop the session's runner
+  // The same reset as /clear: stops the session's runner, ends its queued
+  // automation runs, clears its SDK session, writes the divider and moves the
+  // cursor past it, then hands kept inputs (delegated reports) back.
   try {
-    await deps.queue.stopGroup(`${jid}#agent:${agentId}`, { force: true });
-  } catch (err) {
-    logger.error(
-      { jid, agentId, err },
-      'Failed to stop containers before resetting session',
+    const { dividerMessageId } = await executeSessionReset(
+      jid,
+      group.folder,
+      {
+        queue: deps.queue,
+        broadcast: projectWebNewMessage,
+        setLastAgentTimestamp: deps.setLastAgentTimestamp,
+      },
+      agentId,
     );
-    return c.json(
-      { error: 'Failed to stop container, session not reset' },
-      500,
-    );
-  }
-
-  // 2. Delete session JSONL files so Claude starts fresh.
-  try {
-    clearSessionFiles(group.folder, agentId);
-  } catch (err) {
-    logger.error(
-      { jid, folder: group.folder, agentId, err },
-      'Failed to clear session files during reset',
-    );
-    return c.json(
-      { error: 'Failed to clear session files, session not reset' },
-      500,
-    );
-  }
-
-  // 3. Delete session from DB (and in-memory cache for main session).
-  try {
-    deleteSession(group.folder, agentId);
-    clearSessionChannelOwner(group.folder, agentId);
-    notifyConversationContextCleared(group.folder, agentId);
+    return c.json({ success: true, dividerMessageId });
   } catch (err) {
     logger.error(
       { jid, folder: group.folder, agentId, err },
-      'Failed to clear session state during reset',
+      'Failed to reset session',
     );
-    return c.json(
-      { error: 'Failed to clear session state, session not reset' },
-      500,
-    );
+    return c.json({ error: 'Failed to reset session' }, 500);
   }
-
-  // 4. Insert system divider message into the correct JID (best-effort).
-  const targetJid = `${jid}#agent:${agentId}`;
-  const dividerMessageId = crypto.randomUUID();
-  const timestamp = new Date().toISOString();
-  try {
-    ensureChatExists(targetJid);
-    storeMessageDirect(
-      dividerMessageId,
-      targetJid,
-      '__system__',
-      'system',
-      'context_reset',
-      timestamp,
-      true,
-    );
-
-    projectWebNewMessage(targetJid, {
-      id: dividerMessageId,
-      chat_jid: targetJid,
-      sender: '__system__',
-      sender_name: 'system',
-      content: 'context_reset',
-      timestamp,
-      is_from_me: true,
-    });
-  } catch (err) {
-    logger.warn(
-      { jid, agentId, err },
-      'Session reset succeeded but failed to append divider message',
-    );
-  }
-
-  // 5. Advance lastAgentTimestamp so old messages before the reset are not
-  //    re-sent to the next fresh agent session.
-  if (agentId) {
-    const virtualJid = `${jid}#agent:${agentId}`;
-    deps.setLastAgentTimestamp(virtualJid, { timestamp, id: dividerMessageId });
-  } else {
-    // Main session: advance cursor for ALL sibling JIDs sharing this folder.
-    const siblingJids = getJidsByFolder(group.folder);
-    for (const siblingJid of siblingJids) {
-      deps.setLastAgentTimestamp(siblingJid, {
-        timestamp,
-        id: dividerMessageId,
-      });
-    }
-  }
-
-  logger.info(
-    { jid, folder: group.folder, agentId },
-    'Session reset: cleared session files and stopped containers',
-  );
-
-  return c.json({ success: true, dividerMessageId });
 });
 
 // ─── 会话模型选择（聊天输入框的模型选择器） ──────────────────────────
@@ -2912,31 +2830,26 @@ groupRoutes.get('/:jid/messages', authMiddleware, async (c) => {
   const agentExposure = resolveTurnTraceExposure(group.folder, {
     agentKind: agent.kind,
   });
-  if (afterSequence !== undefined || after) {
-    const messages = await presentWebMessages(
+  const present = (rows: ReturnType<typeof getMessagesPage>) =>
+    presentWebMessages(
       markMessagesWithTrace(
-        attachSessionWorkflowRuns(
-          getMessagesAfter(virtualJid, after, limit, afterSequence),
-          { groupFolder: group.folder, agentId: agentIdParam },
-        ),
+        attachSessionWorkflowRuns(rows, {
+          groupFolder: group.folder,
+          agentId: agentIdParam,
+        }),
         agentExposure,
       ),
       authUser,
+    );
+  if (afterSequence !== undefined || after) {
+    const messages = await present(
+      getMessagesAfter(virtualJid, after, limit, afterSequence),
     );
     return c.json({ messages });
   }
   const rows = getMessagesPage(virtualJid, before, limit + 1, beforeSequence);
   const hasMore = rows.length > limit;
-  const messages = await presentWebMessages(
-    markMessagesWithTrace(
-      attachSessionWorkflowRuns(hasMore ? rows.slice(0, limit) : rows, {
-        groupFolder: group.folder,
-        agentId: agentIdParam,
-      }),
-      agentExposure,
-    ),
-    authUser,
-  );
+  const messages = await present(hasMore ? rows.slice(0, limit) : rows);
   return c.json({ messages, hasMore });
 });
 

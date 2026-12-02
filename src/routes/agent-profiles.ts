@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
 import type { Variables, WebDeps } from '../web-context.js';
 import { getWebDeps } from '../web-context.js';
@@ -1162,15 +1163,21 @@ agentProfileRoutes.patch('/:id', authMiddleware, async (c) => {
         ) {
           return c.json({ error: 'host skills require an admin role' }, 403);
         }
-        // Checked when this request touches the sub-agents or the
+        // Checked when this request changes the sub-agents or the
         // connection, against the connection the Agent will be on after this
         // save, so moving to another connection cannot strand them. A model
         // the connection dropped since does not block other edits: it
-        // already follows the connection at runtime.
-        if (
-          parsed.data.runtime_policy?.subagents !== undefined ||
-          parsed.data.model_config_id !== undefined
-        ) {
+        // already follows the connection at runtime. A form sends the saved
+        // sub-agents and connection back with any other edit, so sending
+        // them unchanged is not a change; both sides are normalized.
+        const subagentsChanged = !isDeepStrictEqual(
+          effectiveRuntimePolicy.subagents,
+          existing.runtime_policy.subagents,
+        );
+        const connectionChanged =
+          parsed.data.model_config_id !== undefined &&
+          parsed.data.model_config_id !== existing.model_config_id;
+        if (subagentsChanged || connectionChanged) {
           const subagentRejection = subagentModelRejection(
             parsed.data.model_config_id === undefined
               ? existing.model_config_id
@@ -1179,7 +1186,7 @@ agentProfileRoutes.patch('/:id', authMiddleware, async (c) => {
           );
           if (subagentRejection) return c.json(subagentRejection, 400);
         }
-        if (parsed.data.runtime_policy?.subagents !== undefined) {
+        if (subagentsChanged) {
           const toolsRejection = subagentToolsRejection(effectiveRuntimePolicy);
           if (toolsRejection) return c.json(toolsRejection, 400);
         }

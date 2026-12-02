@@ -1,4 +1,4 @@
-import { forwardRef, useMemo } from 'react';
+import { forwardRef } from 'react';
 import { EmojiAvatar } from '../common/EmojiAvatar';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { SHARE_CARD_DEFAULT_WIDTH } from './share-card-layout';
@@ -17,60 +17,11 @@ interface ShareCardRendererProps {
   clipped?: boolean;
 }
 
-/**
- * Fixed light-theme base variables (background, foreground, muted, etc.).
- * These do NOT change with the user's color scheme.
- */
-const LIGHT_BASE_VARS: Record<string, string> = {
-  '--background': '#ffffff',
-  '--foreground': '#0f172a',
-  '--card': '#ffffff',
-  '--card-foreground': '#0f172a',
-  '--popover': '#ffffff',
-  '--popover-foreground': '#0f172a',
-  '--primary-foreground': '#ffffff',
-  '--secondary': '#f5f5f5',
-  '--secondary-foreground': '#171717',
-  '--muted': '#f5f5f5',
-  '--muted-foreground': '#737373',
-  '--accent': '#f5f5f5',
-  '--accent-foreground': '#171717',
-  '--destructive': '#dc2626',
-  '--destructive-foreground': '#ffffff',
-  '--border': '#e5e5e5',
-  '--input': '#e5e5e5',
-  '--ring': '#a3a3a3',
-};
-
-/** Default brand fallbacks (classic orange) in case CSS vars are unavailable. */
-const BRAND_DEFAULTS: Record<string, string> = {
-  '--brand-50': '#fff7ed',
-  '--brand-100': '#ffedd5',
-  '--brand-200': '#fed7aa',
-  '--brand-300': '#fdba74',
-  '--brand-400': '#fb923c',
-  '--brand-500': '#f97316',
-  '--brand-600': '#ea580c',
-  '--brand-700': '#c2410c',
-};
-
-/**
- * Read current brand/primary colors from the live CSS custom properties.
- * Falls back to orange defaults when a variable is missing.
- */
-function getCurrentBrandVars(): Record<string, string> {
-  const style = getComputedStyle(document.documentElement);
-  const get = (key: string) => style.getPropertyValue(key).trim();
-
-  const brand: Record<string, string> = {};
-  for (const [key, fallback] of Object.entries(BRAND_DEFAULTS)) {
-    brand[key] = get(key) || fallback;
-  }
-  brand['--primary'] = get('--brand-500') || BRAND_DEFAULTS['--brand-500'];
-  return brand;
-}
-
 const MAX_HEIGHT = 20000;
+
+// The card is an exported image laid out at a fixed pixel width, so its
+// header and footer use fixed pixel font sizes rather than the role tokens,
+// which follow the app's root size; the colours come from .share-card-palette.
 
 /**
  * Override styles for the share card content area.
@@ -116,22 +67,17 @@ export const ShareCardRenderer = forwardRef<
   },
   ref,
 ) {
-  // Merge fixed light-mode base vars with dynamic brand colors from current theme
-  const themeVars = useMemo<React.CSSProperties>(() => {
-    const brandVars = getCurrentBrandVars();
-    return { ...LIGHT_BASE_VARS, ...brandVars } as React.CSSProperties;
-  }, []);
-
   return (
     <div
       ref={ref}
+      // A fixed light palette from globals.css, whatever the current scheme.
+      className="share-card-palette"
       style={{
-        ...themeVars,
         minWidth,
         fontFamily:
           "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-        background: '#ffffff',
-        color: '#0f172a',
+        background: 'var(--background)',
+        color: 'var(--foreground)',
         borderRadius: 16,
         WebkitFontSmoothing: 'antialiased',
       }}
@@ -145,8 +91,8 @@ export const ShareCardRenderer = forwardRef<
           alignItems: 'center',
           justifyContent: 'space-between',
           padding: '16px 24px',
-          borderBottom: '1px solid #e2e8f0',
-          background: '#f8fafc',
+          borderBottom: '1px solid var(--share-card-bar-border)',
+          background: 'var(--share-card-bar)',
           borderRadius: '16px 16px 0 0',
         }}
       >
@@ -158,14 +104,20 @@ export const ShareCardRenderer = forwardRef<
             fallbackChar={senderName[0]}
             size="md"
           />
-          <span style={{ fontSize: 15, fontWeight: 600, color: '#0f172a' }}>
+          <span
+            style={{
+              fontSize: 15,
+              fontWeight: 600,
+              color: 'var(--foreground)',
+            }}
+          >
             {senderName}
           </span>
         </div>
         <span
           style={{
             fontSize: 13,
-            color: '#64748b',
+            color: 'var(--share-card-timestamp)',
             whiteSpace: 'nowrap',
             marginLeft: 16,
           }}
@@ -202,7 +154,7 @@ export const ShareCardRenderer = forwardRef<
               left: 0,
               right: 0,
               height: 80,
-              background: 'linear-gradient(transparent, #ffffff)',
+              background: 'linear-gradient(transparent, var(--background))',
               pointerEvents: 'none',
             }}
           />
@@ -217,8 +169,8 @@ export const ShareCardRenderer = forwardRef<
           justifyContent: 'center',
           padding: '12px 24px',
           gap: '6px',
-          borderTop: '1px solid #e2e8f0',
-          background: '#f8fafc',
+          borderTop: '1px solid var(--share-card-bar-border)',
+          background: 'var(--share-card-bar)',
           borderRadius: '0 0 16px 16px',
         }}
       >
@@ -227,7 +179,7 @@ export const ShareCardRenderer = forwardRef<
           alt="HappyClaw"
           style={{ width: 16, height: 16, borderRadius: 3 }}
         />
-        <span style={{ fontSize: 12, color: '#94a3b8' }}>
+        <span style={{ fontSize: 12, color: 'var(--share-card-credit)' }}>
           HappyClaw · github.com/riba2534/happyclaw
         </span>
       </div>

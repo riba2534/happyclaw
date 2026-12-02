@@ -27,6 +27,7 @@ vi.stubGlobal('localStorage', {
 } satisfies Storage);
 
 const { MessageList } = await import('./MessageList');
+const { useAuthStore } = await import('../../stores/auth');
 import type { WorkMode } from '../../work-items';
 
 (
@@ -40,6 +41,7 @@ afterEach(async () => {
   root = null;
   document.body.innerHTML = '';
   vi.clearAllMocks();
+  useAuthStore.setState({ user: null });
 });
 
 async function render(workMode?: WorkMode) {
@@ -85,6 +87,17 @@ describe('the transcript and the work mode', () => {
   test('a single-task session shows nothing new', async () => {
     await render('single');
     await render(undefined);
+    expect(
+      document.querySelector('[data-testid="delegated-tasks"]'),
+    ).toBeNull();
+    expect(cards).not.toHaveBeenCalled();
+  });
+
+  test('a guest is shown none: work items are the owner’s', async () => {
+    useAuthStore.setState({
+      user: { id: 'g', role: 'guest', permissions: [] },
+    } as never);
+    await render('multi');
     expect(
       document.querySelector('[data-testid="delegated-tasks"]'),
     ).toBeNull();

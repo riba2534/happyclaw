@@ -516,6 +516,49 @@ function checkRequestedModelChoice(
   return checked.choice;
 }
 
+/**
+ * Create the session a request asks for: its model choice is checked and its
+ * worktree created first, so a refusal leaves nothing behind.
+ */
+async function createRequestedSession(
+  c: Context<{ Variables: Variables }>,
+  input: {
+    body: Record<string, unknown>;
+    jid: string;
+    group: RegisteredGroup;
+    user: AuthUser;
+    name: string;
+    description: string;
+  },
+): Promise<{ session: SubAgent; worktree: SessionWorktree | null } | Response> {
+  const { body, jid, group, user } = input;
+  const modelChoice = checkRequestedModelChoice(c, { body, group, user });
+  if (modelChoice instanceof Response) return modelChoice;
+
+  const sessionId = crypto.randomUUID();
+  const worktree = await createRequestedWorktree(c, {
+    body,
+    jid,
+    group,
+    user,
+    sessionId,
+  });
+  if (worktree instanceof Response) return worktree;
+  const session = await createConversationSession({
+    workspaceJid: jid,
+    group,
+    createdBy: user.id,
+    name: input.name,
+    description: input.description,
+    sessionId,
+    worktree,
+  });
+  if (modelChoice) {
+    setNewSessionModelChoice(group.folder, session.id, modelChoice, user.id);
+  }
+  return { session, worktree };
+}
+
 /** The workspace's worktrees, rechecked on disk so the list shows broken and
  * recovered checkouts as they are now. */
 /** Each session's worktree; none for guests, who get no repository details. */
@@ -635,30 +678,16 @@ router.post('/:jid/agents', authMiddleware, async (c) => {
   const description =
     typeof body.description === 'string' ? body.description.trim() : '';
 
-  const modelChoice = checkRequestedModelChoice(c, { body, group, user });
-  if (modelChoice instanceof Response) return modelChoice;
-
-  const agentId = crypto.randomUUID();
-  const worktree = await createRequestedWorktree(c, {
+  const created = await createRequestedSession(c, {
     body,
     jid,
     group,
     user,
-    sessionId: agentId,
-  });
-  if (worktree instanceof Response) return worktree;
-  const agent = await createConversationSession({
-    workspaceJid: jid,
-    group,
-    createdBy: user.id,
     name,
     description,
-    sessionId: agentId,
-    worktree,
   });
-  if (modelChoice) {
-    setNewSessionModelChoice(group.folder, agent.id, modelChoice, user.id);
-  }
+  if (created instanceof Response) return created;
+  const { session: agent, worktree } = created;
 
   return c.json({
     agent: {
@@ -706,33 +735,19 @@ router.post('/:jid/sessions', authMiddleware, async (c) => {
   }
   const description =
     typeof body.description === 'string' ? body.description.trim() : '';
-  const modelChoice = checkRequestedModelChoice(c, { body, group, user });
-  if (modelChoice instanceof Response) return modelChoice;
-
-  const sessionId = crypto.randomUUID();
-  const worktree = await createRequestedWorktree(c, {
+  // A thread-mapped channel only controls its own native sessions. It must
+  // not remove the workspace owner's ability to create independent Web
+  // sessions in the same workspace.
+  const created = await createRequestedSession(c, {
     body,
     jid,
     group,
     user,
-    sessionId,
-  });
-  if (worktree instanceof Response) return worktree;
-  // A thread-mapped channel only controls its own native sessions. It must
-  // not remove the workspace owner's ability to create independent Web
-  // sessions in the same workspace.
-  const session = await createConversationSession({
-    workspaceJid: jid,
-    group,
-    createdBy: user.id,
     name,
     description,
-    sessionId,
-    worktree,
   });
-  if (modelChoice) {
-    setNewSessionModelChoice(group.folder, session.id, modelChoice, user.id);
-  }
+  if (created instanceof Response) return created;
+  const { session, worktree } = created;
 
   const payload = {
     id: session.id,
@@ -1382,6 +1397,150 @@ router.get('/:jid/im-groups', authMiddleware, async (c) => {
   return c.json({ imGroups: candidates });
 });
 
+/**
+ * Bind chat `imJid` to session `sessionId` of workspace `jid`, once the route
+ * has checked the workspace, the chat and the session. Shared by the session
+ * and the legacy agent im-binding routes.
+ */
+async function bindChatToSession(
+  c: Context<{ Variables: Variables }>,
+  input: {
+    user: AuthUser;
+    jid: string;
+    sessionId: string;
+    imJid: string;
+    body: Record<string, unknown>;
+  },
+): Promise<Response> {
+  const { user, jid, sessionId, imJid, body } = input;
+  const { chatInfo } = await fetchLiveChatInfo(user.id, imJid);
+  // Re-read after the await: fetchLiveChatInfo makes a live network
+  // call (e.g. Feishu getFeishuChatInfo) that yields the event loop,
+  // during which a concurrent bind request or the message router's
+  // owner-learning path can commit a new mount for this exact imJid —
+  // or upgrade native_context_type from 'none' to 'thread'. Building
+  // the update, or computing threadCapable, from the pre-await
+  // snapshot would silently clobber that concurrent write, bypass the
+  // conflict check below (commitChannelMountUpdate persists the full
+  // row), or bind a now-thread-capable container as a fixed single
+  // session, breaking that thread's session isolation.
+  const freshImGroup = getRegisteredGroup(imJid);
+  if (!freshImGroup) {
+    return c.json({ error: 'IM group not found' }, 404);
+  }
+  // The route's pre-await canModifyGroup/hasConsistentChannelAccount
+  // checks only proved authorization against the stale imGroup. During
+  // the await, ownership could have changed (credential transfer,
+  // delete+recreate, owner-learning) — re-run both checks against the
+  // fresh row before committing, or a mutation could cross the
+  // original authorization boundary.
+  if (!canModifyGroup(user, { ...freshImGroup, jid: imJid })) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  if (!hasConsistentChannelAccount(user.id, imJid, freshImGroup)) {
+    return c.json({ error: 'Invalid or inaccessible channel account' }, 400);
+  }
+  const freshSession = getAgent(sessionId);
+  const freshTargetGroup = getRegisteredGroup(jid);
+  if (
+    !freshSession ||
+    freshSession.chat_jid !== jid ||
+    freshSession.kind !== 'conversation' ||
+    !freshTargetGroup
+  ) {
+    return c.json({ error: 'Session not found' }, 404);
+  }
+  if (!isBindableSession(freshSession)) {
+    return c.json(SESSION_NOT_BINDABLE, 400);
+  }
+  if (!canModifyGroup(user, { ...freshTargetGroup, jid })) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  if (isNativeContextContainer(imJid, freshImGroup, chatInfo ?? {})) {
+    return c.json(
+      {
+        error:
+          'Native thread containers can only bind to a workspace, not a single session',
+      },
+      400,
+    );
+  }
+  const bindingPolicyError = conversationBindingPolicyError(
+    getConversationKind(imJid, freshImGroup, chatInfo),
+    'session',
+  );
+  if (bindingPolicyError) {
+    return c.json({ error: bindingPolicyError }, 400);
+  }
+  const hasConflict = hasSessionMountConflict(freshImGroup, sessionId);
+  if (hasConflict && body.force !== true) {
+    return c.json({ error: 'IM group is already bound elsewhere' }, 409);
+  }
+
+  const { activationMode, audienceMode } = parseBindingResponsePolicy(
+    imJid,
+    body,
+  );
+  if (
+    feishuP2pRejectsMentionActivation(
+      imJid,
+      chatInfo?.chat_mode ?? freshImGroup.feishu_chat_mode,
+      activationMode,
+    )
+  ) {
+    return c.json({ error: FEISHU_P2P_MENTION_ACTIVATION_ERROR }, 400);
+  }
+
+  const updated = buildSessionMountUpdate(freshImGroup, sessionId, {
+    replyPolicy: 'source_only',
+    activationMode,
+    audienceMode,
+  });
+  commitChannelMountUpdate(imJid, updated);
+  detachPreviousThreadMapIfLast(imJid, freshImGroup);
+  logger.info(
+    { imJid, sessionId, userId: user.id },
+    'IM group bound to workspace session',
+  );
+  return c.json({ success: true });
+}
+
+/**
+ * Unbind chat `imJid` from session `sessionId`, once the route has checked
+ * the workspace, the chat and the session. Shared by the session and the
+ * legacy agent im-binding routes.
+ */
+async function unbindChatFromSession(
+  c: Context<{ Variables: Variables }>,
+  input: {
+    user: AuthUser;
+    sessionId: string;
+    imJid: string;
+    imGroup: RegisteredGroup;
+  },
+): Promise<Response> {
+  const { user, sessionId, imJid, imGroup } = input;
+  if (imGroup.target_agent_id !== sessionId) {
+    return c.json({ error: 'IM group is not bound to this session' }, 400);
+  }
+  const restored = await unbindBinding(user, imJid, imGroup);
+  if (restored.status !== 'resolved') {
+    return c.json({ error: unbindError(restored) }, 409);
+  }
+  // Clear persisted IM routing so restart won't route to unbound channel (#225)
+  refreshAgentLastImJid(sessionId);
+  logger.info(
+    {
+      imJid,
+      sessionId,
+      unbound: true,
+      userId: user.id,
+    },
+    'IM channel unbound',
+  );
+  return c.json({ success: true, target_main_jid: restored.workspaceJid });
+}
+
 // PUT /api/groups/:jid/sessions/:sessionId/im-binding — bind an IM group to a workspace session
 router.put(
   '/:jid/sessions/:sessionId/im-binding',
@@ -1425,9 +1584,6 @@ router.put(
       return c.json({ error: 'Invalid or inaccessible channel account' }, 400);
     }
 
-    const force = body.force === true;
-    const replyPolicy = 'source_only' as const;
-
     const session = getAgent(sessionId);
     if (
       !session ||
@@ -1439,96 +1595,7 @@ router.put(
     if (!isBindableSession(session)) {
       return c.json(SESSION_NOT_BINDABLE, 400);
     }
-    const { chatInfo } = await fetchLiveChatInfo(user.id, imJid);
-    // Re-read after the await: fetchLiveChatInfo makes a live network
-    // call (e.g. Feishu getFeishuChatInfo) that yields the event loop,
-    // during which a concurrent bind request or the message router's
-    // owner-learning path can commit a new mount for this exact imJid —
-    // or upgrade native_context_type from 'none' to 'thread'. Building
-    // the update, or computing threadCapable, from the pre-await
-    // snapshot would silently clobber that concurrent write, bypass the
-    // conflict check below (commitChannelMountUpdate persists the full
-    // row), or bind a now-thread-capable container as a fixed single
-    // session, breaking that thread's session isolation.
-    const freshImGroup = getRegisteredGroup(imJid);
-    if (!freshImGroup) {
-      return c.json({ error: 'IM group not found' }, 404);
-    }
-    // The pre-await canModifyGroup/hasConsistentChannelAccount checks
-    // above only proved authorization against the stale imGroup. During
-    // the await, ownership could have changed (credential transfer,
-    // delete+recreate, owner-learning) — re-run both checks against the
-    // fresh row before committing, or a mutation could cross the
-    // original authorization boundary.
-    if (!canModifyGroup(user, { ...freshImGroup, jid: imJid })) {
-      return c.json({ error: 'Forbidden' }, 403);
-    }
-    if (!hasConsistentChannelAccount(user.id, imJid, freshImGroup)) {
-      return c.json({ error: 'Invalid or inaccessible channel account' }, 400);
-    }
-    const freshSession = getAgent(sessionId);
-    const freshTargetGroup = getRegisteredGroup(jid);
-    if (
-      !freshSession ||
-      freshSession.chat_jid !== jid ||
-      freshSession.kind !== 'conversation' ||
-      !freshTargetGroup
-    ) {
-      return c.json({ error: 'Session not found' }, 404);
-    }
-    if (!isBindableSession(freshSession)) {
-      return c.json(SESSION_NOT_BINDABLE, 400);
-    }
-    if (!canModifyGroup(user, { ...freshTargetGroup, jid })) {
-      return c.json({ error: 'Forbidden' }, 403);
-    }
-    if (isNativeContextContainer(imJid, freshImGroup, chatInfo ?? {})) {
-      return c.json(
-        {
-          error:
-            'Native thread containers can only bind to a workspace, not a single session',
-        },
-        400,
-      );
-    }
-    const bindingPolicyError = conversationBindingPolicyError(
-      getConversationKind(imJid, freshImGroup, chatInfo),
-      'session',
-    );
-    if (bindingPolicyError) {
-      return c.json({ error: bindingPolicyError }, 400);
-    }
-    const hasConflict = hasSessionMountConflict(freshImGroup, sessionId);
-    if (hasConflict && !force) {
-      return c.json({ error: 'IM group is already bound elsewhere' }, 409);
-    }
-
-    const { activationMode, audienceMode } = parseBindingResponsePolicy(
-      imJid,
-      body,
-    );
-    if (
-      feishuP2pRejectsMentionActivation(
-        imJid,
-        chatInfo?.chat_mode ?? freshImGroup.feishu_chat_mode,
-        activationMode,
-      )
-    ) {
-      return c.json({ error: FEISHU_P2P_MENTION_ACTIVATION_ERROR }, 400);
-    }
-
-    const updated = buildSessionMountUpdate(freshImGroup, sessionId, {
-      replyPolicy,
-      activationMode,
-      audienceMode,
-    });
-    commitChannelMountUpdate(imJid, updated);
-    detachPreviousThreadMapIfLast(imJid, freshImGroup);
-    logger.info(
-      { imJid, sessionId, userId: user.id },
-      'IM group bound to workspace session',
-    );
-    return c.json({ success: true });
+    return bindChatToSession(c, { user, jid, sessionId, imJid, body });
   },
 );
 
@@ -1572,24 +1639,7 @@ router.delete(
     ) {
       return c.json({ error: 'Session not found' }, 404);
     }
-    if (imGroup.target_agent_id !== sessionId) {
-      return c.json({ error: 'IM group is not bound to this session' }, 400);
-    }
-    const restored = await unbindBinding(user, imJid, imGroup);
-    if (restored.status !== 'resolved') {
-      return c.json({ error: unbindError(restored) }, 409);
-    }
-    refreshAgentLastImJid(sessionId);
-    logger.info(
-      {
-        imJid,
-        sessionId,
-        unbound: true,
-        userId: user.id,
-      },
-      'IM channel unbound',
-    );
-    return c.json({ success: true, target_main_jid: restored.workspaceJid });
+    return unbindChatFromSession(c, { user, sessionId, imJid, imGroup });
   },
 );
 
@@ -1643,92 +1693,13 @@ router.put('/:jid/agents/:agentId/im-binding', authMiddleware, async (c) => {
   if (!hasConsistentChannelAccount(user.id, imJid, imGroup)) {
     return c.json({ error: 'Invalid or inaccessible channel account' }, 400);
   }
-  const { chatInfo } = await fetchLiveChatInfo(user.id, imJid);
-  // Re-read + re-authorize after the await — see the analogous comment on
-  // the PUT /:jid/sessions/:sessionId/im-binding route above.
-  const freshImGroup = getRegisteredGroup(imJid);
-  if (!freshImGroup) {
-    return c.json({ error: 'IM group not found' }, 404);
-  }
-  if (!canModifyGroup(user, { ...freshImGroup, jid: imJid })) {
-    return c.json({ error: 'Forbidden' }, 403);
-  }
-  if (!hasConsistentChannelAccount(user.id, imJid, freshImGroup)) {
-    return c.json({ error: 'Invalid or inaccessible channel account' }, 400);
-  }
-  const freshAgent = getAgent(agentId);
-  const freshTargetGroup = getRegisteredGroup(jid);
-  if (
-    !freshAgent ||
-    freshAgent.chat_jid !== jid ||
-    freshAgent.kind !== 'conversation' ||
-    !freshTargetGroup
-  ) {
-    return c.json({ error: 'Session not found' }, 404);
-  }
-  if (!isBindableSession(freshAgent)) {
-    return c.json(SESSION_NOT_BINDABLE, 400);
-  }
-  if (!canModifyGroup(user, { ...freshTargetGroup, jid })) {
-    return c.json({ error: 'Forbidden' }, 403);
-  }
-  // Compute against freshImGroup, not the pre-await snapshot — see
-  // fetchLiveChatInfo's doc comment.
-  if (isNativeContextContainer(imJid, freshImGroup, chatInfo ?? {})) {
-    return c.json(
-      {
-        error:
-          'Native thread containers can only bind to a workspace, not a single session',
-      },
-      400,
-    );
-  }
-  const bindingPolicyError = conversationBindingPolicyError(
-    getConversationKind(imJid, freshImGroup, chatInfo),
-    'session',
-  );
-  if (bindingPolicyError) {
-    return c.json({ error: bindingPolicyError }, 400);
-  }
-  const force = body.force === true;
-  const replyPolicy = 'source_only' as const;
-  const hasConflict = hasSessionMountConflict(freshImGroup, agentId);
-  if (hasConflict && !force) {
-    return c.json({ error: 'IM group is already bound elsewhere' }, 409);
-  }
-
-  const { activationMode, audienceMode } = parseBindingResponsePolicy(
+  return bindChatToSession(c, {
+    user,
+    jid,
+    sessionId: agentId,
     imJid,
     body,
-  );
-  if (
-    feishuP2pRejectsMentionActivation(
-      imJid,
-      chatInfo?.chat_mode ?? freshImGroup.feishu_chat_mode,
-      activationMode,
-    )
-  ) {
-    return c.json({ error: FEISHU_P2P_MENTION_ACTIVATION_ERROR }, 400);
-  }
-
-  // Update DB + in-memory cache — clear target_main_jid to avoid conflicts
-  const updated: RegisteredGroup = buildSessionMountUpdate(
-    freshImGroup,
-    agentId,
-    {
-      replyPolicy,
-      activationMode,
-      audienceMode,
-    },
-  );
-  commitChannelMountUpdate(imJid, updated);
-  detachPreviousThreadMapIfLast(imJid, freshImGroup);
-
-  logger.info(
-    { imJid, sessionId: agentId, userId: user.id },
-    'IM group bound to workspace session',
-  );
-  return c.json({ success: true });
+  });
 });
 
 // DELETE /api/groups/:jid/agents/:agentId/im-binding/:imJid — unbind an IM group from this workspace session
@@ -1768,28 +1739,12 @@ router.delete(
     if (!canModifyGroup(user, { ...imGroup, jid: imJid })) {
       return c.json({ error: 'Forbidden' }, 403);
     }
-    if (imGroup.target_agent_id !== agentId) {
-      return c.json({ error: 'IM group is not bound to this session' }, 400);
-    }
-
-    const restored = await unbindBinding(user, imJid, imGroup);
-    if (restored.status !== 'resolved') {
-      return c.json({ error: unbindError(restored) }, 409);
-    }
-
-    // Clear persisted IM routing so restart won't route to unbound channel (#225)
-    refreshAgentLastImJid(agentId);
-
-    logger.info(
-      {
-        imJid,
-        sessionId: agentId,
-        unbound: true,
-        userId: user.id,
-      },
-      'IM channel unbound',
-    );
-    return c.json({ success: true, target_main_jid: restored.workspaceJid });
+    return unbindChatFromSession(c, {
+      user,
+      sessionId: agentId,
+      imJid,
+      imGroup,
+    });
   },
 );
 

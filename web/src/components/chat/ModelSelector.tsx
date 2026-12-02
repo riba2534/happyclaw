@@ -861,18 +861,15 @@ export function ModelSelector({
   // A row that may be pinned, or is: a desktop's hover button toggles it, a
   // tablet's always-shown one too; a long press on a touch screen asks in a
   // sheet (a tap still picks the model).
-  const togglePin = (row: ModelRow) => {
-    const next = toggleModelPin(userId, rowModel(row));
-    setPins(next);
-    return isModelPinned(next, rowModel(row));
-  };
+  const togglePin = (row: ModelRow) =>
+    setPins(toggleModelPin(userId, rowModel(row)));
   const pinControl = (row: ModelRow): RowPinControl | undefined => {
     const pinned = isModelPinned(pins, rowModel(row));
     if (!pinned && !rowPin(row)) return undefined;
     return {
       pinned,
       input: phone ? 'phone' : coarse ? 'touch' : 'pointer',
-      onToggle: () => void togglePin(row),
+      onToggle: () => togglePin(row),
       onLongPress: () => {
         setPinTarget(row);
         setPinSheetOpen(true);

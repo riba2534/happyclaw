@@ -185,7 +185,8 @@ active 的 admin 可以为自己创建只读访客（`role=guest`），并授权
 - `PATCH /api/groups/:jid/agent-profile`
 - `POST /api/groups/:jid/stop`
 - `POST /api/groups/:jid/interrupt`
-- `POST /api/groups/:jid/reset-session`
+- `POST /api/groups/:jid/reset-session`，与 `/clear` 同一重置（停止该会话的 Runner、结束它排队的自动化运行、
+  排队中的派发回报排到重置之后），只接受普通会话（`kind='conversation'`），其他会话 404
 - `GET|PUT /api/groups/:jid/model-selection`，聊天输入框的会话级模型与推理档位选择
 - `GET /api/groups/:jid/model-options`，还没有会话时可选的模型（新建会话、自动化表单）
 - `GET /api/groups/:jid/context-usage`，会话当前的上下文占用（输入框旁的圆环）
@@ -903,13 +904,14 @@ Skills 不再随有效上下文来源隐式继承。
 `options.agents` 注入）。名称为 2–48 位小写字母、数字或连字符，不能与内置子代理重名。
 `tools` 的每一项是一条工具规则：工具名，可带括号里的参数（如 `Bash(git log:*)`），不能含
 逗号或换行，否则 400；`CronCreate` 等 Runner 默认禁用的会话级工具运行时不提供。去掉这些
-工具后一个不剩（含 `tools: []`）的子代理在创建、导入、复制，以及 PATCH 带
+工具后一个不剩（含 `tools: []`）的子代理在创建、导入、复制，以及 PATCH 改动
 `runtime_policy.subagents` 时返回 400 与 `code: SUBAGENT_NO_AVAILABLE_TOOLS`、`subagents`
 （这些子代理的名称）；此前已保存的这类子代理运行时不注入并记告警。子代理与
 主 Agent 在同一个 Claude Code 进程里运行，只能用智能体所绑连接里的模型：创建时，以及
-PATCH 带 `runtime_policy.subagents` 或 `model_config_id` 时逐一校验，不在其中、智能体没有
-绑定连接，或连接是 ChatGPT 订阅时返回 400 与 `code: SUBAGENT_MODEL_NOT_IN_CONNECTION`；
-连接后来移除了某个模型时，只改名称、提示词等其他字段不受影响。`duplicate` 清掉连接已不
+PATCH 改动 `runtime_policy.subagents` 或 `model_config_id` 时逐一校验（原样带回已保存的值
+不算改动），不在其中、智能体没有绑定连接，或连接是 ChatGPT 订阅时返回 400 与
+`code: SUBAGENT_MODEL_NOT_IN_CONNECTION`；连接后来移除了某个模型时，只改名称、提示词、
+推理等级、Skills、MCP 等其他字段不受影响。`duplicate` 清掉连接已不
 提供的模型名；导出带 `definitions`（不含 `model`）与 `max_concurrent`，不带模型名，导入时
 清掉文件里的模型名。运行时，会话手选了别的连接或该模型已被移出列表（记告警），这些模型名
 不生效：默认子代理模型回到连接的 `roles.subagent`（官方连接不写，由 Claude Code 决定），

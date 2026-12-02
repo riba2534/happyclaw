@@ -10,6 +10,7 @@ import {
 import { cn } from '@/lib/utils';
 import { preloadedComponent } from '../../lib/preloaded-component';
 import { useIsPhone } from '../layout/phone';
+import { composerPaddingBottom } from './composer/composerDock';
 import type {
   MessageInput as EagerMessageInput,
   MessageInputHandle,
@@ -41,13 +42,7 @@ function ComposerFallback() {
           : !centered && 'bg-background pt-1 pb-3',
       )}
       style={
-        centered
-          ? undefined
-          : {
-              paddingBottom: dock
-                ? 'max(calc(var(--safe-bottom, 0px) + 8px), calc(var(--keyboard-height, 0px) + 8px))'
-                : 'max(0.75rem, var(--safe-bottom, 0px), var(--keyboard-height, 0px))',
-            }
+        centered ? undefined : { paddingBottom: composerPaddingBottom(dock) }
       }
     >
       <div className="mx-auto max-w-3xl px-4 lg:px-6">

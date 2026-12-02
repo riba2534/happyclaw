@@ -326,29 +326,16 @@ test('a single-task workspace shows nothing of it', async ({ page }) => {
   expect(calls.workItemReads).toEqual([]);
 });
 
-test('a guest reads the tasks and cannot stop them', async ({
-  page,
-  isMobile,
-}) => {
-  await open(page, '/chat/alpha?agent=main', '?role=guest');
-  await expect(tasks(page).getByRole('listitem')).toHaveCount(3);
-  if (isMobile) {
-    await tasks(page)
-      .getByRole('button', { name: '#3 整理接口文档 的操作' })
-      .click();
-    const sheet = page.getByRole('dialog', { name: '#3 整理接口文档' });
-    await expect(
-      sheet.getByRole('button', { name: '查看 Worker 会话' }),
-    ).toBeVisible();
-    await expect(sheet.getByRole('button', { name: '停止' })).toHaveCount(0);
-  } else {
-    await expect(tasks(page).getByRole('button', { name: '查看' })).toHaveCount(
-      3,
-    );
-    await expect(tasks(page).getByRole('button', { name: '停止' })).toHaveCount(
-      0,
-    );
-  }
+// The work-item routes serve the workspace owner only (the guest guard
+// refuses them, docs/ACL-MATRIX.md), so a guest neither mounts nor fetches
+// the task list.
+test('a guest sees no delegated tasks and asks for none', async ({ page }) => {
+  const calls = await open(page, '/chat/alpha?agent=main', '?role=guest');
+  await expect(
+    page.getByText('已派出 #3 整理接口文档、#4 对比两套方案，完成后我来汇报。'),
+  ).toBeVisible();
+  await expect(tasks(page)).toHaveCount(0);
+  expect(calls.workItemReads).toEqual([]);
 });
 
 test('leaving multi-task with tasks out warns, then the cards go', async ({

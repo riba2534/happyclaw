@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ShieldOff } from 'lucide-react';
-import { EmptyState, PageContainer, PageHeader } from '@/components/common';
+import {
+  EmptyState,
+  FormError,
+  PageContainer,
+  PageHeader,
+} from '@/components/common';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { PhonePageHeader } from '@/components/layout/PhonePageHeader';
 import { useAuthStore } from '../stores/auth';
@@ -92,14 +97,7 @@ export function UsersPage({ embedded = false }: UsersPageProps) {
               {notice}
             </div>
           )}
-          {error && (
-            <div
-              role="alert"
-              className="rounded-lg bg-error/10 px-3 py-2 text-body text-error"
-            >
-              {error}
-            </div>
-          )}
+          <FormError message={error} />
         </div>
       )}
 

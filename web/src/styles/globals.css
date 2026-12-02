@@ -547,6 +547,38 @@ html.font-anthropic .font-mono {
 }
 
 /* =====================================================
+   Share card — the reply exported as an image is light in every scheme
+   and mode. Brand colors still follow the active scheme, with --primary
+   taken from its --brand-500.
+   ===================================================== */
+.share-card-palette {
+  --background: #ffffff;
+  --foreground: #0f172a;
+  --card: #ffffff;
+  --card-foreground: #0f172a;
+  --popover: #ffffff;
+  --popover-foreground: #0f172a;
+  --primary: var(--brand-500);
+  --primary-foreground: #ffffff;
+  --secondary: #f5f5f5;
+  --secondary-foreground: #171717;
+  --muted: #f5f5f5;
+  --muted-foreground: #737373;
+  --accent: #f5f5f5;
+  --accent-foreground: #171717;
+  --destructive: #dc2626;
+  --destructive-foreground: #ffffff;
+  --border: #e5e5e5;
+  --input: #e5e5e5;
+  --ring: #a3a3a3;
+  /* The header and footer bars. */
+  --share-card-bar: #f8fafc;
+  --share-card-bar-border: #e2e8f0;
+  --share-card-timestamp: #64748b;
+  --share-card-credit: #94a3b8;
+}
+
+/* =====================================================
    Base styles
    ===================================================== */
 

@@ -15,7 +15,18 @@ vi.mock('../../stores/auth', () => ({
   }),
 }));
 // A server whose two-factor state the dialogs below change.
-const server = vi.hoisted(() => ({ twoFactor: false }));
+const server = vi.hoisted(() => ({
+  twoFactor: false,
+  sessions: [] as Array<{ shortId: string; is_current: boolean }>,
+}));
+const device = (shortId: string, userAgent: string, isCurrent: boolean) => ({
+  shortId,
+  ip_address: '127.0.0.1',
+  user_agent: userAgent,
+  created_at: '2026-12-01T00:00:00.000Z',
+  last_active_at: '2026-12-01T00:00:00.000Z',
+  is_current: isCurrent,
+});
 const api = vi.hoisted(() => ({
   get: vi.fn(async (path: string) => {
     if (path === '/api/auth/2fa') {
@@ -29,7 +40,7 @@ const api = vi.hoisted(() => ({
         two_factor_enabled: server.twoFactor,
       };
     }
-    return { sessions: [] };
+    return { sessions: server.sessions };
   }),
   post: vi.fn(async (path: string) => {
     if (path === '/api/auth/2fa/setup') {
@@ -41,7 +52,14 @@ const api = vi.hoisted(() => ({
     }
     if (path === '/api/auth/2fa/enable') {
       server.twoFactor = true;
-      return { success: true, recovery_codes: ['abcde-fghij'] };
+      // Every other session of the account ends.
+      const revoked = server.sessions.filter((s) => !s.is_current).length;
+      server.sessions = server.sessions.filter((s) => s.is_current);
+      return {
+        success: true,
+        recovery_codes: ['abcde-fghij'],
+        sessions_revoked: revoked,
+      };
     }
     return {};
   }),
@@ -61,6 +79,7 @@ let container: HTMLDivElement;
 beforeEach(async () => {
   mocks.changePassword.mockClear();
   server.twoFactor = false;
+  server.sessions = [];
   Object.defineProperty(window, 'isSecureContext', {
     value: true,
     configurable: true,
@@ -193,5 +212,22 @@ describe('SecuritySection two-factor and passkeys', () => {
 
     await act(async () => button('添加通行密钥').click());
     expect(document.querySelector('#passkey-code')).not.toBeNull();
+  });
+
+  test('turning two-factor on drops the signed-out devices from the list', async () => {
+    server.sessions = [
+      device('current', 'Mozilla/5.0 (Macintosh) Chrome/131.0', true),
+      device('other', 'Mozilla/5.0 (Windows NT 10.0) Firefox/133.0', false),
+    ];
+    await act(async () => button('刷新').click());
+    expect(container.textContent).toContain('Firefox · Windows');
+
+    await act(async () => button('开启').click());
+    await typeInto('#two-factor-password', 'secret-password');
+    await typeInto('#two-factor-code', '123456');
+    await act(async () => button('确认').click());
+
+    expect(container.textContent).not.toContain('Firefox · Windows');
+    expect(container.textContent).toContain('Chrome · macOS');
   });
 });

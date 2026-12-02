@@ -4,20 +4,8 @@ import { FileEntry, toBase64Url, workspaceFilesUrl } from '../../stores/files';
 import { withBasePath } from '../../utils/url';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/common/IconButton';
+import { OFFICE_EXTENSIONS } from '@/lib/office-extensions';
 import { PreviewDialog } from './PreviewDialog';
-
-// 与后端 office-preview.ts 的 OFFICE_PREVIEW_EXTENSIONS 保持一致
-export const OFFICE_EXTENSIONS = new Set([
-  'doc',
-  'docx',
-  'xls',
-  'xlsx',
-  'ppt',
-  'pptx',
-  'odt',
-  'ods',
-  'odp',
-]);
 
 export function isOfficeFile(name: string): boolean {
   const dot = name.lastIndexOf('.');
@@ -146,11 +134,11 @@ export function PdfPreview({
               aria-hidden="true"
               className="size-4 shrink-0 text-muted-foreground"
             />
-            <span className="truncate text-sm font-medium text-foreground">
+            <span className="truncate text-body font-medium text-foreground">
               {file.name}
             </span>
             {extBadge && (
-              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium tracking-wide text-muted-foreground">
+              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-micro font-medium tracking-wide text-muted-foreground">
                 {extBadge}
               </span>
             )}

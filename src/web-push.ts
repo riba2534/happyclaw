@@ -325,15 +325,6 @@ export function buildPushPayload(input: {
 /** A page's presence report goes stale this long after its last refresh. */
 export const PRESENCE_TTL_MS = 60_000;
 
-export interface ClientPresence {
-  visible: boolean;
-  /** The workspace the page has open, or null off the chat page. */
-  chatJid: string | null;
-  /** The session the page has open in it. */
-  agentId: string | null;
-  at: number;
-}
-
 /**
  * Whether one of the user's visible pages has this conversation open. A page
  * reports its presence on every change and every ~25 seconds while visible,
@@ -491,7 +482,20 @@ export async function deliverToUser(
   payload: WebPushPayload,
   deps: PushDeliveryDeps = defaultDeliveryDeps,
 ): Promise<PushDeliverySummary> {
-  const subscriptions = deps.listSubscriptions(userId);
+  return deliverToSubscriptions(
+    userId,
+    deps.listSubscriptions(userId),
+    payload,
+    deps,
+  );
+}
+
+async function deliverToSubscriptions(
+  userId: string,
+  subscriptions: WebPushSubscription[],
+  payload: WebPushPayload,
+  deps: PushDeliveryDeps,
+): Promise<PushDeliverySummary> {
   const summary: PushDeliverySummary = {
     attempted: subscriptions.length,
     delivered: 0,
@@ -568,8 +572,14 @@ export async function notifyWebTurn(
     ) {
       return null;
     }
-    if (deps.listSubscriptions(userId).length === 0) return null;
-    return await deliverToUser(userId, buildPushPayload(notice), deps);
+    const subscriptions = deps.listSubscriptions(userId);
+    if (subscriptions.length === 0) return null;
+    return await deliverToSubscriptions(
+      userId,
+      subscriptions,
+      buildPushPayload(notice),
+      deps,
+    );
   } catch (err) {
     logger.warn({ err }, 'Web push notification failed');
     return null;

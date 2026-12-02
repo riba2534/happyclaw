@@ -19,7 +19,6 @@ import {
   workStageLabel,
   workStageVariant,
 } from '../../lib/team-mode';
-import { useIsGuest } from '../../stores/auth';
 import { useWorkItemsStore } from '../../stores/work-items';
 import type { WorkItemView } from '../../work-items';
 import { confirmWorkItemAction } from '../team/work-item-actions';
@@ -27,8 +26,7 @@ import { confirmWorkItemAction } from '../team/work-item-actions';
 function DelegationRow({ item }: { item: WorkItemView }) {
   const navigate = useNavigate();
   const isPhone = useIsPhone();
-  // A guest reads the task and cannot stop it.
-  const stoppable = !useIsGuest() && item.status === 'open';
+  const stoppable = item.status === 'open';
   const busy = useWorkItemsStore((s) => !!s.busy[item.id]);
   const title = workItemTitle(item);
   const summary = item.lastSummary ?? item.attention;
