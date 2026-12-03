@@ -35,6 +35,18 @@ export interface CodexCatalog {
 // 顺序、标签（即模型名）与 defaultEffort 逐项照抄后端 CODEX_MODEL_CATALOG。
 const CODEX_FALLBACK_MODELS: ReadonlyArray<CodexCatalogModel> = [
   {
+    value: 'gpt-6.2-sol',
+    label: 'gpt-6.2-sol',
+    efforts: CODEX_FULL_EFFORTS,
+    defaultEffort: 'low',
+  },
+  {
+    value: 'gpt-6.2-astra',
+    label: 'gpt-6.2-astra',
+    efforts: CODEX_FULL_EFFORTS,
+    defaultEffort: 'low',
+  },
+  {
     value: 'gpt-6.1-sol',
     label: 'gpt-6.1-sol',
     efforts: CODEX_FULL_EFFORTS,

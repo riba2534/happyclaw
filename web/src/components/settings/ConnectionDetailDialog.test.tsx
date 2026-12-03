@@ -254,13 +254,13 @@ describe('ChatGPT subscription', () => {
   test('the offline catalog marks the same default effort as the server', async () => {
     await render({
       ...codexProvider,
-      anthropicModel: 'gpt-6-astra',
+      anthropicModel: 'gpt-6.2-astra',
       codexOAuthNeedsReauth: false,
       codexOAuthLastRefreshError: null,
       codexDefaultEffort: undefined,
     });
     const effort = select('#codex-effort-select');
-    // No stored or resolved effort: the catalog default (gpt-6.1-sol's) applies.
+    // No stored or resolved effort: use the selected model's catalog default.
     expect(effort.value).toBe('low');
     expect(
       [...effort.options].find((option) => option.text.endsWith('（默认）'))
@@ -270,7 +270,7 @@ describe('ChatGPT subscription', () => {
       [...select('#codex-model-select').options]
         .slice(0, 3)
         .map((option) => option.value),
-    ).toEqual(['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol']);
+    ).toEqual(['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol']);
   });
 
   test('a spent code sends the user back to log in again', async () => {

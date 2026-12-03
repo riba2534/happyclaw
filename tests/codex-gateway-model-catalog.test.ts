@@ -64,8 +64,10 @@ describe('Codex model catalog', () => {
     expect(clampCodexEffort('gpt-7-future', 'ultra')).toBe('ultra');
   });
 
-  test('baked-in catalog mirrors the official models.json picker order and shape', () => {
+  test('baked-in catalog includes models in picker order with their request shapes', () => {
     expect(CODEX_MODEL_CATALOG.map((entry) => entry.value)).toEqual([
+      'gpt-6.2-sol',
+      'gpt-6.2-astra',
       'gpt-6.1-sol',
       'gpt-6-astra',
       'gpt-6-sol',
@@ -80,7 +82,7 @@ describe('Codex model catalog', () => {
       expect(entry).toMatchObject({
         supportsVerbosity: true,
         defaultVerbosity: 'low',
-        contextWindow: 272_000,
+        contextWindow: entry.value === 'gpt-6.2-sol' ? 500_000 : 272_000,
         serviceTiers: ['priority'],
       });
       expect(isCodexModelSupportedByClient(entry)).toBe(true);
@@ -166,7 +168,13 @@ describe('ChatGPT plan filtering', () => {
     expect(values('promax')).not.toContain('gpt-6-luna');
     expect(values('promax')).toContain('gpt-6.1-sol');
     expect(values('PLUS')).toHaveLength(CODEX_MODEL_CATALOG.length);
-    expect(values('law')).toEqual(['gpt-6.1-sol']);
+    expect(values('law')).toEqual([
+      'gpt-6.2-sol',
+      'gpt-6.2-astra',
+      'gpt-6.1-sol',
+    ]);
+    expect(values('free')).not.toContain('gpt-6.2-sol');
+    expect(values('free')).not.toContain('gpt-6.2-astra');
   });
 
   test('applies the official plan aliases and never filters unknown plans', () => {
