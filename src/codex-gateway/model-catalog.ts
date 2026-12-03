@@ -111,7 +111,7 @@ const CURRENT_MODEL_TRAITS = {
 
 const GPT_6_2_PLANS = [
   ...CODEX_STANDARD_PLANS.filter(
-    (plan) => plan !== 'free' && plan !== 'free_workspace',
+    (plan) => plan !== 'free' && plan !== 'free_workspace' && plan !== 'k12',
   ),
   'hc_consumption',
   'law',

@@ -175,6 +175,9 @@ describe('ChatGPT plan filtering', () => {
     ]);
     expect(values('free')).not.toContain('gpt-6.2-sol');
     expect(values('free')).not.toContain('gpt-6.2-astra');
+    expect(values('k12')).toContain('gpt-6.1-sol');
+    expect(values('k12')).not.toContain('gpt-6.2-sol');
+    expect(values('k12')).not.toContain('gpt-6.2-astra');
   });
 
   test('applies the official plan aliases and never filters unknown plans', () => {
