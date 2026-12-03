@@ -273,6 +273,23 @@ describe('ChatGPT subscription', () => {
     ).toEqual(['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol']);
   });
 
+  test.each(['k12', 'free', 'free_workspace'])(
+    'the offline catalog omits GPT-6.2 for the %s plan',
+    async (plan) => {
+      await render({
+        ...codexProvider,
+        codexOAuthCredentialsPlanType: plan,
+        codexOAuthNeedsReauth: false,
+      });
+      const options = [...select('#codex-model-select').options].map(
+        (option) => option.value,
+      );
+      expect(options).toContain('gpt-6.1-sol');
+      expect(options).not.toContain('gpt-6.2-sol');
+      expect(options).not.toContain('gpt-6.2-astra');
+    },
+  );
+
   test('a spent code sends the user back to log in again', async () => {
     mocks.post
       .mockResolvedValueOnce({ authorizeUrl: 'https://x.test', state: 's' })

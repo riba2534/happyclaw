@@ -16,12 +16,15 @@ const CODEX_FULL_EFFORTS = [
 ] as const;
 const CODEX_CAPPED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const CODEX_LEGACY_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
+// GPT_6_2_PLANS in the server catalog excludes these known plans.
+const GPT_6_2_UNAVAILABLE_PLANS = ['free', 'free_workspace', 'k12'];
 
 interface CodexCatalogModel {
   value: string;
   label: string;
   efforts: readonly string[];
   defaultEffort?: string;
+  unavailableInPlans?: readonly string[];
 }
 
 export interface CodexCatalog {
@@ -39,12 +42,14 @@ const CODEX_FALLBACK_MODELS: ReadonlyArray<CodexCatalogModel> = [
     label: 'gpt-6.2-sol',
     efforts: CODEX_FULL_EFFORTS,
     defaultEffort: 'low',
+    unavailableInPlans: GPT_6_2_UNAVAILABLE_PLANS,
   },
   {
     value: 'gpt-6.2-astra',
     label: 'gpt-6.2-astra',
     efforts: CODEX_FULL_EFFORTS,
     defaultEffort: 'low',
+    unavailableInPlans: GPT_6_2_UNAVAILABLE_PLANS,
   },
   {
     value: 'gpt-6.1-sol',
@@ -112,8 +117,16 @@ const CODEX_FALLBACK_CATALOG: CodexCatalog = {
  * filters by the account's plan and prefers its live list; a failed request
  * keeps the built-in fallback so the form still renders.
  */
-export function useCodexCatalog(providerId: string | null): CodexCatalog {
-  const [catalog, setCatalog] = useState<CodexCatalog>(CODEX_FALLBACK_CATALOG);
+export function useCodexCatalog(
+  providerId: string | null,
+  planType?: string | null,
+): CodexCatalog {
+  const plan = planType?.trim().toLowerCase();
+  const [loaded, setLoaded] = useState<{
+    providerId: string;
+    plan: string | undefined;
+    catalog: CodexCatalog;
+  } | null>(null);
   useEffect(() => {
     if (!providerId) return;
     let cancelled = false;
@@ -130,11 +143,15 @@ export function useCodexCatalog(providerId: string | null): CodexCatalog {
         ) {
           return;
         }
-        setCatalog({
-          models: next.models,
-          defaultModel: next.defaultModel || CODEX_FALLBACK_DEFAULT_MODEL,
-          defaultEffort:
-            next.defaultEffort || CODEX_FALLBACK_CATALOG.defaultEffort,
+        setLoaded({
+          providerId,
+          plan,
+          catalog: {
+            models: next.models,
+            defaultModel: next.defaultModel || CODEX_FALLBACK_DEFAULT_MODEL,
+            defaultEffort:
+              next.defaultEffort || CODEX_FALLBACK_CATALOG.defaultEffort,
+          },
         });
       })
       .catch(() => {
@@ -143,8 +160,17 @@ export function useCodexCatalog(providerId: string | null): CodexCatalog {
     return () => {
       cancelled = true;
     };
-  }, [providerId]);
-  return catalog;
+  }, [providerId, plan]);
+  if (loaded && loaded.providerId === providerId && loaded.plan === plan) {
+    return loaded.catalog;
+  }
+  if (!plan) return CODEX_FALLBACK_CATALOG;
+  return {
+    ...CODEX_FALLBACK_CATALOG,
+    models: CODEX_FALLBACK_MODELS.filter(
+      (model) => !model.unavailableInPlans?.includes(plan),
+    ),
+  };
 }
 
 /** The efforts a model offers; an unknown model gets every level. */
