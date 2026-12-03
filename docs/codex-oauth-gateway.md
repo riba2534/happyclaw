@@ -240,12 +240,12 @@ and `User-Agent`.
 
 ### Official client identity and transport
 
-Requests to the Codex backend mirror the official Codex CLI 0.162.1
-(`codex-tui`; see `src/codex-gateway/client-identity.ts`):
+HappyClaw identifies itself to the Codex backend as Codex CLI 0.166.0
+(`codex-tui`, configured in `src/codex-gateway/client-identity.ts`).
 
-- Identity: `originator: codex-tui`, `version: 0.162.1` on every request, and
+- Identity: `originator: codex-tui`, `version: 0.166.0` on every request, and
   the official User-Agent format
-  `codex-tui/0.162.1 (<OS> <version>; <arch>) <terminal> (codex-tui; 0.162.1)`
+  `codex-tui/0.166.0 (<OS> <version>; <arch>) <terminal> (codex-tui; 0.166.0)`
   describing the host that runs HappyClaw (a service without a terminal
   reports `unknown`). The authorization URL uses the same originator.
 - Auth: `ChatGPT-Account-ID`, and `X-OpenAI-Fedramp: true` for FedRAMP

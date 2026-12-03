@@ -109,8 +109,36 @@ const CURRENT_MODEL_TRAITS = {
   webSearchToolType: 'text_and_image',
 } as const;
 
-// 顺序同官方选择器（models.json priority 升序）。
+const GPT_6_2_PLANS = [
+  ...CODEX_STANDARD_PLANS.filter(
+    (plan) => plan !== 'free' && plan !== 'free_workspace' && plan !== 'k12',
+  ),
+  'hc_consumption',
+  'law',
+  'rosalind_academic',
+].sort();
+
+// 内置目录优先列出新模型，并保留旧模型供已有连接使用。
 export const CODEX_MODEL_CATALOG: readonly CodexModelCatalogEntry[] = [
+  {
+    value: 'gpt-6.2-sol',
+    label: 'gpt-6.2-sol',
+    efforts: CODEX_FULL_EFFORTS,
+    defaultEffort: 'low',
+    ...CURRENT_MODEL_TRAITS,
+    contextWindow: 500_000,
+    minimalClientVersion: '0.166.0',
+    availableInPlans: GPT_6_2_PLANS,
+  },
+  {
+    value: 'gpt-6.2-astra',
+    label: 'gpt-6.2-astra',
+    efforts: CODEX_FULL_EFFORTS,
+    defaultEffort: 'low',
+    ...CURRENT_MODEL_TRAITS,
+    minimalClientVersion: '0.166.0',
+    availableInPlans: GPT_6_2_PLANS,
+  },
   {
     value: 'gpt-6.1-sol',
     label: 'gpt-6.1-sol',
@@ -186,7 +214,7 @@ export const CODEX_MODEL_CATALOG: readonly CodexModelCatalogEntry[] = [
   },
 ];
 
-/** Official picker default: the highest-priority listed model. */
+/** Built-in default for connections without a configured model. */
 export const CODEX_DEFAULT_MODEL = 'gpt-6.1-sol';
 export const CODEX_DEFAULT_EFFORT = 'medium';
 

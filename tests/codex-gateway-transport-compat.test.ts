@@ -374,10 +374,10 @@ describe('Codex executor transport compatibility', () => {
     const headers = new Headers(mocks.fetch.mock.calls[0][1].headers);
     expect(headers.get('user-agent')).toBe(codexUserAgent());
     expect(headers.get('user-agent')).toMatch(
-      /^codex-tui\/0\.162\.1 \(.+; .+\) \S+ \(codex-tui; 0\.162\.1\)$/,
+      /^codex-tui\/0\.166\.0 \(.+; .+\) \S+ \(codex-tui; 0\.166\.0\)$/,
     );
     expect(headers.get('originator')).toBe('codex-tui');
-    expect(headers.get('version')).toBe('0.162.1');
+    expect(headers.get('version')).toBe('0.166.0');
     expect(headers.get('x-codex-routing-hint')).toBe(
       'model=gpt-6-astra;tier=priority',
     );

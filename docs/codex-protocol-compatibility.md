@@ -92,9 +92,9 @@ user_location? }`). `blocked_domains` and `max_uses` have no official field
   is skipped.
 - **Model catalog**: entries carry `use_responses_lite`, verbosity,
   `context_window`, `minimal_client_version`, `available_in_plans` and service
-  tiers. Models requiring a newer client than 0.162.1 are dropped. Each
+  tiers. Models requiring a newer client than the advertised 0.166.0 are dropped. Each
   provider also has a live catalog from
-  `GET /backend-api/codex/models?client_version=0.162.1` (official headers,
+  `GET /backend-api/codex/models?client_version=0.166.0` (official headers,
   1 h cache, refreshed when `x-models-etag` changes; never awaited by
   requests). Official clients send no `If-None-Match` there, so neither does
   the gateway.
@@ -121,9 +121,8 @@ user_location? }`). `blocked_domains` and `max_uses` have no official field
 
 ## Official client alignment
 
-Beyond the CLIProxyAPI port, the HTTP identity and transport follow the
-official openai/codex client (0.162.1) directly; where the two differ, the
-official client wins.
+The HTTP identity and transport follow the official openai/codex client.
+The request-shape comparison below uses the 0.162.1 client as its reference.
 
 | Concern             | Aligned behavior                                                                                                  | Official source                                                                |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |

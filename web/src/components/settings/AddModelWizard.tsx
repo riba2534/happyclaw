@@ -169,6 +169,9 @@ export function AddModelWizard({
   const [keyRefused, setKeyRefused] = useState<string | null>(null);
   const codexCatalog = useCodexCatalog(
     source?.kind === 'chatgpt' && created ? created.id : null,
+    source?.kind === 'chatgpt'
+      ? created?.codexOAuthCredentialsPlanType
+      : undefined,
   );
   /** A ChatGPT login starts from what the server gave it until changed. */
   const [codexPick, setCodexPick] = useState<{

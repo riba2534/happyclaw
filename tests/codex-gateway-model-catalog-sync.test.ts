@@ -370,6 +370,28 @@ describe('Codex model catalog upstream sync', () => {
     }
   });
 
+  test('falls back to the builtin catalog after a client version change', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'codex-catalog-'));
+    const cachePath = path.join(dir, 'catalog.json');
+    try {
+      setCodexCatalogDiskCachePathForTests(cachePath);
+      await refreshCodexCatalog({ fetchImpl: mockFetchWith(UPSTREAM_PAYLOAD) });
+      const stored = JSON.parse(readFileSync(cachePath, 'utf8'));
+      stored.clientVersion = '0.162.1';
+      writeFileSync(cachePath, JSON.stringify(stored));
+
+      resetCodexCatalogSyncForTests();
+      setCodexCatalogDiskCachePathForTests(cachePath);
+      initCodexCatalogSync({ fetchImpl: neverSettleFetch });
+      expect(getResolvedCodexCatalog().source).toBe('builtin');
+      expect(
+        getResolvedCodexCatalog().models.map((entry) => entry.value),
+      ).toEqual(expect.arrayContaining(['gpt-6.2-sol', 'gpt-6.2-astra']));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('ignores disk cache entries with invalid labels', () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'codex-catalog-'));
     const cachePath = path.join(dir, 'catalog.json');
@@ -522,9 +544,10 @@ describe('per-provider live Codex model catalog', () => {
   const LIVE_PAYLOAD = {
     models: [
       {
-        slug: 'gpt-6.1-sol',
+        slug: 'gpt-6.2-sol',
         visibility: 'list',
         priority: 1,
+        minimal_client_version: [0, 166, 0],
         use_responses_lite: true,
         support_verbosity: true,
         default_verbosity: 'low',
@@ -563,20 +586,20 @@ describe('per-provider live Codex model catalog', () => {
       RequestInit,
     ];
     expect(url).toBe(
-      'https://chatgpt.com/backend-api/codex/models?client_version=0.162.1',
+      'https://chatgpt.com/backend-api/codex/models?client_version=0.166.0',
     );
     const headers = init.headers as Record<string, string>;
     expect(headers).toMatchObject({
       Authorization: 'Bearer access-token',
       'ChatGPT-Account-ID': 'acct-1',
       originator: 'codex-tui',
-      version: '0.162.1',
+      version: '0.166.0',
     });
-    expect(headers['User-Agent']).toMatch(/^codex-tui\/0\.162\.1 /);
+    expect(headers['User-Agent']).toMatch(/^codex-tui\/0\.166\.0 /);
     expect(headers).not.toHaveProperty('If-None-Match');
     const live = resolveCodexCatalogForProvider('p1');
     expect(live.source).toBe('live');
-    expect(live.models.map((entry) => entry.value)).toEqual(['gpt-6.1-sol']);
+    expect(live.models.map((entry) => entry.value)).toEqual(['gpt-6.2-sol']);
     expect(getCodexCatalogForProvider('p1', 'acct-1')).toBe(live.models);
     // Another account (re-login) never sees the old account's catalog.
     expect(getCodexCatalogForProvider('p1', 'acct-2')).toBe(
