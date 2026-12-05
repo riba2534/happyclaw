@@ -68,6 +68,7 @@ import {
   verifyPassword,
   hashPassword,
   generateSessionToken,
+  signSessionToken,
   sessionCookieHeaders,
   clearedSessionCookieHeaders,
   sessionExpiresAt,
@@ -154,6 +155,30 @@ function tooManyAttemptsResponse(
     },
     429,
   );
+}
+
+/**
+ * Native clients (iOS / macOS / Android) opt in to receiving the HMAC-signed
+ * session token in the JSON response body so they can persist it in Keychain
+ * and authenticate HTTP + WebSocket requests with `Authorization: Bearer`.
+ * Web browsers never send this header, keeping their session HttpOnly-only.
+ */
+const NATIVE_CLIENT_VALUES = new Set(['native', 'ios', 'macos', 'android']);
+
+function wantsNativeSessionToken(
+  c: Context<{ Variables: Variables }>,
+): boolean {
+  const client = c.req.header('x-happyclaw-client')?.trim().toLowerCase();
+  return !!client && NATIVE_CLIENT_VALUES.has(client);
+}
+
+function sessionTokenField(
+  c: Context<{ Variables: Variables }>,
+  token: string,
+): { session_token?: string } {
+  return wantsNativeSessionToken(c)
+    ? { session_token: signSessionToken(token) }
+    : {};
 }
 
 // --- Helper Functions ---
@@ -331,11 +356,13 @@ authRoutes.post('/setup', authJsonBodyLimit, async (c) => {
       success: true,
       user: toUserPublic(newUser),
       setupStatus: buildSetupStatus(),
+      ...sessionTokenField(c, token),
     }),
     {
       status: 201,
       headers: sessionCookieHeaders(c, token, {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store',
       }),
     },
   );
@@ -561,11 +588,13 @@ export function issueLoginSession(
       success: true,
       user: toUserPublic(updatedUser),
       setupStatus,
+      ...sessionTokenField(c, token),
     }),
     {
       status: 200,
       headers: sessionCookieHeaders(c, token, {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store',
       }),
     },
   );
@@ -767,11 +796,16 @@ authRoutes.post('/register', authJsonBodyLimit, async (c) => {
 
   const newUser = getUserById(userId)!;
   return new Response(
-    JSON.stringify({ success: true, user: toUserPublic(newUser) }),
+    JSON.stringify({
+      success: true,
+      user: toUserPublic(newUser),
+      ...sessionTokenField(c, token),
+    }),
     {
       status: 201,
       headers: sessionCookieHeaders(c, token, {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store',
       }),
     },
   );
@@ -784,7 +818,10 @@ authRoutes.post('/logout', authMiddleware, (c) => {
   // session valid server-side, so end every signed session this browser
   // presents for the same user. Sessions on other devices are untouched.
   const sessionIds = new Set<string>([c.get('sessionId')]);
-  for (const token of getVerifiedSessionTokens(c.req.header('cookie'))) {
+  for (const token of getVerifiedSessionTokens(
+    c.req.header('cookie'),
+    c.req.header('authorization'),
+  )) {
     if (getSessionWithUser(token)?.user_id === user.id) sessionIds.add(token);
   }
   for (const sessionId of sessionIds) {
