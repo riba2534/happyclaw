@@ -1440,6 +1440,7 @@ const ProviderPresetIdSchema = z
   .refine((value) => !!getModelPreset(value), { message: '未知的厂商预设' });
 
 const WebFetchPreflightPolicySchema = z.enum(['check', 'skip']);
+const RequestCompressionSettingSchema = z.enum(['off', 'auto']);
 
 export const UnifiedProviderCreateSchema = z
   .object({
@@ -1461,6 +1462,7 @@ export const UnifiedProviderCreateSchema = z
     /** What a model list read before saving found the endpoint to be. */
     gateway: z.literal('magpie').optional(),
     toolSearch: ToolSearchSettingSchema.optional(),
+    requestCompression: RequestCompressionSettingSchema.optional(),
     /** magpie: new upstream models join the list by themselves. */
     catalogAutoAdd: z.boolean().optional(),
     /** Accepted from older clients and ignored. */
@@ -1495,6 +1497,7 @@ export const UnifiedProviderPatchSchema = z
     roles: ConnectionModelRolesSchema.optional(),
     customEnv: z.record(z.string().max(256), z.string().max(4096)).optional(),
     toolSearch: ToolSearchSettingSchema.optional(),
+    requestCompression: RequestCompressionSettingSchema.optional(),
     catalogAutoAdd: z.boolean().optional(),
     /** Accepted from older clients and ignored. */
     weight: z.number().int().min(1).max(100).optional(),
@@ -1515,6 +1518,7 @@ export const UnifiedProviderPatchSchema = z
       data.roles !== undefined ||
       data.customEnv !== undefined ||
       data.toolSearch !== undefined ||
+      data.requestCompression !== undefined ||
       data.catalogAutoAdd !== undefined ||
       data.weight !== undefined ||
       data.anthropicAuthToken !== undefined ||

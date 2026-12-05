@@ -26,8 +26,10 @@ import { IconButton } from '@/components/common/IconButton';
 import {
   describeBaseUrlProblem,
   getModelPreset,
+  requestCompressionEligible,
   toolSearchEnabled,
   type ModelPreset,
+  type RequestCompressionSetting,
   type ToolSearchSetting,
 } from '@/lib/model-providers';
 import {
@@ -446,6 +448,11 @@ function ConnectionSettings({
   const [toolSearchDraft, setToolSearchDraft] =
     useState<ToolSearchSetting | null>(null);
   const toolSearch = toolSearchDraft ?? savedToolSearch;
+  const savedRequestCompression: RequestCompressionSetting =
+    provider.requestCompression === 'auto' ? 'auto' : 'off';
+  const [requestCompressionDraft, setRequestCompressionDraft] =
+    useState<RequestCompressionSetting | null>(null);
+  const requestCompression = requestCompressionDraft ?? savedRequestCompression;
   const [saving, setSaving] = useState(false);
   const baseUrlProblem = ownBaseUrl ? describeBaseUrlProblem(baseUrl) : null;
 
@@ -461,7 +468,13 @@ function ConnectionSettings({
     urlChanged || !!secret.trim() || envChanged || authModeChanged;
   const webFetchPolicyChanged = webFetchPolicy !== savedWebFetchPolicy;
   const toolSearchChanged = thirdParty && toolSearch !== savedToolSearch;
-  const dirty = protocolChanged || webFetchPolicyChanged || toolSearchChanged;
+  const requestCompressionChanged =
+    thirdParty && requestCompression !== savedRequestCompression;
+  const dirty =
+    protocolChanged ||
+    webFetchPolicyChanged ||
+    toolSearchChanged ||
+    requestCompressionChanged;
   // magpie found at an address of its own: its preset would have skipped
   // the check, which cannot pass where only magpie is reachable.
   const detectedMagpie =
@@ -491,6 +504,9 @@ function ConnectionSettings({
       const secrets: Record<string, unknown> = {};
       if (webFetchPolicyChanged) patch.webFetchPreflightPolicy = webFetchPolicy;
       if (toolSearchChanged) patch.toolSearch = toolSearch;
+      if (requestCompressionChanged) {
+        patch.requestCompression = requestCompression;
+      }
       if (urlChanged) patch.anthropicBaseUrl = baseUrl.trim();
       // Null clears the stored header, so the server falls back again.
       if (authModeChanged) {
@@ -520,14 +536,21 @@ function ConnectionSettings({
       setAuthModeDraft(null);
       setWebFetchPolicyDraft(null);
       setToolSearchDraft(null);
+      setRequestCompressionDraft(null);
+      const changedSoftCount =
+        Number(toolSearchChanged) +
+        Number(webFetchPolicyChanged) +
+        Number(requestCompressionChanged);
       setNotice(
         protocolChanged
           ? '连接设置已保存；建议测试一次连接'
-          : toolSearchChanged && webFetchPolicyChanged
+          : changedSoftCount > 1
             ? '设置已保存，当前回复结束后生效'
-            : toolSearchChanged
-              ? '工具搜索设置已保存，当前回复结束后生效'
-              : '网页抓取设置已保存，当前回复结束后生效',
+            : requestCompressionChanged
+              ? '请求体压缩设置已保存，当前回复结束后生效'
+              : toolSearchChanged
+                ? '工具搜索设置已保存，当前回复结束后生效'
+                : '网页抓取设置已保存，当前回复结束后生效',
       );
       // The PATCH answer is the saved state; a new credential also changes
       // masked fields it lacks, so reload after applying it.
@@ -796,6 +819,41 @@ function ConnectionSettings({
             </NativeSelectOption>
             <NativeSelectOption value="on">开</NativeSelectOption>
             <NativeSelectOption value="off">关</NativeSelectOption>
+          </NativeSelect>
+        </SettingsField>
+      )}
+      {thirdParty && (
+        <SettingsField
+          label="请求体压缩"
+          htmlFor="connection-request-compression"
+          description={
+            <>
+              通过 HappyClaw 本地压缩网关转发请求，自动按 dcz（增量字典）→ zstd
+              → gzip → 原文降级，降低长上下文上行带宽；仅对远端地址生效。
+              {requestCompression === 'auto' &&
+                !requestCompressionEligible(baseUrl) && (
+                  <span className="mt-1 block text-muted-foreground">
+                    当前地址为本机或官方域名，启动时会自动直连，不经本地压缩网关。
+                  </span>
+                )}
+            </>
+          }
+        >
+          <NativeSelect
+            id="connection-request-compression"
+            value={requestCompression}
+            onChange={(event) =>
+              setRequestCompressionDraft(
+                event.target.value as RequestCompressionSetting,
+              )
+            }
+            disabled={saving}
+            className="w-full sm:w-72"
+          >
+            <NativeSelectOption value="off">关闭（默认）</NativeSelectOption>
+            <NativeSelectOption value="auto">
+              自动（zstd / gzip / dcz 增量字典）
+            </NativeSelectOption>
           </NativeSelect>
         </SettingsField>
       )}

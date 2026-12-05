@@ -16,6 +16,10 @@ import {
   applyCodexGatewayNoProxy,
   resolveCodexGatewayLaunchConfig,
 } from './codex-gateway/runner-tokens.js';
+import {
+  RequestCompressionRunnerLease,
+  resolveRequestCompressionLaunchConfig,
+} from './request-compression-gateway/runner-tokens.js';
 
 /**
  * Send a prompt to Claude and return the plain-text response.
@@ -44,19 +48,28 @@ export async function sdkQuery(
   const storedConfig = smallFast
     ? { ...globalConfig, anthropicModel: smallFast }
     : globalConfig;
-  // A Codex provider gets a gateway token scoped to this one query.
+  // A Codex or compressed third-party provider gets a gateway token scoped to this one query.
   const codexGatewayLease = new CodexGatewayRunnerLease({
+    kind: 'sdk-query',
+  });
+  const compressionGatewayLease = new RequestCompressionRunnerLease({
     kind: 'sdk-query',
   });
   const abortController = new AbortController();
   const timer = setTimeout(() => abortController.abort(), timeout);
 
   try {
-    const config = resolveCodexGatewayLaunchConfig(
+    const codexConfig = resolveCodexGatewayLaunchConfig(
       storedConfig,
       'host',
       codexGatewayLease,
     );
+    const compressed = resolveRequestCompressionLaunchConfig(
+      codexConfig,
+      'host',
+      compressionGatewayLease,
+    );
+    const config = compressed.config;
     const envLines = buildClaudeEnvLines(config);
     const env: Record<string, string | undefined> = { ...process.env };
     clearInheritedClaudeProviderEnv(env);
@@ -65,7 +78,9 @@ export async function sdkQuery(
       if (eq <= 0) continue;
       env[line.slice(0, eq)] = line.slice(eq + 1);
     }
-    if (config !== storedConfig) applyCodexGatewayNoProxy(env, 'host');
+    if (codexConfig !== storedConfig || compressed.active) {
+      applyCodexGatewayNoProxy(env, 'host');
+    }
     // Third-party providers default the Agent effort to max. These are short
     // text utilities (titles, recall, task parsing), so the effort below must
     // not be outranked by that provider-wide environment default.
@@ -119,5 +134,6 @@ export async function sdkQuery(
   } finally {
     clearTimeout(timer);
     codexGatewayLease.revoke();
+    compressionGatewayLease.revoke();
   }
 }

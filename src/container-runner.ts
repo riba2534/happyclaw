@@ -48,6 +48,10 @@ import {
   resolveCodexGatewayLaunchConfig,
 } from './codex-gateway/runner-tokens.js';
 import {
+  RequestCompressionRunnerLease,
+  resolveRequestCompressionLaunchConfig,
+} from './request-compression-gateway/runner-tokens.js';
+import {
   buildEffectiveMcpManifest,
   loadPluginMcpDefinitions,
 } from './effective-mcp-manifest.js';
@@ -2316,6 +2320,8 @@ function prepareVolumeMounts(
   },
   /** Mints this runner's Codex gateway token; revoked when the runner exits. */
   codexGatewayLease?: CodexGatewayRunnerLease,
+  /** Mints this runner's compression gateway token; revoked when the runner exits. */
+  compressionGatewayLease?: RequestCompressionRunnerLease,
 ): PreparedVolumeMounts {
   if (group.containerConfigError) {
     throw new AdditionalMountValidationError([
@@ -2591,30 +2597,41 @@ function prepareVolumeMounts(
   );
   fs.mkdirSync(envDir, { recursive: true });
   const rawGlobalConfig = resolvedProvider?.config ?? getClaudeProviderConfig();
+  const containerOverride = getContainerEnvConfig(group.folder);
+  const effectiveContainerOverride = resolvedProvider
+    ? { customEnv: containerOverride.customEnv }
+    : containerOverride;
+  const hasWorkspaceBaseUrlOverride =
+    !resolvedProvider && !!containerOverride.anthropicBaseUrl;
   const codexLaunchConfig = resolveCodexGatewayLaunchConfig(
     rawGlobalConfig,
     'container',
     codexGatewayLease,
   );
-  // The gateway already resolves to host.docker.internal; this only rewrites
+  const compressedLaunch = hasWorkspaceBaseUrlOverride
+    ? { config: codexLaunchConfig, active: false }
+    : resolveRequestCompressionLaunchConfig(
+        codexLaunchConfig,
+        'container',
+        compressionGatewayLease,
+      );
+  const usesCompressionGateway = compressedLaunch.active;
+  // The gateways already resolve to host.docker.internal; this only rewrites
   // a third-party relay configured on the host's loopback.
   const containerBaseUrl = resolveContainerProviderBaseUrl(
-    codexLaunchConfig.anthropicBaseUrl,
+    compressedLaunch.config.anthropicBaseUrl,
   );
   const globalConfig = {
-    ...codexLaunchConfig,
+    ...compressedLaunch.config,
     anthropicBaseUrl: containerBaseUrl.baseUrl,
   };
   const usesCodexGateway = isCodexGatewayBaseUrl(
     rawGlobalConfig.anthropicBaseUrl,
   );
-  const providerNeedsHostGateway = containerBaseUrl.addHostGateway;
+  const providerNeedsHostGateway =
+    containerBaseUrl.addHostGateway || usesCompressionGateway;
   const providerRoutedToHost =
-    containerBaseUrl.baseUrl !== codexLaunchConfig.anthropicBaseUrl;
-  const containerOverride = getContainerEnvConfig(group.folder);
-  const effectiveContainerOverride = resolvedProvider
-    ? { customEnv: containerOverride.customEnv }
-    : containerOverride;
+    containerBaseUrl.baseUrl !== compressedLaunch.config.anthropicBaseUrl;
   const envLines = buildContainerEnvLines(
     globalConfig,
     effectiveContainerOverride,
@@ -2660,7 +2677,7 @@ function prepareVolumeMounts(
   applyContainerProxyEnvLines(envLines, containerProxy.envLines);
   // Both the gateway and a rewritten loopback relay live on
   // host.docker.internal, which a forwarded host proxy cannot resolve.
-  if (usesCodexGateway || providerRoutedToHost) {
+  if (usesCodexGateway || usesCompressionGateway || providerRoutedToHost) {
     applyCodexGatewayNoProxyToEnvLines(envLines);
   }
   if (envLines.length > 0) {
@@ -3452,6 +3469,12 @@ export async function runContainerAgent(
       resolveAgentSdkEffort(input.agentProfile?.runtimePolicy),
     sessionEffort: poolResult?.sessionEffort,
   });
+  const compressionGatewayLease = new RequestCompressionRunnerLease({
+    kind: 'container',
+    groupFolder: group.folder,
+    agentId: input.agentId,
+    providerId: selectedProfileId,
+  });
   try {
     const isAdminHome = !!input.isAdminHome;
     // Per-user skills: always mount if the group has an owner
@@ -3470,6 +3493,7 @@ export async function runContainerAgent(
       input.channelContext,
       containerProxy,
       codexGatewayLease,
+      compressionGatewayLease,
     );
     const mounts = withNamedStorageVolumes(
       preparedLaunch.mounts,
@@ -3895,6 +3919,7 @@ export async function runContainerAgent(
     return result;
   } finally {
     codexGatewayLease.revoke();
+    compressionGatewayLease.revoke();
     revokeWorkspaceMemoryWriteCapability(
       workspaceMemoryCapabilityScope,
       workspaceMemoryRunnerInstanceId,
@@ -4540,13 +4565,30 @@ export async function runHostAgent(
       resolveAgentSdkEffort(input.agentProfile?.runtimePolicy),
     sessionEffort: hostPoolResult?.sessionEffort,
   });
+  const compressionGatewayLease = new RequestCompressionRunnerLease({
+    kind: 'host',
+    groupFolder: group.folder,
+    agentId: input.agentId,
+    providerId: hostSelectedProfileId,
+  });
   try {
-    // Minted inside try so the finally below always revokes the token.
-    const globalConfig = resolveCodexGatewayLaunchConfig(
+    // Minted inside try so the finally below always revokes the tokens.
+    const codexConfig = resolveCodexGatewayLaunchConfig(
       rawGlobalConfig,
       'host',
       codexGatewayLease,
     );
+    const hasWorkspaceBaseUrlOverride =
+      !hostSelectedProfileId && !!containerOverride.anthropicBaseUrl;
+    const compressedLaunch = hasWorkspaceBaseUrlOverride
+      ? { config: codexConfig, active: false }
+      : resolveRequestCompressionLaunchConfig(
+          codexConfig,
+          'host',
+          compressionGatewayLease,
+          hostSelectedProfileId ?? null,
+        );
+    const globalConfig = compressedLaunch.config;
     // 配置层环境变量
     const envLines = buildContainerEnvLines(
       globalConfig,
@@ -4579,7 +4621,10 @@ export async function runHostAgent(
     } else {
       delete hostEnv['HAPPYCLAW_FALLBACK_MODEL'];
     }
-    if (isCodexGatewayBaseUrl(rawGlobalConfig.anthropicBaseUrl)) {
+    if (
+      isCodexGatewayBaseUrl(rawGlobalConfig.anthropicBaseUrl) ||
+      compressedLaunch.active
+    ) {
       applyCodexGatewayNoProxy(hostEnv, 'host');
     }
 
@@ -5206,6 +5251,7 @@ export async function runHostAgent(
     return hostResult;
   } finally {
     codexGatewayLease.revoke();
+    compressionGatewayLease.revoke();
     revokeWorkspaceMemoryWriteCapability(
       workspaceMemoryCapabilityScope,
       workspaceMemoryRunnerInstanceId,

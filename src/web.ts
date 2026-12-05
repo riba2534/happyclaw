@@ -92,6 +92,8 @@ import { codexGatewayApp } from './codex-gateway/gateway.js';
 import { initCodexCatalogSync } from './codex-gateway/model-catalog-sync.js';
 import { initModelCatalogSync } from './model-catalog-sync.js';
 import { CODEX_GATEWAY_ROUTE } from './codex-gateway/types.js';
+import { requestCompressionGatewayApp } from './request-compression-gateway/gateway.js';
+import { REQUEST_COMPRESSION_GATEWAY_ROUTE } from './request-compression-gateway/runner-tokens.js';
 import channelAccountRoutes, {
   injectChannelAccountDeps,
 } from './routes/channel-accounts.js';
@@ -392,6 +394,7 @@ app.route('/api', workItemRoutes); // Team mode: /api/workspaces/:jid/team-mount
 // 不挂在 /api/* 下：网关用 provider gateway token 鉴权（x-api-key），
 // 不是浏览器 Cookie 会话，不需要也不应该套用 /api/* 的 CORS/Cookie 中间件。
 app.route(CODEX_GATEWAY_ROUTE, codexGatewayApp);
+app.route(REQUEST_COMPRESSION_GATEWAY_ROUTE, requestCompressionGatewayApp);
 
 // --- POST /api/messages ---
 

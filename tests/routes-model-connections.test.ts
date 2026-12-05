@@ -1522,3 +1522,37 @@ describe('who may check connections', () => {
     expect(seen).toEqual([]);
   });
 });
+
+describe('requestCompression setting on connections', () => {
+  test('defaults to off and toggling drains warm runners without stopping them', async () => {
+    const provider = thirdParty();
+    expect(
+      runtimeConfig.toPublicProvider(
+        runtimeConfig.getProviderById(provider.id)!,
+      ).requestCompression,
+    ).toBe('off');
+
+    const { status, body } = await request(
+      'PATCH',
+      `/providers/${provider.id}`,
+      {
+        requestCompression: 'auto',
+      },
+    );
+    expect(status).toBe(200);
+    expect(body.provider.requestCompression).toBe('auto');
+    expect(queue.drainProviderRunnersForCredentialRefresh).toHaveBeenCalledWith(
+      provider.id,
+    );
+    expect(queue.pauseGroupsForMutation).not.toHaveBeenCalled();
+
+    const offRes = await request('PATCH', `/providers/${provider.id}`, {
+      requestCompression: 'off',
+    });
+    expect(offRes.status).toBe(200);
+    expect(offRes.body.provider.requestCompression).toBe('off');
+    expect(
+      runtimeConfig.getProviderById(provider.id)!.requestCompression,
+    ).toBeUndefined();
+  });
+});
