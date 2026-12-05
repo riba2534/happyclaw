@@ -37,7 +37,7 @@ import {
   canDeleteGroup,
 } from '../group-acl.js';
 import { MAX_GROUP_NAME_LEN } from '../group-constants.js';
-import { sessionActivityAt } from '../session-order.js';
+import { sessionActivityAt, sortSessionsForList } from '../session-order.js';
 import {
   dirtyWorktreesConflict,
   findDirtySessionWorktrees,
@@ -80,6 +80,7 @@ import {
   getMessageAttachments,
   deleteMessage,
   getUserPinnedGroups,
+  getUserPinnedSessions,
   pinGroup,
   unpinGroup,
   assignWorkspaceAgentProfile,
@@ -400,7 +401,25 @@ interface GroupPayloadItem {
   agent_profile_avatar_url?: string | null;
 }
 
-function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
+interface GroupSessionSummaryItem {
+  id: string;
+  name: string;
+  status: string;
+  kind: 'conversation';
+  created_at: string;
+  last_active_at: string | null;
+  pinned_at: string | null;
+  source_kind: string | null;
+  latest_message: { content: string; timestamp: string } | null;
+}
+
+function buildGroupsPayload(
+  user: AuthUser,
+  options?: { includeSessions?: boolean },
+): {
+  groups: Record<string, GroupPayloadItem>;
+  sessionsByGroup?: Record<string, GroupSessionSummaryItem[]>;
+} {
   const groups = getAllRegisteredGroups();
   const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
   const isAdmin = hasHostExecutionPermission(user);
@@ -493,6 +512,11 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
 
   // Fetch user's pinned groups
   const pins = getUserPinnedGroups(user.id);
+  const sessionPins = options?.includeSessions
+    ? getUserPinnedSessions(user.id)
+    : null;
+  const sessionsByGroup: Record<string, GroupSessionSummaryItem[]> | undefined =
+    options?.includeSessions ? {} : undefined;
 
   for (const [jid, group] of visibleEntries) {
     const isHome = !!group.is_home;
@@ -533,9 +557,37 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
       agent_profile_avatar_color: agentProfile?.avatar_color,
       agent_profile_avatar_url: agentProfile?.avatar_url,
     };
+
+    if (sessionsByGroup && sessionPins && isWeb) {
+      const ordered = sortSessionsForList(
+        sessionsOf(jid).map((session) => ({
+          ...session,
+          pinned_at: sessionPins[session.id] ?? null,
+        })),
+      );
+      sessionsByGroup[jid] = ordered.map((session) => {
+        const preview = previewByJid.get(`${jid}#agent:${session.id}`);
+        return {
+          id: session.id,
+          name: session.name,
+          status: session.status,
+          kind: 'conversation',
+          created_at: session.created_at,
+          last_active_at: session.last_active_at ?? null,
+          pinned_at: session.pinned_at ?? null,
+          source_kind: session.source_kind ?? null,
+          latest_message: preview
+            ? {
+                content: preview.content,
+                timestamp: preview.timestamp,
+              }
+            : null,
+        };
+      });
+    }
   }
 
-  return result;
+  return { groups: result, sessionsByGroup };
 }
 
 import { removeFlowArtifacts } from '../file-manager.js';
@@ -824,9 +876,15 @@ function toPublicContainerEnvForUser(
 // GET /api/groups - 获取群组列表
 groupRoutes.get('/', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
-  const groups = buildGroupsPayload(user);
+  const includeSessionsParam = c.req.query('include_sessions');
+  const includeSessions =
+    includeSessionsParam === '1' || includeSessionsParam === 'true';
+  const { groups, sessionsByGroup } = buildGroupsPayload(user, {
+    includeSessions,
+  });
   return c.json({
     groups,
+    ...(sessionsByGroup ? { sessions_by_group: sessionsByGroup } : {}),
     admin_host_only_mode: user.role === 'admin' && isAdminHostOnlyEffective(),
     // Where a new Host workspace without a custom directory is created;
     // null also when no root is usable (it goes to data/groups/<folder>).
