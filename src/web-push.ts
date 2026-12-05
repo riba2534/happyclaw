@@ -29,6 +29,8 @@ import {
 import { logger } from './logger.js';
 import { wsClients, type WsClientInfo } from './web-context.js';
 import { postPushMessage } from './web-push-transport.js';
+import { deliverApnsToUser } from './apns-push.js';
+import { listApnsPushSubscriptions } from './apns-push-store.js';
 
 // ─── VAPID identity ────────────────────────────────────────────────────
 
@@ -573,13 +575,29 @@ export async function notifyWebTurn(
       return null;
     }
     const subscriptions = deps.listSubscriptions(userId);
-    if (subscriptions.length === 0) return null;
-    return await deliverToSubscriptions(
-      userId,
-      subscriptions,
-      buildPushPayload(notice),
-      deps,
-    );
+    const hasApns = listApnsPushSubscriptions(userId).length > 0;
+    if (subscriptions.length === 0 && !hasApns) return null;
+    const payload = buildPushPayload(notice);
+    const [webSummary, apnsSummary] = await Promise.all([
+      subscriptions.length > 0
+        ? deliverToSubscriptions(userId, subscriptions, payload, deps)
+        : Promise.resolve({ attempted: 0, delivered: 0, removed: 0 }),
+      hasApns
+        ? deliverApnsToUser(userId, {
+            title: payload.title,
+            body: payload.body,
+            workspaceJid: notice.conversation.chatJid,
+            sessionId: notice.conversation.agentId,
+            kind: notice.kind,
+            threadId: notice.conversation.chatJid,
+          })
+        : Promise.resolve({ attempted: 0, delivered: 0, removed: 0 }),
+    ]);
+    return {
+      attempted: webSummary.attempted + apnsSummary.attempted,
+      delivered: webSummary.delivered + apnsSummary.delivered,
+      removed: webSummary.removed + apnsSummary.removed,
+    };
   } catch (err) {
     logger.warn({ err }, 'Web push notification failed');
     return null;
