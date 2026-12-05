@@ -1794,14 +1794,15 @@ configRoutes.patch(
                 : {}),
             },
           };
-          // The WebFetch policy and tool search are fixed at launch too, but
-          // need no stop: this connection's runners exit after their current
-          // query.
+          // The WebFetch policy, tool search and request compression are fixed
+          // at launch too, but need no stop: this connection's runners exit
+          // after their current query.
           if (
             updated.webFetchPreflightPolicy !==
               previous.webFetchPreflightPolicy ||
             providerToolSearchEnabled(updated) !==
-              providerToolSearchEnabled(previous)
+              providerToolSearchEnabled(previous) ||
+            updated.requestCompression !== previous.requestCompression
           ) {
             deps?.queue?.drainProviderRunnersForCredentialRefresh?.(id);
           }

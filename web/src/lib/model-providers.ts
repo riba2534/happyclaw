@@ -722,6 +722,56 @@ export function toolSearchEnabled(
   return gateway === 'magpie';
 }
 
+/**
+ * A third-party connection's request-body compression setting.
+ * `auto` routes launches through HappyClaw's local compression gateway
+ * (RFC 9842 `dcz` → `zstd` → `gzip` → identity with automatic fallback).
+ */
+export type RequestCompressionSetting = 'off' | 'auto';
+
+const REQUEST_COMPRESSION_SKIP_HOSTS = new Set([
+  'api.anthropic.com',
+  'localhost',
+  '127.0.0.1',
+  '::1',
+  '[::1]',
+  'host.docker.internal',
+  'happyclaw-codex-gateway.internal',
+]);
+
+/**
+ * Whether `anthropicBaseUrl` can benefit from HappyClaw's request-body
+ * compression gateway: an http(s) remote third-party endpoint. Anthropic's own
+ * API is already compressed by Claude Code, and loopback/internal addresses
+ * stay direct so a local relay never double-proxies.
+ */
+export function requestCompressionEligible(
+  anthropicBaseUrl: string | null | undefined,
+): boolean {
+  const raw = anthropicBaseUrl?.trim();
+  if (!raw) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || REQUEST_COMPRESSION_SKIP_HOSTS.has(host)) return false;
+  // IPv4 loopback block (127.0.0.0/8).
+  if (/^127(?:\.\d{1,3}){3}$/.test(host)) return false;
+  return true;
+}
+
+/** True when a launch on `anthropicBaseUrl` routes through the compression gateway. */
+export function requestCompressionActive(
+  setting: RequestCompressionSetting | null | undefined,
+  anthropicBaseUrl: string | null | undefined,
+): boolean {
+  return setting === 'auto' && requestCompressionEligible(anthropicBaseUrl);
+}
+
 /** The last failed catalog check or sync of a connection. */
 export interface ProviderCatalogError {
   code: ProviderErrorCode;

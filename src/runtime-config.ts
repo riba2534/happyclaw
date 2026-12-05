@@ -60,6 +60,7 @@ import {
   type ProviderGateway,
   type ProviderModelEntry,
   type ProviderTestRecord,
+  type RequestCompressionSetting,
   type ToolSearchSetting,
 } from './model-providers.js';
 
@@ -443,6 +444,8 @@ export interface ClaudeProviderConfig {
   anthropicAuthToken: string;
   /** Unset for legacy providers: buildClaudeEnvLines infers the header. */
   anthropicAuthMode?: ProviderAuthMode;
+  /** Optional local request-body compression gateway (`auto` for remote third-party). */
+  requestCompression?: RequestCompressionSetting;
   anthropicApiKey: string;
   claudeCodeOauthToken: string;
   claudeOAuthCredentials: ClaudeOAuthCredentials | null;
@@ -675,6 +678,8 @@ interface StoredProviderV4 {
   gateway?: ProviderGateway;
   /** Tool search, when the admin chose; absent follows the gateway. */
   toolSearch?: 'on' | 'off';
+  /** Stored only for `auto`; absent disables the local compression gateway. */
+  requestCompression?: 'auto';
   /** Catalog sync and gateway detection state; runtime, not a setting. */
   catalog?: ProviderCatalogState;
   /**
@@ -741,6 +746,7 @@ export interface UnifiedProvider {
   roles?: ConnectionModelRoles;
   gateway?: ProviderGateway;
   toolSearch?: 'on' | 'off';
+  requestCompression?: 'auto';
   catalog?: ProviderCatalogState;
   envPrefill?: 1;
   presetId?: string;
@@ -812,6 +818,8 @@ export interface UnifiedProviderPublic {
   toolSearch: ToolSearchSetting;
   /** Whether launches turn Claude Code's tool search on. */
   toolSearchEnabled: boolean;
+  /** Third-party request-body compression setting (`off` by default). */
+  requestCompression: RequestCompressionSetting;
   /** magpie only: the catalog sync's state and the models it found. */
   catalog: ProviderCatalogPublic | null;
   customEnv: Record<string, string>;
@@ -1724,10 +1732,19 @@ function gatewayFields(provider: {
   presetId?: unknown;
   gateway?: unknown;
   toolSearch?: unknown;
+  requestCompression?: unknown;
   catalog?: unknown;
-}): Pick<StoredProviderV4, 'gateway' | 'toolSearch' | 'catalog'> {
+}): Pick<
+  StoredProviderV4,
+  'gateway' | 'toolSearch' | 'requestCompression' | 'catalog'
+> {
   if (provider.type !== 'third_party' || isCodexGatewayProvider(provider)) {
-    return { gateway: undefined, toolSearch: undefined, catalog: undefined };
+    return {
+      gateway: undefined,
+      toolSearch: undefined,
+      requestCompression: undefined,
+      catalog: undefined,
+    };
   }
   const preset =
     typeof provider.presetId === 'string'
@@ -1739,9 +1756,12 @@ function gatewayFields(provider: {
     provider.toolSearch === 'on' || provider.toolSearch === 'off'
       ? provider.toolSearch
       : undefined;
+  const requestCompression =
+    provider.requestCompression === 'auto' ? ('auto' as const) : undefined;
   return {
     gateway,
     toolSearch,
+    requestCompression,
     catalog: normalizeCatalogState(provider.catalog),
   };
 }
@@ -2826,6 +2846,7 @@ export function createProvider(input: {
   /** What a model list read before saving found the endpoint to be. */
   gateway?: ProviderGateway;
   toolSearch?: ToolSearchSetting;
+  requestCompression?: RequestCompressionSetting;
   /** magpie: new upstream models join the list by themselves. */
   catalogAutoAdd?: boolean;
 }): UnifiedProvider {
@@ -2906,6 +2927,7 @@ export function createProvider(input: {
       ...provider,
       gateway: input.gateway,
       toolSearch: input.toolSearch,
+      requestCompression: input.requestCompression,
       catalog: input.catalogAutoAdd ? { autoAdd: true } : undefined,
     }),
   );
@@ -2936,6 +2958,7 @@ export function updateProvider(
     /** Null forgets the preset (the endpoint no longer is the vendor's). */
     presetId?: string | null;
     toolSearch?: ToolSearchSetting;
+    requestCompression?: RequestCompressionSetting;
     catalogAutoAdd?: boolean;
   },
 ): UnifiedProvider {
@@ -3027,6 +3050,12 @@ export function updateProvider(
           : patch.toolSearch === 'default'
             ? undefined
             : patch.toolSearch,
+      requestCompression:
+        patch.requestCompression === undefined
+          ? current.requestCompression
+          : patch.requestCompression === 'auto'
+            ? ('auto' as const)
+            : undefined,
       catalog: nextCatalog,
     }),
   );
@@ -3434,6 +3463,9 @@ export function providerToConfig(
     ...(provider.anthropicAuthMode
       ? { anthropicAuthMode: provider.anthropicAuthMode }
       : {}),
+    ...(provider.requestCompression
+      ? { requestCompression: provider.requestCompression }
+      : {}),
     anthropicApiKey: provider.anthropicApiKey,
     claudeCodeOauthToken: provider.claudeCodeOauthToken,
     claudeOAuthCredentials: provider.claudeOAuthCredentials,
@@ -3509,6 +3541,7 @@ export function toPublicProvider(
     gateway: provider.gateway ?? null,
     toolSearch: provider.toolSearch ?? 'default',
     toolSearchEnabled: providerToolSearchEnabled(provider),
+    requestCompression: provider.requestCompression ?? 'off',
     catalog:
       provider.gateway === 'magpie'
         ? {
