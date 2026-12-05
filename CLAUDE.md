@@ -426,6 +426,14 @@ preset 的身份和默认风格，只低于平台的安全、权限、工具和�
   settings 读 `skipWebFetchPreflight`，没有环境变量。连接选 `skip` 时 Runner 在 flag
   settings 把它固定为 `true`；`check`、未设置或没有选中连接时不写这个键，由其他 settings
   决定。值变化后，使用该连接的 Runner 在本轮结束后退出，SDK 会话保留。
+- 连接的请求体压缩（`requestCompression`：`off` / `auto`，默认 `off`）：开启 `auto` 且
+  第三方连接指向远端 http(s) 地址（跳过官方 `api.anthropic.com`、ChatGPT 订阅网关与
+  loopback 地址）时，Host、Container 与 `sdkQuery` 启动时经进程内本地网关 `/gateway/compress`
+  （`src/request-compression-gateway/`）转发，使用按 Runner 签发并在退出时吊销的短命
+  `hccmp_` 凭据（真实上游密钥不进入 Runner 环境），对支持压缩的 POST 路由执行异步
+  `dcz`（RFC 9842 增量字典，按 `origin + 凭据摘要` 严格隔离且有界 LRU）→ `zstd` → `gzip` →
+  原文自动协商降级（拒绝锁存带 60 分钟 TTL，网关升级后自动重探测）。值变化后与 WebFetch
+  域名检查一样，使用该连接的 Runner 在本轮结束后退出，SDK 会话保留。
 - 渠道格式说明随每轮的 `<channel_context>` 发送，不进 system prompt；换渠道或每十轮
   重发一次，在被替换或撤回前一直有效。
 - 一个模型配置（连接）是一份凭据、一个地址和一组模型；设置页只添加和维护连接，选哪个

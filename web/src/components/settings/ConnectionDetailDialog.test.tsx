@@ -1213,6 +1213,49 @@ describe('tool search', () => {
   });
 });
 
+describe('request compression setting', () => {
+  const field = '#connection-request-compression';
+
+  test('a choice is saved without stopping runners', async () => {
+    refuseSync();
+    await render(legacyProvider);
+    expect(select(field).value).toBe('off');
+    expect(button('保存连接设置').disabled).toBe(true);
+    await choose(field, 'auto');
+    await click(button('保存连接设置'));
+    await flush();
+    expect(mocks.patch).toHaveBeenCalledExactlyOnceWith(
+      `${PROVIDERS}/glm`,
+      { requestCompression: 'auto' },
+      120_000,
+    );
+    expect(mocks.confirm).not.toHaveBeenCalled();
+    expect(mocks.get).not.toHaveBeenCalledWith(`${PROVIDERS}/glm/impact`);
+    expect(setNotice).toHaveBeenCalledWith(
+      '请求体压缩设置已保存，当前回复结束后生效',
+    );
+  });
+
+  test('hints when auto is picked on a loopback address', async () => {
+    refuseSync();
+    await render({
+      ...legacyProvider,
+      anthropicBaseUrl: 'http://127.0.0.1:18090',
+      requestCompression: 'auto',
+    });
+    expect(text()).toContain('当前地址为本机或官方域名');
+  });
+
+  test.each([
+    ['Claude subscription', officialProvider],
+    ['ChatGPT subscription', codexProvider],
+  ])('is not offered on a %s', async (_kind, provider) => {
+    refuseSync();
+    await render(provider);
+    expect(document.querySelector(field)).toBeNull();
+  });
+});
+
 describe('magpie address and WebFetch', () => {
   test('a magpie preset connection may move to another address', async () => {
     refuseSync();

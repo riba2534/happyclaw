@@ -4,6 +4,7 @@ import type {
   ProviderGateway,
   ProviderModelEntry,
   ProviderTestRecord,
+  RequestCompressionSetting,
   ToolSearchSetting,
 } from '@/lib/model-providers';
 import type { DeploymentMode } from '../../stores/auth';
@@ -73,6 +74,8 @@ export interface UnifiedProviderPublic {
   toolSearch?: ToolSearchSetting;
   /** Whether launches turn Claude Code's tool search on. */
   toolSearchEnabled?: boolean;
+  /** Optional local request-body compression gateway (`auto` or `off`). */
+  requestCompression?: RequestCompressionSetting;
   /** magpie connections only. */
   catalog?: ProviderCatalogPublic | null;
   updatedAt: string;
