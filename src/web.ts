@@ -40,11 +40,7 @@ import {
 } from './schemas.js';
 
 // Middleware
-import {
-  authMiddleware,
-  getAllCookieValues,
-  tryVerifyAny,
-} from './middleware/auth.js';
+import { authMiddleware, verifySessionFromHeaders } from './middleware/auth.js';
 import { guestGuardMiddleware } from './middleware/guest-guard.js';
 import {
   GUEST_READ_ONLY_ERROR,
@@ -152,12 +148,7 @@ import type {
   RegisteredGroup,
 } from './types.js';
 import type { SessionLiveActivity } from './session-inspect-service.js';
-import {
-  WEB_PORT,
-  SESSION_COOKIE_NAME_SECURE,
-  SESSION_COOKIE_NAME_PLAIN,
-  ASSISTANT_NAME,
-} from './config.js';
+import { WEB_PORT, ASSISTANT_NAME } from './config.js';
 import { isSingleUserHost } from './deployment-mode.js';
 import { workspaceDirOf } from './workspace-dir.js';
 import { expandPluginSlashCommandIfNeeded } from './plugin-expander-core.js';
@@ -1511,26 +1502,12 @@ function setupWebSocket(server: any): WebSocketServer {
       }
     }
 
-    // Verify session cookie (HMAC signature + DB lookup).
+    // Verify session from Cookie or Authorization: Bearer (HMAC signature + DB lookup).
     // WebSocket upgrade cannot return Set-Cookie, so legacy cookies are
     // accepted here but upgraded on the next HTTP request instead.
     const cookieHeader = request.headers.cookie as string | undefined;
-    let allCookieValues = getAllCookieValues(
-      cookieHeader,
-      SESSION_COOKIE_NAME_SECURE,
-    );
-    if (allCookieValues.length === 0) {
-      allCookieValues = getAllCookieValues(
-        cookieHeader,
-        SESSION_COOKIE_NAME_PLAIN,
-      );
-    }
-    if (allCookieValues.length === 0) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-    const verifyResult = tryVerifyAny(allCookieValues);
+    const authHeader = request.headers.authorization as string | undefined;
+    const verifyResult = verifySessionFromHeaders(cookieHeader, authHeader);
     if (!verifyResult) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
