@@ -5758,6 +5758,39 @@ export function getLastAgentMessageIdForTurn(
   return row?.id;
 }
 
+/**
+ * Batched version of `getLastAgentMessageIdForTurn`: resolves the newest
+ * agent-authored message ID for every requested turn of one chat in a single
+ * indexed SQL query, eliminating N+1 queries on message page loads.
+ */
+export function getLastAgentMessageIdsForTurns(
+  chatJid: string,
+  turnIds: readonly string[],
+): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!isDatabaseInitialized() || turnIds.length === 0) return result;
+  const rows = prepareCached(`SELECT j.value AS turn_id,
+       (SELECT m.id
+        FROM messages m
+        LEFT JOIN message_ingest_sequences seq
+          ON seq.chat_jid = m.chat_jid AND seq.message_id = m.id
+        WHERE m.chat_jid = ? AND m.turn_id = j.value
+          AND m.is_from_me = 1
+          AND m.sender NOT LIKE '\\_\\_%' ESCAPE '\\'
+        ORDER BY m.timestamp DESC, COALESCE(seq.sequence, 0) DESC
+        LIMIT 1) AS message_id
+       FROM json_each(?) j`).all(chatJid, JSON.stringify(turnIds)) as Array<{
+    turn_id: string;
+    message_id: string | null;
+  }>;
+  for (const row of rows) {
+    if (row.message_id) {
+      result.set(row.turn_id, row.message_id);
+    }
+  }
+  return result;
+}
+
 /** Persisted session namespaces currently bound to one Provider account. */
 export function listSessionNamespacesForProviderId(providerId: string): Array<{
   groupFolder: string;
