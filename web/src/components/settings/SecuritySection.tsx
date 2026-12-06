@@ -13,6 +13,7 @@ import { authErrorMessage } from '../../lib/auth-errors';
 import { useAuthStore } from '../../stores/auth';
 import { SettingsGroup, SettingsRow, SettingsSection } from './SettingsLayout';
 import { SettingsFormFooter } from './SettingsFormControls';
+import { MobilePairingSection } from './MobilePairingSection';
 import { PasskeySection } from './PasskeySection';
 import { TwoFactorSection } from './TwoFactorSection';
 import { getErrorMessage, type SessionInfo } from './types';
@@ -359,6 +360,8 @@ export function SecuritySection() {
           </div>
         )}
       </SettingsSection>
+
+      {user?.role !== 'guest' && <MobilePairingSection />}
 
       <SettingsGroup>
         <SettingsRow
