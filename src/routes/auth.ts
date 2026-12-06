@@ -73,6 +73,7 @@ import {
   verifyPassword,
   hashPassword,
   generateSessionToken,
+  signSessionToken,
   sessionCookieHeaders,
   clearedSessionCookieHeaders,
   sessionExpiresAt,
@@ -1560,7 +1561,7 @@ authRoutes.post('/pair-codes/redeem', async (c) => {
   return c.json({
     success: true,
     session_token: signSessionToken(token),
-    user: toPublicUser(user),
+    user: toUserPublic(getUserById(user.id) ?? user),
   });
 });
 
