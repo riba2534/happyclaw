@@ -684,6 +684,18 @@ export function initDatabase(
   // the last instants of committed work, never corruption.
   db.exec('PRAGMA synchronous = NORMAL');
   db.exec('PRAGMA temp_store = MEMORY');
+  // Larger page cache (default 64 MiB) and read-only mmap (default 256 MiB)
+  // dramatically reduce page faults on multi-hundred-MB message/trace databases.
+  const cacheKbRaw = Number(process.env.SQLITE_CACHE_SIZE_KB ?? '64000');
+  if (Number.isFinite(cacheKbRaw) && cacheKbRaw > 0) {
+    db.exec(`PRAGMA cache_size = -${Math.trunc(cacheKbRaw)}`);
+  }
+  const mmapBytesRaw = Number(
+    process.env.SQLITE_MMAP_SIZE_BYTES ?? String(256 * 1024 * 1024),
+  );
+  if (Number.isFinite(mmapBytesRaw) && mmapBytesRaw >= 0) {
+    db.exec(`PRAGMA mmap_size = ${Math.trunc(mmapBytesRaw)}`);
+  }
   reportKnownForeignKeyOrphans();
   // Enable foreign-key enforcement. SQLite defaults to OFF for backward
   // compatibility, so all FK declarations on existing schemas are silent
@@ -5756,6 +5768,39 @@ export function getLastAgentMessageIdForTurn(
        ORDER BY m.timestamp DESC, COALESCE(seq.sequence, 0) DESC
        LIMIT 1`).get(chatJid, turnId) as { id: string } | undefined;
   return row?.id;
+}
+
+/**
+ * Batched version of `getLastAgentMessageIdForTurn`: resolves the newest
+ * agent-authored message ID for every requested turn of one chat in a single
+ * indexed SQL query, eliminating N+1 queries on message page loads.
+ */
+export function getLastAgentMessageIdsForTurns(
+  chatJid: string,
+  turnIds: readonly string[],
+): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!isDatabaseInitialized() || turnIds.length === 0) return result;
+  const rows = prepareCached(`SELECT j.value AS turn_id,
+       (SELECT m.id
+        FROM messages m
+        LEFT JOIN message_ingest_sequences seq
+          ON seq.chat_jid = m.chat_jid AND seq.message_id = m.id
+        WHERE m.chat_jid = ? AND m.turn_id = j.value
+          AND m.is_from_me = 1
+          AND m.sender NOT LIKE '\\_\\_%' ESCAPE '\\'
+        ORDER BY m.timestamp DESC, COALESCE(seq.sequence, 0) DESC
+        LIMIT 1) AS message_id
+       FROM json_each(?) j`).all(chatJid, JSON.stringify(turnIds)) as Array<{
+    turn_id: string;
+    message_id: string | null;
+  }>;
+  for (const row of rows) {
+    if (row.message_id) {
+      result.set(row.turn_id, row.message_id);
+    }
+  }
+  return result;
 }
 
 /** Persisted session namespaces currently bound to one Provider account. */

@@ -12,7 +12,7 @@
  */
 
 import {
-  getLastAgentMessageIdForTurn,
+  getLastAgentMessageIdsForTurns,
   getWorkspaceInteractionMode,
   getWorkspaceProcessVisibility,
   listTurnIdsWithProgress,
@@ -603,9 +603,10 @@ export function markMessagesWithTrace<T extends ListedMessage>(
     const traced = exposure.progressOnly
       ? listTurnIdsWithProgress(chatJid, [...turns])
       : listTurnIdsWithTrace(chatJid, [...turns]);
-    for (const turnId of traced) {
-      const lastId = getLastAgentMessageIdForTurn(chatJid, turnId);
-      if (lastId) flagged.add(`${chatJid}\0${lastId}`);
+    if (traced.size === 0) continue;
+    const lastIds = getLastAgentMessageIdsForTurns(chatJid, [...traced]);
+    for (const lastId of lastIds.values()) {
+      flagged.add(`${chatJid}\0${lastId}`);
     }
   }
   if (flagged.size === 0) return messages;

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -37,6 +38,30 @@ const THUMBNAIL_MAX_INPUT_PIXELS = 40_000_000;
 
 /** Bound libvips work across a page of photo-sized attachments. */
 const THUMBNAIL_RENDER_CONCURRENCY = 3;
+
+/** Bounded in-memory LRU for hot thumbnails (~15 KB each -> ~4 MiB ceiling). */
+const THUMBNAIL_MEMORY_CACHE_MAX = 256;
+const thumbnailMemoryCache = new Map<string, string>();
+const inFlightRenders = new Map<string, Promise<string | null>>();
+
+function getMemoryThumbnail(cacheKey: string): string | undefined {
+  const hit = thumbnailMemoryCache.get(cacheKey);
+  if (hit === undefined) return undefined;
+  // Refresh LRU recency.
+  thumbnailMemoryCache.delete(cacheKey);
+  thumbnailMemoryCache.set(cacheKey, hit);
+  return hit;
+}
+
+function setMemoryThumbnail(cacheKey: string, base64: string): void {
+  if (thumbnailMemoryCache.has(cacheKey)) {
+    thumbnailMemoryCache.delete(cacheKey);
+  } else if (thumbnailMemoryCache.size >= THUMBNAIL_MEMORY_CACHE_MAX) {
+    const oldest = thumbnailMemoryCache.keys().next().value;
+    if (oldest !== undefined) thumbnailMemoryCache.delete(oldest);
+  }
+  thumbnailMemoryCache.set(cacheKey, base64);
+}
 
 export type StoredAttachment = {
   type?: string;
@@ -108,34 +133,49 @@ function releaseRenderSlot(): void {
 async function renderThumbnail(
   base64: string,
   cachePath: string,
+  cacheKey: string,
 ): Promise<string | null> {
-  await acquireRenderSlot();
-  try {
-    const input = Buffer.from(base64, 'base64');
-    const output = await sharp(input, {
-      limitInputPixels: THUMBNAIL_MAX_INPUT_PIXELS,
-      failOn: 'error',
-    })
-      .rotate() // honour EXIF orientation; phone photos are frequently rotated
-      .resize(THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE, {
-        fit: 'inside',
-        withoutEnlargement: true,
-      })
-      .jpeg({ quality: THUMBNAIL_QUALITY })
-      .toBuffer();
+  const existing = inFlightRenders.get(cacheKey);
+  if (existing) return existing;
 
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    // Write via a temp file so a concurrent reader never observes a partial
-    // JPEG: two requests for the same page can race on the same cache entry.
-    const tmpPath = `${cachePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmpPath, output);
-    fs.renameSync(tmpPath, cachePath);
-    return output.toString('base64');
-  } catch (err) {
-    logger.warn({ err, cachePath }, 'Failed to render attachment thumbnail');
-    return null;
+  const task = (async (): Promise<string | null> => {
+    await acquireRenderSlot();
+    try {
+      const input = Buffer.from(base64, 'base64');
+      const output = await sharp(input, {
+        limitInputPixels: THUMBNAIL_MAX_INPUT_PIXELS,
+        failOn: 'error',
+      })
+        .rotate() // honour EXIF orientation; phone photos are frequently rotated
+        .resize(THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE, {
+          fit: 'inside',
+          withoutEnlargement: true,
+        })
+        .jpeg({ quality: THUMBNAIL_QUALITY })
+        .toBuffer();
+
+      await fs.promises.mkdir(path.dirname(cachePath), { recursive: true });
+      // Write via a unique temp file so concurrent writers/readers never race on
+      // the same temp path or observe a partial JPEG.
+      const tmpPath = `${cachePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      await fs.promises.writeFile(tmpPath, output);
+      await fs.promises.rename(tmpPath, cachePath);
+      const encoded = output.toString('base64');
+      setMemoryThumbnail(cacheKey, encoded);
+      return encoded;
+    } catch (err) {
+      logger.warn({ err, cachePath }, 'Failed to render attachment thumbnail');
+      return null;
+    } finally {
+      releaseRenderSlot();
+    }
+  })();
+
+  inFlightRenders.set(cacheKey, task);
+  try {
+    return await task;
   } finally {
-    releaseRenderSlot();
+    inFlightRenders.delete(cacheKey);
   }
 }
 
@@ -175,12 +215,17 @@ export async function buildPresentedAttachments(
       const originalBytes = decodedByteLength(base64);
       if (originalBytes < THUMBNAIL_MIN_SOURCE_BYTES) return att;
 
+      const cacheKey = `${sanitizeMessageId(messageId)}_${index}`;
       const cachePath = thumbnailPath(messageId, index);
-      let thumb: string | null = null;
-      try {
-        thumb = fs.readFileSync(cachePath).toString('base64');
-      } catch {
-        thumb = await renderThumbnail(base64, cachePath);
+      let thumb: string | null = getMemoryThumbnail(cacheKey) ?? null;
+      if (!thumb) {
+        try {
+          const disk = await fs.promises.readFile(cachePath);
+          thumb = disk.toString('base64');
+          setMemoryThumbnail(cacheKey, thumb);
+        } catch {
+          thumb = await renderThumbnail(base64, cachePath, cacheKey);
+        }
       }
       if (!thumb) return att;
 
@@ -242,6 +287,11 @@ export function readOriginalAttachment(
 /** Drop cached thumbnails for a message whose attachments no longer exist. */
 export function invalidateThumbnails(messageId: string): void {
   const prefix = `${sanitizeMessageId(messageId)}_`;
+  for (const key of [...thumbnailMemoryCache.keys()]) {
+    if (key.startsWith(prefix)) {
+      thumbnailMemoryCache.delete(key);
+    }
+  }
   let entries: string[] = [];
   try {
     entries = fs.readdirSync(THUMBNAIL_ROOT);

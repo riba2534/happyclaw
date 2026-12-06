@@ -173,6 +173,7 @@ import {
   createWebSocketHeartbeat,
   startWebSocketHeartbeat,
 } from './ws-heartbeat.js';
+import { WsResumeBuffer } from './ws-resume-buffer.js';
 import { recordRunContextSnapshot } from './run-context-snapshot.js';
 import {
   appendTraceEvent,
@@ -1428,6 +1429,14 @@ function setupWebSocket(server: any): WebSocketServer {
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: 8 * 1024 * 1024,
+    // Compress frames >= 1 KiB (long assistant replies, thinking streams, snapshots)
+    // while leaving tiny delta/control frames uncompressed for minimal CPU overhead.
+    perMessageDeflate: {
+      threshold: 1024,
+      concurrencyLimit: 10,
+      clientNoContextTakeover: true,
+      serverNoContextTakeover: true,
+    },
   });
 
   // 心跳：保活反代/NAT 会掐掉的空闲 upgraded 连接，并回收 TCP 半开的死连接。
@@ -1659,6 +1668,67 @@ function setupWebSocket(server: any): WebSocketServer {
         );
       } catch {
         /* client not ready */
+      }
+
+      // Cursor-based resumable stream replay: when a mobile/native client
+      // reconnects with `/ws?afterSeq=N`, replay missed frames from this
+      // user's ring buffer and acknowledge whether recovery was lossless.
+      let requestedAfterSeq: number | null = null;
+      try {
+        const parsedUrl = new URL(
+          request.url || '/ws',
+          `http://${request.headers?.host || 'localhost'}`,
+        );
+        const rawSeq = parsedUrl.searchParams.get('afterSeq');
+        if (rawSeq && /^\d+$/.test(rawSeq)) {
+          const parsedSeq = Number(rawSeq);
+          if (Number.isSafeInteger(parsedSeq) && parsedSeq >= 0) {
+            requestedAfterSeq = parsedSeq;
+          }
+        }
+      } catch {
+        /* ignore malformed url */
+      }
+
+      if (requestedAfterSeq !== null) {
+        const replay = wsResumeBuffer.replayAfter(userId, requestedAfterSeq);
+        for (const frame of replay.frames) {
+          try {
+            ws.send(frame.json);
+          } catch {
+            break;
+          }
+        }
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'ws_resume_ack',
+              afterSeq: requestedAfterSeq,
+              latestSeq: replay.latestSeq,
+              replayed: replay.frames.length,
+              gap: replay.gap,
+            }),
+          );
+        } catch {
+          /* client not ready */
+        }
+      } else {
+        const currentSeq = wsResumeBuffer.latestSeq(userId);
+        if (currentSeq > 0) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'ws_resume_ack',
+                afterSeq: currentSeq,
+                latestSeq: currentSeq,
+                replayed: 0,
+                gap: false,
+              }),
+            );
+          } catch {
+            /* client not ready */
+          }
+        }
       }
     }
 
@@ -2357,12 +2427,25 @@ const wsBackpressure = createBackpressureTracker();
  *     与代码不一致，代码 default-deny 更安全所以保留代码、对齐注释。
  *   - Set<string>: only these workspace owners
  */
+const wsResumeBuffer = new WsResumeBuffer();
+
 function safeBroadcast(
   msg: WsMessageOut,
   adminOnly = false,
   allowedUserIds?: Set<string> | null,
 ): void {
-  const data = JSON.stringify(msg);
+  // Stamp per-user monotonic `seq` into the resume ring buffer for every
+  // authorized recipient (even if currently disconnected) so mobile clients
+  // reconnecting with `?afterSeq=N` recover missed frames losslessly.
+  const perUserData = new Map<string, string>();
+  if (allowedUserIds && allowedUserIds.size > 0) {
+    const recordObj = msg as unknown as Record<string, unknown>;
+    for (const userId of allowedUserIds) {
+      perUserData.set(userId, wsResumeBuffer.record(userId, recordObj).json);
+    }
+  }
+  const fallbackData = perUserData.size === 0 ? JSON.stringify(msg) : undefined;
+
   for (const [client, clientInfo] of wsClients) {
     if (client.readyState !== WebSocket.OPEN) {
       wsClients.delete(client);
@@ -2425,8 +2508,16 @@ function safeBroadcast(
       continue;
     }
 
+    const payloadToSend =
+      perUserData.get(session.user_id) ??
+      fallbackData ??
+      wsResumeBuffer.record(
+        session.user_id,
+        msg as unknown as Record<string, unknown>,
+      ).json;
+
     try {
-      client.send(data);
+      client.send(payloadToSend);
     } catch {
       wsClients.delete(client);
     }
@@ -4009,7 +4100,11 @@ export function startWebServer(webDeps: WebDeps): void {
       // 上做 body 限速/超时。10min 是"支持大文件"与"限制 DoS 占用"的折中默认值。
       serverOptions: {
         requestTimeout: 10 * 60 * 1000,
-        headersTimeout: 60 * 1000,
+        // Keep HTTP/1.1 & reverse-proxy connections alive for 65s (above typical
+        // 60s proxy/mobile idle windows) instead of Node's 5s default, preventing
+        // premature RST/FIN churn on multiplexed/pooled clients.
+        keepAliveTimeout: 65 * 1000,
+        headersTimeout: 66 * 1000,
       },
     },
     (info) => {
