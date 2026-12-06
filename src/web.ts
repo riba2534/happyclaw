@@ -4009,7 +4009,11 @@ export function startWebServer(webDeps: WebDeps): void {
       // 上做 body 限速/超时。10min 是"支持大文件"与"限制 DoS 占用"的折中默认值。
       serverOptions: {
         requestTimeout: 10 * 60 * 1000,
-        headersTimeout: 60 * 1000,
+        // Keep HTTP/1.1 & reverse-proxy connections alive for 65s (above typical
+        // 60s proxy/mobile idle windows) instead of Node's 5s default, preventing
+        // premature RST/FIN churn on multiplexed/pooled clients.
+        keepAliveTimeout: 65 * 1000,
+        headersTimeout: 66 * 1000,
       },
     },
     (info) => {
