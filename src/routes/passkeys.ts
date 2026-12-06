@@ -330,4 +330,148 @@ function originFromReferer(
   }
 }
 
+/**
+ * Zero-config Apple Passkey bridge for self-hosted HTTPS domains.
+ *
+ * Native Apple clients (iOS / iPadOS / macOS) open this page inside Apple's
+ * system `ASWebAuthenticationSession(callbackURLScheme: "happyclaw")`. Because
+ * the ceremony runs inside Safari's trusted origin context, Passkeys work on
+ * ANY self-hosted HTTPS domain without compile-time AASA entitlements. Once
+ * verified, this page mints a single-use 120s pairing code and hands it back
+ * via `happyclaw://pair?server=...&code=...`.
+ */
+passkeyRoutes.get('/passkey/apple-bridge', (c) => {
+  c.header('Cache-Control', 'no-store');
+  const html = `<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>HappyClaw 通行密钥登录</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    background: #FBF9F5; color: #1C1917; padding: 24px; box-sizing: border-box;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { background: #141312; color: #F5F2EC; }
+    .card { background: #1E1D1B; border-color: rgba(255,255,255,0.12); }
+    .sub { color: #A8A29E; }
+  }
+  .card {
+    width: 100%; max-width: 360px; border-radius: 22px; padding: 28px 22px;
+    background: #FFFFFF; border: 1px solid rgba(0,0,0,0.08); text-align: center;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.08);
+  }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  .sub { font-size: 13px; color: #57534E; margin: 0 0 20px; line-height: 1.5; }
+  .err { font-size: 13px; color: #DC2626; margin: 0 0 16px; line-height: 1.45; display: none; }
+  button {
+    width: 100%; border: 0; border-radius: 14px; padding: 13px 16px;
+    font-size: 15px; font-weight: 600; color: #fff; background: #CC785C; cursor: pointer;
+  }
+  button:disabled { opacity: 0.55; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <h1>HappyClaw 通行密钥</h1>
+    <p id="status" class="sub">正在准备 Face ID / Touch ID 通行密钥认证…</p>
+    <p id="error" class="err"></p>
+    <button id="retry" type="button">使用通行密钥登录</button>
+  </main>
+<script>
+const statusEl = document.getElementById('status');
+const errorEl = document.getElementById('error');
+const retryBtn = document.getElementById('retry');
+
+function b64urlToBuf(s) {
+  const pad = '='.repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + pad);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return arr.buffer;
+}
+function bufToB64url(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+}
+
+async function runPasskeyLogin() {
+  errorEl.style.display = 'none';
+  retryBtn.disabled = true;
+  statusEl.textContent = '请在系统弹窗中验证 Face ID / Touch ID…';
+  try {
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      throw new Error('当前浏览器不支持通行密钥（WebAuthn）');
+    }
+    const optRes = await fetch('/api/auth/passkey/login/options', {
+      method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    const opts = await optRes.json();
+    if (!optRes.ok) throw new Error(opts.error || '无法获取通行密钥挑战');
+
+    const publicKey = {
+      ...opts,
+      challenge: b64urlToBuf(opts.challenge),
+      allowCredentials: Array.isArray(opts.allowCredentials)
+        ? opts.allowCredentials.map((c) => ({ ...c, id: b64urlToBuf(c.id) }))
+        : undefined,
+    };
+    const cred = await navigator.credentials.get({ publicKey });
+    if (!cred) throw new Error('未获取到通行密钥凭据');
+
+    statusEl.textContent = '正在校验凭据并生成一次性配对码…';
+    const payload = {
+      id: cred.id,
+      rawId: bufToB64url(cred.rawId),
+      type: cred.type,
+      response: {
+        clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+        authenticatorData: bufToB64url(cred.response.authenticatorData),
+        signature: bufToB64url(cred.response.signature),
+        userHandle: cred.response.userHandle ? bufToB64url(cred.response.userHandle) : undefined,
+      },
+      clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+      authenticatorAttachment: cred.authenticatorAttachment || undefined,
+    };
+    const loginRes = await fetch('/api/auth/passkey/login', {
+      method: 'POST', credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ response: payload }),
+    });
+    const loginBody = await loginRes.json();
+    if (!loginRes.ok) throw new Error(loginBody.error || '通行密钥校验失败');
+
+    const pairRes = await fetch('/api/auth/pair-codes', {
+      method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    const pairBody = await pairRes.json();
+    if (!pairRes.ok || !pairBody.pair_url) throw new Error(pairBody.error || '无法签发配对码');
+
+    statusEl.textContent = '认证成功，正在返回 HappyClaw…';
+    window.location.href = pairBody.pair_url;
+  } catch (err) {
+    const msg = err && err.name === 'NotAllowedError'
+      ? '已取消或未找到本域名保存的通行密钥，请重试。'
+      : (err && err.message ? err.message : '通行密钥登录失败');
+    errorEl.textContent = msg;
+    errorEl.style.display = 'block';
+    statusEl.textContent = '点击下方按钮重新验证';
+    retryBtn.disabled = false;
+  }
+}
+
+retryBtn.addEventListener('click', runPasskeyLogin);
+window.addEventListener('DOMContentLoaded', () => { setTimeout(runPasskeyLogin, 180); });
+</script>
+</body>
+</html>`;
+  return c.html(html, 200);
+});
+
 export default passkeyRoutes;
