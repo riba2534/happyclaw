@@ -29,6 +29,11 @@ import {
 } from '../schemas.js';
 import { isTotpEnabled } from '../auth-factor-store.js';
 import {
+  clearPairingCodesForUser,
+  issuePairingCode,
+  redeemPairingCode,
+} from '../auth-pair-codes.js';
+import {
   confirmTotpEnrolment,
   createMfaChallenge,
   failMfaChallenge,
@@ -1412,6 +1417,150 @@ authRoutes.get('/avatars/:filename', async (c) => {
       'Content-Type': contentType,
       'Cache-Control': 'public, max-age=31536000, immutable',
     },
+  });
+});
+
+function resolvePublicServerOrigin(
+  c: Context<{ Variables: Variables }>,
+): string {
+  const originHeader = c.req.header('origin');
+  if (originHeader) {
+    try {
+      const parsed = new URL(originHeader);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      /* ignore malformed Origin */
+    }
+  }
+  const forwardedProto = c.req
+    .header('x-forwarded-proto')
+    ?.split(',')[0]
+    ?.trim();
+  const forwardedHost = c.req.header('x-forwarded-host')?.split(',')[0]?.trim();
+  const host = forwardedHost || c.req.header('host');
+  if (host) {
+    const proto =
+      forwardedProto === 'https' || forwardedProto === 'http'
+        ? forwardedProto
+        : new URL(c.req.url).protocol.replace(':', '');
+    return `${proto}://${host}`;
+  }
+  return new URL(c.req.url).origin;
+}
+
+// POST /api/auth/pair-codes - Mint a 120s single-use QR pairing code for native clients
+authRoutes.post('/pair-codes', authMiddleware, async (c) => {
+  const authUser = c.get('user') as AuthUser;
+  if (authUser.role === 'guest') {
+    return c.json({ error: '访客账号不支持生成设备配对码' }, 403);
+  }
+  const fullUser = getUserById(authUser.id);
+  if (!fullUser || fullUser.status !== 'active') {
+    return c.json({ error: '账号不可用' }, 403);
+  }
+  if (fullUser.must_change_password) {
+    return c.json({ error: '请先完成密码修改后再配对移动设备' }, 403);
+  }
+
+  const origin = resolvePublicServerOrigin(c);
+  const issued = await issuePairingCode(fullUser.id, fullUser.username, origin);
+  logAuthEvent({
+    event_type: 'login_success',
+    username: fullUser.username,
+    ip_address: getClientIp(c),
+    user_agent: c.req.header('user-agent') || null,
+    details: { action: 'pair_code_issued' },
+  });
+  return c.json({
+    code: issued.code,
+    pair_url: issued.pairUrl,
+    qr_data_url: issued.qrDataUrl,
+    expires_at: issued.expiresAt,
+    ttl_seconds: issued.ttlSeconds,
+  });
+});
+
+// POST /api/auth/pair-codes/redeem - Exchange a one-time QR pairing code for a signed Bearer session
+authRoutes.post('/pair-codes/redeem', async (c) => {
+  const ip = getClientIp(c);
+  const ua = c.req.header('user-agent') || null;
+  const body = (await c.req.json().catch(() => ({}))) as {
+    code?: unknown;
+    device_name?: unknown;
+  };
+  const code = typeof body.code === 'string' ? body.code : '';
+  const deviceName =
+    typeof body.device_name === 'string'
+      ? body.device_name.trim().slice(0, 80)
+      : '';
+
+  const redeemed = redeemPairingCode(code);
+  if (!redeemed.ok) {
+    logAuthEvent({
+      event_type: 'login_failed',
+      username: 'pair-code',
+      ip_address: ip,
+      user_agent: ua,
+      details: { reason: `pair_code_${redeemed.reason}` },
+    });
+    return c.json(
+      {
+        error:
+          redeemed.reason === 'expired'
+            ? '配对码已过期，请在网页端重新生成二维码'
+            : '配对码无效或已被使用',
+        code:
+          redeemed.reason === 'expired'
+            ? 'PAIR_CODE_EXPIRED'
+            : 'PAIR_CODE_INVALID',
+      },
+      400,
+    );
+  }
+
+  const user = getUserById(redeemed.userId);
+  if (!user || user.status !== 'active' || user.must_change_password) {
+    clearPairingCodesForUser(redeemed.userId);
+    return c.json({ error: '账号状态已变更，无法完成配对' }, 403);
+  }
+
+  const token = generateSessionToken();
+  const now = new Date().toISOString();
+  const effectiveUa = deviceName ? `${deviceName}${ua ? ` (${ua})` : ''}` : ua;
+  createUserSession({
+    id: token,
+    user_id: user.id,
+    ip_address: ip,
+    user_agent: effectiveUa,
+    created_at: now,
+    expires_at: sessionExpiresAt(),
+    last_active_at: now,
+  });
+  updateUserFields(user.id, { last_login_at: now });
+  try {
+    if (user.role !== 'guest') {
+      ensureUserHomeGroup(user.id, user.role, user.username);
+    }
+  } catch (err) {
+    logger.warn(
+      { err, userId: user.id },
+      'Failed to ensure home group during QR pairing',
+    );
+  }
+  logAuthEvent({
+    event_type: 'login_success',
+    username: user.username,
+    ip_address: ip,
+    user_agent: effectiveUa,
+    details: { method: 'qr_pair_code', device_name: deviceName || undefined },
+  });
+
+  return c.json({
+    success: true,
+    session_token: signSessionToken(token),
+    user: toPublicUser(user),
   });
 });
 
