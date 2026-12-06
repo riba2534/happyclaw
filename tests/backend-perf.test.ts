@@ -225,4 +225,84 @@ describe('backend performance optimizations', () => {
 
     thumbMod.invalidateThumbnails('msg-concurrent-1');
   });
+
+  test('GET /api/groups supports weak ETag / 304 Not Modified and session hydrate bundles 4 reads into 1 RTT', async () => {
+    const res1 = await groupsRoutesMod.default.request('/?include_sessions=1');
+    expect(res1.status).toBe(200);
+    const etag = res1.headers.get('etag');
+    expect(etag).toMatch(/^W\/"/);
+
+    const res304 = await groupsRoutesMod.default.request(
+      '/?include_sessions=1',
+      {
+        headers: { 'If-None-Match': etag! },
+      },
+    );
+    expect(res304.status).toBe(304);
+
+    const hydrateRes = await groupsRoutesMod.default.request(
+      '/web:perf-bundle-ws/sessions/11111111-1111-4111-8111-111111111111/hydrate?limit=20',
+    );
+    expect(hydrateRes.status).toBe(200);
+    const body = (await hydrateRes.json()) as {
+      messages: unknown[];
+      hasMore: boolean;
+      modelSelection: Record<string, unknown> | null;
+      followUps: unknown[];
+      contextUsage: unknown;
+    };
+    expect(Array.isArray(body.messages)).toBe(true);
+    expect(typeof body.hasMore).toBe('boolean');
+    expect(body.modelSelection).toBeTruthy();
+    expect(Array.isArray(body.followUps)).toBe(true);
+  });
+
+  test('WsResumeBuffer stamps per-user monotonic seq, replays missed frames, detects gaps, and isolates users', async () => {
+    const { WsResumeBuffer } = await import('../src/ws-resume-buffer.js');
+    const buf = new WsResumeBuffer({
+      maxFramesPerUser: 16,
+      frameTtlMs: 60_000,
+    });
+
+    const r1 = buf.record(
+      'user-a',
+      { type: 'stream_event', text: 'one' },
+      1000,
+    );
+    const r2 = buf.record(
+      'user-a',
+      { type: 'stream_event', text: 'two' },
+      2000,
+    );
+    const r3 = buf.record(
+      'user-a',
+      { type: 'stream_event', text: 'three' },
+      3000,
+    );
+    const b1 = buf.record(
+      'user-b',
+      { type: 'stream_event', text: 'other' },
+      3000,
+    );
+
+    expect(r1.seq).toBe(1);
+    expect(r2.seq).toBe(2);
+    expect(r3.seq).toBe(3);
+    expect(b1.seq).toBe(1);
+
+    const replay = buf.replayAfter('user-a', 1, 4000);
+    expect(replay.gap).toBe(false);
+    expect(replay.latestSeq).toBe(3);
+    expect(replay.frames.map((f) => f.seq)).toEqual([2, 3]);
+    expect(replay.frames[0]?.json).toContain('"two"');
+    expect(replay.frames.some((f) => f.json.includes('"other"'))).toBe(false);
+
+    // Push past ring buffer capacity to verify gap detection.
+    for (let i = 0; i < 20; i += 1) {
+      buf.record('user-a', { type: 'stream_event', i }, 5000 + i);
+    }
+    const gapped = buf.replayAfter('user-a', 1, 6000);
+    expect(gapped.gap).toBe(true);
+    expect(gapped.frames.length).toBe(16);
+  });
 });

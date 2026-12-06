@@ -1,6 +1,7 @@
 import { Hono, type Context } from 'hono';
 import type { Variables } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { respondJsonWithWeakEtag } from '../http-etag.js';
 import {
   hasBoundWorkspaceReference,
   resolveBoundWorkspaceJid,
@@ -70,6 +71,7 @@ import {
   getMessagesAfter,
   getLatestMessagePreviewPerChat,
   listConversationAgentsByJids,
+  listQueuedFollowUps,
   getAgent,
   listAgentsByJid,
   getGroupsByTargetAgent,
@@ -882,7 +884,7 @@ groupRoutes.get('/', authMiddleware, (c) => {
   const { groups, sessionsByGroup } = buildGroupsPayload(user, {
     includeSessions,
   });
-  return c.json({
+  return respondJsonWithWeakEtag(c, {
     groups,
     ...(sessionsByGroup ? { sessions_by_group: sessionsByGroup } : {}),
     admin_host_only_mode: user.role === 'admin' && isAdminHostOnlyEffective(),
@@ -2549,7 +2551,8 @@ groupRoutes.get('/:jid/model-selection', authMiddleware, (c) => {
     false,
   );
   if ('error' in scope) return scope.error;
-  return c.json(
+  return respondJsonWithWeakEtag(
+    c,
     buildSessionModelSelectionView(
       scope.group,
       scope.agentId,
@@ -2557,6 +2560,82 @@ groupRoutes.get('/:jid/model-selection', authMiddleware, (c) => {
     ),
   );
 });
+
+// GET /api/groups/:jid/sessions/:sessionId/hydrate - 单 RTT 聚合拉取会话首屏数据
+// Collapses messages + modelSelection + followUps + contextUsage into 1 round trip.
+groupRoutes.get(
+  '/:jid/sessions/:sessionId/hydrate',
+  authMiddleware,
+  async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+
+    const jid = c.req.param('jid');
+    const sessionId = c.req.param('sessionId');
+    const group = getRegisteredGroup(jid);
+    if (!group) {
+      return c.json({ error: 'Group not found' }, 404);
+    }
+    const authUser = c.get('user') as AuthUser;
+    if (!canViewGroup({ id: authUser.id, role: authUser.role }, group)) {
+      return c.json({ error: 'Group not found' }, 404);
+    }
+    if (isHostExecutionGroup(group) && !canViewHostGroup(authUser, group)) {
+      return c.json(
+        { error: 'Insufficient permissions for host execution mode' },
+        403,
+      );
+    }
+    const agent = getAgent(sessionId);
+    if (!agent || agent.chat_jid !== jid) {
+      return c.json({ error: 'Agent not found' }, 404);
+    }
+
+    const limitRaw = parseInt(c.req.query('limit') || '50', 10);
+    const limit = Math.min(
+      Number.isFinite(limitRaw) ? Math.max(1, limitRaw) : 50,
+      200,
+    );
+    const virtualJid = `${jid}#agent:${sessionId}`;
+    const agentExposure = resolveTurnTraceExposure(group.folder, {
+      agentKind: agent.kind,
+    });
+
+    const rows = getMessagesPage(virtualJid, undefined, limit + 1, undefined);
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const [messages, contextUsage] = await Promise.all([
+      presentWebMessages(
+        markMessagesWithTrace(
+          attachSessionWorkflowRuns(pageRows, {
+            groupFolder: group.folder,
+            agentId: sessionId,
+          }),
+          agentExposure,
+        ),
+        authUser,
+      ),
+      authUser.role === 'guest'
+        ? Promise.resolve(null)
+        : readSessionContextUsage(group.folder, sessionId).catch(() => null),
+    ]);
+
+    const modelSelection =
+      authUser.role === 'guest'
+        ? null
+        : buildSessionModelSelectionView(group, sessionId, authUser);
+    const followUps = listQueuedFollowUps(virtualJid).map(
+      presentAutomationMessage,
+    );
+
+    return c.json({
+      messages,
+      hasMore,
+      modelSelection,
+      followUps,
+      contextUsage,
+    });
+  },
+);
 
 // GET /api/groups/:jid/context-usage?agentId= - 会话上下文占用（输入框旁的圆环）
 groupRoutes.get('/:jid/context-usage', authMiddleware, async (c) => {
