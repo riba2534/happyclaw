@@ -1761,10 +1761,11 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 
 客户端主要操作：
 
-- `send_message`：与 `POST /api/messages` 共用字段校验，但忽略 `clientMessageId`，不做去重。
-  每条 WebSocket 消息（整段 JSON）不能超过 8 MiB（`src/web.ts` 的 `maxPayload`），
-  超出时服务端以 1009 关闭连接，这条消息不会入库；base64 编码后一张接近 5 MiB 的
-  图片就占去大半。发送图片，尤其是多张图片，请用 `POST /api/messages`
+- `send_message`：正文、附件和 `followUpBehavior` 与 `POST /api/messages` 按同一个 schema
+  校验，`agentId` 不做 UUID 校验，`clientMessageId` 被忽略、不做去重。每条 WebSocket
+  消息（整段 JSON）不能超过 8 MiB（`src/web.ts` 的 `maxPayload`），超出时服务端以 1009
+  关闭连接，这条消息不会入库；base64 编码后一张接近 5 MiB 的图片就占去大半。发送图片，
+  尤其是多张图片，请用 `POST /api/messages`。
 - `terminal_start`
 - `terminal_input`
 - `terminal_resize`

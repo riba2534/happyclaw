@@ -61,11 +61,11 @@ afterAll(() => {
  * is what makes a solid-colour fixture collapse to a few KB and silently skip
  * the size threshold the code under test cares about.
  */
-async function bigJpegBase64(): Promise<string> {
+async function bigJpegBase64(seed = 7919): Promise<string> {
   const width = 1400;
   const height = 1400;
   const pixels = Buffer.alloc(width * height * 3);
-  for (let i = 0; i < pixels.length; i++) pixels[i] = (i * 7919) % 256;
+  for (let i = 0; i < pixels.length; i++) pixels[i] = (i * seed) % 256;
   const buf = await sharp(pixels, { raw: { width, height, channels: 3 } })
     .jpeg({ quality: 100 })
     .toBuffer();
@@ -281,6 +281,105 @@ describe('thumbnail cache', () => {
     expect(renders.count).toBe(before + 1);
   });
 
+  test('a message reusing an invalidated id gets its own thumbnail, even while the old render is still writing', async () => {
+    const id = messageId('reused-id');
+    const storedOld = JSON.stringify([
+      { type: 'image', data: await bigJpegBase64(), mimeType: 'image/jpeg' },
+    ]);
+    const storedNew = JSON.stringify([
+      {
+        type: 'image',
+        data: await bigJpegBase64(104729),
+        mimeType: 'image/jpeg',
+      },
+    ]);
+    const thumbOf = (json: string | null | undefined) =>
+      JSON.parse(json as string)[0].data as string;
+    const expectedNew = thumbOf(
+      await buildPresentedAttachments(messageId('reused-id-ref'), storedNew),
+    );
+
+    // Hold the old render's cache write until the id has been reused.
+    const realWrite = fs.promises.writeFile;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let writing!: () => void;
+    const writeStarted = new Promise<void>((resolve) => (writing = resolve));
+    const spy = vi
+      .spyOn(fs.promises, 'writeFile')
+      .mockImplementationOnce(async (...args) => {
+        writing();
+        await gate;
+        return realWrite(...(args as Parameters<typeof realWrite>));
+      });
+    try {
+      const pendingOld = buildPresentedAttachments(id, storedOld);
+      await writeStarted;
+      invalidateThumbnails(id);
+      expect(thumbOf(await buildPresentedAttachments(id, storedNew))).toBe(
+        expectedNew,
+      );
+      release();
+      expect(thumbOf(await pendingOld)).not.toBe(expectedNew);
+    } finally {
+      release();
+      spy.mockRestore();
+    }
+
+    const before = renders.count;
+    expect(thumbOf(await buildPresentedAttachments(id, storedNew))).toBe(
+      expectedNew,
+    );
+    expect(renders.count).toBe(before);
+    expect(leftovers(id)).toEqual([`${id}_0.jpg`]);
+    expect(
+      fs
+        .readFileSync(path.join(thumbnailDir, `${id}_0.jpg`))
+        .toString('base64'),
+    ).toBe(expectedNew);
+  });
+
+  test('a failed cache write still serves the thumbnail without caching it', async () => {
+    const id = messageId('unwritable');
+    const stored = JSON.stringify([
+      { type: 'image', data: await bigJpegBase64(), mimeType: 'image/jpeg' },
+    ]);
+    // A directory where the JPEG should go: reading and renaming both fail.
+    const blocked = path.join(thumbnailDir, `${id}_0.jpg`);
+    fs.mkdirSync(blocked, { recursive: true });
+    try {
+      const before = renders.count;
+      for (let i = 0; i < 2; i++) {
+        const [att] = JSON.parse(
+          (await buildPresentedAttachments(id, stored)) as string,
+        );
+        expect(att.hasOriginal).toBe(true);
+        expect(att.mimeType).toBe('image/jpeg');
+      }
+      expect(renders.count).toBe(before + 2);
+      expect(leftovers(id)).toEqual([`${id}_0.jpg`]);
+    } finally {
+      fs.rmSync(blocked, { recursive: true, force: true });
+    }
+  });
+
+  test('invalidating a message keeps thumbnails of ids that only start with it', async () => {
+    const id = messageId('prefix');
+    const longer = messageId('prefix_extra');
+    const stored = JSON.stringify([
+      { type: 'image', data: await bigJpegBase64(), mimeType: 'image/jpeg' },
+    ]);
+    await buildPresentedAttachments(id, stored);
+    await buildPresentedAttachments(longer, stored);
+    invalidateThumbnails(id);
+    expect(leftovers(longer)).toEqual([`${longer}_0.jpg`]);
+    fs.rmSync(path.join(thumbnailDir, `${longer}_0.jpg`));
+    const before = renders.count;
+    await buildPresentedAttachments(longer, stored);
+    // Served from memory: neither re-rendered nor read from disk.
+    expect(renders.count).toBe(before);
+  });
+
   test('an undecodable image degrades to the stored payload and is not cached', async () => {
     const id = messageId('corrupt');
     const garbage = Buffer.alloc(100 * 1024, 7).toString('base64');
@@ -310,7 +409,7 @@ describe('thumbnail cache', () => {
     expect(cache.get('big_0')).toBeUndefined();
     expect(cache.bytes).toBe(5);
 
-    cache.deleteByPrefix('c_');
+    cache.deleteWhere((key) => key.startsWith('c_'));
     expect(cache.get('c_0')).toBeUndefined();
     expect(cache.bytes).toBe(1);
   });
