@@ -94,9 +94,9 @@ const memoryCache = createThumbnailMemoryCache(
  */
 const inFlightRenders = new Map<string, Promise<string | null>>();
 /**
- * Bumped by invalidateThumbnails. A disk read that started before an
- * invalidation does not put its result in memory: the message may have been
- * deleted, and a later message reusing its id must not inherit its image.
+ * Bumped by invalidateThumbnails. A request that began before an
+ * invalidation caches nothing it reads or renders: its message may have been
+ * deleted, and a later message reusing the id must not inherit its image.
  */
 let invalidations = 0;
 
@@ -186,11 +186,29 @@ async function encodeThumbnail(base64: string): Promise<Buffer> {
   }
 }
 
+/**
+ * Render one thumbnail and cache it. `generation` is `invalidations` when the
+ * request began: a request that predates an invalidation may hold a deleted
+ * message's image, so it renders for itself and caches nothing.
+ */
 async function renderThumbnail(
   base64: string,
   cachePath: string,
   cacheKey: string,
+  generation: number,
 ): Promise<string | null> {
+  if (generation !== invalidations) {
+    return encodeThumbnail(base64).then(
+      (output) => output.toString('base64'),
+      (err) => {
+        logger.warn(
+          { err, cachePath },
+          'Failed to render attachment thumbnail',
+        );
+        return null;
+      },
+    );
+  }
   const existing = inFlightRenders.get(cacheKey);
   if (existing) return existing;
 
@@ -205,7 +223,9 @@ async function renderThumbnail(
       return null;
     }
     const encoded = output.toString('base64');
-    // A failed cache write still serves the thumbnail in hand.
+    // invalidateThumbnails unregisters the renders of the message it drops.
+    const registered = () => inFlightRenders.get(cacheKey) === task;
+    if (!registered()) return encoded;
     let tmpPath: string | null = null;
     try {
       await fs.promises.mkdir(path.dirname(cachePath), { recursive: true });
@@ -216,13 +236,15 @@ async function renderThumbnail(
       // Check and publish in one synchronous step. invalidateThumbnails runs
       // on this thread too, so it either came first (and unregistered this
       // render) or will find and remove what is published here.
-      if (inFlightRenders.get(cacheKey) === task) {
+      if (registered()) {
         fs.renameSync(tmpPath, cachePath);
         tmpPath = null;
         memoryCache.set(cacheKey, encoded);
       }
     } catch (err) {
+      // The thumbnail in hand is still served, and kept in memory.
       logger.warn({ err, cachePath }, 'Failed to cache attachment thumbnail');
+      if (registered()) memoryCache.set(cacheKey, encoded);
     } finally {
       if (tmpPath) {
         await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
@@ -253,6 +275,7 @@ export async function buildPresentedAttachments(
   attachmentsJson: string | null | undefined,
 ): Promise<string | null | undefined> {
   if (!attachmentsJson) return attachmentsJson;
+  const generation = invalidations;
 
   let parsed: unknown;
   try {
@@ -281,12 +304,16 @@ export async function buildPresentedAttachments(
       const cachePath = thumbnailPath(messageId, index);
       let thumb: string | null = memoryCache.get(cacheKey) ?? null;
       if (!thumb) {
-        const generation = invalidations;
         try {
           thumb = (await fs.promises.readFile(cachePath)).toString('base64');
           if (generation === invalidations) memoryCache.set(cacheKey, thumb);
         } catch {
-          thumb = await renderThumbnail(base64, cachePath, cacheKey);
+          thumb = await renderThumbnail(
+            base64,
+            cachePath,
+            cacheKey,
+            generation,
+          );
         }
       }
       if (!thumb) return att;

@@ -339,7 +339,59 @@ describe('thumbnail cache', () => {
     ).toBe(expectedNew);
   });
 
-  test('a failed cache write still serves the thumbnail without caching it', async () => {
+  test('a request that began before an invalidation caches nothing', async () => {
+    const id = messageId('request-before-invalidation');
+    const storedOld = JSON.stringify([
+      { type: 'image', data: await bigJpegBase64(), mimeType: 'image/jpeg' },
+    ]);
+    const storedNew = JSON.stringify([
+      {
+        type: 'image',
+        data: await bigJpegBase64(104729),
+        mimeType: 'image/jpeg',
+      },
+    ]);
+    const thumbOf = (json: string | null | undefined) =>
+      JSON.parse(json as string)[0].data as string;
+    const expectedNew = thumbOf(
+      await buildPresentedAttachments(
+        messageId('request-before-invalidation-ref'),
+        storedNew,
+      ),
+    );
+
+    // The request is past its row read when the message is deleted.
+    const realRead = fs.promises.readFile;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let reading!: () => void;
+    const readStarted = new Promise<void>((resolve) => (reading = resolve));
+    const spy = vi
+      .spyOn(fs.promises, 'readFile')
+      .mockImplementationOnce(async (...args) => {
+        reading();
+        await gate;
+        return realRead(...(args as Parameters<typeof realRead>));
+      });
+    const before = renders.count;
+    try {
+      const pending = buildPresentedAttachments(id, storedOld);
+      await readStarted;
+      invalidateThumbnails(id);
+      release();
+      expect(thumbOf(await pending)).not.toBe(expectedNew);
+    } finally {
+      release();
+      spy.mockRestore();
+    }
+    expect(renders.count).toBe(before + 1);
+    expect(leftovers(id)).toEqual([]);
+    expect(thumbOf(await buildPresentedAttachments(id, storedNew))).toBe(
+      expectedNew,
+    );
+  });
+
+  test('a failed cache write still serves the thumbnail and keeps it in memory', async () => {
     const id = messageId('unwritable');
     const stored = JSON.stringify([
       { type: 'image', data: await bigJpegBase64(), mimeType: 'image/jpeg' },
@@ -356,7 +408,7 @@ describe('thumbnail cache', () => {
         expect(att.hasOriginal).toBe(true);
         expect(att.mimeType).toBe('image/jpeg');
       }
-      expect(renders.count).toBe(before + 2);
+      expect(renders.count).toBe(before + 1);
       expect(leftovers(id)).toEqual([`${id}_0.jpg`]);
     } finally {
       fs.rmSync(blocked, { recursive: true, force: true });
@@ -370,8 +422,21 @@ describe('thumbnail cache', () => {
       { type: 'image', data: await bigJpegBase64(), mimeType: 'image/jpeg' },
     ]);
     await buildPresentedAttachments(id, stored);
-    await buildPresentedAttachments(longer, stored);
-    invalidateThumbnails(id);
+    // The longer id is still rendering when the shorter one is invalidated.
+    let release!: () => void;
+    renders.gate = new Promise((resolve) => (release = resolve));
+    const started = new Promise<void>((resolve) => (renders.onStart = resolve));
+    try {
+      const pending = buildPresentedAttachments(longer, stored);
+      await started;
+      invalidateThumbnails(id);
+      release();
+      await pending;
+    } finally {
+      renders.gate = null;
+      renders.onStart = null;
+    }
+    expect(fs.existsSync(path.join(thumbnailDir, `${id}_0.jpg`))).toBe(false);
     expect(leftovers(longer)).toEqual([`${longer}_0.jpg`]);
     fs.rmSync(path.join(thumbnailDir, `${longer}_0.jpg`));
     const before = renders.count;
