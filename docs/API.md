@@ -14,36 +14,37 @@
 
 ## 路由模块
 
-| 前缀                               | 实现                             | 用途                          |
-| ---------------------------------- | -------------------------------- | ----------------------------- |
-| `/api/auth`                        | `src/routes/auth.ts`             | 初始化、登录、账户、设备      |
-| `/api/groups`                      | `src/routes/groups.ts`           | 工作区兼容模型、消息和环境    |
-| `/api/groups`                      | `src/routes/files.ts`            | 工作区文件                    |
-| `/api/groups`                      | `src/routes/agents.ts`           | Runtime Session 与渠道绑定    |
-| `/api/groups`                      | `src/routes/turn-traces.ts`      | 回合的思考摘要与执行轨迹      |
-| `/api/groups`                      | `src/routes/workspace-config.ts` | 项目 Skills/MCP               |
-| `/api/groups`                      | `src/routes/git-review.ts`       | 代码改动与会话 worktree       |
-| `/api/workspaces`                  | `src/routes/workspaces.ts`       | Agent-first 工作区投影        |
-| `/api/agent-profiles`              | `src/routes/agent-profiles.ts`   | 产品级 Agent                  |
-| `/api/channel-accounts`            | `src/routes/channel-accounts.ts` | 多渠道账号                    |
-| `/api/config`                      | `src/routes/config.ts`           | Provider、系统与兼容渠道配置  |
-| `/api/config`                      | `src/routes/brand-assets.ts`     | 品牌资源上传、删除与公开读取  |
-| `/api/automations`                 | `src/routes/automations.ts`      | 自动化和运行记录              |
-| `/api`                             | `src/routes/work-items.ts`       | 团队模式与多任务模式：工作项  |
-| `/api/tasks`                       | `src/routes/tasks.ts`            | 已废弃，一律 410              |
-| `/api/memory`                      | `src/routes/memory.ts`           | Workspace Memory v2           |
-| `/api/skills`                      | `src/routes/skills.ts`           | 用户 Skills                   |
-| `/api/mcp-servers`                 | `src/routes/mcp-servers.ts`      | 用户/系统 MCP                 |
-| `/api/plugins`                     | `src/routes/plugins.ts`          | Plugin Catalog 与用户启用状态 |
-| `/api/push`                        | `src/routes/push.ts`             | Web Push 订阅与测试           |
-| `/api/usage`                       | `src/routes/usage.ts`            | Token 用量                    |
-| `/api/billing`                     | `src/routes/billing.ts`          | 订阅、余额和计费管理          |
-| `/api/admin`                       | `src/routes/admin.ts`            | 用户、邀请和审计              |
-| `/api/guests`                      | `src/routes/guests.ts`           | 只读访客账号与工作区授权      |
-| `/api/bug-report`                  | `src/routes/bug-report.ts`       | 脱敏问题报告                  |
-| `/api/browse`                      | `src/routes/browse.ts`           | Host 目录选择                 |
-| `/api`                             | `src/routes/monitor.ts`          | 健康、状态和 Docker 构建      |
-| `/api/messages`、`/api/follow-ups` | `src/web.ts`                     | 消息发送和 Follow-up          |
+| 前缀                               | 实现                             | 用途                             |
+| ---------------------------------- | -------------------------------- | -------------------------------- |
+| `/api/auth`                        | `src/routes/auth.ts`             | 初始化、登录、账户、设备         |
+| `/api/groups`                      | `src/routes/groups.ts`           | 工作区兼容模型、消息和环境       |
+| `/api/groups`                      | `src/routes/files.ts`            | 工作区文件                       |
+| `/api/groups`                      | `src/routes/agents.ts`           | Runtime Session 与渠道绑定       |
+| `/api/groups`                      | `src/routes/turn-traces.ts`      | 回合的思考摘要与执行轨迹         |
+| `/api/groups`                      | `src/routes/workspace-config.ts` | 项目 Skills/MCP                  |
+| `/api/groups`                      | `src/routes/git-review.ts`       | 代码改动与会话 worktree          |
+| `/api/workspaces`                  | `src/routes/workspaces.ts`       | Agent-first 工作区投影           |
+| `/api/agent-profiles`              | `src/routes/agent-profiles.ts`   | 产品级 Agent                     |
+| `/api/channel-accounts`            | `src/routes/channel-accounts.ts` | 多渠道账号                       |
+| `/api/config`                      | `src/routes/config.ts`           | Provider、系统与兼容渠道配置     |
+| `/api/config`                      | `src/routes/brand-assets.ts`     | 品牌资源上传、删除与公开读取     |
+| `/api/automations`                 | `src/routes/automations.ts`      | 自动化和运行记录                 |
+| `/api`                             | `src/routes/work-items.ts`       | 团队模式与多任务模式：工作项     |
+| `/api/tasks`                       | `src/routes/tasks.ts`            | 已废弃，一律 410                 |
+| `/api/memory`                      | `src/routes/memory.ts`           | Workspace Memory v2              |
+| `/api/skills`                      | `src/routes/skills.ts`           | 用户 Skills                      |
+| `/api/mcp-servers`                 | `src/routes/mcp-servers.ts`      | 用户/系统 MCP                    |
+| `/api/plugins`                     | `src/routes/plugins.ts`          | Plugin Catalog 与用户启用状态    |
+| `/api/push`                        | `src/routes/push.ts`             | Web Push 订阅与测试              |
+| `/api/audio`                       | `src/routes/audio.ts`            | 语音转写（OpenAI 兼容 ASR 代理） |
+| `/api/usage`                       | `src/routes/usage.ts`            | Token 用量                       |
+| `/api/billing`                     | `src/routes/billing.ts`          | 订阅、余额和计费管理             |
+| `/api/admin`                       | `src/routes/admin.ts`            | 用户、邀请和审计                 |
+| `/api/guests`                      | `src/routes/guests.ts`           | 只读访客账号与工作区授权         |
+| `/api/bug-report`                  | `src/routes/bug-report.ts`       | 脱敏问题报告                     |
+| `/api/browse`                      | `src/routes/browse.ts`           | Host 目录选择                    |
+| `/api`                             | `src/routes/monitor.ts`          | 健康、状态和 Docker 构建         |
+| `/api/messages`、`/api/follow-ups` | `src/web.ts`                     | 消息发送和 Follow-up             |
 
 ## 认证
 
