@@ -1348,5 +1348,62 @@ describe.skipIf(!integrationImageAvailable)(
       expect(elapsed).toBeGreaterThan(0);
       expect(elapsed).toBeLessThan(10_000);
     }, 30_000);
+
+    test('watcher stops calling fchown on mounts where fchown is a no-op while still repairing modes', () => {
+      expect(
+        runHelper(`
+            mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
+            chmod 0700 /home/node/.claude /workspace/group /workspace/ipc /workspace/extra
+            mkdir -p /workspace/group/bulk
+            chmod 0700 /workspace/group/bulk
+            node -e "const fs=require('fs'); for(let i=0;i<600;i++) fs.writeFileSync('/workspace/group/bulk/f'+i,'',{mode:0o600})"
+            cat >/tmp/run-noop-chown.mjs <<'EOF'
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const counts = { chown: 0, chmod: 0 };
+const origChmod = fs.fchmodSync;
+fs.fchownSync = () => { counts.chown += 1; };
+fs.fchmodSync = function(...args) {
+  counts.chmod += 1;
+  return origChmod.apply(this, args);
+};
+syncBuiltinESMExports();
+const writeCounts = () => {
+  try { fs.writeFileSync('/tmp/noop-counts.json', JSON.stringify(counts)); } catch {}
+};
+const timer = setInterval(writeCounts, 50);
+timer.unref();
+process.on('exit', writeCounts);
+process.argv.push('--watch-node-owned-mounts');
+await import('/app/session-permissions-watcher.mjs');
+EOF
+            node /tmp/run-noop-chown.mjs &
+            watcher_pid=$!
+            for attempt in $(seq 1 500); do
+              [ -e /run/happyclaw-session-watcher.ready ] && break
+              kill -0 "$watcher_pid"
+              sleep 0.02
+            done
+            sleep 0.3
+            before=$(cat /tmp/noop-counts.json)
+            chmod 0644 /workspace/group/bulk/f1
+            for attempt in $(seq 1 200); do
+              [ "$(stat -c %a /workspace/group/bulk/f1)" = 600 ] && break
+              sleep 0.02
+            done
+            sleep 0.3
+            mode=$(stat -c %a /workspace/group/bulk/f1)
+            after=$(cat /tmp/noop-counts.json)
+            kill "$watcher_pid"
+            wait "$watcher_pid"
+            node -e "
+              const b = JSON.parse(process.argv[1]);
+              const a = JSON.parse(process.argv[2]);
+              const ok = b.chown > 0 && b.chown <= 4 && b.chmod < 20 && a.chown === b.chown && a.chmod === b.chmod + 1;
+              process.stdout.write(ok ? 'ok:' + process.argv[3] : 'bad:' + process.argv[1] + '->' + process.argv[2] + ':' + process.argv[3]);
+            " "$before" "$after" "$mode"
+          `),
+      ).toBe('ok:600');
+    }, 30_000);
   },
 );

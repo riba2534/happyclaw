@@ -302,7 +302,8 @@ function normalizeDescriptor(fd, root, required = false) {
     desiredUid = nodeUid;
     desiredGid = nodeGid;
   }
-  const ownershipChanged = stat.uid !== desiredUid || stat.gid !== desiredGid;
+  const ownershipChanged =
+    !root.chownNoop && (stat.uid !== desiredUid || stat.gid !== desiredGid);
   const modeChanged = (stat.mode & 0o7777) !== mode;
   if (
     !stat.isDirectory() &&
@@ -329,8 +330,21 @@ function normalizeDescriptor(fd, root, required = false) {
     if (reportingProgress && (ownershipChanged || modeChanged)) {
       startupMutations += 1;
     }
-    if (ownershipChanged) fs.fchownSync(fd, desiredUid, desiredGid);
-    if (ownershipChanged || modeChanged) fs.fchmodSync(fd, mode);
+    let didChown = false;
+    if (ownershipChanged) {
+      fs.fchownSync(fd, desiredUid, desiredGid);
+      // Filesystems like macOS VirtioFS accept fchown without error while
+      // keeping a fixed synthetic uid/gid (e.g. 0:0). Detect that once per
+      // mount so subsequent scans do not loop on self-generated IN_ATTRIB
+      // events.
+      const afterChown = fs.fstatSync(fd);
+      if (afterChown.uid !== desiredUid || afterChown.gid !== desiredGid) {
+        root.chownNoop = true;
+      } else {
+        didChown = true;
+      }
+    }
+    if (didChown || modeChanged) fs.fchmodSync(fd, mode);
   } catch (error) {
     if (!isReadonlyError(error) || required) throw error;
   }
