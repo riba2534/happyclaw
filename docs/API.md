@@ -1631,9 +1631,6 @@ Web 和 Runtime 不再把它们当作第二个可写真相源。
 - `GET /api/usage/filters`：只计算归因列表
 - `GET /api/usage/records`
 - `GET /api/usage/export.csv`
-- `GET /api/usage/users`
-- 以上接口的 `from`/`to`（`YYYY-MM-DD`，须同时给出，最多 365 天）不合法时返回 400
-  `{ error, code: 'INVALID_USAGE_QUERY', field: 'from' | 'to' | 'range' }`，`error` 是中文提示
 - `GET /api/usage/cache`：与 `/stats` 相同的筛选参数，返回提示缓存命中率
   `{ window, semantics: 'anthropic', summary, daily[], models[], connections[] }`；
   每行含 `inputTokens`、`cacheCreationTokens`、`cacheReadTokens` 和
@@ -1641,6 +1638,12 @@ Web 和 Runtime 不再把它们当作第二个可写真相源。
   `null`）。`daily[].date`、`models[].model`、`connections[]` 的 `connectionId`
   （未记录连接时为 `null`）与 `name`（连接已删除时为 `null`）。按 Anthropic 用量语义
   计算（input 不含缓存）；网关把缓存计入 input 时命中率偏低
+
+以上接口支持 `from`/`to`（`YYYY-MM-DD`）。显式起止日期须成对给出，范围包含首尾两天，
+最多 365 天。参数不合法时返回 400
+`{ error, code: 'INVALID_USAGE_QUERY', field: 'from' | 'to' | 'range' }`，`error` 是中文提示。
+
+- `GET /api/usage/users`
 
 计费用户侧：
 
