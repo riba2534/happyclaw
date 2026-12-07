@@ -64,6 +64,8 @@ if (oneShotOperationCount > 1) {
 if (nodeOwnedWatch && oneShotOperationCount > 0) {
   throw new Error('live and one-shot permission operations cannot be combined');
 }
+const liveWatch =
+  !process.argv.includes('--once') && oneShotOperationCount === 0;
 
 // These are the only writable bind roots the root watcher may touch. Session,
 // CLI state and IPC use fixed data modes. Workspace and durable extra files
@@ -321,16 +323,31 @@ function normalizeDescriptor(fd, root, required = false) {
     process.stderr.write(`happyclaw: skipping ${description}\n`);
     return { stat, outsideRootMount: false };
   }
+  const shouldChown = ownershipChanged && !root.chownNoop;
   try {
     // Every mutation is descriptor-based. An Agent may rename or replace the
     // directory entry, but it cannot redirect fchown/fchmod outside this fd.
     // Counted before the calls: a chown that lands has raised its events even
     // when the chmod after it is refused.
-    if (reportingProgress && (ownershipChanged || modeChanged)) {
+    if (reportingProgress && (shouldChown || modeChanged)) {
       startupMutations += 1;
     }
-    if (ownershipChanged) fs.fchownSync(fd, desiredUid, desiredGid);
-    if (ownershipChanged || modeChanged) fs.fchmodSync(fd, mode);
+    let shouldChmod = modeChanged;
+    if (shouldChown) {
+      fs.fchownSync(fd, desiredUid, desiredGid);
+      if (liveWatch) {
+        // VirtioFS can report success while retaining both synthetic IDs.
+        // Cache a no-op on this root to stop self-generated IN_ATTRIB loops.
+        const afterChown = fs.fstatSync(fd);
+        root.chownNoop =
+          afterChown.uid === stat.uid && afterChown.gid === stat.gid;
+        // Chown can also change permission bits. Use the resulting mode.
+        shouldChmod = (afterChown.mode & 0o7777) !== mode;
+      } else {
+        shouldChmod = true;
+      }
+    }
+    if (shouldChmod) fs.fchmodSync(fd, mode);
   } catch (error) {
     if (!isReadonlyError(error) || required) throw error;
   }
@@ -644,7 +661,7 @@ function becomeReady() {
 
 try {
   initializeRoots();
-  if (process.argv.includes('--once') || oneShotOperationCount > 0) {
+  if (!liveWatch) {
     normalizeAll();
     closeRoots();
     process.exit(0);
