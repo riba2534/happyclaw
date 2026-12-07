@@ -780,13 +780,18 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 工作区没有主会话：列表只返回真实会话，每行带当前用户的置顶时间 `pinned_at`（未置顶为
 `null`），按「置顶的在前，再按最近活跃」排序（`shared/session-order.ts`）。
 
-- `GET /api/groups/:jid/sessions` 与 `GET /api/groups/:jid/agents` 支持可选分页查询参数
-  `limit`（正整数，上限 `200`；非数字回退为 `50`，小于 `1` 夹紧为 `1`，大于 `200` 夹紧为
-  `200`）与 `offset`（非负整数，默认 `0`，非数字或负数回退/夹紧为 `0`）。未传 `limit`
-  且未传 `offset` 时向后兼容返回全部会话；响应除 `sessions` / `agents` 数组外，增量返回
-  `total`（排序后总条数）、`offset`、`limit`（未传时为 `null`）与 `hasMore`（布尔值，
-  `offset + 本页条数 < total`）。后端先排序切片，仅对当前页内的会话批量查询最新消息摘要、
-  绑定渠道、自动化名称与 worktree 状态。
+- `GET /api/groups/:jid/sessions` 与 `GET /api/groups/:jid/agents` 接受可选的分页参数
+  `limit` 与 `offset`。两个都不传时与旧调用一样返回全部会话（Web 客户端就这样调用）；
+  只传 `offset` 时返回从它开始的全部剩余项。`limit` 取 1–200 的整数，超出范围按边界
+  夹紧，不是整数时按 `50`；`offset` 是非负整数，负数或不是整数时按 `0`。响应在原有的
+  `sessions` / `agents` 数组之外多出 `total`（总条数）、`offset`、`limit`（没传时为
+  `null`）与 `hasMore`（`offset + 本页条数 < total`）。`/agents` 的分页包含排在会话之后的
+  `/sw` 任务行。服务端先排序再切片，只为当前页查最新消息摘要、绑定渠道、自动化名称与
+  worktree 状态。
+- 分页按偏移量切片，而排序随活跃时间变化：两次翻页之间有会话变得活跃或被置顶时，后面的
+  行整体下移，下一页会重复上一页末尾的行，移到前面的会话落在已经取过的页里，不会再出现。
+  客户端应按 `id` 去重合并，并在收到会话变化（例如 WebSocket 的 `new_message`、
+  `agent_status`）时重新拉取第一页；需要一次拿到完整列表时不传分页参数。
 
 - `PATCH /api/groups/:jid/sessions/:sessionId` 接受 `{ "pinned": true | false }`，返回
   `{ "success": true, "pinned_at": … }`；置顶按用户记录，访客不能置顶。

@@ -547,3 +547,128 @@ describe('GET /api/groups/:jid/agents pagination', () => {
     expect(res.body.agents).toHaveLength(6);
   });
 });
+
+describe('pagination at scale, under activity changes, and for outsiders', () => {
+  const LARGE_JID = 'web:pagination-large';
+  const LARGE_FOLDER = 'pagination-large';
+  const LARGE_COUNT = 450;
+  const largeId = (i: number) => `L${String(i).padStart(3, '0')}`;
+  const sessionsPath = `/${encodeURIComponent(LARGE_JID)}/sessions`;
+  const agentsPath = `/${encodeURIComponent(LARGE_JID)}/agents`;
+
+  beforeAll(() => {
+    db.setRegisteredGroup(LARGE_JID, {
+      name: 'Large Workspace',
+      folder: LARGE_FOLDER,
+      added_at: isoAt(0),
+      executionMode: 'container',
+      created_by: OWNER_ID,
+      is_home: false,
+    } as any);
+    for (let i = 0; i < LARGE_COUNT; i++) {
+      seedConversation(largeId(i), 100 + i, {
+        chatJid: LARGE_JID,
+        folder: LARGE_FOLDER,
+        message: `hello from ${largeId(i)}`,
+      });
+    }
+  });
+
+  async function walk(path: string, key: 'sessions' | 'agents') {
+    const ids: string[] = [];
+    const pages: any[] = [];
+    for (let offset = 0; ; ) {
+      const { status, body } = await getJson(
+        `${path}?limit=999&offset=${offset}`,
+      );
+      expect(status).toBe(200);
+      pages.push(body);
+      ids.push(...body[key].map((s: any) => s.id));
+      if (!body.hasMore) break;
+      offset += body[key].length;
+    }
+    return { ids, pages };
+  }
+
+  test('walking pages at the 200 cap reproduces the legacy full list', async () => {
+    for (const [path, key] of [
+      [sessionsPath, 'sessions'],
+      [agentsPath, 'agents'],
+    ] as const) {
+      const legacy = await getJson(path);
+      expect(legacy.status).toBe(200);
+      expect(legacy.body[key]).toHaveLength(LARGE_COUNT);
+      expect(legacy.body).toMatchObject({
+        total: LARGE_COUNT,
+        offset: 0,
+        limit: null,
+        hasMore: false,
+      });
+      // Newest activity first.
+      expect(legacy.body[key][0].id).toBe(largeId(LARGE_COUNT - 1));
+      expect(legacy.body[key][0].latest_message.content).toBe(
+        `hello from ${largeId(LARGE_COUNT - 1)}`,
+      );
+
+      const { ids, pages } = await walk(path, key);
+      expect(ids).toEqual(legacy.body[key].map((s: any) => s.id));
+      expect(
+        pages.map((p) => [p.offset, p.limit, p[key].length, p.hasMore]),
+      ).toEqual([
+        [0, 200, 200, true],
+        [200, 200, 200, true],
+        [400, 200, 50, false],
+      ]);
+      expect(pages.every((p) => p.total === LARGE_COUNT)).toBe(true);
+    }
+  });
+
+  test('activity between page requests can repeat or skip a session; dedupe plus a first-page refresh recovers the list', async () => {
+    const oldest = largeId(0);
+    const firstPage = await getJson(`${sessionsPath}?limit=100&offset=0`);
+    const seen: string[] = firstPage.body.sessions.map((s: any) => s.id);
+    expect(seen).not.toContain(oldest);
+
+    // The oldest session becomes the most recently active one mid-walk.
+    db.updateAgentContextInfo(oldest, { last_active_at: isoAt(100_000) });
+    try {
+      for (let offset = 100; ; offset += 100) {
+        const { body } = await getJson(
+          `${sessionsPath}?limit=100&offset=${offset}`,
+        );
+        seen.push(...body.sessions.map((s: any) => s.id));
+        if (!body.hasMore) break;
+      }
+      // Everything shifted down by one: the last row of page one comes back,
+      // and the moved session is on a page the client already fetched.
+      expect(seen.filter((id) => id === largeId(350))).toHaveLength(2);
+      expect(seen).not.toContain(oldest);
+      expect(new Set(seen).size).toBe(LARGE_COUNT - 1);
+
+      // What docs/API.md tells clients to do: key rows by id and refresh the
+      // first page when a session changes.
+      const refreshed = await getJson(`${sessionsPath}?limit=100&offset=0`);
+      expect(refreshed.body.sessions[0].id).toBe(oldest);
+      const merged = new Set([
+        ...refreshed.body.sessions.map((s: any) => s.id),
+        ...seen,
+      ]);
+      expect(merged.size).toBe(LARGE_COUNT);
+    } finally {
+      db.updateAgentContextInfo(oldest, { last_active_at: isoAt(100) });
+    }
+  });
+
+  test('a member or admin who does not own the workspace gets no rows, paged or not', async () => {
+    for (const role of ['member', 'admin'] as const) {
+      asUser('mallory', role);
+      for (const path of [sessionsPath, agentsPath]) {
+        for (const query of ['', '?limit=10&offset=0']) {
+          const { status, body } = await getJson(`${path}${query}`);
+          expect(status).toBe(403);
+          expect(body).toEqual({ error: 'Forbidden' });
+        }
+      }
+    }
+  });
+});
