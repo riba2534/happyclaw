@@ -659,6 +659,27 @@ describe('pagination at scale, under activity changes, and for outsiders', () =>
     }
   });
 
+  test('unpinning between page requests skips a row; walking again from the first page recovers it', async () => {
+    const path = `/${encodeURIComponent(GROUP_JID)}/sessions`;
+    const ids = async (offset: number) =>
+      (await getJson(`${path}?limit=2&offset=${offset}`)).body.sessions.map(
+        (s: any) => s.id,
+      );
+    const seen = await ids(0);
+    expect(seen).toEqual(['s1', 's5']);
+    db.unpinSession(OWNER_ID, 's1');
+    try {
+      seen.push(...(await ids(2)), ...(await ids(4)));
+      // s1 drops to the end: every later row moves up and s4 is never served.
+      expect(seen).toEqual(['s1', 's5', 's3', 's2', 's1']);
+      expect([...(await ids(0)), ...(await ids(2)), ...(await ids(4))]).toEqual(
+        ['s5', 's4', 's3', 's2', 's1'],
+      );
+    } finally {
+      db.pinSession(OWNER_ID, 's1');
+    }
+  });
+
   test('a member or admin who does not own the workspace gets no rows, paged or not', async () => {
     for (const role of ['member', 'admin'] as const) {
       asUser('mallory', role);
