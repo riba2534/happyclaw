@@ -298,6 +298,42 @@ describe('/api/usage contract and isolation', () => {
     ).toBe(400);
   });
 
+  test('names the invalid field in a JSON error body', async () => {
+    const cases: Array<[string, string, string]> = [
+      ['/records?from=2026-07-01', 'to', '开始日期和结束日期需要同时填写'],
+      [
+        '/records?from=2026-02-30&to=2026-03-01',
+        'from',
+        '开始日期无效，应为 YYYY-MM-DD',
+      ],
+      [
+        '/records?from=2026-03-01&to=bad',
+        'to',
+        '结束日期无效，应为 YYYY-MM-DD',
+      ],
+      [
+        '/records?from=2026-07-16&to=2026-07-10',
+        'range',
+        '开始日期不能晚于结束日期',
+      ],
+      [
+        '/records?from=2025-01-01&to=2026-07-16',
+        'range',
+        '日期范围不能超过 365 天',
+      ],
+    ];
+    for (const [path, field, error] of cases) {
+      const res = await usage.request(path);
+      expect(res.status).toBe(400);
+      expect(res.headers.get('content-type')).toContain('application/json');
+      expect(await res.json()).toEqual({
+        error,
+        code: 'INVALID_USAGE_QUERY',
+        field,
+      });
+    }
+  });
+
   test('CSV export does not silently truncate at the JSON page limit', async () => {
     for (let index = 0; index < 501; index++) {
       seed(`bulk-${index}`, 'bulk-user', 'bulk-model');

@@ -1632,6 +1632,8 @@ Web 和 Runtime 不再把它们当作第二个可写真相源。
 - `GET /api/usage/records`
 - `GET /api/usage/export.csv`
 - `GET /api/usage/users`
+- 以上接口的 `from`/`to`（`YYYY-MM-DD`，须同时给出，最多 365 天）不合法时返回 400
+  `{ error, code: 'INVALID_USAGE_QUERY', field: 'from' | 'to' | 'range' }`，`error` 是中文提示
 - `GET /api/usage/cache`：与 `/stats` 相同的筛选参数，返回提示缓存命中率
   `{ window, semantics: 'anthropic', summary, daily[], models[], connections[] }`；
   每行含 `inputTokens`、`cacheCreationTokens`、`cacheReadTokens` 和

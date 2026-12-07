@@ -46,6 +46,28 @@ function isDate(value?: string): value is string {
   );
 }
 
+const MAX_USAGE_RANGE_DAYS = 365;
+
+/**
+ * Rejects a usage query with a JSON body naming the offending field, so the
+ * Web and native clients can show the message next to that field instead of
+ * a bare "Bad Request" (plain-text HTTPException bodies carry no field).
+ */
+function invalidUsageQuery(
+  field: 'from' | 'to' | 'range',
+  error: string,
+): never {
+  throw new HTTPException(400, {
+    res: new Response(
+      JSON.stringify({ error, code: 'INVALID_USAGE_QUERY', field }),
+      {
+        status: 400,
+        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      },
+    ),
+  });
+}
+
 function queryContext(
   c: any,
   user: AuthUser,
@@ -58,24 +80,21 @@ function queryContext(
   const requestedFrom = c.req.query('from');
   const requestedTo = c.req.query('to');
   if (Boolean(requestedFrom) !== Boolean(requestedTo)) {
-    throw new HTTPException(400, {
-      message: 'from and to must be provided together',
-    });
+    invalidUsageQuery(
+      requestedFrom ? 'to' : 'from',
+      '开始日期和结束日期需要同时填写',
+    );
   }
   if (requestedFrom && !isDate(requestedFrom)) {
-    throw new HTTPException(400, {
-      message: 'Invalid from date; expected YYYY-MM-DD',
-    });
+    invalidUsageQuery('from', '开始日期无效，应为 YYYY-MM-DD');
   }
   if (requestedTo && !isDate(requestedTo)) {
-    throw new HTTPException(400, {
-      message: 'Invalid to date; expected YYYY-MM-DD',
-    });
+    invalidUsageQuery('to', '结束日期无效，应为 YYYY-MM-DD');
   }
   const from = isDate(requestedFrom) ? requestedFrom : defaultWindow.from;
   const to = isDate(requestedTo) ? requestedTo : defaultWindow.to;
   if (from > to) {
-    throw new HTTPException(400, { message: 'from must be on or before to' });
+    invalidUsageQuery('range', '开始日期不能晚于结束日期');
   }
   const explicitDays =
     requestedFrom || requestedTo
@@ -85,10 +104,8 @@ function queryContext(
             86_400_000,
         ) + 1
       : defaultWindow.days;
-  if (explicitDays > 365) {
-    throw new HTTPException(400, {
-      message: 'Usage date range cannot exceed 365 days',
-    });
+  if (explicitDays > MAX_USAGE_RANGE_DAYS) {
+    invalidUsageQuery('range', `日期范围不能超过 ${MAX_USAGE_RANGE_DAYS} 天`);
   }
   const window = { ...defaultWindow, from, to, days: explicitDays };
   return {
