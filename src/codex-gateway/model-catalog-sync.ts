@@ -354,6 +354,7 @@ function loadDiskCache(): boolean {
     }
     const parsed = JSON.parse(raw) as {
       version?: unknown;
+      clientVersion?: unknown;
       models?: unknown;
       fetchedAt?: unknown;
     };
@@ -363,6 +364,8 @@ function loadDiskCache(): boolean {
       );
       return false;
     }
+    // The cached list was already filtered by its writer's client version.
+    if (parsed.clientVersion !== CODEX_CLIENT_VERSION) return false;
     const models = Array.isArray(parsed.models) ? parsed.models : [];
     if (
       models.length === 0 ||
@@ -407,6 +410,7 @@ function writeDiskCache(models: readonly CodexModelCatalogEntry[]): void {
       JSON.stringify(
         {
           version: DISK_CACHE_VERSION,
+          clientVersion: CODEX_CLIENT_VERSION,
           models,
           fetchedAt: new Date().toISOString(),
         },

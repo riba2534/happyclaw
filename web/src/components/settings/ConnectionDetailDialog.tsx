@@ -354,7 +354,10 @@ function CodexDefaults({
   setNotice: (message: string | null) => void;
   setError: (message: string | null) => void;
 }) {
-  const catalog = useCodexCatalog(provider.id);
+  const catalog = useCodexCatalog(
+    provider.id,
+    provider.codexOAuthCredentialsPlanType,
+  );
   const [pick, setPick] = useState<{ model: string; effort: string } | null>(
     null,
   );

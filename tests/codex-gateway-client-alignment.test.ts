@@ -191,7 +191,7 @@ describe('official client identity', () => {
         macosVersion: '26.5.2',
         env: { TERM_PROGRAM: 'iTerm.app', TERM_PROGRAM_VERSION: '3.6.11' },
       },
-      'codex-tui/0.162.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.162.1)',
+      'codex-tui/0.166.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.166.0)',
     ],
     [
       {
@@ -200,7 +200,7 @@ describe('official client identity', () => {
         machine: 'x86_64',
         env: { TERM_PROGRAM: 'tmux', TERM: 'tmux-256color' },
       },
-      'codex-tui/0.162.1 (Mac OS 15.1; x86_64) tmux-256color (codex-tui; 0.162.1)',
+      'codex-tui/0.166.0 (Mac OS 15.1; x86_64) tmux-256color (codex-tui; 0.166.0)',
     ],
     [
       {
@@ -209,7 +209,7 @@ describe('official client identity', () => {
         machine: 'x86_64',
         env: {},
       },
-      'codex-tui/0.162.1 (Linux 6.8.0; x86_64) unknown (codex-tui; 0.162.1)',
+      'codex-tui/0.166.0 (Linux 6.8.0; x86_64) unknown (codex-tui; 0.166.0)',
     ],
     [
       {
@@ -218,7 +218,7 @@ describe('official client identity', () => {
         machine: 'x86_64',
         env: { TERM_PROGRAM: 'vscode (insiders)' },
       },
-      'codex-tui/0.162.1 (Windows 10.0.26100; x86_64) vscode__insiders_ (codex-tui; 0.162.1)',
+      'codex-tui/0.166.0 (Windows 10.0.26100; x86_64) vscode__insiders_ (codex-tui; 0.166.0)',
     ],
   ] as const)('builds the official User-Agent format %#', (host, expected) => {
     expect(buildCodexUserAgent(host as never)).toBe(expected);

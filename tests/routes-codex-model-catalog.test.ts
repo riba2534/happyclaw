@@ -60,7 +60,7 @@ const app = web.createAppForTest({
 } as any);
 
 const MODELS_URL =
-  'https://chatgpt.com/backend-api/codex/models?client_version=0.162.1';
+  'https://chatgpt.com/backend-api/codex/models?client_version=0.166.0';
 const modelsEndpoint = vi.fn();
 
 function codexProvider(planType: string | null): string {
