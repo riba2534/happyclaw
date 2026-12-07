@@ -317,6 +317,41 @@ Runner 启动时，选中的模型取代配置的默认模型成为 `ANTHROPIC_M
 `/fresh` 会进入与 `reset-session` 相同的 owner 级破坏性检查。`/fresh` 会开启
 新的 SDK 窗口并写入零摘要交接说明，不删除库中的旧历史，也不关闭 auto-compact。
 
+请求体是 JSON，按 `src/schemas.ts` 的 `MessageCreateSchema` 校验，不通过时返回 400
+`{ "error": "Invalid request body", "details": … }`：
+
+| 字段               | 约束                                                                                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `chatJid`          | 工作区 JID，必填                                                                                                                                       |
+| `agentId`          | 会话 id（UUID）；缺少时返回 400 `{ "code": "session_required" }`，不入库                                                                               |
+| `content`          | 最多 65,536 个字符；带附件时可以为空                                                                                                                   |
+| `attachments`      | 最多 10 项，每项 `{ "type": "image", "data": "<base64>", "mimeType": "image/…" }`，`mimeType` 可省略；`data` 不超过 6,990,506 个字符，原图须小于 5 MiB |
+| `followUpBehavior` | `queue`（默认）或 `steer`                                                                                                                              |
+| `clientMessageId`  | 可选 UUID，见下文的去重                                                                                                                                |
+
+这条 HTTP 路由不受 WebSocket 单帧上限约束，一条消息可以带满 10 张图片，带图片的消息
+都应从这里发送：
+
+```bash
+curl https://<host>/api/messages \
+  -H 'Content-Type: application/json' \
+  -b '__Host-happyclaw_session=<会话 Cookie>' \
+  --data @message.json
+```
+
+```json
+{
+  "chatJid": "web:<folder>",
+  "agentId": "<会话 id>",
+  "content": "对比这两张截图",
+  "attachments": [
+    { "type": "image", "mimeType": "image/png", "data": "<base64>" },
+    { "type": "image", "mimeType": "image/jpeg", "data": "<base64>" }
+  ],
+  "clientMessageId": "<UUID>"
+}
+```
+
 Web 客户端每次发送带一个 `clientMessageId`（UUID）；超时或网关错误后重发同一内容时
 沿用它。服务端按 `(用户, chatJid, clientMessageId)` 去重 24 小时：同一 id 且内容、
 附件、目标会话和 `followUpBehavior` 都相同的重复请求返回第一次的结果并带
@@ -1726,7 +1761,10 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 
 客户端主要操作：
 
-- `send_message`
+- `send_message`：与 `POST /api/messages` 共用字段校验，但忽略 `clientMessageId`，不做去重。
+  每条 WebSocket 消息（整段 JSON）不能超过 8 MiB（`src/web.ts` 的 `maxPayload`），
+  超出时服务端以 1009 关闭连接，这条消息不会入库；base64 编码后一张接近 5 MiB 的
+  图片就占去大半。发送图片，尤其是多张图片，请用 `POST /api/messages`
 - `terminal_start`
 - `terminal_input`
 - `terminal_resize`
