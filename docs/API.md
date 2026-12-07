@@ -780,6 +780,20 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 工作区没有主会话：列表只返回真实会话，每行带当前用户的置顶时间 `pinned_at`（未置顶为
 `null`），按「置顶的在前，再按最近活跃」排序（`shared/session-order.ts`）。
 
+- `GET /api/groups/:jid/sessions` 与 `GET /api/groups/:jid/agents` 接受可选的分页参数
+  `limit` 与 `offset`。两个都不传时与旧调用一样返回全部会话（Web 客户端就这样调用）；
+  只传 `offset` 时返回从它开始的全部剩余项。`limit` 取 1–200 的整数，超出范围按边界
+  夹紧，不是整数时按 `50`；`offset` 是非负整数，负数或不是整数时按 `0`。响应在原有的
+  `sessions` / `agents` 数组之外多出 `total`（总条数）、`offset`、`limit`（没传时为
+  `null`）与 `hasMore`（`offset + 本页条数 < total`）。`/agents` 的分页包含排在会话之后的
+  `/sw` 任务行。服务端先排序再切片，最新消息摘要、绑定渠道与 worktree 状态只为当前页
+  查询，自动化名称只在当前页有自动化会话时才查。
+- 分页按偏移量切片，而排序随活跃时间变化，两次翻页之间列表变了就可能错位：有会话变得
+  活跃、被置顶或新建（包括新的 `/sw` 任务）时，后面的行下移，下一页会重复上一页末尾的行，
+  移到前面的会话落在已经取过的页里，不会再出现；有会话被删除或取消置顶时，后面的行上移，
+  下一页会跳过一行。客户端应按 `id` 去重合并，收到会话变化（例如 WebSocket 的
+  `new_message`、`agent_status`）后从第一页重新翻；需要一次拿到完整列表时不传分页参数。
+
 - `PATCH /api/groups/:jid/sessions/:sessionId` 接受 `{ "pinned": true | false }`，返回
   `{ "success": true, "pinned_at": … }`；置顶按用户记录，访客不能置顶。
 - `DELETE` 可删除任何会话，包括原生话题会话。会话绑定了私聊/普通群、原生话题或自动化时
