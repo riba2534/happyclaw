@@ -39,29 +39,62 @@ const THUMBNAIL_MAX_INPUT_PIXELS = 40_000_000;
 /** Bound libvips work across a page of photo-sized attachments. */
 const THUMBNAIL_RENDER_CONCURRENCY = 3;
 
-/** Bounded in-memory LRU for hot thumbnails (~15 KB each -> ~4 MiB ceiling). */
-const THUMBNAIL_MEMORY_CACHE_MAX = 256;
-const thumbnailMemoryCache = new Map<string, string>();
+/**
+ * Budget of the in-memory thumbnail cache, in base64 characters (one byte
+ * each). A photo's thumbnail is 20–50K characters, but a noisy 480px source
+ * reaches ~170K, so an entry count alone would not bound the memory.
+ */
+const THUMBNAIL_MEMORY_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+
+/** Least-recently-used string cache bounded by total string length. */
+export function createThumbnailMemoryCache(maxBytes: number) {
+  const entries = new Map<string, string>();
+  let bytes = 0;
+  const remove = (key: string, value: string) => {
+    entries.delete(key);
+    bytes -= value.length;
+  };
+  return {
+    get(key: string): string | undefined {
+      const hit = entries.get(key);
+      if (hit === undefined) return undefined;
+      entries.delete(key);
+      entries.set(key, hit);
+      return hit;
+    },
+    set(key: string, value: string): void {
+      const previous = entries.get(key);
+      if (previous !== undefined) remove(key, previous);
+      if (value.length > maxBytes) return;
+      entries.set(key, value);
+      bytes += value.length;
+      for (const [oldKey, oldValue] of entries) {
+        if (bytes <= maxBytes) break;
+        remove(oldKey, oldValue);
+      }
+    },
+    deleteByPrefix(prefix: string): void {
+      for (const [key, value] of entries) {
+        if (key.startsWith(prefix)) remove(key, value);
+      }
+    },
+    get bytes(): number {
+      return bytes;
+    },
+  };
+}
+
+const memoryCache = createThumbnailMemoryCache(
+  THUMBNAIL_MEMORY_CACHE_MAX_BYTES,
+);
+/** One render per thumbnail, shared by concurrent requests for it. */
 const inFlightRenders = new Map<string, Promise<string | null>>();
-
-function getMemoryThumbnail(cacheKey: string): string | undefined {
-  const hit = thumbnailMemoryCache.get(cacheKey);
-  if (hit === undefined) return undefined;
-  // Refresh LRU recency.
-  thumbnailMemoryCache.delete(cacheKey);
-  thumbnailMemoryCache.set(cacheKey, hit);
-  return hit;
-}
-
-function setMemoryThumbnail(cacheKey: string, base64: string): void {
-  if (thumbnailMemoryCache.has(cacheKey)) {
-    thumbnailMemoryCache.delete(cacheKey);
-  } else if (thumbnailMemoryCache.size >= THUMBNAIL_MEMORY_CACHE_MAX) {
-    const oldest = thumbnailMemoryCache.keys().next().value;
-    if (oldest !== undefined) thumbnailMemoryCache.delete(oldest);
-  }
-  thumbnailMemoryCache.set(cacheKey, base64);
-}
+/**
+ * Bumped by invalidateThumbnails. A disk read or render that started before
+ * an invalidation does not cache its result: the message may have been
+ * deleted, and a later message reusing its id must not inherit its image.
+ */
+let invalidations = 0;
 
 export type StoredAttachment = {
   type?: string;
@@ -138,8 +171,10 @@ async function renderThumbnail(
   const existing = inFlightRenders.get(cacheKey);
   if (existing) return existing;
 
+  const generation = invalidations;
   const task = (async (): Promise<string | null> => {
     await acquireRenderSlot();
+    let tmpPath: string | null = null;
     try {
       const input = Buffer.from(base64, 'base64');
       const output = await sharp(input, {
@@ -153,18 +188,26 @@ async function renderThumbnail(
         })
         .jpeg({ quality: THUMBNAIL_QUALITY })
         .toBuffer();
+      const encoded = output.toString('base64');
+      if (generation !== invalidations) return encoded;
 
       await fs.promises.mkdir(path.dirname(cachePath), { recursive: true });
-      // Write via a unique temp file so concurrent writers/readers never race on
-      // the same temp path or observe a partial JPEG.
-      const tmpPath = `${cachePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      // Write via a unique temp file so a concurrent reader never observes a
+      // partial JPEG and two writers never share a temp path.
+      tmpPath = `${cachePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
       await fs.promises.writeFile(tmpPath, output);
       await fs.promises.rename(tmpPath, cachePath);
-      const encoded = output.toString('base64');
-      setMemoryThumbnail(cacheKey, encoded);
+      tmpPath = null;
+      if (generation !== invalidations) {
+        await fs.promises.rm(cachePath, { force: true });
+      } else {
+        memoryCache.set(cacheKey, encoded);
+      }
       return encoded;
     } catch (err) {
       logger.warn({ err, cachePath }, 'Failed to render attachment thumbnail');
+      if (tmpPath)
+        await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
       return null;
     } finally {
       releaseRenderSlot();
@@ -175,7 +218,8 @@ async function renderThumbnail(
   try {
     return await task;
   } finally {
-    inFlightRenders.delete(cacheKey);
+    if (inFlightRenders.get(cacheKey) === task)
+      inFlightRenders.delete(cacheKey);
   }
 }
 
@@ -217,12 +261,12 @@ export async function buildPresentedAttachments(
 
       const cacheKey = `${sanitizeMessageId(messageId)}_${index}`;
       const cachePath = thumbnailPath(messageId, index);
-      let thumb: string | null = getMemoryThumbnail(cacheKey) ?? null;
+      let thumb: string | null = memoryCache.get(cacheKey) ?? null;
       if (!thumb) {
+        const generation = invalidations;
         try {
-          const disk = await fs.promises.readFile(cachePath);
-          thumb = disk.toString('base64');
-          setMemoryThumbnail(cacheKey, thumb);
+          thumb = (await fs.promises.readFile(cachePath)).toString('base64');
+          if (generation === invalidations) memoryCache.set(cacheKey, thumb);
         } catch {
           thumb = await renderThumbnail(base64, cachePath, cacheKey);
         }
@@ -287,10 +331,10 @@ export function readOriginalAttachment(
 /** Drop cached thumbnails for a message whose attachments no longer exist. */
 export function invalidateThumbnails(messageId: string): void {
   const prefix = `${sanitizeMessageId(messageId)}_`;
-  for (const key of [...thumbnailMemoryCache.keys()]) {
-    if (key.startsWith(prefix)) {
-      thumbnailMemoryCache.delete(key);
-    }
+  invalidations += 1;
+  memoryCache.deleteByPrefix(prefix);
+  for (const key of [...inFlightRenders.keys()]) {
+    if (key.startsWith(prefix)) inFlightRenders.delete(key);
   }
   let entries: string[] = [];
   try {
