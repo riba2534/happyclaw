@@ -129,6 +129,71 @@ describe('ws_resume_ack', () => {
     expect(ack).toMatchObject({ latestSeq: 1, replayed: 0, gap: true });
   });
 
+  test('after restart when new latestSeq exceeds old cursor, mismatched streamId still reports gap and replays nothing', () => {
+    const before = bufferWith(4);
+    const { ack: old } = before.resume(
+      'user-a',
+      { afterSeq: null, streamId: null },
+      2000,
+    );
+    // Restarted process has already broadcast past the client's old cursor (8 > 4).
+    const after = bufferWith(8);
+    const { frames, ack } = after.resume(
+      'user-a',
+      { afterSeq: 4, streamId: old.streamId },
+      3000,
+    );
+    expect(ack.streamId).not.toBe(old.streamId);
+    expect(frames).toEqual([]);
+    expect(ack).toEqual({
+      type: 'ws_resume_ack',
+      streamId: ack.streamId,
+      afterSeq: 4,
+      latestSeq: 8,
+      replayed: 0,
+      gap: true,
+    });
+  });
+
+  test('after LRU user eviction and recreation with latestSeq > afterSeq, old streamId reports gap and replays nothing', () => {
+    const buf = new WsResumeBuffer({
+      maxFramesPerUser: 16,
+      frameTtlMs: 60_000,
+      maxUsers: 16,
+    });
+    for (let i = 1; i <= 4; i += 1) {
+      buf.record('user-a', frame(`old-${i}`), 1000);
+    }
+    const { ack: old } = buf.resume(
+      'user-a',
+      { afterSeq: null, streamId: null },
+      1500,
+    );
+    // Fill capacity with 16 more recent users so user-a is evicted as the least recently active.
+    for (let u = 1; u <= 16; u += 1) {
+      buf.record(`user-${u}`, frame('other'), 2000 + u);
+    }
+    // User-a's entry is recreated with a fresh counter and climbs past old cursor (8 > 4).
+    for (let i = 1; i <= 8; i += 1) {
+      buf.record('user-a', frame(`new-${i}`), 3000 + i);
+    }
+    const { frames, ack } = buf.resume(
+      'user-a',
+      { afterSeq: 4, streamId: old.streamId },
+      4000,
+    );
+    expect(ack.streamId).not.toBe(old.streamId);
+    expect(frames).toEqual([]);
+    expect(ack).toEqual({
+      type: 'ws_resume_ack',
+      streamId: ack.streamId,
+      afterSeq: 4,
+      latestSeq: 8,
+      replayed: 0,
+      gap: true,
+    });
+  });
+
   test('a cursor ahead of the stream is a gap, with or without a stream id', () => {
     const buf = bufferWith(2);
     const { ack: current } = buf.resume(
