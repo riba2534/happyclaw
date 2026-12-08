@@ -5,7 +5,15 @@
  * Captures frames for allowed users even while their mobile socket is temporarily
  * disconnected (e.g. elevator, Wi-Fi -> 5G handover, iOS background suspension),
  * enabling lossless delta replay on reconnect without refetching full message pages.
+ *
+ * Each per-user stream has a random `streamId`. `seq` only means something within
+ * one stream: the stream (and its seq counter) starts over when the process
+ * restarts or the user's buffer is evicted, and the new stream gets a new id, so a
+ * client that presents the old id is told about the gap instead of being handed
+ * frames from an unrelated counter.
  */
+
+import { randomUUID } from 'node:crypto';
 
 export interface BufferedWsFrame {
   seq: number;
@@ -20,7 +28,36 @@ export interface WsReplayResult {
   gap: boolean;
 }
 
+/** Connection-time handshake: what the client says it already has. */
+export interface WsResumeRequest {
+  /** Last `seq` the client applied; null when it sent no cursor. */
+  afterSeq: number | null;
+  /** `streamId` from the client's last `ws_resume_ack`; null when it sent none. */
+  streamId: string | null;
+}
+
+/** The `ws_resume_ack` frame the server sends on every connection. */
+export interface WsResumeAck {
+  type: 'ws_resume_ack';
+  /** Identity of this user's seq stream; changes when the stream restarts. */
+  streamId: string;
+  /** The client's cursor, or `latestSeq` when it sent none. */
+  afterSeq: number;
+  /** Highest seq stamped for this user in the current stream (0 = none yet). */
+  latestSeq: number;
+  /** Frames replayed before this ack. */
+  replayed: number;
+  /** True when frames after `afterSeq` may be missing: the client must resync over REST. */
+  gap: boolean;
+}
+
+export interface WsResumeResult {
+  frames: BufferedWsFrame[];
+  ack: WsResumeAck;
+}
+
 interface UserStreamBuffer {
+  streamId: string;
   nextSeq: number;
   frames: BufferedWsFrame[];
   lastActivityMs: number;
@@ -69,12 +106,7 @@ export class WsResumeBuffer {
     payload: Record<string, unknown>,
     nowMs = Date.now(),
   ): { seq: number; json: string } {
-    let entry = this.users.get(userId);
-    if (!entry) {
-      this.evictOldestUserIfNeeded();
-      entry = { nextSeq: 1, frames: [], lastActivityMs: nowMs };
-      this.users.set(userId, entry);
-    }
+    const entry = this.ensureEntry(userId, nowMs);
     const seq = entry.nextSeq;
     entry.nextSeq += 1;
     entry.lastActivityMs = nowMs;
@@ -95,6 +127,45 @@ export class WsResumeBuffer {
     return entry ? entry.nextSeq - 1 : 0;
   }
 
+  /**
+   * Answer a connection handshake: the frames to replay and the ack that always
+   * follows them. Creates the user's stream when it does not exist yet, so the
+   * returned `streamId` is the one the following live frames belong to.
+   */
+  resume(
+    userId: string,
+    request: WsResumeRequest,
+    nowMs = Date.now(),
+  ): WsResumeResult {
+    const entry = this.ensureEntry(userId, nowMs);
+    entry.lastActivityMs = nowMs;
+    this.pruneExpired(entry, nowMs);
+    const latestSeq = entry.nextSeq - 1;
+    const ack = (
+      afterSeq: number,
+      frames: BufferedWsFrame[],
+      gap: boolean,
+    ): WsResumeResult => ({
+      frames,
+      ack: {
+        type: 'ws_resume_ack',
+        streamId: entry.streamId,
+        afterSeq,
+        latestSeq,
+        replayed: frames.length,
+        gap,
+      },
+    });
+
+    if (request.afterSeq === null) return ack(latestSeq, [], false);
+    // A cursor from another stream (restart, eviction) says nothing about this one.
+    if (request.streamId !== null && request.streamId !== entry.streamId) {
+      return ack(request.afterSeq, [], true);
+    }
+    const replay = this.replayFromEntry(entry, request.afterSeq);
+    return ack(request.afterSeq, replay.frames, replay.gap);
+  }
+
   replayAfter(
     userId: string,
     afterSeq: number,
@@ -105,8 +176,20 @@ export class WsResumeBuffer {
       return { frames: [], latestSeq: 0, gap: afterSeq > 0 };
     }
     this.pruneExpired(entry, nowMs);
+    return this.replayFromEntry(entry, afterSeq);
+  }
+
+  private replayFromEntry(
+    entry: UserStreamBuffer,
+    afterSeq: number,
+  ): WsReplayResult {
     const latest = entry.nextSeq - 1;
-    if (afterSeq >= latest) {
+    // A cursor ahead of the stream means the client saw frames this stream never
+    // produced (the counter started over): nothing it holds can be trusted.
+    if (afterSeq > latest) {
+      return { frames: [], latestSeq: latest, gap: true };
+    }
+    if (afterSeq === latest) {
       return { frames: [], latestSeq: latest, gap: false };
     }
     if (entry.frames.length === 0) {
@@ -122,6 +205,21 @@ export class WsResumeBuffer {
 
   clearUser(userId: string): void {
     this.users.delete(userId);
+  }
+
+  private ensureEntry(userId: string, nowMs: number): UserStreamBuffer {
+    let entry = this.users.get(userId);
+    if (!entry) {
+      this.evictOldestUserIfNeeded();
+      entry = {
+        streamId: randomUUID(),
+        nextSeq: 1,
+        frames: [],
+        lastActivityMs: nowMs,
+      };
+      this.users.set(userId, entry);
+    }
+    return entry;
   }
 
   private pruneExpired(entry: UserStreamBuffer, nowMs: number): void {

@@ -1751,3 +1751,44 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 - `docker_pull_complete`
 
 精确联合类型和字段以 `src/web.ts`、`src/types.ts` 与 `shared/stream-event.ts` 为准。
+
+### 断线恢复
+
+服务端给每个用户维护一条帧流：发给某个用户的工作区事件（广播时带用户名单的帧）都带该用户
+单调递增的 `seq`，并在内存里保留最近 256 帧、5 分钟（单帧超过 128KB 的只占号不保留）；
+系统级广播不带 `seq`，也不参与恢复。帧流有自己的 `streamId`，服务重启或该用户的缓冲被
+淘汰后换一条新流、`seq` 从 1 重新计数，旧流的 `seq` 在新流里没有意义。
+
+连接时在查询串里带上上次的位置：`/ws?afterSeq=<最后处理的 seq>&streamId=<上次 ack 的 streamId>`，
+两个参数都可省略。每个连接在建立后都会收到恰好一条 `ws_resume_ack`，排在补发的帧之后：
+
+```json
+{
+  "type": "ws_resume_ack",
+  "streamId": "0d4c6c2e-6a51-4f0e-9a0b-7f5d8f2b9c11",
+  "afterSeq": 42,
+  "latestSeq": 45,
+  "replayed": 3,
+  "gap": false
+}
+```
+
+- `streamId`：当前帧流的标识，只做相等比较，客户端保存下来供下次连接带上。
+- `afterSeq`：客户端带来的位置；没带时等于 `latestSeq`。
+- `latestSeq`：当前帧流里发给该用户的最大 `seq`，还没有帧时为 0。
+- `replayed`：在 ack 之前补发的帧数，这些帧与实时帧格式相同。
+- `gap`：为 `true` 时 `afterSeq` 之后的帧可能缺失，客户端应经 REST 重新拉取，然后以
+  `latestSeq` 和新的 `streamId` 作为位置。
+
+`gap` 的判定：
+
+| 情形                                       | 补发                         | `gap`   |
+| ------------------------------------------ | ---------------------------- | ------- |
+| 没带 `afterSeq`                            | 不补发                       | `false` |
+| 带了 `streamId` 且与当前不同（服务重启等） | 不补发                       | `true`  |
+| `afterSeq` 大于 `latestSeq`                | 不补发                       | `true`  |
+| `afterSeq` 之后的帧已超出保留窗口          | 补发仍保留的帧               | `true`  |
+| 其余                                       | 补发 `afterSeq` 之后的全部帧 | `false` |
+
+只带 `afterSeq`、不带 `streamId` 的旧客户端仍按 `seq` 恢复，但无法识别服务重启后
+`seq` 重新计数的情况。

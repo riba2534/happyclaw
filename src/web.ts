@@ -173,7 +173,7 @@ import {
   createWebSocketHeartbeat,
   startWebSocketHeartbeat,
 } from './ws-heartbeat.js';
-import { WsResumeBuffer } from './ws-resume-buffer.js';
+import { WsResumeBuffer, type WsResumeRequest } from './ws-resume-buffer.js';
 import { recordRunContextSnapshot } from './run-context-snapshot.js';
 import {
   appendTraceEvent,
@@ -1669,66 +1669,29 @@ function setupWebSocket(server: any): WebSocketServer {
       } catch {
         /* client not ready */
       }
+    }
 
-      // Cursor-based resumable stream replay: when a mobile/native client
-      // reconnects with `/ws?afterSeq=N`, replay missed frames from this
-      // user's ring buffer and acknowledge whether recovery was lossless.
-      let requestedAfterSeq: number | null = null;
-      try {
-        const parsedUrl = new URL(
-          request.url || '/ws',
-          `http://${request.headers?.host || 'localhost'}`,
-        );
-        const rawSeq = parsedUrl.searchParams.get('afterSeq');
-        if (rawSeq && /^\d+$/.test(rawSeq)) {
-          const parsedSeq = Number(rawSeq);
-          if (Number.isSafeInteger(parsedSeq) && parsedSeq >= 0) {
-            requestedAfterSeq = parsedSeq;
-          }
-        }
-      } catch {
-        /* ignore malformed url */
-      }
-
-      if (requestedAfterSeq !== null) {
-        const replay = wsResumeBuffer.replayAfter(userId, requestedAfterSeq);
-        for (const frame of replay.frames) {
-          try {
-            ws.send(frame.json);
-          } catch {
-            break;
-          }
-        }
+    // Resumable stream handshake. Every connection gets exactly one
+    // ws_resume_ack (after any replayed frames) so a client can tell "nothing
+    // new" from "the server lost its buffer": `/ws?afterSeq=N&streamId=S`
+    // replays this user's frames after N when S is still the current stream;
+    // a different stream or a cursor ahead of it is reported as a gap.
+    if (connSession) {
+      const resume = wsResumeBuffer.resume(
+        connSession.user_id,
+        parseWsResumeRequest(request),
+      );
+      for (const frame of resume.frames) {
         try {
-          ws.send(
-            JSON.stringify({
-              type: 'ws_resume_ack',
-              afterSeq: requestedAfterSeq,
-              latestSeq: replay.latestSeq,
-              replayed: replay.frames.length,
-              gap: replay.gap,
-            }),
-          );
+          ws.send(frame.json);
         } catch {
-          /* client not ready */
+          break;
         }
-      } else {
-        const currentSeq = wsResumeBuffer.latestSeq(userId);
-        if (currentSeq > 0) {
-          try {
-            ws.send(
-              JSON.stringify({
-                type: 'ws_resume_ack',
-                afterSeq: currentSeq,
-                latestSeq: currentSeq,
-                replayed: 0,
-                gap: false,
-              }),
-            );
-          } catch {
-            /* client not ready */
-          }
-        }
+      }
+      try {
+        ws.send(JSON.stringify(resume.ack satisfies WsMessageOut));
+      } catch {
+        /* client not ready */
       }
     }
 
@@ -2409,6 +2372,34 @@ export function isWsClientBackedUp(client: {
 /** Drops a client only after it stays over the limit for 10s / 3 checks. */
 const wsBackpressure = createBackpressureTracker();
 
+/** Per-user resumable frame buffer behind `?afterSeq=N&streamId=S`. */
+const wsResumeBuffer = new WsResumeBuffer();
+
+/** Read the resume cursor (`afterSeq`) and stream identity (`streamId`) from `/ws?...`. */
+function parseWsResumeRequest(request: {
+  url?: string;
+  headers?: { host?: string };
+}): WsResumeRequest {
+  let params: URLSearchParams;
+  try {
+    params = new URL(
+      request.url || '/ws',
+      `http://${request.headers?.host || 'localhost'}`,
+    ).searchParams;
+  } catch {
+    return { afterSeq: null, streamId: null };
+  }
+  let afterSeq: number | null = null;
+  const rawSeq = params.get('afterSeq');
+  if (rawSeq && /^\d+$/.test(rawSeq)) {
+    const parsed = Number(rawSeq);
+    if (Number.isSafeInteger(parsed)) afterSeq = parsed;
+  }
+  // Only compared for equality, never stored: any unknown value reads as a
+  // different stream.
+  return { afterSeq, streamId: params.get('streamId') || null };
+}
+
 /**
  * Broadcast to all connected WebSocket clients.
  * If adminOnly is true, only send to clients whose session belongs to an admin user.
@@ -2427,8 +2418,6 @@ const wsBackpressure = createBackpressureTracker();
  *     与代码不一致，代码 default-deny 更安全所以保留代码、对齐注释。
  *   - Set<string>: only these workspace owners
  */
-const wsResumeBuffer = new WsResumeBuffer();
-
 function safeBroadcast(
   msg: WsMessageOut,
   adminOnly = false,
