@@ -57,6 +57,7 @@ describe('account-scoped channel status WebSocket event', () => {
 
     expect(owner.send).toHaveBeenCalledTimes(1);
     expect(JSON.parse(owner.send.mock.calls[0][0])).toEqual({
+      seq: expect.any(Number),
       type: 'whatsapp_status',
       userId: 'ws-owner',
       accountId: 'whatsapp-account-a',
