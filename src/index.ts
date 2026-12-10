@@ -2289,7 +2289,7 @@ function dispatchQueuedFollowUpFamily(completedChatJid: string): void {
 function promoteFollowUp(
   chatJid: string,
   messageId: string,
-  expectedRunId: string,
+  expectedRunId: string | null,
 ): FollowUpActionResult {
   // Resolve the run at click time. A queued card can outlive the run it was
   // created under; explicitly sending it now must behave like a fresh direct

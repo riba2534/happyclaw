@@ -219,7 +219,7 @@ export interface WebDeps {
   promoteFollowUp?: (
     chatJid: string,
     messageId: string,
-    expectedRunId: string,
+    expectedRunId: string | null,
   ) => Promise<FollowUpActionResult> | FollowUpActionResult;
   /** Start the next durable follow-up batch of an idle lane (no-op if busy). */
   dispatchQueuedFollowUps?: (chatJid: string) => void;

@@ -100,7 +100,7 @@ const stopGroupCalls: Array<{ jid: string; opts?: { force?: boolean } }> = [];
 const promoteFollowUpCalls: Array<{
   chatJid: string;
   messageId: string;
-  expectedRunId: string;
+  expectedRunId: string | null;
 }> = [];
 const editFollowUpCalls: Array<{
   chatJid: string;
@@ -132,7 +132,7 @@ const testDeps = {
   promoteFollowUp: (
     chatJid: string,
     messageId: string,
-    expectedRunId: string,
+    expectedRunId: string | null,
   ) => {
     promoteFollowUpCalls.push({ chatJid, messageId, expectedRunId });
     return {
@@ -506,6 +506,27 @@ describe('POST /api/messages — active-run steering', () => {
         chatJid: SESSION_JID,
         messageId: queued.body.messageId,
         expectedRunId: 'run-current',
+      },
+    ]);
+  });
+
+  test('promotes a queued input when the session has no run to steer', async () => {
+    seedTestGroup();
+    asUser(OWNER_ID);
+    activeQueryId = null;
+
+    // The client has no run id between queries either: neither side knows a
+    // run, and the click must still reach the promote path, not a 400.
+    const sendNow = await postFollowUpAction('queued-message', {
+      chatJid: SESSION_JID,
+      action: 'steer',
+    });
+    expect(sendNow.status).toBe(200);
+    expect(promoteFollowUpCalls).toEqual([
+      {
+        chatJid: SESSION_JID,
+        messageId: 'queued-message',
+        expectedRunId: null,
       },
     ]);
   });
