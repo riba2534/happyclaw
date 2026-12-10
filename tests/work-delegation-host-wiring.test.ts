@@ -278,7 +278,9 @@ describe("a delegated worker's finished turn (settleDelegatedWorkerTurn)", () =>
   }
 
   test('with nothing left for the lane, the worker ended without a result', () => {
-    expect(host({})).toHaveBeenCalledWith('worker-1', null);
+    expect(host({})).toHaveBeenCalledWith('worker-1', null, {
+      finalText: null,
+    });
   });
 
   test('a queued input or a batch piped past the cursor is not the end', () => {
@@ -304,7 +306,7 @@ describe("a delegated worker's finished turn (settleDelegatedWorkerTurn)", () =>
     };
     expect(
       host({ stored: ['followup-0', 'followup-1'] }, receipts),
-    ).toHaveBeenCalledWith('worker-1', null);
+    ).toHaveBeenCalledWith('worker-1', null, { finalText: null });
     // One piped behind it is not.
     expect(
       host({ stored: ['followup-1', 'followup-2'] }, receipts),

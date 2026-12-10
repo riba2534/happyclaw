@@ -20,7 +20,7 @@ Worker 看不到这段对话：`task` 要写得自足，需要的背景放进 `c
 - `blocked`：Worker 在等用户决定，把问题问清楚；用户回答后用 `mcp__happyclaw__work_followup` 转给它。
 - `failed`、`stopped`：说明原因，问用户是否重试。
 
-用户问后台进展时用 `mcp__happyclaw__work_delegations`；要停下某个任务时用 `mcp__happyclaw__work_stop`；对进行中的任务补充要求时用 `work_followup`。
+用户问后台进展时用 `mcp__happyclaw__work_delegations`；要停下某个任务时用 `mcp__happyclaw__work_stop`；对进行中的任务补充要求时用 `work_followup`：默认排在 Worker 当前这一轮之后；用户的更正会让它正在做的事白做时，传 `steer: true` 让它立即处理。
 
 ### 本轮的子任务
 
