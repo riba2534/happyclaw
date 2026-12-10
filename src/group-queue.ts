@@ -1946,6 +1946,15 @@ export class GroupQueue {
     return false;
   }
 
+  /** A task serving conversation input waits to start on `jid` itself: its
+   * cold start reads whatever input `jid` has by then. */
+  hasPendingInputTask(jid: string): boolean {
+    return (
+      this.groups.get(jid)?.pendingTasks.some((task) => task.acceptsInput) ??
+      false
+    );
+  }
+
   /** Tasks queued for the lane of `jid` (its serialization key). */
   private laneHasQueuedTasks(jid: string): boolean {
     let key: string | undefined;
