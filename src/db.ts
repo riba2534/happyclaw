@@ -3821,7 +3821,7 @@ export function getQueuedFollowUpChatJids(): string[] {
 export function prioritizeQueuedFollowUp(
   chatJid: string,
   messageId: string,
-  runId: string,
+  runId: string | null,
 ): QueuedFollowUp | null {
   const select = db.prepare(
     `${FOLLOW_UP_SELECT}

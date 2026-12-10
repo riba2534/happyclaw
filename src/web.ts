@@ -846,11 +846,17 @@ app.post('/api/follow-ups/:messageId/action', authMiddleware, async (c) => {
       body.action === 'move_up' ? 'up' : 'down',
     );
   } else if (body.action === 'steer') {
-    const currentRunId = deps.queue.getActiveQueryId(chatJid);
-    const targetRunId = currentRunId ?? body.expectedRunId;
-    if (!targetRunId) {
-      return c.json({ error: 'expectedRunId is required' }, 400);
+    // The run is resolved at click time. A session between queries (a turn
+    // just ended, a cold start still queued, a usage-limit wait) has no run
+    // to steer, and the client then has no run id either: promoting the
+    // input makes it the next turn instead of failing the click. A blank
+    // run id is no run id.
+    const expectedRunId: unknown = body.expectedRunId;
+    if (expectedRunId != null && typeof expectedRunId !== 'string') {
+      return c.json({ error: 'expectedRunId must be a string' }, 400);
     }
+    const targetRunId =
+      deps.queue.getActiveQueryId(chatJid) || expectedRunId?.trim() || null;
     result = await deps.promoteFollowUp?.(chatJid, messageId, targetRunId);
   } else {
     if (

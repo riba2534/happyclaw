@@ -514,7 +514,10 @@ describe('every way out of a wait reaches it', () => {
   test('send now ends the wait and hands the lane to the cold reader', () => {
     const l = parkedLane();
     Object.assign(l.g, {
-      queue: { getActiveQueryId: () => null },
+      queue: {
+        getActiveQueryId: () => null,
+        hasPendingInputTask: () => false,
+      },
       prioritizeQueuedFollowUp: db.prioritizeQueuedFollowUp,
       dispatchQueuedFollowUpFamily: vi.fn(),
     });

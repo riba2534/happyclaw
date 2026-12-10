@@ -100,7 +100,7 @@ const stopGroupCalls: Array<{ jid: string; opts?: { force?: boolean } }> = [];
 const promoteFollowUpCalls: Array<{
   chatJid: string;
   messageId: string;
-  expectedRunId: string;
+  expectedRunId: string | null;
 }> = [];
 const editFollowUpCalls: Array<{
   chatJid: string;
@@ -132,7 +132,7 @@ const testDeps = {
   promoteFollowUp: (
     chatJid: string,
     messageId: string,
-    expectedRunId: string,
+    expectedRunId: string | null,
   ) => {
     promoteFollowUpCalls.push({ chatJid, messageId, expectedRunId });
     return {
@@ -508,6 +508,74 @@ describe('POST /api/messages — active-run steering', () => {
         expectedRunId: 'run-current',
       },
     ]);
+  });
+
+  test('promotes a queued input when the session has no run to steer', async () => {
+    seedTestGroup();
+    asUser(OWNER_ID);
+    activeQueryId = null;
+
+    // The client has no run id between queries either: neither side knows a
+    // run, and the click must still reach the promote path, not a 400.
+    const sendNow = await postFollowUpAction('queued-message', {
+      chatJid: SESSION_JID,
+      action: 'steer',
+    });
+    expect(sendNow.status).toBe(200);
+    expect(promoteFollowUpCalls).toEqual([
+      {
+        chatJid: SESSION_JID,
+        messageId: 'queued-message',
+        expectedRunId: null,
+      },
+    ]);
+  });
+
+  test('a blank run id is no run id; one that is not a string is refused', async () => {
+    seedTestGroup();
+    asUser(OWNER_ID);
+    activeQueryId = null;
+
+    for (const expectedRunId of [null, '', '   ']) {
+      const sendNow = await postFollowUpAction('queued-message', {
+        chatJid: SESSION_JID,
+        action: 'steer',
+        expectedRunId,
+      });
+      expect(sendNow.status).toBe(200);
+    }
+    const hinted = await postFollowUpAction('queued-message', {
+      chatJid: SESSION_JID,
+      action: 'steer',
+      expectedRunId: ' run-stale ',
+    });
+    expect(hinted.status).toBe(200);
+    expect(promoteFollowUpCalls.map((call) => call.expectedRunId)).toEqual([
+      null,
+      null,
+      null,
+      'run-stale',
+    ]);
+
+    promoteFollowUpCalls.length = 0;
+    for (const expectedRunId of [42, false, {}, ['run-a']]) {
+      const sendNow = await postFollowUpAction('queued-message', {
+        chatJid: SESSION_JID,
+        action: 'steer',
+        expectedRunId,
+      });
+      expect(sendNow.status).toBe(400);
+      expect(sendNow.body.error).toBe('expectedRunId must be a string');
+    }
+    expect(promoteFollowUpCalls).toEqual([]);
+
+    // Interrupt-and-run still names the run it stops.
+    const interrupt = await postFollowUpAction('queued-message', {
+      chatJid: SESSION_JID,
+      action: 'interrupt_and_run',
+    });
+    expect(interrupt.status).toBe(400);
+    expect(interrupt.body.error).toBe('expectedRunId is required');
   });
 
   test('routes queued edit and reorder operations', async () => {

@@ -103,7 +103,11 @@ import {
 } from './channel-delivery-failure.js';
 import { setImDownloadRootResolver } from './im-downloader.js';
 import { escapeFeishuPanelInline } from './feishu-cards/sections.js';
-import { isCancelledInput, resolveFollowUpMode } from './follow-up-policy.js';
+import {
+  inQueueOrder,
+  isCancelledInput,
+  resolveFollowUpMode,
+} from './follow-up-policy.js';
 import {
   discardStartupTypedIpcDeliveries,
   isIpcInputPayloadFilename,
@@ -742,16 +746,22 @@ import {
 } from './message-prompt.js';
 export { escapeXml } from './message-prompt.js';
 
-/** The agent's view of a batch: an automation input carries its run context. */
+/**
+ * The agent's view of a batch: an automation input carries its run context,
+ * and inputs released from the durable queue together keep its order.
+ */
 export function formatMessages(
   ...[messages, options]: Parameters<typeof formatPromptMessages>
 ): string {
   // Team inputs carry their header (candidate, assignment, follow-up, report)
   // as a hidden item the formatter frames the escaped body with.
-  return formatPromptMessages(withAutomationRunContext(messages), {
-    ...options,
-    frameOf: teamInputFrameOf,
-  });
+  return formatPromptMessages(
+    withAutomationRunContext(inQueueOrder(messages)),
+    {
+      ...options,
+      frameOf: teamInputFrameOf,
+    },
+  );
 }
 
 /**
@@ -2289,7 +2299,7 @@ function dispatchQueuedFollowUpFamily(completedChatJid: string): void {
 function promoteFollowUp(
   chatJid: string,
   messageId: string,
-  expectedRunId: string,
+  expectedRunId: string | null,
 ): FollowUpActionResult {
   // Resolve the run at click time. A queued card can outlive the run it was
   // created under; explicitly sending it now must behave like a fresh direct
@@ -2306,7 +2316,9 @@ function promoteFollowUp(
   broadcastFollowUpUpdate(chatJid);
   if (!activeRunId && endUsageLimitWait(chatJid, 'new_input')) {
     // Sending a parked input now ends its usage-limit wait early.
-    releaseQueuedFollowUpsToColdReader(chatJid);
+    releaseQueuedFollowUpsToColdReader(chatJid, {
+      enqueue: !queue.hasPendingInputTask(chatJid),
+    });
     return {
       ok: true,
       state: 'queued',
@@ -2316,6 +2328,14 @@ function promoteFollowUp(
   }
   if (!activeRunId) {
     dispatchQueuedFollowUpFamily(chatJid);
+    // No idle runner took it: none runs for the lane, or the one running is
+    // closing. A cold start reads it as its first turn: one already waiting
+    // (for a container slot, or behind the closing runner), else a new one.
+    if (getQueuedFollowUp(chatJid, messageId)?.delivery_status === 'queued') {
+      releaseQueuedFollowUpsToColdReader(chatJid, {
+        enqueue: !queue.hasPendingInputTask(chatJid),
+      });
+    }
     return {
       ok: true,
       state: 'queued',
