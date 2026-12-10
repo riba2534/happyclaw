@@ -12279,6 +12279,7 @@ async function processAgentConversation(
             sourceKind: 'sdk_final',
             finalizationReason: reason,
           },
+          resequenceReplacedReply: true,
         },
       );
       if (tokenUsage)
@@ -14025,7 +14026,8 @@ async function processAgentConversation(
         // ── 挂起序列 DB 合并：全渠道一条回复 ──
         // 序列内所有 turn 复用第一个 held turn 的消息 id 与 turnId，
         // INSERT OR REPLACE 覆盖同一行，正文为按时间序拼接的全量内容；
-        // Web 端按消息 id 原地替换气泡。
+        // Web 端按消息 id 原地替换气泡。覆盖时该行移到序号末尾，
+        // 漏收广播、按 afterSequence 补拉的页面也能读到新正文。
         const heldBaseForDb = heldAgentBaseText();
         const inHeldSeq = holdReason !== null || heldAgentDbMsgId !== null;
         const msgId = heldAgentDbMsgId ?? crypto.randomUUID();
@@ -14074,6 +14076,7 @@ async function processAgentConversation(
               sourceKind: output.sourceKind || 'sdk_final',
               finalizationReason: output.finalizationReason || 'completed',
             },
+            resequenceReplacedReply: true,
           },
         );
         if (tokenUsage)

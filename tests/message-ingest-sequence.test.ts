@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterAll, describe, expect, test, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'message-ingest-sequence-'));
 const storeDir = path.join(root, 'store');
@@ -156,5 +156,123 @@ describe('host message ingest sequence', () => {
         .getConversationHistoryMessagesPage(jid, new Set(), 30)
         .map((message) => message.id),
     ).toEqual(['late-old-clock', 'first-arrival']);
+  });
+});
+
+describe('a reply replaced in place', () => {
+  beforeAll(() => {
+    if (!db.isDatabaseInitialized()) db.initDatabase();
+  });
+  function reply(
+    jid: string,
+    id: string,
+    content: string,
+    turnId: string,
+    resequenceReplacedReply = true,
+  ): string {
+    db.ensureChatExists(jid);
+    return db.storeMessageDirect(
+      id,
+      jid,
+      'happyclaw-agent',
+      'HappyClaw',
+      content,
+      new Date().toISOString(),
+      true,
+      {
+        meta: { turnId, sourceKind: 'sdk_final' },
+        resequenceReplacedReply,
+      },
+    );
+  }
+  const sequenceOf = (jid: string, id: string) =>
+    db.getMessageCursor(jid, id)!.sequence!;
+  const readAfter = (jid: string, afterSequence: number) =>
+    db.getMessagesAfter(jid, '', 50, afterSequence).map((m) => m.id);
+
+  test('moves behind a cursor that passed it, and only it', () => {
+    const jid = 'web:replaced-reply#agent:s1';
+    const other = 'web:replaced-reply#agent:s2';
+    store(jid, 'input', '2026-12-10T00:00:00.000Z');
+    reply(jid, 'held', '⏳ 1 个后台任务运行中', 'input');
+    store(jid, 'follow-up', '2026-12-10T00:00:01.000Z');
+    store(other, 'other-row', '2026-12-10T00:00:02.000Z');
+    const inputSequence = sequenceOf(jid, 'input');
+    const followUpSequence = sequenceOf(jid, 'follow-up');
+    const otherSequence = sequenceOf(other, 'other-row');
+
+    reply(jid, 'held', 'The summary.', 'input');
+    expect(readAfter(jid, followUpSequence)).toEqual(['held']);
+    expect(db.getMessagesAfter(jid, '', 50, followUpSequence)[0].content).toBe(
+      'The summary.',
+    );
+    expect(sequenceOf(jid, 'input')).toBe(inputSequence);
+    expect(sequenceOf(jid, 'follow-up')).toBe(followUpSequence);
+    expect(sequenceOf(other, 'other-row')).toBe(otherSequence);
+    expect(db.getMessagesPage(jid).map((m) => m.id)).toEqual([
+      'held',
+      'follow-up',
+      'input',
+    ]);
+    // Moving a reply never hands an input to the agent again.
+    expect(
+      db.getMessagesSince(jid, {
+        timestamp: '',
+        id: '',
+        sequence: inputSequence,
+      }),
+    ).toEqual([expect.objectContaining({ id: 'follow-up' })]);
+  });
+
+  test('a replayed write stays one row', () => {
+    const jid = 'web:replayed-reply#agent:s1';
+    reply(jid, 'held', 'Working…', 'turn');
+    const cursor = sequenceOf(jid, 'held');
+    reply(jid, 'held', 'Done.', 'turn');
+    const afterFirst = sequenceOf(jid, 'held');
+    reply(jid, 'held', 'Done.', 'turn');
+    expect(readAfter(jid, cursor)).toEqual(['held']);
+    expect(readAfter(jid, afterFirst)).toEqual(['held']);
+    expect(db.getMessagesPage(jid)).toEqual([
+      expect.objectContaining({ id: 'held', content: 'Done.' }),
+    ]);
+  });
+
+  test('a final answer stored under a new id upgrades the turn row and moves it', () => {
+    const jid = 'web:upgraded-reply#agent:s1';
+    reply(jid, 'checkpoint', 'Working…', 'turn');
+    const cursor = sequenceOf(jid, 'checkpoint');
+    expect(reply(jid, 'fresh-id', 'Done.', 'turn')).toBe('checkpoint');
+    expect(readAfter(jid, cursor)).toEqual(['checkpoint']);
+  });
+
+  test('a new reply takes the sequence it was given', () => {
+    const jid = 'web:new-reply#agent:s1';
+    store(jid, 'input', '2026-12-10T00:00:00.000Z');
+    const cursor = sequenceOf(jid, 'input');
+    reply(jid, 'answer', 'Hello.', 'input');
+    expect(sequenceOf(jid, 'answer')).toBe(cursor + 1);
+  });
+
+  test('without the option, or for an input, the sequence stays', () => {
+    const jid = 'web:kept-sequence#agent:s1';
+    reply(jid, 'kept', 'first', 'turn', false);
+    const kept = sequenceOf(jid, 'kept');
+    reply(jid, 'kept', 'second', 'turn', false);
+    expect(sequenceOf(jid, 'kept')).toBe(kept);
+
+    store(jid, 'input', '2026-12-10T00:00:00.000Z', 'first');
+    const input = sequenceOf(jid, 'input');
+    db.storeMessageDirect(
+      'input',
+      jid,
+      'user',
+      'User',
+      'second',
+      '2026-12-10T00:00:00.000Z',
+      false,
+      { resequenceReplacedReply: true },
+    );
+    expect(sequenceOf(jid, 'input')).toBe(input);
   });
 });

@@ -320,6 +320,65 @@ describe('GET /api/groups/:jid/messages — stable sequence cursor', () => {
     ]);
   });
 
+  test('a reply replaced in place is read again by a poll past it, by its owner only', async () => {
+    seedTestGroup();
+    asUser(OWNER_ID);
+    db.ensureChatExists(SESSION_JID);
+    db.storeMessageDirect(
+      'held-input',
+      SESSION_JID,
+      OWNER_ID,
+      'Alice',
+      'Run the CI and tell me',
+      '2026-12-10T00:00:00.000Z',
+      false,
+    );
+    const storeReply = (content: string, timestamp: string) =>
+      db.storeMessageDirect(
+        'held-reply',
+        SESSION_JID,
+        'happyclaw-agent',
+        'HappyClaw',
+        content,
+        timestamp,
+        true,
+        {
+          meta: { turnId: 'held-input', sourceKind: 'sdk_final' },
+          resequenceReplacedReply: true,
+        },
+      );
+    storeReply(
+      'Started CI.\n\n> ⏳ 1 个后台任务运行中，完成后将继续汇总',
+      '2026-12-10T00:00:01.000Z',
+    );
+    const url = (query: string) =>
+      `/api/groups/${encodeURIComponent(GROUP_JID)}/messages?agentId=${SESSION_ID}&${query}`;
+    type Page = {
+      messages: Array<{ id: string; content: string; ingest_sequence: number }>;
+    };
+    const shown = (await (await app.request(url('limit=50'))).json()) as Page;
+    const cursor = Math.max(...shown.messages.map((m) => m.ingest_sequence));
+    expect(shown.messages.find((m) => m.id === 'held-reply')?.content).toMatch(
+      /后台任务运行中/,
+    );
+
+    storeReply('CI passed: 12/12.', '2026-12-10T00:05:00.000Z');
+    const poll = (await (
+      await app.request(url(`limit=50&afterSequence=${cursor}`))
+    ).json()) as Page;
+    expect(poll.messages).toEqual([
+      expect.objectContaining({
+        id: 'held-reply',
+        content: 'CI passed: 12/12.',
+        timestamp: '2026-12-10T00:05:00.000Z',
+      }),
+    ]);
+
+    asUser(OUTSIDER_ID);
+    const outsider = await app.request(url(`limit=50&afterSequence=${cursor}`));
+    expect(outsider.status).toBe(404);
+  });
+
   test('a workspace has no history of its own: no session is 400 session_required', async () => {
     seedTestGroup();
     asUser(OWNER_ID);

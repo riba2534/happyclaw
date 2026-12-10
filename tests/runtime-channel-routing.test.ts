@@ -402,6 +402,168 @@ describe('actual runtime callbacks preserve per-input reply destinations', () =>
   });
 });
 
+describe('a held reply replaced in place reaches a Web reader that already read it', () => {
+  // The Web reader catches up with `afterSequence` (its newest ingest
+  // sequence) after a reconnect, a return to the tab or a poll. The reply
+  // that replaces a held one keeps its message id, so its new text is only
+  // read again if its row moved behind that cursor.
+  function readAfter(chatJid: string, afterSequence: number) {
+    return db.getMessagesAfter(chatJid, '', 50, afterSequence);
+  }
+  function newestSequence(chatJid: string): number {
+    return readAfter(chatJid, 0).at(-1)!.ingest_sequence!;
+  }
+
+  test('a background-task summary', async () => {
+    const fixture = makeOutputRuntime();
+    const { virtualChatJid, inputId } = fixture;
+    const otherSession = `${fixture.globals.chatJid}#agent:other`;
+    db.ensureChatExists(otherSession);
+    db.storeMessageDirect(
+      'other-session-row',
+      otherSession,
+      'owner',
+      'Owner',
+      'elsewhere',
+      '2026-12-10T00:00:00.000Z',
+      false,
+    );
+    const otherCursor = newestSequence(otherSession);
+
+    await fixture.emit({
+      status: 'success',
+      result: 'Started a background search.',
+      sourceKind: 'sdk_final',
+      finalizationReason: 'completed',
+      pendingBgTasks: 1,
+      inputTurnId: inputId,
+      sdkMessageUuid: 'sdk-held',
+    });
+    const [held] = readAfter(virtualChatJid, 0);
+    expect(held.content).toContain('1 个后台任务运行中');
+    // An input the owner sends while the background task runs.
+    db.storeMessageDirect(
+      'follow-up-input',
+      virtualChatJid,
+      'owner',
+      'Owner',
+      'Any news?',
+      new Date().toISOString(),
+      false,
+    );
+    const cursor = newestSequence(virtualChatJid);
+    const followUpSequence = cursor;
+
+    // The summary's new_message frame is lost; only the incremental read
+    // follows.
+    await fixture.emit(finalOutput(inputId, 'Found 16 remote roles.'));
+    const caughtUp = readAfter(virtualChatJid, cursor);
+    expect(caughtUp).toEqual([
+      expect.objectContaining({
+        id: held.id,
+        content: 'Found 16 remote roles.',
+        turn_id: inputId,
+        is_from_me: true,
+      }),
+    ]);
+    expect(caughtUp[0].ingest_sequence).toBeGreaterThan(cursor);
+    expect(caughtUp[0].timestamp >= held.timestamp).toBe(true);
+    // The frame that was sent named the same message, so a reader that got
+    // it replaces the same bubble too.
+    expect(fixture.broadcastNewMessage.mock.calls.map((c) => c[1].id)).toEqual([
+      held.id,
+      held.id,
+    ]);
+    // One row: the held text was replaced, not duplicated, and nothing else
+    // in this session or another one moved.
+    expect(
+      db.getMessagesPage(virtualChatJid).map((m) => [m.id, m.content]),
+    ).toEqual([
+      [held.id, 'Found 16 remote roles.'],
+      ['follow-up-input', 'Any news?'],
+    ]);
+    expect(
+      db.getMessageCursor(virtualChatJid, 'follow-up-input')?.sequence,
+    ).toBe(followUpSequence);
+    expect(readAfter(otherSession, otherCursor)).toEqual([]);
+    expect(readAfter(virtualChatJid, caughtUp[0].ingest_sequence!)).toEqual([]);
+  });
+
+  test('a truncated reply and its continuation', async () => {
+    const fixture = makeOutputRuntime();
+    const { virtualChatJid, inputId } = fixture;
+    await fixture.emit({
+      status: 'success',
+      result: 'First half.',
+      sourceKind: 'sdk_final',
+      finalizationReason: 'truncated',
+      inputTurnId: inputId,
+      sdkMessageUuid: 'sdk-truncated',
+    });
+    const [held] = readAfter(virtualChatJid, 0);
+    expect(held.content).toContain('正在自动续写');
+    const cursor = newestSequence(virtualChatJid);
+
+    await fixture.emit({
+      status: 'success',
+      result: 'Second half.',
+      sourceKind: 'truncation_continue',
+      finalizationReason: 'completed',
+      inputTurnId: inputId,
+      inputTurnCompleted: true,
+      sdkMessageUuid: 'sdk-continued',
+    });
+    const caughtUp = readAfter(virtualChatJid, cursor);
+    expect(caughtUp).toEqual([
+      expect.objectContaining({ id: held.id, turn_id: inputId }),
+    ]);
+    expect(caughtUp[0].content).toContain('Second half.');
+    expect(caughtUp[0].content).not.toContain('正在自动续写');
+    expect(db.getMessagesPage(virtualChatJid)).toHaveLength(1);
+  });
+
+  test('a held reply closed when continuation gives up', async () => {
+    const fixture = makeOutputRuntime();
+    const { virtualChatJid, inputId } = fixture;
+    fixture.globals.updateLatestMessageTokenUsage =
+      db.updateLatestMessageTokenUsage;
+    fixture.harness.install('HELD_TURN_DIVIDER');
+    fixture.harness.install('TRUNCATION_EXHAUSTED_STATUS');
+    fixture.harness.install(
+      'finalizeHeldAgentDbMessage',
+      'processAgentConversation',
+    );
+    await fixture.emit({
+      status: 'success',
+      result: 'First half.',
+      sourceKind: 'sdk_final',
+      finalizationReason: 'truncated',
+      inputTurnId: inputId,
+      sdkMessageUuid: 'sdk-truncated',
+    });
+    const [held] = readAfter(virtualChatJid, 0);
+    const cursor = newestSequence(virtualChatJid);
+
+    await fixture.emit({
+      status: 'stream',
+      streamEvent: {
+        eventType: 'status',
+        statusText: fixture.globals.TRUNCATION_EXHAUSTED_STATUS,
+      },
+      inputTurnId: inputId,
+    });
+    const caughtUp = readAfter(virtualChatJid, cursor);
+    expect(caughtUp).toEqual([
+      expect.objectContaining({
+        id: held.id,
+        finalization_reason: 'truncated',
+      }),
+    ]);
+    expect(caughtUp[0].content).toContain('自动续写未能完成');
+    expect(db.getMessagesPage(virtualChatJid)).toHaveLength(1);
+  });
+});
+
 describe('actual runtime mount-mode admission and resume safety', () => {
   test('cold source batch freezes one mode and leaves a different Home source behind', () => {
     const homeJid = 'web:mode-home';
