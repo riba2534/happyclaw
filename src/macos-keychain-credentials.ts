@@ -96,6 +96,19 @@ export class MacosKeychainCredentialError extends Error {
   }
 }
 
+/**
+ * The provider's credential and the Keychain item both changed since the last
+ * confirmed write, and the Keychain one is the newer. Nothing shows which one
+ * should win, and a retry reads the same state again: the user has to choose,
+ * by going back to the previous model or signing the connection in again.
+ */
+export class MacosKeychainCredentialConflictError extends MacosKeychainCredentialError {
+  constructor() {
+    super('Provider and Keychain OAuth credentials changed concurrently');
+    this.name = 'MacosKeychainCredentialConflictError';
+  }
+}
+
 class SecurityCommandError extends Error {
   constructor(
     message: string,
@@ -701,9 +714,36 @@ export class MacosKeychainCredentialStore {
         return desired;
       }
 
-      throw new MacosKeychainCredentialError(
-        'Provider and Keychain OAuth credentials changed concurrently',
-      );
+      // Both moved since the last confirmed write. Typically the provider
+      // was signed in again while Claude Code refreshed the old token in the
+      // Keychain: a run on an API-key connection leaves this item to its
+      // owner, and the CLI there keeps refreshing it. A provider credential
+      // that expires later was issued after the Keychain one, so the
+      // Keychain holds a refresh of a credential the provider has since
+      // replaced. Apply the provider's, as the previous-owner harvest lets an
+      // explicit update win. A newer Keychain credential stays a conflict.
+      if (desired.expiresAt > existingOauth.expiresAt) {
+        logger.warn(
+          {
+            folder: options.folder ?? null,
+            service,
+            providerId: options.providerId,
+            keychainExpiresAt: existingOauth.expiresAt,
+            providerExpiresAt: desired.expiresAt,
+          },
+          'Replacing an older Keychain OAuth refresh with the newer provider credentials',
+        );
+        const merged = mergeClaudeKeychainPayload(existingJson, desired);
+        if (merged !== null) await this.write(service, merged);
+        await this.writeOwnership(
+          service,
+          options.providerId,
+          desiredFingerprint,
+        );
+        return desired;
+      }
+
+      throw new MacosKeychainCredentialConflictError();
     });
   }
 
