@@ -3233,6 +3233,26 @@ export function updateProviderOAuthCredentialsIfCurrent(
 }
 
 /**
+ * The login (`claudeOAuthGrantId`) of a provider's Claude OAuth credential
+ * while it still holds exactly `expected`: null for one stored before logins
+ * were tracked. Undefined once the provider holds anything else, so a later
+ * sign-in is never attributed to `expected`.
+ */
+export function providerOAuthGrantIdIfCurrent(
+  id: string,
+  expected: ClaudeOAuthCredentials,
+): string | null | undefined {
+  const state = readStoredStateV4();
+  if (!state?.providers.some((provider) => provider.id === id)) {
+    return undefined;
+  }
+  const idx = findProviderHoldingOAuth(state.providers, id, expected);
+  return idx < 0
+    ? undefined
+    : (state.providers[idx].claudeOAuthGrantId ?? null);
+}
+
+/**
  * Record a terminal refresh rejection, but only while the provider still
  * holds the credential that was rejected: after a concurrent rotation or an
  * administrator update the old token is expected to fail.
