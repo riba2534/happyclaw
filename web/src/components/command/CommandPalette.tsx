@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { ChevronDown } from 'lucide-react';
 import {
+  Command,
   CommandEmpty,
   CommandGroup,
   CommandInput,
@@ -8,7 +10,6 @@ import {
   CommandList,
   CommandShortcut,
 } from '@/components/ui/command';
-import { Command } from '@/components/ui/command';
 import {
   Dialog,
   DialogContent,
@@ -16,7 +17,6 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useIsPhone } from '../layout/phone';
-import { defaultFilter } from 'cmdk';
 import { Kbd } from '@/components/ui/kbd';
 import { Shortcut } from '@/components/common/Shortcut';
 import { useAuthStore } from '../../stores/auth';
@@ -32,7 +32,9 @@ import { useIsSingleUserHost } from '../../lib/deployment-mode';
 import { getSettingsSections } from '../settings/SettingsNav';
 import {
   buildCommandGroups,
+  rankCommandGroups,
   type CommandAction,
+  type CommandGroupSpec,
 } from '../../lib/command-items';
 import {
   enterWorkspace,
@@ -77,8 +79,12 @@ export function CommandPalette({
   const setCreateWorkspaceOpen = useShellStore((s) => s.setCreateWorkspaceOpen);
   const { theme, colorScheme, setTheme, setColorScheme } = useTheme();
   const [search, setSearch] = useState('');
+  const [limits, setLimits] = useState<Record<string, number>>({});
   useEffect(() => {
-    if (!open) setSearch('');
+    if (!open) {
+      setSearch('');
+      setLimits({});
+    }
   }, [open]);
   const { startNewConversation } = useNewConversation();
 
@@ -93,6 +99,7 @@ export function CommandPalette({
   }, [open, currentGroup, groups, loadAgents]);
 
   const commandGroups = useMemo(() => {
+    if (!open) return [];
     const isAdmin = user?.role === 'admin';
     const isGuest = user?.role === 'guest';
     const canManageUsers = !singleUserHost && hasPermission('manage_users');
@@ -125,6 +132,7 @@ export function CommandPalette({
       }))
       .filter((group) => group.items.length > 0);
   }, [
+    open,
     isPhone,
     agents,
     currentSession,
@@ -137,41 +145,11 @@ export function CommandPalette({
     user?.role,
   ]);
 
-  // The palette ranks items itself and hands cmdk only what is shown: cmdk
-  // mounts and scores every item it is given, and opening with 200
-  // workspaces took ~700ms at 4x CPU throttle. Before a query, workspaces and
-  // sessions are a short slice; with one, each group keeps its best matches,
-  // ordered as cmdk would (by score, best group first).
-  const shownGroups = useMemo(() => {
-    const query = search.trim();
-    if (!query) {
-      return commandGroups.map((group) =>
-        group.heading === '工作区' || group.heading === '会话'
-          ? { ...group, items: group.items.slice(0, EMPTY_QUERY_LIMIT) }
-          : group,
-      );
-    }
-    return commandGroups
-      .map((group) => {
-        const matches = group.items
-          .map((item) => ({
-            item,
-            score: defaultFilter(
-              [item.label, ...item.keywords].join(' '),
-              query,
-            ),
-          }))
-          .filter((match) => match.score > 0)
-          .sort((a, b) => b.score - a.score);
-        return {
-          heading: group.heading,
-          best: matches[0]?.score ?? 0,
-          items: matches.slice(0, SEARCH_LIMIT).map((match) => match.item),
-        };
-      })
-      .filter((group) => group.items.length > 0)
-      .sort((a, b) => b.best - a.best);
-  }, [commandGroups, search]);
+  // cmdk mounts every item it receives. Page the ranked groups independently.
+  const ranked = useMemo(
+    () => rankCommandGroups(commandGroups, search),
+    [commandGroups, search],
+  );
 
   const run = (action: CommandAction) => {
     onOpenChange(false);
@@ -223,6 +201,65 @@ export function CommandPalette({
     }
   };
 
+  const renderGroup = ({ heading, items }: CommandGroupSpec) => {
+    const shortList = heading === '工作区' || heading === '会话';
+    const initial = shortList ? EMPTY_QUERY_LIMIT : items.length;
+    const limit = limits[heading] ?? (search.trim() ? SEARCH_LIMIT : initial);
+    const expand = () =>
+      setLimits((prev) => ({ ...prev, [heading]: limit + SEARCH_LIMIT }));
+    return (
+      <CommandGroup key={heading} heading={heading}>
+        {items.slice(0, limit + 1).map((item, index) => {
+          // Keep the first hidden option's identity so Enter leaves the
+          // keyboard selection on the first newly revealed result.
+          if (index === limit) {
+            return (
+              <CommandItem
+                key={item.id}
+                value={item.id}
+                onSelect={expand}
+                className="text-muted-foreground"
+              >
+                <ChevronDown />
+                显示更多{heading}（{items.length - limit}）
+              </CommandItem>
+            );
+          }
+          return (
+            <CommandItem
+              key={item.id}
+              value={item.id}
+              className={item.excerpt ? 'h-14 phone:h-14' : undefined}
+              onSelect={() => run(item.action)}
+            >
+              <item.icon />
+              <span className="min-w-0 flex-1">
+                <span className="flex items-baseline gap-2.5">
+                  <span className="min-w-0 truncate">{item.label}</span>
+                  {item.hint && (
+                    <span className="max-w-[45%] truncate text-caption text-faint-foreground">
+                      {item.hint}
+                    </span>
+                  )}
+                </span>
+                {item.excerpt && (
+                  <span className="block truncate text-caption text-muted-foreground">
+                    {item.excerpt}
+                  </span>
+                )}
+              </span>
+              {item.shortcut && !isPhone && (
+                <CommandShortcut>
+                  <Shortcut keys={item.shortcut} />
+                </CommandShortcut>
+              )}
+            </CommandItem>
+          );
+        })}
+      </CommandGroup>
+    );
+  };
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {/* On a phone a bottom sheet nearly the height of the visible
@@ -236,42 +273,23 @@ export function CommandPalette({
         <DialogDescription className="sr-only">
           搜索页面、工作区、会话或操作
         </DialogDescription>
-        {/* shownGroups matches on labels and keywords only, never on ids. */}
-        <Command loop shouldFilter={false}>
+        <Command loop shouldFilter={false} label="搜索页面、工作区、会话或操作">
           <CommandInput
             value={search}
-            onValueChange={setSearch}
+            onValueChange={(value) => {
+              setSearch(value);
+              setLimits({});
+            }}
             placeholder="搜索页面、工作区、会话或操作…"
             enterKeyHint="go"
             trailing={isPhone ? undefined : <Kbd>Esc</Kbd>}
           />
-          <CommandList className="phone:max-h-none phone:flex-1">
+          <CommandList
+            label="搜索结果"
+            className="phone:max-h-none phone:flex-1"
+          >
             <CommandEmpty>没有找到匹配的结果</CommandEmpty>
-            {shownGroups.map((group) => (
-              <CommandGroup key={group.heading} heading={group.heading}>
-                {group.items.map((item) => (
-                  <CommandItem
-                    key={item.id}
-                    value={item.id}
-                    keywords={[item.label, ...item.keywords]}
-                    onSelect={() => run(item.action)}
-                  >
-                    <item.icon />
-                    <span className="min-w-0 truncate">{item.label}</span>
-                    {item.hint && (
-                      <span className="min-w-0 truncate text-caption text-faint-foreground">
-                        {item.hint}
-                      </span>
-                    )}
-                    {item.shortcut && !isPhone && (
-                      <CommandShortcut>
-                        <Shortcut keys={item.shortcut} />
-                      </CommandShortcut>
-                    )}
-                  </CommandItem>
-                ))}
-              </CommandGroup>
-            ))}
+            {ranked.map(renderGroup)}
           </CommandList>
           <div className="flex h-9 shrink-0 items-center gap-4 border-t phone:hidden border-surface-border px-4 text-caption text-muted-foreground">
             <span className="flex items-center gap-1.5">
