@@ -1,11 +1,13 @@
 import {
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
   useMemo,
   useCallback,
   memo,
+  type Ref,
 } from 'react';
 import { elementScroll, useVirtualizer } from '@tanstack/react-virtual';
 import { toast } from 'sonner';
@@ -53,12 +55,26 @@ import type { WorkMode } from '../../work-items';
 import { sessionJidOf } from '../../lib/session-jid';
 import { DelegatedTaskCards } from './DelegatedTaskCards';
 import { lastPersonMessageAt } from '../../lib/multitask';
+import { preloadedComponent } from '../../lib/preloaded-component';
+
+const { Component: MessageSearchDialog } = preloadedComponent(
+  () =>
+    import('./MessageSearchDialog').then((m) => ({
+      default: m.MessageSearchDialog,
+    })),
+  () => null,
+);
+
+export interface MessageListHandle {
+  openSearch: () => void;
+}
 
 interface MessageListProps {
+  ref?: Ref<MessageListHandle>;
   messages: Message[];
   loading: boolean;
   hasMore: boolean;
-  onLoadMore: () => void;
+  onLoadMore: () => void | Promise<void>;
   /** Increment to force scroll to bottom (e.g. after sending a message) */
   scrollTrigger?: number;
   /** The workspace of the session shown */
@@ -150,10 +166,11 @@ const JUMP_BUTTON_CLASS =
 // Memoized: ChatView re-renders for dialogs, panels and run status; the
 // transcript and composer only need to when their own props change.
 export const MessageList = memo(function MessageList({
+  ref,
   messages,
   loading,
   hasMore,
-  onLoadMore,
+  onLoadMore: fetchOlder,
   scrollTrigger,
   groupJid,
   isWaiting,
@@ -165,6 +182,26 @@ export const MessageList = memo(function MessageList({
   interactionMode = 'assistant',
   workMode = 'single',
 }: MessageListProps) {
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  useImperativeHandle(
+    ref,
+    () => ({ openSearch: () => setSearchOpen(true) }),
+    [],
+  );
+  useEffect(() => {
+    if (!highlightedId) return;
+    const timer = window.setTimeout(() => setHighlightedId(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [highlightedId]);
+
+  // The transcript edge and the search dialog can request the same page.
+  const olderPage = useRef<Promise<void> | null>(null);
+  const onLoadMore = useCallback(() => {
+    return (olderPage.current ??= Promise.resolve(fetchOlder()).finally(() => {
+      olderPage.current = null;
+    }));
+  }, [fetchOlder]);
   const { mode: displayMode } = useDisplayMode();
   const thinkingCache = useChatStore((s) => s.thinkingCache ?? {});
   const thinkingDurationCache = useChatStore(
@@ -489,6 +526,16 @@ export const MessageList = memo(function MessageList({
     return items;
   }, [timelineMessages, hasWorkflowCard, today]);
 
+  const searchableMessages = useMemo(
+    () =>
+      searchOpen
+        ? flatMessages.flatMap((item) =>
+            item.type === 'message' ? [item.content] : [],
+          )
+        : null,
+    [searchOpen, flatMessages],
+  );
+
   // A finished reply replaces its streaming block in one store update (the
   // block is held, settled, until the final message arrives). The new row is
   // seeded with the block's measured height instead of the length estimate,
@@ -513,13 +560,12 @@ export const MessageList = memo(function MessageList({
     pinned: boolean;
   } | null>(null);
   const swappedIdRef = useRef<string | null>(null);
-  // The swapped-in row keeps the streaming block's place on screen briefly.
+  // Keep a row in place while freshly mounted neighbours correct their heights.
   const anchorHoldRef = useRef<{
     id: string;
     anchorTop: number;
-    until: number;
   } | null>(null);
-  const SWAP_ANCHOR_HOLD_MS = 400;
+  const ANCHOR_HOLD_MS = 400;
   /** How long after a resize pin a scroll event landing there is still layout. */
   const RESIZE_PIN_WINDOW_MS = 300;
   const applyAnchorHold = useCallback(() => {
@@ -538,6 +584,21 @@ export const MessageList = memo(function MessageList({
     layoutScrollTopRef.current = parent.scrollTop + delta;
     parent.scrollTop += delta;
   }, []);
+  const holdMessagePosition = useCallback(
+    (id: string, anchorTop: number) => {
+      const hold = { id, anchorTop };
+      anchorHoldRef.current = hold;
+      const until = Date.now() + ANCHOR_HOLD_MS;
+      const keepAnchor = () => {
+        if (!parentRef.current || anchorHoldRef.current !== hold) return;
+        applyAnchorHold();
+        if (Date.now() < until) requestAnimationFrame(keepAnchor);
+        else anchorHoldRef.current = null;
+      };
+      keepAnchor();
+    },
+    [applyAnchorHold],
+  );
   const committedStreamRef = useRef({
     hasLive,
     hasSettled,
@@ -871,7 +932,9 @@ export const MessageList = memo(function MessageList({
     // An older page only prepends; the newest row stays the same.
     if (!grew || lastId === previousLastId) return;
     if (scrollStateRef.current.autoScroll) {
-      requestAnimationFrame(() => pinToBottom());
+      requestAnimationFrame(() => {
+        if (scrollStateRef.current.autoScroll) pinToBottom();
+      });
       return;
     }
     let from = -1;
@@ -896,6 +959,7 @@ export const MessageList = memo(function MessageList({
   // 外部触发滚到底部（发送消息后）
   useEffect(() => {
     if (scrollTrigger && scrollTrigger > 0) {
+      anchorHoldRef.current = null;
       setPinned(true);
       requestAnimationFrame(() => pinToBottom());
     }
@@ -1168,20 +1232,8 @@ export const MessageList = memo(function MessageList({
       return;
     }
     if (swap.anchorTop === null) return;
-    const hold = {
-      id: swap.id,
-      anchorTop: swap.anchorTop,
-      until: Date.now() + SWAP_ANCHOR_HOLD_MS,
-    };
-    anchorHoldRef.current = hold;
-    const keepAnchor = () => {
-      if (anchorHoldRef.current !== hold) return;
-      applyAnchorHold();
-      if (Date.now() < hold.until) requestAnimationFrame(keepAnchor);
-      else anchorHoldRef.current = null;
-    };
-    keepAnchor();
-  }, [flatMessages, applyAnchorHold]);
+    holdMessagePosition(swap.id, swap.anchorTop);
+  }, [flatMessages, holdMessagePosition]);
   // Rows that measure during the swap commit re-render synchronously before
   // paint; re-anchor in that commit too, not a frame later.
   useLayoutEffect(() => {
@@ -1249,6 +1301,7 @@ export const MessageList = memo(function MessageList({
   const scrollToTop = useCallback(() => {
     const parent = parentRef.current;
     if (!parent) return;
+    anchorHoldRef.current = null;
     releasePin(false);
     if (parent.scrollTop > 0) setPinned(false);
     if (prefersReducedMotion()) {
@@ -1263,9 +1316,29 @@ export const MessageList = memo(function MessageList({
   }, [releasePin, setPinned]);
 
   const scrollToBottom = useCallback(() => {
+    anchorHoldRef.current = null;
     setPinned(true);
     pinToBottom();
   }, [pinToBottom, setPinned]);
+
+  const jumpToMessage = (id: string) => {
+    setSearchOpen(false);
+    // Older pages and day labels can change the index while searching.
+    const index = flatMessages.findIndex(
+      (item) => item.type === 'message' && item.content.id === id,
+    );
+    const parent = parentRef.current;
+    const content = contentRef.current;
+    if (index < 0 || !parent || !content) return;
+    releasePin(false);
+    setPinned(false);
+    virtualizer.scrollToIndex(index, { align: 'start' });
+    // Align below the floating phone header, including the normal top inset.
+    holdMessagePosition(id, parseFloat(getComputedStyle(content).paddingTop));
+    if (parent.scrollHeight - parent.clientHeight - parent.scrollTop < 10)
+      setPinned(true);
+    setHighlightedId(id);
+  };
 
   const showScrollButtons = timelineMessages.length > 0;
 
@@ -1455,6 +1528,11 @@ export const MessageList = memo(function MessageList({
                     ref={virtualizer.measureElement}
                     data-index={virtualItem.index}
                     data-message-id={message.id}
+                    className={
+                      highlightedId === message.id
+                        ? 'rounded-xl bg-primary/10 ring-2 ring-primary/25'
+                        : undefined
+                    }
                   >
                     <ErrorBoundary>
                       <MessageBubble
@@ -1544,6 +1622,17 @@ export const MessageList = memo(function MessageList({
           </div>
         </div>
       </div>
+
+      {searchableMessages && (
+        <MessageSearchDialog
+          open
+          messages={searchableMessages}
+          hasMore={hasMore}
+          onLoadMore={onLoadMore}
+          onClose={() => setSearchOpen(false)}
+          onJump={jumpToMessage}
+        />
+      )}
 
       {/* Floating scroll buttons */}
       {showScrollButtons && (
