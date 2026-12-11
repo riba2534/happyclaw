@@ -153,6 +153,57 @@ describe('getLatestMessagePreviewPerChat', () => {
         .get('web:gamma')?.content,
     ).toBe('newer');
   });
+
+  test('skips hidden inputs and notices before choosing each chat’s latest preview', () => {
+    const inputs = [
+      ...(['queued', 'promoting', 'cancelled', 'subsumed'] as const).map(
+        (deliveryStatus) => ({ sender: 'u', meta: { deliveryStatus } }),
+      ),
+      ...(
+        [
+          'automation_prompt',
+          'work_item_input',
+          'input_rejection_warning',
+          'provider_fallback_notice',
+          'scheduled_task_prompt',
+          'scheduled_task_result',
+        ] as const
+      ).map((sourceKind) => ({ sender: 'u', meta: { sourceKind } })),
+      { sender: '__billing__', meta: {} },
+      { sender: '__system__', meta: {} },
+    ];
+    const jids = inputs.map(({ sender, meta }, i) => {
+      const jid = 'web:preview-' + i;
+      db.ensureChatExists(jid);
+      db.storeMessageDirect(
+        'a',
+        jid,
+        'u',
+        'U',
+        'visible',
+        '2026-01-01',
+        false,
+        {
+          meta: { deliveryStatus: 'released' },
+        },
+      );
+      db.storeMessageDirect(
+        'b',
+        jid,
+        sender,
+        'U',
+        'hidden',
+        '2026-01-02',
+        false,
+        { meta },
+      );
+      return jid;
+    });
+    const preview = db.getLatestMessagePreviewPerChat(jids);
+    for (const jid of jids) {
+      expect(preview.get(jid)?.content).toBe('visible');
+    }
+  });
 });
 
 describe('batched session-list lookups', () => {

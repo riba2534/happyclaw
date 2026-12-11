@@ -1,7 +1,9 @@
 import type { Message } from '../stores/chat';
 import { getPresentedMessageContent } from './message-presentation';
-import { getMessageDisplayTimestamp } from './message-timeline';
-import { isSyntheticInput } from './multitask';
+import {
+  getMessageDisplayTimestamp,
+  isSearchableMessage,
+} from './message-timeline';
 
 interface SearchEntry {
   id: string;
@@ -10,14 +12,6 @@ interface SearchEntry {
   text: string;
   folded: string;
 }
-
-// Notices and retired scheduled tasks can also occur in older transcripts.
-const NON_CHAT_SOURCES = new Set([
-  'input_rejection_warning',
-  'provider_fallback_notice',
-  'scheduled_task_prompt',
-  'scheduled_task_result',
-]);
 
 function singleLine(text: string) {
   return text.trim().replace(/\s+/g, ' ');
@@ -33,14 +27,7 @@ export function indexMessages(messages: readonly Message[]): SearchEntry[] {
   const entries: SearchEntry[] = [];
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
-    if (
-      message.sender === '__system__' ||
-      message.sender === '__billing__' ||
-      isSyntheticInput(message.source_kind) ||
-      NON_CHAT_SOURCES.has(message.source_kind ?? '')
-    ) {
-      continue;
-    }
+    if (!isSearchableMessage(message)) continue;
     const text =
       singleLine(getPresentedMessageContent(message)) ||
       (message.attachments && message.attachments !== '[]' ? '[附件]' : '');
