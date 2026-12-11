@@ -19,6 +19,7 @@ import {
 import { useIsPhone } from '../layout/phone';
 import { Kbd } from '@/components/ui/kbd';
 import { Shortcut } from '@/components/common/Shortcut';
+import { SHORTCUTS } from '@/lib/shortcuts';
 import { useAuthStore } from '../../stores/auth';
 import { useBillingStore } from '../../stores/billing';
 import { useChatStore } from '../../stores/chat';
@@ -265,7 +266,7 @@ export function CommandPalette({
       {/* On a phone a bottom sheet nearly the height of the visible
           viewport, its search focused like a single-field prompt. */}
       <DialogContent
-        showCloseButton={false}
+        showCloseButton={isPhone}
         autoFocusOnPhone
         className="top-[18%] translate-y-0 gap-0 overflow-hidden rounded-xl p-0 sm:max-w-xl phone:h-[calc(var(--vvh,100dvh)-3rem)] phone:grid-rows-[minmax(0,1fr)]"
       >
@@ -273,7 +274,13 @@ export function CommandPalette({
         <DialogDescription className="sr-only">
           搜索页面、工作区、会话或操作
         </DialogDescription>
-        <Command loop shouldFilter={false} label="搜索页面、工作区、会话或操作">
+        {/* Leave Ctrl+K to the global toggle instead of cmdk's move-up binding. */}
+        <Command
+          loop
+          vimBindings={false}
+          shouldFilter={false}
+          label="搜索页面、工作区、会话或操作"
+        >
           <CommandInput
             value={search}
             onValueChange={(value) => {
@@ -282,6 +289,7 @@ export function CommandPalette({
             }}
             placeholder="搜索页面、工作区、会话或操作…"
             enterKeyHint="go"
+            className="phone:pr-8"
             trailing={isPhone ? undefined : <Kbd>Esc</Kbd>}
           />
           <CommandList
@@ -302,7 +310,7 @@ export function CommandPalette({
               打开
             </span>
             <span className="ml-auto flex items-center gap-1.5">
-              <Shortcut keys="mod+k" />
+              <Shortcut keys={SHORTCUTS.commandPalette} />
               打开/关闭
             </span>
           </div>

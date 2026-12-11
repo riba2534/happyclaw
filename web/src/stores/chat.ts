@@ -1451,7 +1451,7 @@ interface ChatState {
     jid: string,
     agentId: string,
     loadMore?: boolean,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   hydrateAgentMessages: (jid: string, agentId: string) => Promise<void>;
   sendAgentMessage: (
     jid: string,
@@ -4986,8 +4986,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
           data.hasMore,
         );
       }
+      return true;
     } catch (err) {
       set({ error: extractErrorMessage(err) });
+      return false;
     } finally {
       if (announced && --announced.loads === 0) {
         announcedDuringLoad.delete(agentId);

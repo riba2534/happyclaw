@@ -23,7 +23,7 @@ interface MessageSearchDialogProps {
   open: boolean;
   messages: readonly Message[];
   hasMore: boolean;
-  onLoadMore: () => Promise<void>;
+  onLoadMore: () => Promise<boolean>;
   onClose: () => void;
   onJump: (messageId: string) => void;
 }
@@ -53,18 +53,16 @@ export function MessageSearchDialog({
   const isPhone = useIsPhone();
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState(PAGE_SIZE);
-  const [loading, setLoading] = useState(false);
+  const [pageState, setPageState] = useState<'idle' | 'loading' | 'failed'>(
+    'idle',
+  );
   const entries = useMemo(() => indexMessages(messages), [messages]);
   const hits = useMemo(() => searchMessages(entries, query), [entries, query]);
   const searching = !!query.trim();
 
   async function loadEarlier() {
-    setLoading(true);
-    try {
-      await onLoadMore();
-    } finally {
-      setLoading(false);
-    }
+    setPageState('loading');
+    setPageState((await onLoadMore()) ? 'idle' : 'failed');
   }
 
   return (
@@ -130,9 +128,13 @@ export function MessageSearchDialog({
           </CommandList>
         </Command>
         <div className="flex min-h-10 items-center justify-between gap-2 border-t border-surface-border pr-2 pl-4 text-caption text-muted-foreground phone:min-h-12">
-          <span>
-            {hasMore ? '仅查找本会话已加载的消息' : '已加载本会话全部消息'}
-          </span>
+          {pageState === 'failed' && hasMore ? (
+            <span role="alert" className="text-error">
+              加载失败，请重试
+            </span>
+          ) : (
+            <span>仅查找本会话已加载的消息</span>
+          )}
           {hits.length > limit ? (
             <Button
               type="button"
@@ -147,10 +149,10 @@ export function MessageSearchDialog({
               type="button"
               variant="ghost"
               size="sm"
-              disabled={loading}
+              disabled={pageState === 'loading'}
               onClick={loadEarlier}
             >
-              {loading ? '加载中…' : '加载更早的消息'}
+              {pageState === 'loading' ? '加载中…' : '加载更早的消息'}
             </Button>
           ) : null}
         </div>

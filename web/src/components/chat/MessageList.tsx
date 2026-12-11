@@ -74,7 +74,7 @@ interface MessageListProps {
   messages: Message[];
   loading: boolean;
   hasMore: boolean;
-  onLoadMore: () => void | Promise<void>;
+  onLoadMore: () => Promise<boolean>;
   /** Increment to force scroll to bottom (e.g. after sending a message) */
   scrollTrigger?: number;
   /** The workspace of the session shown */
@@ -196,9 +196,9 @@ export const MessageList = memo(function MessageList({
   }, [highlightedId]);
 
   // The transcript edge and the search dialog can request the same page.
-  const olderPage = useRef<Promise<void> | null>(null);
+  const olderPage = useRef<Promise<boolean> | null>(null);
   const onLoadMore = useCallback(() => {
-    return (olderPage.current ??= Promise.resolve(fetchOlder()).finally(() => {
+    return (olderPage.current ??= fetchOlder().finally(() => {
       olderPage.current = null;
     }));
   }, [fetchOlder]);
@@ -1099,11 +1099,15 @@ export const MessageList = memo(function MessageList({
    * over it): the lines that were there stay in sight, the top gives way.
    * Not for a reader at the bottom, who follows the end anyway.
    */
-  const keepReadingAbove = useCallback((px: number) => {
-    const parent = parentRef.current;
-    if (!parent || scrollStateRef.current.autoScroll) return;
-    parent.scrollTop += px;
-  }, []);
+  const keepReadingAbove = useCallback(
+    (px: number) => {
+      const parent = parentRef.current;
+      // The search field's keyboard covers the dialog, not the reader.
+      if (!parent || searchOpen || scrollStateRef.current.autoScroll) return;
+      parent.scrollTop += px;
+    },
+    [searchOpen],
+  );
   // iOS does not resize the page for the keyboard: it covers it, and the dock
   // and the list's bottom room grow by --keyboard-inset. Read here without a
   // React render; a frame later, once that room is laid out.
@@ -1530,7 +1534,7 @@ export const MessageList = memo(function MessageList({
                     data-message-id={message.id}
                     className={
                       highlightedId === message.id
-                        ? 'rounded-xl bg-primary/10 ring-2 ring-primary/25'
+                        ? 'before:pointer-events-none before:absolute before:-inset-x-2 before:-top-2 before:bottom-2 before:-z-10 before:rounded-xl before:bg-primary/10 before:ring-1 before:ring-primary/25'
                         : undefined
                     }
                   >

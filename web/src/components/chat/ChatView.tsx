@@ -882,9 +882,9 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
   // Stable handlers for the memoized transcript and composer: this view also
   // re-renders for dialogs, panels and run status, which must not re-render
   // a long transcript or the composer.
-  const loadMoreActiveAgent = useStableCallback(async () => {
-    if (sessionId) await loadAgentMessages(groupJid, sessionId, true);
-  });
+  const loadMoreActiveAgent = useStableCallback(async () =>
+    sessionId ? loadAgentMessages(groupJid, sessionId, true) : false,
+  );
   const sendActiveAgent = useStableCallback(handleActiveAgentSend);
   const stopActiveAgent = useStableCallback(() =>
     sessionJid ? interruptQuery(sessionJid) : false,

@@ -239,12 +239,25 @@ test('message search dismisses without moving the transcript and stays scoped to
 }) => {
   await openHarness(page, { n: '60' });
   await settledAtBottom(page);
+  await scrollTranscriptTo(page, (await metrics(page)).top - 2200);
+  await expect(bottomButton(page)).toBeVisible();
+  const before = await firstVisibleRow(page);
   const dialog = await openSearch(page, isMobile);
   await dialog.getByRole('combobox').fill('第 16 条提问');
-  if (isMobile) await page.goBack();
-  else await page.keyboard.press('Escape');
+  if (isMobile) {
+    // Android's software keyboard shrinks the viewport under the dialog.
+    const view = page.viewportSize()!;
+    await page.setViewportSize({ ...view, height: view.height - 300 });
+    await expect
+      .poll(() => page.evaluate(() => window.innerHeight))
+      .toBe(view.height - 300);
+    await page.setViewportSize(view);
+    await page.goBack();
+  } else await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
-  expect((await metrics(page)).gap).toBeLessThan(24);
+  await expect
+    .poll(() => rowOffset(page, before.text))
+    .toBeCloseTo(before.y, 0);
   await openSearch(page, isMobile);
   await expect(dialog.getByRole('combobox')).toHaveValue('');
   await harness(page, 'switchTo', 'web:e2e-scroll-other');

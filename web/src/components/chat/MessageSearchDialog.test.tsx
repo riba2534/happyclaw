@@ -13,7 +13,7 @@ import { MessageSearchDialog } from './MessageSearchDialog';
 let root: Root;
 const jump = vi.fn();
 const close = vi.fn();
-const loadMore = vi.fn<() => Promise<void>>();
+const loadMore = vi.fn<() => Promise<boolean>>();
 const question: Message = {
   id: 'question',
   chat_jid: 'web:main#agent:s',
@@ -94,9 +94,9 @@ test('opens on questions and lets the keyboard jump to a matching reply', async 
 });
 
 test('keeps the search active while explicitly loading an earlier page', async () => {
-  let finish: () => void;
+  let finish: (ok: boolean) => void;
   loadMore.mockReturnValue(
-    new Promise<void>((resolve) => {
+    new Promise<boolean>((resolve) => {
       finish = resolve;
     }),
   );
@@ -108,13 +108,21 @@ test('keeps the search active while explicitly loading an earlier page', async (
   expect(load.textContent).toBe('加载更早的消息');
   await act(async () => load.click());
   expect(load.disabled).toBe(true);
-  await act(async () => finish());
+  await act(async () => finish(false));
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+    '加载失败',
+  );
+  expect(load.disabled).toBe(false);
+  expect(input.value).toBe('早期');
+  loadMore.mockResolvedValueOnce(true);
+  await act(async () => load.click());
+  expect(document.querySelector('[role="alert"]')).toBeNull();
   await render([{ ...question, id: 'old', content: '早期记录' }, question]);
   expect(input.value).toBe('早期');
   expect(options()).toHaveLength(1);
   await act(async () => options()[0].click());
   expect(jump).toHaveBeenCalledWith('old');
-  expect(loadMore).toHaveBeenCalledTimes(1);
+  expect(loadMore).toHaveBeenCalledTimes(2);
 });
 
 test('mounts a small first batch and still finds matches outside it', async () => {
