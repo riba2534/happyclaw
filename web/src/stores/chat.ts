@@ -742,6 +742,36 @@ function noteAnnounced(agentId: string, message: Message): void {
   announcedDuringLoad.get(agentId)?.messages.push(message);
 }
 
+// A page (or its local snapshot) may already contain a message when a
+// withdrawal arrives. Replay only changes seen during that particular read.
+type HistoryEdit = (messages: Message[]) => Message[];
+const historyReads = new Set<{ chatJid: string; edits: HistoryEdit[] }>();
+
+function noteHistoryEdit(chatJid: string, edit: HistoryEdit) {
+  for (const read of historyReads) {
+    if (read.chatJid === chatJid) read.edits.push(edit);
+  }
+}
+
+async function readHistory<T extends { messages: Message[] } | null>(
+  chatJid: string,
+  request: Promise<T>,
+): Promise<T> {
+  const edits: HistoryEdit[] = [];
+  const read = { chatJid, edits };
+  historyReads.add(read);
+  try {
+    const page = await request;
+    if (!page || edits.length === 0) return page;
+    return {
+      ...page,
+      messages: edits.reduce((rows, edit) => edit(rows), page.messages),
+    };
+  } finally {
+    historyReads.delete(read);
+  }
+}
+
 function noteConversationViewed(jid: string, agentId: string) {
   const key = sessionJidOf(jid, agentId);
   viewedConversations.delete(key);
@@ -2176,6 +2206,7 @@ function patchFollowUpMessages(
   };
   const agentId = sessionIdOf(chatJid);
   if (!agentId) return {};
+  if (transition || items.length) noteHistoryEdit(chatJid, apply);
   const announced = announcedDuringLoad.get(agentId);
   if (announced) announced.messages = apply(announced.messages);
   const existing = s.agentMessages[agentId] || [];
@@ -3568,6 +3599,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const jid = workspaceJidOf(chatJid);
     const agentId = sessionIdOf(chatJid);
     if (!agentId || (!transition && !items.length)) return;
+    // A recall also invalidates the offline copy, even for an evicted chat.
+    if (transition?.delivery_status === 'cancelled') {
+      void deleteAgentMessageSnapshot(jid, agentId);
+    }
     const { agents, agentMessages, loadAgents } = get();
     const missing =
       transition &&
@@ -3720,6 +3755,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const workspaceJid = workspaceJidOf(messageChatJid);
     const kept = (message: Message) =>
       message.id !== messageId || message.chat_jid !== messageChatJid;
+    noteHistoryEdit(messageChatJid, (messages) => messages.filter(kept));
     const announced = announcedDuringLoad.get(agentId);
     if (announced) announced.messages = announced.messages.filter(kept);
 
@@ -4816,6 +4852,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // one request instead of fetching it twice.
     const inFlight = loadAgentsInFlight.get(jid);
     if (inFlight && !opts?.force) return inFlight;
+    const before = new Map(
+      get().agents[jid]?.map((a) => [a.id, a.latest_message]),
+    );
     const request = (async () => {
       try {
         const data = await api.get<{ agents: AgentInfo[] }>(
@@ -4837,6 +4876,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
             )
             .map((a) => {
               const prev = previous.get(a.id);
+              // A newer live preview arrived after this list was requested.
+              const latest = prev?.latest_message;
+              if (
+                latest &&
+                latest !== before.get(a.id) &&
+                (!a.latest_message ||
+                  latest.timestamp >= a.latest_message.timestamp)
+              ) {
+                a = {
+                  ...a,
+                  latest_message: latest,
+                  last_active_at: prev.last_active_at,
+                };
+              }
               return prev?.title_generating &&
                 a.title_generating === undefined &&
                 prev.name === a.name
@@ -5026,8 +5079,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ? { before: String(before), limit: '50', agentId }
             : { limit: '50', agentId },
       );
-      const data = await api.get<{ messages: Message[]; hasMore: boolean }>(
-        `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
+      const data = await readHistory(
+        sessionJidOf(jid, agentId),
+        api.get<{ messages: Message[]; hasMore: boolean }>(
+          `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
+        ),
       );
       forgetSendsSeenIn(sessionJidOf(jid, agentId), data.messages);
       const sorted = [...data.messages].reverse();
@@ -5091,7 +5147,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (Object.prototype.hasOwnProperty.call(get().agentMessages, agentId)) {
       return;
     }
-    const snapshot = await loadAgentMessageSnapshot(jid, agentId);
+    const snapshot = await readHistory(
+      sessionJidOf(jid, agentId),
+      loadAgentMessageSnapshot(jid, agentId),
+    );
     if (!snapshot || snapshot.messages.length === 0) return;
     // Re-check after the async IDB read: clearHistory, network load, or delete
     // may have run while we were awaiting.
@@ -5260,8 +5319,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
         params.set('after', lastTs);
       }
 
-      const data = await api.get<{ messages: Message[] }>(
-        `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
+      const data = await readHistory(
+        sessionJidOf(jid, agentId),
+        api.get<{ messages: Message[] }>(
+          `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
+        ),
       );
       forgetSendsSeenIn(sessionJidOf(jid, agentId), data.messages);
 
