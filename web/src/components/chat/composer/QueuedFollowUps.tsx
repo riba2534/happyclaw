@@ -139,7 +139,7 @@ export const QueuedFollowUpsPanel = memo(function QueuedFollowUpsPanel({
               isLast={index === queuedFollowUps.length - 1}
               touch={touch}
               busy={actingOn.has(item.id)}
-              editing={editingFollowUpId === item.id}
+              editingFollowUpId={editingFollowUpId}
               editingFollowUpContent={editingFollowUpContent}
               handleFollowUpAction={handleFollowUpAction}
               beginEditingFollowUp={beginEditingFollowUp}
@@ -169,7 +169,7 @@ interface QueuedFollowUpRowProps {
   isLast: boolean;
   touch: boolean;
   busy: boolean;
-  editing: boolean;
+  editingFollowUpId: string | null;
   editingFollowUpContent: string;
   handleFollowUpAction: QueuedFollowUpsPanelProps['handleFollowUpAction'];
   beginEditingFollowUp: QueuedFollowUpsPanelProps['beginEditingFollowUp'];
@@ -194,7 +194,7 @@ function QueuedFollowUpRow({
   isLast,
   touch,
   busy,
-  editing,
+  editingFollowUpId,
   editingFollowUpContent,
   handleFollowUpAction,
   beginEditingFollowUp,
@@ -205,6 +205,7 @@ function QueuedFollowUpRow({
 }: QueuedFollowUpRowProps) {
   const steering = item.delivery_mode === 'steer';
   const locked = steering || item.delivery_status === 'promoting';
+  const editDisabled = busy || locked || editingFollowUpId !== null;
   const images = useMemo(
     () => parseQueuedImageAttachments(item.attachments),
     [item.attachments],
@@ -243,9 +244,10 @@ function QueuedFollowUpRow({
       <span className="mt-1.5 shrink-0 text-micro font-medium text-faint-foreground tabular-nums pointer-coarse:mt-3">
         {index + 1}
       </span>
-      {editing ? (
+      {editingFollowUpId === item.id ? (
         <div className="min-w-0 flex-1 space-y-2">
           <textarea
+            readOnly={busy}
             value={editingFollowUpContent}
             onChange={(event) => onEditChange(event.target.value)}
             onFocus={(event) => {
@@ -286,8 +288,9 @@ function QueuedFollowUpRow({
             </span>
             <button
               type="button"
+              disabled={busy}
               onClick={onCancelEdit}
-              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-10"
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:h-10"
             >
               <X className="h-3.5 w-3.5" />
               取消
@@ -352,6 +355,7 @@ function QueuedFollowUpRow({
                     {
                       label: '编辑',
                       icon: Pencil,
+                      disabled: editDisabled,
                       onSelect: () => beginEditingFollowUp(item),
                     },
                   ],
@@ -390,7 +394,7 @@ function QueuedFollowUpRow({
               </button>
               <button
                 type="button"
-                disabled={busy || locked}
+                disabled={editDisabled}
                 onClick={() => beginEditingFollowUp(item)}
                 className={ROW_ICON_BUTTON}
                 aria-label={`编辑：${label}`}

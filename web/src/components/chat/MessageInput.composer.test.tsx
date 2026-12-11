@@ -1510,7 +1510,7 @@ describe('palettes', () => {
   });
 });
 
-describe('queue on phones', () => {
+describe('queued follow-ups', () => {
   const queue: QueuedFollowUp[] = [1, 2, 3].map((n) => ({
     id: `q${n}`,
     chat_jid: 'web:g1',
@@ -1524,6 +1524,25 @@ describe('queue on phones', () => {
   }));
   const panel = () =>
     container!.querySelector('[data-testid="queued-follow-ups"]')!;
+  const editButton = (n: number) =>
+    panel().querySelector<HTMLButtonElement>(
+      `button[aria-label="编辑：排队 ${n}"]`,
+    )!;
+
+  async function editSecond() {
+    await act(async () => editButton(2).click());
+    const field = panel().querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="编辑排队消息"]',
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!.call(field, '排队 2（改过）');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    return field;
+  }
 
   test('collapses to a summary and folds back when the keyboard opens', async () => {
     env.touch = true;
@@ -1580,6 +1599,95 @@ describe('queue on phones', () => {
     ).toHaveLength(3);
   });
 
+  test('a pending save owns the editor even through repeated shortcuts and Escape', async () => {
+    const pending = deferred<boolean>();
+    const onAction = vi
+      .fn(async () => true)
+      .mockReturnValueOnce(pending.promise);
+    await render(
+      <MessageInput
+        groupJid="web:g1"
+        onSend={vi.fn()}
+        isRunning
+        queuedFollowUps={queue}
+        onFollowUpAction={onAction}
+      />,
+    );
+    const field = await editSecond();
+    expect(editButton(1).disabled).toBe(true);
+    const press = (key: string) =>
+      field.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key,
+          bubbles: true,
+          ctrlKey: key === 'Enter',
+        }),
+      );
+    await act(async () => {
+      press('Enter');
+      press('Enter');
+    });
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onAction).toHaveBeenCalledWith(queue[1], 'edit', '排队 2（改过）');
+    expect(field.readOnly).toBe(true);
+    expect(editButton(1).disabled).toBe(true);
+    expect(
+      Array.from(panel().querySelectorAll('button')).find(
+        (button) => button.textContent === '取消',
+      )?.disabled,
+    ).toBe(true);
+    await act(async () => {
+      press('Escape');
+      editButton(1).click();
+    });
+    expect(field.isConnected).toBe(true);
+    expect(field.value).toBe('排队 2（改过）');
+    await act(async () => pending.resolve(false));
+    expect(field.readOnly).toBe(false);
+    expect(field.value).toBe('排队 2（改过）');
+    expect(editButton(1).disabled).toBe(true);
+    await act(async () => {
+      press('Enter');
+    });
+    expect(onAction).toHaveBeenCalledTimes(2);
+    expect(field.isConnected).toBe(false);
+    expect(editButton(1).disabled).toBe(false);
+  });
+
+  test.each([true, false])(
+    'an item claimed mid-save recovers its edit only on failure (saved=%s)',
+    async (saved) => {
+      const pending = deferred<boolean>();
+      const view = (items: QueuedFollowUp[]) => (
+        <MessageInput
+          groupJid="web:g1"
+          onSend={vi.fn()}
+          isRunning
+          queuedFollowUps={items}
+          onFollowUpAction={() => pending.promise}
+        />
+      );
+      await render(view(queue));
+      await type('我的草稿');
+      const field = await editSecond();
+      await act(async () => {
+        field.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Enter',
+            bubbles: true,
+            metaKey: true,
+          }),
+        );
+      });
+      await render(view(queue.filter((item) => item.id !== 'q2')));
+      expect(editButton(1).disabled).toBe(true);
+      expect(text()).toBe('我的草稿');
+      await act(async () => pending.resolve(saved));
+      expect(editButton(1).disabled).toBe(false);
+      expect(text()).toBe(saved ? '我的草稿' : '我的草稿\n\n排队 2（改过）');
+    },
+  );
+
   test('an edit of an item the dispatcher claimed moves into the composer', async () => {
     const view = (items: QueuedFollowUp[], key = 'a') => (
       <MessageInput
@@ -1593,23 +1701,7 @@ describe('queue on phones', () => {
     );
     await render(view(queue));
     await type('我的草稿');
-    await act(async () => {
-      (
-        panel().querySelector(
-          'button[aria-label="编辑：排队 2"]',
-        ) as HTMLElement
-      ).click();
-    });
-    const field = panel().querySelector(
-      'textarea[aria-label="编辑排队消息"]',
-    ) as HTMLTextAreaElement;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(
-        HTMLTextAreaElement.prototype,
-        'value',
-      )!.set!.call(field, '排队 2（改过）');
-      field.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await editSecond();
 
     await render(view(queue.filter((item) => item.id !== 'q2')));
     expect(text()).toBe('我的草稿\n\n排队 2（改过）');
