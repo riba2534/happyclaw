@@ -84,6 +84,7 @@ import {
   shellQuoteEnvLines,
   writeCredentialsFile,
   buildClaudeAiOauthPayload,
+  providerOAuthGrantIdIfCurrent,
   providerToConfig,
   updateProviderOAuthCredentialsIfCurrent,
 } from './runtime-config.js';
@@ -4682,6 +4683,14 @@ export async function runHostAgent(
         effectiveOauth = await syncClaudeKeychainOAuth(resolvedSessionsDir, {
           providerId: hostSelectedProfileId ?? '',
           claudeAiOauth: effectiveOauth,
+          // Which sign-in this credential is, so a new one since the last
+          // Keychain write can replace a stale refresh left in the item.
+          grantId: hostSelectedProfileId
+            ? providerOAuthGrantIdIfCurrent(
+                hostSelectedProfileId,
+                effectiveOauth,
+              )
+            : undefined,
           folder: group.folder,
           persistRefreshedCredentials: (expected, refreshed) => {
             if (!hostSelectedProfileId) return false;

@@ -20,6 +20,10 @@ const SHARED_TMP =
   })();
 
 const spawnedRunners = vi.hoisted(() => ({ count: 0 }));
+const keychain = vi.hoisted(() => ({
+  failure: 'conflict' as 'conflict' | 'other',
+  reconciled: [] as Array<{ providerId: string; grantId?: string | null }>,
+}));
 
 vi.mock('child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('child_process')>();
@@ -87,8 +91,19 @@ vi.mock('../src/macos-keychain-credentials.js', async (importOriginal) => {
   return {
     ...real,
     removeClaudeKeychainOAuth: async () => {},
-    syncClaudeKeychainOAuth: async () => {
-      throw new real.MacosKeychainCredentialConflictError();
+    syncClaudeKeychainOAuth: async (
+      _configDir: string,
+      options: { providerId: string; grantId?: string | null },
+    ) => {
+      keychain.reconciled.push({
+        providerId: options.providerId,
+        grantId: options.grantId,
+      });
+      throw keychain.failure === 'conflict'
+        ? new real.MacosKeychainCredentialConflictError()
+        : new real.MacosKeychainCredentialError(
+            'Unable to read macOS Keychain item',
+          );
     },
   };
 });
@@ -117,8 +132,9 @@ afterAll(() => {
 });
 
 describe('host launch with a Keychain OAuth conflict', () => {
-  test('ends as a configuration failure with a hint, without starting a runner', async () => {
-    const provider = runtimeConfig.createProvider({
+  const provider = () =>
+    runtimeConfig.getProviders().find((p) => p.name === 'Official OAuth') ??
+    runtimeConfig.createProvider({
       name: 'Official OAuth',
       type: 'official',
       enabled: true,
@@ -129,8 +145,9 @@ describe('host launch with a Keychain OAuth conflict', () => {
         scopes: ['user:inference', 'user:profile'],
       },
     });
-    db.setSessionModelSelection(FOLDER, SESSION, provider.id, 'test');
 
+  async function launch(): Promise<Awaited<ReturnType<typeof runHostAgent>>> {
+    db.setSessionModelSelection(FOLDER, SESSION, provider().id, 'test');
     const existsSync = fs.existsSync.bind(fs);
     const spy = vi.spyOn(fs, 'existsSync').mockImplementation((target) => {
       const value = String(target);
@@ -143,9 +160,8 @@ describe('host launch with a Keychain OAuth conflict', () => {
       }
       return existsSync(target);
     });
-    let output: Awaited<ReturnType<typeof runHostAgent>>;
     try {
-      output = await runHostAgent(
+      return await runHostAgent(
         {
           name: 'Host Keychain conflict',
           folder: FOLDER,
@@ -164,6 +180,12 @@ describe('host launch with a Keychain OAuth conflict', () => {
     } finally {
       spy.mockRestore();
     }
+  }
+
+  test('ends as a configuration failure with a hint, without starting a runner', async () => {
+    keychain.failure = 'conflict';
+    keychain.reconciled.length = 0;
+    const output = await launch();
 
     expect(output).toMatchObject({
       status: 'error',
@@ -172,6 +194,25 @@ describe('host launch with a Keychain OAuth conflict', () => {
     expect(output.result).toContain(KEYCHAIN_OAUTH_CONFLICT_NOTICE);
     expect(KEYCHAIN_OAUTH_CONFLICT_NOTICE).toContain('重新登录');
     expect(JSON.stringify(output)).not.toContain('conflict-refresh');
+    expect(spawnedRunners.count).toBe(0);
+    // The reconcile is told which sign-in the launch credential is.
+    expect(keychain.reconciled).toEqual([
+      { providerId: provider().id, grantId: provider().claudeOAuthGrantId },
+    ]);
+    expect(provider().claudeOAuthGrantId).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  test('other Keychain failures keep their message and stay retryable', async () => {
+    keychain.failure = 'other';
+    keychain.reconciled.length = 0;
+    const output = await launch();
+
+    expect(output).toMatchObject({
+      status: 'error',
+      error: '无法安全同步 macOS Keychain OAuth 凭据，已阻止启动',
+    });
+    expect(output.error).not.toMatch(/^agent_profile_unavailable:/);
+    expect(keychain.reconciled).toHaveLength(1);
     expect(spawnedRunners.count).toBe(0);
   });
 });

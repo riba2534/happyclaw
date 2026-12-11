@@ -1193,9 +1193,13 @@ describe('previous-owner Keychain refresh harvest', () => {
 // Claude Code keeps refreshing A's leftover token there during that run. If
 // A's stored credentials change meanwhile (a new sign-in), both sides have
 // moved since HappyClaw's last confirmed write when the conversation returns
-// to A.
+// to A. Which login each side holds (the provider's claudeOAuthGrantId) tells
+// a new sign-in apart; expiry times do not.
 describe('same-provider Keychain reconcile after both sides changed', () => {
   const HOUR = 3_600_000;
+  const GRANT_A1 = 'a1a1a1a1a1a1a1a1';
+  const GRANT_A2 = 'a2a2a2a2a2a2a2a2';
+  const GRANT_B1 = 'b1b1b1b1b1b1b1b1';
   const OAUTH_A = {
     accessToken: 'sk-ant-oat01-a-login-1',
     refreshToken: 'sk-ant-ort01-a-login-1',
@@ -1218,6 +1222,13 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
     refreshToken: 'sk-ant-ort01-a-login-2',
     expiresAt: OAUTH_A.expiresAt + 9 * HOUR,
   };
+  // The host renewed A's first login (same grant) after the CLI refresh.
+  const RENEWED_A = {
+    ...OAUTH_A,
+    accessToken: 'sk-ant-oat01-a-login-1-host-renewal',
+    refreshToken: 'sk-ant-ort01-a-login-1-host-renewal',
+    expiresAt: OAUTH_A.expiresAt + 9 * HOUR,
+  };
   const OAUTH_B = {
     accessToken: 'sk-ant-oat01-b-1',
     refreshToken: 'sk-ant-ort01-b-1',
@@ -1225,9 +1236,13 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
     scopes: ['user:inference', 'user:profile'],
     subscriptionType: 'max',
   };
-  const ALL_TOKENS = [OAUTH_A, KEYCHAIN_REFRESH_A, RELOGIN_A, OAUTH_B].flatMap(
-    (oauth) => [oauth.accessToken, oauth.refreshToken],
-  );
+  const ALL_TOKENS = [
+    OAUTH_A,
+    KEYCHAIN_REFRESH_A,
+    RELOGIN_A,
+    RENEWED_A,
+    OAUTH_B,
+  ].flatMap((oauth) => [oauth.accessToken, oauth.refreshToken]);
 
   const service = claudeKeychainServiceName(CONFIG_DIR);
   const ownershipService = claudeKeychainOwnershipServiceName(CONFIG_DIR);
@@ -1239,6 +1254,7 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
   function ownership(fake: FakeKeychain): {
     providerId: string;
     credentialFingerprint: string | null;
+    grantId?: string | null;
   } {
     return JSON.parse(fake.items.get(ownershipService)!);
   }
@@ -1249,8 +1265,14 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
     );
   }
 
-  /** A launched on A, then a run on an API-key connection refreshed it. */
-  async function launchAThenCliRefresh() {
+  /**
+   * A launched on A, then a run on an API-key connection refreshed it.
+   * Launching without a grantId leaves a record as written before logins
+   * were recorded in it.
+   */
+  async function launchAThenCliRefresh(
+    firstLaunch: { grantId?: string | null } = { grantId: GRANT_A1 },
+  ) {
     const fake = new FakeKeychain();
     const store = fake.store();
     fake.items.set(
@@ -1260,6 +1282,7 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
     await store.reconcile(CONFIG_DIR, {
       providerId: 'official-a',
       claudeAiOauth: OAUTH_A,
+      ...firstLaunch,
     });
     const confirmed = ownership(fake);
     fake.items.set(
@@ -1279,7 +1302,9 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
     await store.reconcile(CONFIG_DIR, {
       providerId: 'official-a',
       claudeAiOauth: OAUTH_A,
+      grantId: GRANT_A1,
     });
+    expect(ownership(fake).grantId).toBe(GRANT_A1);
     fake.requests.length = 0;
     const persist = vi.fn(() => true);
 
@@ -1287,6 +1312,7 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
       store.reconcile(CONFIG_DIR, {
         providerId: 'official-a',
         claudeAiOauth: OAUTH_A,
+        grantId: GRANT_A1,
         persistRefreshedCredentials: persist,
       }),
     ).resolves.toEqual(normalizeClaudeAiOauth(OAUTH_A));
@@ -1302,6 +1328,7 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
       store.reconcile(CONFIG_DIR, {
         providerId: 'official-a',
         claudeAiOauth: OAUTH_A,
+        grantId: GRANT_A1,
         persistRefreshedCredentials: persist,
       }),
     ).resolves.toEqual(normalizeClaudeAiOauth(KEYCHAIN_REFRESH_A));
@@ -1310,6 +1337,8 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
       normalizeClaudeAiOauth(KEYCHAIN_REFRESH_A),
     );
     expect(keychainOauth(fake)).toEqual(KEYCHAIN_REFRESH_A);
+    // A renewal keeps the login.
+    expect(ownership(fake).grantId).toBe(GRANT_A1);
   });
 
   test('refreshed, then on to B: the CLI refresh is harvested into A first', async () => {
@@ -1342,6 +1371,7 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
       store.reconcile(CONFIG_DIR, {
         providerId: 'official-b',
         claudeAiOauth: OAUTH_B,
+        grantId: GRANT_B1,
         previousOwner,
       }),
     ).resolves.toEqual(normalizeClaudeAiOauth(OAUTH_B));
@@ -1349,10 +1379,13 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
       normalizeClaudeAiOauth(KEYCHAIN_REFRESH_A),
     );
     expect(keychainOauth(fake)).toEqual(normalizeClaudeAiOauth(OAUTH_B));
-    expect(ownership(fake).providerId).toBe('official-b');
+    expect(ownership(fake)).toMatchObject({
+      providerId: 'official-b',
+      grantId: GRANT_B1,
+    });
   });
 
-  test('refreshed and signed in again, then back to A: the newer sign-in starts', async () => {
+  test('refreshed and signed in again, then back to A: the new sign-in starts', async () => {
     log.warn.mockClear();
     const { store, fake } = await launchAThenCliRefresh();
     const persist = vi.fn(() => true);
@@ -1360,18 +1393,22 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
       store.reconcile(CONFIG_DIR, {
         providerId: 'official-a',
         claudeAiOauth: RELOGIN_A,
+        grantId: GRANT_A2,
         persistRefreshedCredentials: persist,
       });
 
     await expect(backToA()).resolves.toEqual(normalizeClaudeAiOauth(RELOGIN_A));
-    // The Keychain held a refresh of the credential the sign-in replaced: it
-    // is dropped, never written over the new sign-in.
+    // The Keychain held a refresh of the login the sign-in replaced: it is
+    // dropped, never written over the new sign-in.
     expect(persist).not.toHaveBeenCalled();
     expect(keychainOauth(fake)).toEqual(normalizeClaudeAiOauth(RELOGIN_A));
     expect(JSON.parse(fake.items.get(service)!).mcpOAuth).toEqual({
       keep: 'mcp',
     });
-    expect(ownership(fake)).toMatchObject({ providerId: 'official-a' });
+    expect(ownership(fake)).toMatchObject({
+      providerId: 'official-a',
+      grantId: GRANT_A2,
+    });
     expect(log.warn).toHaveBeenCalledTimes(1);
     const warned = JSON.stringify(log.warn.mock.calls);
     for (const token of ALL_TOKENS) expect(warned).not.toContain(token);
@@ -1400,21 +1437,46 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
     );
   });
 
-  test('real conflict: a Keychain credential newer than the changed provider one still fails closed, without writing', async () => {
-    const { store, fake, confirmed } = await launchAThenCliRefresh();
-    // The provider changed to a credential issued before the Keychain's.
-    const olderUpdate = {
-      ...OAUTH_A,
-      accessToken: 'sk-ant-oat01-a-older-update',
-      refreshToken: 'sk-ant-ort01-a-older-update',
-      expiresAt: KEYCHAIN_REFRESH_A.expiresAt - HOUR,
+  test.each([
+    ['pasted credentials exported before the CLI refresh', -HOUR],
+    ['pasted credentials without an expiry', null],
+  ])('a sign-in with %s still starts', async (_label, offsetFromKeychain) => {
+    const { store, fake } = await launchAThenCliRefresh();
+    // Pasted .credentials.json keeps its exported expiry (0 when missing),
+    // which can be earlier than the Keychain refresh.
+    const pasted = {
+      ...RELOGIN_A,
+      expiresAt:
+        offsetFromKeychain === null
+          ? 0
+          : KEYCHAIN_REFRESH_A.expiresAt + offsetFromKeychain,
     };
     const persist = vi.fn(() => true);
+
+    await expect(
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: pasted,
+        grantId: GRANT_A2,
+        persistRefreshedCredentials: persist,
+      }),
+    ).resolves.toEqual(normalizeClaudeAiOauth(pasted));
+    expect(persist).not.toHaveBeenCalled();
+    expect(keychainOauth(fake)).toEqual(normalizeClaudeAiOauth(pasted));
+    expect(ownership(fake).grantId).toBe(GRANT_A2);
+  });
+
+  test('real conflict: the same login changed on both sides fails closed, even when the provider copy expires later', async () => {
+    const { store, fake, confirmed } = await launchAThenCliRefresh();
+    const persist = vi.fn(() => true);
     fake.requests.length = 0;
+    // The provider's copy is a renewal of the same login, and its expiry is
+    // later than the Keychain's: still no evidence either one is stale.
     const attempt = () =>
       store.reconcile(CONFIG_DIR, {
         providerId: 'official-a',
-        claudeAiOauth: olderUpdate,
+        claudeAiOauth: RENEWED_A,
+        grantId: GRANT_A1,
         persistRefreshedCredentials: persist,
       });
 
@@ -1431,15 +1493,142 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
     expect(keychainOauth(fake)).toEqual(KEYCHAIN_REFRESH_A);
     expect(ownership(fake)).toEqual(confirmed);
 
-    // Signing A in again issues a credential newer than the Keychain's,
-    // which is what the error tells the user to do.
+    // Signing A in again, as the error tells the user, settles it.
     await expect(
       store.reconcile(CONFIG_DIR, {
         providerId: 'official-a',
         claudeAiOauth: RELOGIN_A,
+        grantId: GRANT_A2,
         persistRefreshedCredentials: persist,
       }),
     ).resolves.toEqual(normalizeClaudeAiOauth(RELOGIN_A));
+    expect(keychainOauth(fake)).toEqual(normalizeClaudeAiOauth(RELOGIN_A));
+  });
+
+  test('an unknown login for the launch credential fails closed', async () => {
+    const { store, fake, confirmed } = await launchAThenCliRefresh();
+    fake.requests.length = 0;
+
+    await expect(
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: RELOGIN_A,
+        persistRefreshedCredentials: () => true,
+      }),
+    ).rejects.toBeInstanceOf(MacosKeychainCredentialConflictError);
+    expect(writes(fake)).toHaveLength(0);
+    expect(keychainOauth(fake)).toEqual(KEYCHAIN_REFRESH_A);
+    expect(ownership(fake)).toEqual(confirmed);
+  });
+
+  test('a record from before logins were recorded: the conflict notes the current login, and the next sign-in settles it', async () => {
+    const { store, fake, confirmed } = await launchAThenCliRefresh({});
+    expect(confirmed).not.toHaveProperty('grantId');
+    const persist = vi.fn(() => true);
+    fake.requests.length = 0;
+    // Nothing shows whether A was signed in again after that record.
+    const attempt = () =>
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: RELOGIN_A,
+        grantId: GRANT_A2,
+        persistRefreshedCredentials: persist,
+      });
+
+    await expect(attempt()).rejects.toBeInstanceOf(
+      MacosKeychainCredentialConflictError,
+    );
+    expect(keychainOauth(fake)).toEqual(KEYCHAIN_REFRESH_A);
+    expect(ownership(fake)).toEqual({ ...confirmed, grantId: GRANT_A2 });
+    expect(writes(fake)).toHaveLength(1);
+
+    fake.requests.length = 0;
+    await expect(attempt()).rejects.toBeInstanceOf(
+      MacosKeychainCredentialConflictError,
+    );
+    expect(writes(fake)).toHaveLength(0);
+    expect(persist).not.toHaveBeenCalled();
+
+    const thirdLogin = {
+      ...RELOGIN_A,
+      accessToken: 'sk-ant-oat01-a-login-3',
+      refreshToken: 'sk-ant-ort01-a-login-3',
+    };
+    await expect(
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: thirdLogin,
+        grantId: 'a3a3a3a3a3a3a3a3',
+        persistRefreshedCredentials: persist,
+      }),
+    ).resolves.toEqual(normalizeClaudeAiOauth(thirdLogin));
+    expect(keychainOauth(fake)).toEqual(normalizeClaudeAiOauth(thirdLogin));
+    expect(ownership(fake).grantId).toBe('a3a3a3a3a3a3a3a3');
+  });
+
+  test('a record from before logins were recorded learns the login on the next ordinary launch', async () => {
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    fake.items.set(service, JSON.stringify({ claudeAiOauth: OAUTH_A }));
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+    });
+    expect(ownership(fake)).not.toHaveProperty('grantId');
+    fake.requests.length = 0;
+    const launch = () =>
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: OAUTH_A,
+        grantId: GRANT_A1,
+      });
+
+    await launch();
+    expect(writes(fake)).toHaveLength(1);
+    expect(ownership(fake).grantId).toBe(GRANT_A1);
+    fake.requests.length = 0;
+    await launch();
+    expect(writes(fake)).toHaveLength(0);
+
+    // With the login recorded, a later sign-in replaces a stale refresh.
+    fake.items.set(
+      service,
+      JSON.stringify({ claudeAiOauth: KEYCHAIN_REFRESH_A }),
+    );
+    await expect(
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: RELOGIN_A,
+        grantId: GRANT_A2,
+      }),
+    ).resolves.toEqual(normalizeClaudeAiOauth(RELOGIN_A));
+  });
+
+  test('a connection stored before logins were tracked (null) is told apart from its next sign-in', async () => {
+    const { store, fake, confirmed } = await launchAThenCliRefresh({
+      grantId: null,
+    });
+    expect(confirmed.grantId).toBeNull();
+
+    await expect(
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: RENEWED_A,
+        grantId: null,
+        persistRefreshedCredentials: () => true,
+      }),
+    ).rejects.toBeInstanceOf(MacosKeychainCredentialConflictError);
+    expect(keychainOauth(fake)).toEqual(KEYCHAIN_REFRESH_A);
+
+    await expect(
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: RELOGIN_A,
+        grantId: GRANT_A2,
+        persistRefreshedCredentials: () => true,
+      }),
+    ).resolves.toEqual(normalizeClaudeAiOauth(RELOGIN_A));
+    expect(ownership(fake).grantId).toBe(GRANT_A2);
   });
 
   test('other failures are not reported as a conflict', async () => {
@@ -1450,10 +1639,59 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
       .reconcile(CONFIG_DIR, {
         providerId: 'official-a',
         claudeAiOauth: OAUTH_A,
+        grantId: GRANT_A1,
       })
       .catch((error: unknown) => error);
     expect(err).toBeInstanceOf(MacosKeychainCredentialError);
     expect(err).not.toBeInstanceOf(MacosKeychainCredentialConflictError);
+
+    // A failed write while noting the login is a Keychain failure, not the
+    // conflict, and leaves the record as it was.
+    const legacy = await launchAThenCliRefresh({});
+    legacy.fake.failWrites = true;
+    const writeErr = await legacy.store
+      .reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: RELOGIN_A,
+        grantId: GRANT_A2,
+      })
+      .catch((error: unknown) => error);
+    expect(writeErr).toBeInstanceOf(MacosKeychainCredentialError);
+    expect(writeErr).not.toBeInstanceOf(MacosKeychainCredentialConflictError);
+    expect(ownership(legacy.fake)).toEqual(legacy.confirmed);
+
+    // So is a failed write of the new sign-in.
+    const recorded = await launchAThenCliRefresh();
+    recorded.fake.failWrites = true;
+    const signInErr = await recorded.store
+      .reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: RELOGIN_A,
+        grantId: GRANT_A2,
+      })
+      .catch((error: unknown) => error);
+    expect(signInErr).toBeInstanceOf(MacosKeychainCredentialError);
+    expect(signInErr).not.toBeInstanceOf(MacosKeychainCredentialConflictError);
+    expect(keychainOauth(recorded.fake)).toEqual(KEYCHAIN_REFRESH_A);
+  });
+
+  test('a malformed login in the ownership record fails closed', async () => {
+    const { store, fake } = await launchAThenCliRefresh();
+    fake.items.set(
+      ownershipService,
+      JSON.stringify({ ...ownership(fake), grantId: 42 }),
+    );
+    const err = await store
+      .reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: RELOGIN_A,
+        grantId: GRANT_A2,
+      })
+      .catch((error: unknown) => error);
+    expect(err).toBeInstanceOf(MacosKeychainCredentialError);
+    expect(err).not.toBeInstanceOf(MacosKeychainCredentialConflictError);
+    expect((err as Error).message).toContain('ownership payload is invalid');
+    expect(keychainOauth(fake)).toEqual(KEYCHAIN_REFRESH_A);
   });
 
   test('back to the original provider after a resolved switch', async () => {
@@ -1461,11 +1699,13 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
     await store.reconcile(CONFIG_DIR, {
       providerId: 'official-a',
       claudeAiOauth: RELOGIN_A,
+      grantId: GRANT_A2,
       persistRefreshedCredentials: () => true,
     });
     await store.reconcile(CONFIG_DIR, {
       providerId: 'official-b',
       claudeAiOauth: OAUTH_B,
+      grantId: GRANT_B1,
     });
     expect(keychainOauth(fake)).toEqual(normalizeClaudeAiOauth(OAUTH_B));
 
@@ -1473,9 +1713,13 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
       store.reconcile(CONFIG_DIR, {
         providerId: 'official-a',
         claudeAiOauth: RELOGIN_A,
+        grantId: GRANT_A2,
       }),
     ).resolves.toEqual(normalizeClaudeAiOauth(RELOGIN_A));
     expect(keychainOauth(fake)).toEqual(normalizeClaudeAiOauth(RELOGIN_A));
-    expect(ownership(fake).providerId).toBe('official-a');
+    expect(ownership(fake)).toMatchObject({
+      providerId: 'official-a',
+      grantId: GRANT_A2,
+    });
   });
 });

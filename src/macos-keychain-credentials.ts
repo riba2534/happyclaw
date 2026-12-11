@@ -43,6 +43,13 @@ interface KeychainOwnership {
   version: 1;
   providerId: string;
   credentialFingerprint: string | null;
+  /**
+   * The provider login (`claudeOAuthGrantId`) HappyClaw last accounted for in
+   * this item: the one the confirmed credential came from or, for a conflict
+   * found on a record written before logins were recorded here, the one the
+   * provider held then. Absent when unknown.
+   */
+  grantId?: string | null;
 }
 
 interface SecurityCommandRequest {
@@ -87,6 +94,13 @@ export interface ReconcileClaudeKeychainOptions {
   /** Workspace folder, used only to give operational log lines context. */
   folder?: string;
   previousOwner?: KeychainPreviousOwnerHarvest;
+  /**
+   * The provider login `claudeAiOauth` comes from: its
+   * `claudeOAuthGrantId`, new on every sign-in or pasted credential and kept
+   * through renewals; null for a credential stored before logins were
+   * tracked. Omit it when it is not known for this exact credential.
+   */
+  grantId?: string | null;
 }
 
 export class MacosKeychainCredentialError extends Error {
@@ -98,9 +112,10 @@ export class MacosKeychainCredentialError extends Error {
 
 /**
  * The provider's credential and the Keychain item both changed since the last
- * confirmed write, and the Keychain one is the newer. Nothing shows which one
- * should win, and a retry reads the same state again: the user has to choose,
- * by going back to the previous model or signing the connection in again.
+ * confirmed write, and nothing shows the provider was signed in again since:
+ * either one may hold the live token. A retry reads the same state again, so
+ * the user has to choose, by going back to the previous model or signing the
+ * connection in again.
  */
 export class MacosKeychainCredentialConflictError extends MacosKeychainCredentialError {
   constructor() {
@@ -388,7 +403,10 @@ function parseOwnership(json: string): KeychainOwnership {
     typeof value.providerId !== 'string' ||
     !value.providerId ||
     (value.credentialFingerprint !== null &&
-      typeof value.credentialFingerprint !== 'string')
+      typeof value.credentialFingerprint !== 'string') ||
+    (value.grantId !== undefined &&
+      value.grantId !== null &&
+      typeof value.grantId !== 'string')
   ) {
     throw new MacosKeychainCredentialError(
       'Keychain provider ownership payload is invalid',
@@ -521,6 +539,7 @@ export class MacosKeychainCredentialStore {
     service: string,
     providerId: string,
     credentialFingerprint: string | null,
+    grantId?: string | null,
   ): Promise<void> {
     await this.write(
       `${service}${OWNERSHIP_SUFFIX}`,
@@ -528,6 +547,7 @@ export class MacosKeychainCredentialStore {
         version: 1,
         providerId,
         credentialFingerprint,
+        ...(grantId !== undefined ? { grantId } : {}),
       } satisfies KeychainOwnership),
     );
   }
@@ -558,6 +578,7 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           desiredFingerprint,
+          options.grantId,
         );
         return desired;
       }
@@ -593,6 +614,7 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           desiredFingerprint,
+          options.grantId,
         );
         return desired;
       }
@@ -614,6 +636,7 @@ export class MacosKeychainCredentialStore {
             service,
             options.providerId,
             desiredFingerprint,
+            options.grantId,
           );
           return desired;
         }
@@ -640,6 +663,7 @@ export class MacosKeychainCredentialStore {
             service,
             options.providerId,
             desiredFingerprint,
+            options.grantId,
           );
           return desired;
         }
@@ -649,6 +673,7 @@ export class MacosKeychainCredentialStore {
             service,
             options.providerId,
             existingFingerprint,
+            options.grantId,
           );
           return existingOauth;
         }
@@ -658,6 +683,7 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           desiredFingerprint,
+          options.grantId,
         );
         return desired;
       }
@@ -678,16 +704,24 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           desiredFingerprint,
+          options.grantId,
         );
         return desired;
       }
 
       if (existingFingerprint === desiredFingerprint) {
-        if (ownership.credentialFingerprint !== desiredFingerprint) {
+        // Also records the login on a record written before logins were
+        // recorded here, so a later conflict can tell a new sign-in apart.
+        if (
+          ownership.credentialFingerprint !== desiredFingerprint ||
+          (options.grantId !== undefined &&
+            ownership.grantId !== options.grantId)
+        ) {
           await this.writeOwnership(
             service,
             options.providerId,
             desiredFingerprint,
+            options.grantId,
           );
         }
         return desired;
@@ -699,6 +733,7 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           existingFingerprint,
+          options.grantId,
         );
         return existingOauth;
       }
@@ -710,28 +745,35 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           desiredFingerprint,
+          options.grantId,
         );
         return desired;
       }
 
-      // Both moved since the last confirmed write. Typically the provider
-      // was signed in again while Claude Code refreshed the old token in the
-      // Keychain: a run on an API-key connection leaves this item to its
-      // owner, and the CLI there keeps refreshing it. A provider credential
-      // that expires later was issued after the Keychain one, so the
-      // Keychain holds a refresh of a credential the provider has since
-      // replaced. Apply the provider's, as the previous-owner harvest lets an
-      // explicit update win. A newer Keychain credential stays a conflict.
-      if (desired.expiresAt > existingOauth.expiresAt) {
+      // Both moved since the last confirmed write. Typically a run on an
+      // API-key connection left this item to its owner, Claude Code there
+      // refreshed the token in it, and the provider was signed in again.
+      // A provider holding a login other than the one recorded here was
+      // signed in again (or given pasted credentials) after HappyClaw last
+      // wrote or checked this item. Only HappyClaw writes logins into it, so
+      // the Keychain can only hold Claude Code's refresh of an older login:
+      // the explicit sign-in wins, as in the previous-owner harvest, and the
+      // dropped refresh belongs to a login the provider no longer stores.
+      // Expiry times cannot tell these apart: a pasted credential keeps the
+      // expiry it was exported with, and the host renews the same login
+      // right before a launch.
+      if (
+        options.grantId !== undefined &&
+        ownership.grantId !== undefined &&
+        options.grantId !== ownership.grantId
+      ) {
         logger.warn(
           {
             folder: options.folder ?? null,
             service,
             providerId: options.providerId,
-            keychainExpiresAt: existingOauth.expiresAt,
-            providerExpiresAt: desired.expiresAt,
           },
-          'Replacing an older Keychain OAuth refresh with the newer provider credentials',
+          'Replacing a Keychain OAuth refresh of a replaced login with the provider sign-in',
         );
         const merged = mergeClaudeKeychainPayload(existingJson, desired);
         if (merged !== null) await this.write(service, merged);
@@ -739,10 +781,23 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           desiredFingerprint,
+          options.grantId,
         );
         return desired;
       }
 
+      // The same login on both sides, or no record of which login was
+      // written: either credential may be the live one, so neither is
+      // overwritten. A record from before logins were recorded here notes
+      // the provider's current one, so signing in again settles this.
+      if (ownership.grantId === undefined && options.grantId !== undefined) {
+        await this.writeOwnership(
+          service,
+          options.providerId,
+          ownership.credentialFingerprint,
+          options.grantId,
+        );
+      }
       throw new MacosKeychainCredentialConflictError();
     });
   }
