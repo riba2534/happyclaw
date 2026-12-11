@@ -77,6 +77,16 @@ export type SecurityCommandRunner = (
  */
 export interface KeychainPreviousOwnerHarvest {
   loadProviderCredentials: (providerId: string) => KeychainClaudeAiOauth | null;
+  /**
+   * Return the login marker only while the provider still holds the exact
+   * credential snapshot returned by `loadProviderCredentials`. `undefined`
+   * means the snapshot is no longer current or its login generation is
+   * unknown; `null` is a known pre-marker generation.
+   */
+  providerOAuthGrantIdIfCurrent?: (
+    providerId: string,
+    expected: KeychainClaudeAiOauth,
+  ) => string | null | undefined | Promise<string | null | undefined>;
   persistProviderRefresh: (
     providerId: string,
     expected: KeychainClaudeAiOauth,
@@ -101,6 +111,15 @@ export interface ReconcileClaudeKeychainOptions {
    * tracked. Omit it when it is not known for this exact credential.
    */
   grantId?: string | null;
+}
+
+export interface RemoveClaudeKeychainOAuthOptions {
+  /**
+   * Preserve both Keychain items when an official API-key hand-off cannot
+   * prove that stripping OAuth is safe. Other cleanup callers retain their
+   * historical best-effort behavior.
+   */
+  preserveOnHarvestFailure?: boolean;
 }
 
 export class MacosKeychainCredentialError extends Error {
@@ -806,23 +825,27 @@ export class MacosKeychainCredentialStore {
     harvest: KeychainPreviousOwnerHarvest | undefined,
     ownership: KeychainOwnership,
     existingOauth: KeychainClaudeAiOauth,
-  ): Promise<void> {
-    if (!harvest || !ownership.credentialFingerprint) return;
-    // Unchanged since HappyClaw's last confirmed write: nothing to adopt.
-    if (oauthFingerprint(existingOauth) === ownership.credentialFingerprint) {
-      return;
-    }
+  ): Promise<'not_needed' | 'harvested' | 'failed'> {
+    if (!ownership.credentialFingerprint) return 'not_needed';
+    // Unchanged since HappyClaw's last confirmed write: ordinary callers have
+    // nothing to adopt. The opt-in API-key path performs a provider snapshot
+    // check separately because it must decide whether the item may be removed.
+    const keychainUnchanged =
+      oauthFingerprint(existingOauth) === ownership.credentialFingerprint;
+    if (keychainUnchanged) return 'not_needed';
+    if (!harvest) return 'failed';
+
     let previous: KeychainClaudeAiOauth;
     try {
       const loaded = harvest.loadProviderCredentials(ownership.providerId);
-      if (!loaded) return;
+      if (!loaded) return 'failed';
       previous = normalizeClaudeAiOauth(loaded);
-    } catch (err) {
+    } catch {
       logger.warn(
-        { err, providerId: ownership.providerId },
+        { providerId: ownership.providerId },
         'Failed to load previous Keychain OAuth owner for refresh harvest',
       );
-      return;
+      return 'failed';
     }
     // An explicit update of the previous Provider since our write wins.
     // Matching ownership.credentialFingerprint is the same lineage gate the
@@ -832,7 +855,7 @@ export class MacosKeychainCredentialStore {
         { providerId: ownership.providerId },
         'Skipped previous-owner Keychain OAuth harvest (store no longer matches ownership fingerprint)',
       );
-      return;
+      return 'not_needed';
     }
     // Only a lifetime-extending rewrite is evidence of an SDK refresh.
     if (existingOauth.expiresAt <= previous.expiresAt) {
@@ -840,7 +863,7 @@ export class MacosKeychainCredentialStore {
         { providerId: ownership.providerId },
         'Skipped previous-owner Keychain OAuth harvest (Keychain expiry not later)',
       );
-      return;
+      return 'not_needed';
     }
     try {
       const persisted = await harvest.persistProviderRefresh(
@@ -857,19 +880,94 @@ export class MacosKeychainCredentialStore {
           },
           'Harvested previous-owner Keychain OAuth refresh before overwrite',
         );
-      } else {
-        logger.warn(
-          { providerId: ownership.providerId },
-          'Declined previous-owner Keychain OAuth refresh harvest (CAS mismatch)',
-        );
+        return 'harvested';
       }
-    } catch (err) {
+      logger.warn(
+        { providerId: ownership.providerId },
+        'Declined previous-owner Keychain OAuth refresh harvest (CAS mismatch)',
+      );
+      return 'failed';
+    } catch {
       // Best effort: never block the newly selected Provider's spawn.
       logger.warn(
-        { err, providerId: ownership.providerId },
+        { providerId: ownership.providerId },
         'Failed to persist previous-owner Keychain OAuth refresh harvest',
       );
+      return 'failed';
     }
+  }
+
+  /**
+   * Decide whether an official API-key hand-off may remove a live OAuth item.
+   * The provider is loaded once and every branch below reasons from that exact
+   * snapshot. A grant callback is consulted only for the two-sided-change
+   * case, and it must validate that same snapshot before returning a marker.
+   */
+  private async canSafelyRemoveApiKeyOAuth(
+    harvest: KeychainPreviousOwnerHarvest | undefined,
+    ownership: KeychainOwnership,
+    existingOauth: KeychainClaudeAiOauth,
+  ): Promise<boolean> {
+    if (!harvest || !ownership.credentialFingerprint) return false;
+
+    let previous: KeychainClaudeAiOauth;
+    try {
+      const loaded = harvest.loadProviderCredentials(ownership.providerId);
+      if (!loaded) return false;
+      previous = normalizeClaudeAiOauth(loaded);
+    } catch {
+      return false;
+    }
+
+    const existingFingerprint = oauthFingerprint(existingOauth);
+    const ownerFingerprint = ownership.credentialFingerprint;
+    const providerFingerprint = oauthFingerprint(previous);
+
+    // The provider and Keychain hold the same payload, or only the provider
+    // changed while the Keychain still matches the confirmed owner. Either
+    // way the provider copy remains authoritative and no expiry is needed.
+    if (
+      providerFingerprint === existingFingerprint ||
+      existingFingerprint === ownerFingerprint
+    ) {
+      return true;
+    }
+
+    // Only the Keychain changed: require the existing previous-owner harvest
+    // proof and its compare-and-swap persistence before stripping the item.
+    if (providerFingerprint === ownerFingerprint) {
+      if (existingOauth.expiresAt <= previous.expiresAt) return false;
+      try {
+        return await harvest.persistProviderRefresh(
+          ownership.providerId,
+          previous,
+          existingOauth,
+        );
+      } catch {
+        return false;
+      }
+    }
+
+    // Both sides changed. Expiry order is not evidence of a new login; only a
+    // known, distinct grant from the exact provider snapshot can prove one.
+    if (
+      ownership.grantId === undefined ||
+      !harvest.providerOAuthGrantIdIfCurrent
+    ) {
+      return false;
+    }
+    let providerGrantId: string | null | undefined;
+    try {
+      providerGrantId = await harvest.providerOAuthGrantIdIfCurrent(
+        ownership.providerId,
+        previous,
+      );
+    } catch {
+      return false;
+    }
+    return (
+      providerGrantId !== undefined && providerGrantId !== ownership.grantId
+    );
   }
 
   private async persistRefresh(
@@ -904,6 +1002,7 @@ export class MacosKeychainCredentialStore {
     configDir: string,
     providerId: string,
     previousOwner?: KeychainPreviousOwnerHarvest,
+    options: RemoveClaudeKeychainOAuthOptions = {},
   ): Promise<void> {
     if (this.platform !== 'darwin') return;
     if (!providerId) {
@@ -917,20 +1016,76 @@ export class MacosKeychainCredentialStore {
         this.read(service),
         this.read(`${service}${OWNERSHIP_SUFFIX}`),
       ]);
-      const ownership =
-        ownershipJson !== null ? parseOwnership(ownershipJson) : null;
-      if (existingJson !== null) {
-        const existingOauth = (() => {
+      let ownership: KeychainOwnership | null;
+      try {
+        ownership =
+          ownershipJson !== null ? parseOwnership(ownershipJson) : null;
+      } catch (err) {
+        if (!options.preserveOnHarvestFailure) throw err;
+        // A missing or known-cleared OAuth value contains no live secret and
+        // can still be stripped. A live value with unknown ownership must be
+        // retained byte-for-byte instead.
+        let hasLiveOauth = false;
+        if (existingJson !== null) {
           try {
             const payload = parsePayload(existingJson);
-            return payload.claudeAiOauth === undefined
+            hasLiveOauth =
+              payload.claudeAiOauth !== undefined &&
+              !isClearedClaudeAiOauth(payload.claudeAiOauth);
+          } catch {
+            hasLiveOauth = true;
+          }
+        }
+        if (hasLiveOauth) {
+          logger.warn(
+            { service, providerId },
+            'Preserved macOS Keychain OAuth because ownership metadata is unknown',
+          );
+          return;
+        }
+        ownership = null;
+      }
+      if (existingJson !== null) {
+        let existingOauth: KeychainClaudeAiOauth | null;
+        try {
+          const payload = parsePayload(existingJson);
+          existingOauth =
+            payload.claudeAiOauth === undefined ||
+            isClearedClaudeAiOauth(payload.claudeAiOauth)
               ? null
               : normalizeClaudeAiOauth(payload.claudeAiOauth);
-          } catch {
-            return null;
+        } catch {
+          if (options.preserveOnHarvestFailure) {
+            logger.warn(
+              { service, providerId },
+              'Preserved macOS Keychain OAuth because the credential payload is unknown',
+            );
+            return;
           }
-        })();
-        if (ownership && existingOauth) {
+          existingOauth = null;
+        }
+        if (options.preserveOnHarvestFailure && existingOauth) {
+          if (
+            !ownership ||
+            !ownership.credentialFingerprint ||
+            !(await this.canSafelyRemoveApiKeyOAuth(
+              previousOwner,
+              ownership,
+              existingOauth,
+            ))
+          ) {
+            logger.warn(
+              {
+                service,
+                providerId,
+                previousProviderId: ownership?.providerId ?? null,
+              },
+              'Preserved macOS Keychain OAuth because its removal was not proven safe',
+            );
+            return;
+          }
+        }
+        if (!options.preserveOnHarvestFailure && ownership && existingOauth) {
           await this.adoptPreviousOwnerRefresh(
             previousOwner,
             ownership,
@@ -958,6 +1113,7 @@ export async function removeClaudeKeychainOAuth(
   configDir: string,
   providerId: string,
   previousOwner?: KeychainPreviousOwnerHarvest,
+  options?: RemoveClaudeKeychainOAuthOptions,
 ): Promise<void> {
-  await defaultStore.remove(configDir, providerId, previousOwner);
+  await defaultStore.remove(configDir, providerId, previousOwner, options);
 }

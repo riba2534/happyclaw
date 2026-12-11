@@ -30,6 +30,7 @@ export default defineConfig({
     },
   },
   test: {
+    setupFiles: ['./tests/setup/keychain-default-store.ts'],
     // Runtime state that would otherwise default into the real data/ dir.
     env: {
       HAPPYCLAW_CODEX_INSTALLATION_ID_FILE: '',
