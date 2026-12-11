@@ -154,7 +154,7 @@ export function createDelegationTools(
 
     tool(
       'work_followup',
-      '把用户的回答、更正或补充要求转给一个进行中的后台任务，作为 Worker 的下一条输入。Worker 报告 blocked 等回答时，用它转达用户的回答。',
+      '把用户的回答、更正或补充要求转给一个进行中的后台任务，作为 Worker 的下一条输入。Worker 报告 blocked 等回答时，用它转达用户的回答。默认排在 Worker 当前这一轮之后；改了范围或方向、Worker 不应再按旧要求做下去时设 steer=true，中断它当前这一轮，让它立即读到。',
       strict({
         item: itemSchema,
         message: z
@@ -165,13 +165,21 @@ export function createDelegationTools(
           .describe(
             `转给 Worker 的内容，写成自足的一段话，最多 ${DELEGATE_FOLLOWUP_CHAR_LIMIT} 字`,
           ),
+        steer: z
+          .boolean()
+          .optional()
+          .describe(
+            '中断 Worker 当前这一轮、让它立即处理这条内容；默认 false，排在当前这一轮之后',
+          ),
       }),
-      async ({ item, message }) =>
+      async ({ item, message, steer }) =>
         send(
           'work_followup',
-          { item, message },
+          { item, message, ...(steer ? { steer: true } : {}) },
           () =>
-            `已转给 ${item} 的 Worker。它的回报会作为 <work_report> 输入回到本会话。`,
+            steer
+              ? `已转给 ${item} 的 Worker，并中断了它当前这一轮，它会立即处理。它的回报会作为 <work_report> 输入回到本会话。`
+              : `已转给 ${item} 的 Worker。它的回报会作为 <work_report> 输入回到本会话。`,
         ),
     ),
   ];

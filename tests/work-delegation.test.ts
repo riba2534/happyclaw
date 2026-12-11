@@ -70,6 +70,7 @@ const stopped: string[] = [];
 const broadcasts: string[] = [];
 const laneMessages: { laneJid: string; text: string; id: string }[] = [];
 const wake = vi.fn();
+const admitModes: (string | undefined)[] = [];
 /** Every admission throws: a delegation fails half way. */
 let failAdmissions = false;
 /** Runs once, as the next session is created. */
@@ -77,8 +78,9 @@ let duringSessionCreation: (() => void) | null = null;
 
 function installHooks(): void {
   runtime.setWorkItemRuntimeHooks({
-    admitInput: () => {
+    admitInput: (input) => {
       if (failAdmissions) throw new Error('queue unavailable');
+      admitModes.push(input.mode);
       return 'started';
     },
     wake,
@@ -840,6 +842,24 @@ describe('work_stop and work_followup', () => {
         message: 'x'.repeat(4001),
       }),
     ).toEqual({ ok: false, error: 'message is limited to 4000 characters.' });
+    admitModes.length = 0;
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN), {
+        type: 'work_followup',
+        item: item.id,
+        message: '改方向',
+        steer: true,
+      }),
+    ).toEqual({ ok: true, data: {} });
+    expect(admitModes).toEqual(['steer']);
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN), {
+        type: 'work_followup',
+        item: item.id,
+        message: '改方向',
+        steer: 'yes',
+      }),
+    ).toEqual({ ok: false, error: 'steer must be a boolean.' });
     await report(item, 'ready');
     expect(
       await service.handleWorkIpc(callerOf(MAIN), {
@@ -1174,14 +1194,35 @@ describe('a delegated worker that ends without a result (C)', () => {
   test('a finished turn with nothing handed back fails the item and tells its session', async () => {
     const item = await delegateOk();
     await report(item, 'progress', '查到一半');
+    // The first time it is reminded once, not failed.
     service.failDelegatedWorkerRun(item.agentId, null);
+    expect(store.getWorkItem(item.id)?.status).toBe('open');
+    const nudge = rows(laneOf(item.agentId)).at(-1)!;
+    expect(nudge.id).toBe(service.workerNudgeMessageId(item.id));
+    expect(nudge.content).toContain('work_report');
+    expect(reportsIn(MAIN).filter((r) => attrsOf(r).id === item.id)).toEqual(
+      [],
+    );
+    // Still nothing: it fails, with its last words.
+    service.failDelegatedWorkerRun(item.agentId, null, {
+      finalText: `${'a'.repeat(10)}${'b'.repeat(500)}`,
+    });
     expect(store.getWorkItem(item.id)).toMatchObject({
       status: 'ended',
       outcome: 'failed',
     });
     const [input] = reportsIn(MAIN).filter((r) => attrsOf(r).id === item.id);
     expect(attrsOf(input).state).toBe('failed');
-    expect(input.content).toBe('Worker 结束了这一轮，但没有交回结果。');
+    expect(input.content).toBe(
+      `Worker 结束了这一轮，但没有交回结果。它最后说：\n…${'b'.repeat(500)}`,
+    );
+  });
+
+  test('a reminded worker that then reports is fine', async () => {
+    const item = await delegateOk();
+    service.failDelegatedWorkerRun(item.agentId, null);
+    await report(item, 'ready', '做完了');
+    expect(store.getWorkItem(item.id)?.outcome).not.toBe('failed');
   });
 
   test('a turn that ends on a question is normal', async () => {

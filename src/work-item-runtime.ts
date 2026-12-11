@@ -59,12 +59,16 @@ export type TeamReplyOutcome =
   | { ok: false; error: string; retryable: boolean };
 
 export interface WorkItemRuntimeHooks {
-  /** Admit a stored input like an inbound follow-up in `queue` mode. */
+  /**
+   * Admit a stored input like an inbound follow-up: `queue` (the default)
+   * waits for the current turn, `steer` interrupts it and runs next.
+   */
   admitInput(input: {
     laneJid: string;
     messageId: string;
     sourceJid: string;
-  }): 'started' | 'queued';
+    mode?: 'queue' | 'steer';
+  }): 'started' | 'queued' | 'steered';
   /** Start processing an idle Runtime Session. */
   wake(workspaceJid: string, agentId: string): void;
   broadcastNewMessage(laneJid: string, message: NewMessage): void;
@@ -128,6 +132,8 @@ export function injectTeamInput(input: {
   senderName?: string;
   /** A copy of a group message keeps its provider context (quotes, forwards). */
   channelContext?: ChannelTurnContext | null;
+  /** `steer`: interrupt the lane's current turn so this input runs next. */
+  mode?: 'queue' | 'steer';
 }): boolean {
   const runtime = getWorkItemRuntimeHooks();
   const laneJid = laneJidOf(input.workspaceJid, input.agentId);
@@ -168,6 +174,7 @@ export function injectTeamInput(input: {
     laneJid,
     messageId: row.id,
     sourceJid,
+    ...(input.mode ? { mode: input.mode } : {}),
   });
   // The header is for the agent: the Web shows the content alone.
   runtime.broadcastNewMessage(laneJid, { ...row, attachments: undefined });
