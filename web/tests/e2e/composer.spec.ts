@@ -447,7 +447,7 @@ test.describe('desktop composer', () => {
   }) => {
     await openHarness(page);
     await callHarness(page, 'setRunning', true);
-    await callHarness(page, 'setQueue', 2, null, true);
+    await callHarness(page, 'setQueue', 3, null, true);
     await expect(page.getByTestId('queued-follow-ups')).toContainText('[图片]');
     await expect(
       page.getByRole('button', { name: '立即发送：[图片]' }),
@@ -467,9 +467,12 @@ test.describe('desktop composer', () => {
     ).toBe(true);
     await page.keyboard.type('（简短）');
     await expect(editor).toHaveValue(`${second}（简短）`);
+    const editOther = page.getByRole('button', { name: /^编辑：排队消息 3/ });
+    await expect(editOther).toBeDisabled();
 
     await page.keyboard.press('Escape');
     await expect(editor).toHaveCount(0);
+    await expect(editOther).toBeEnabled();
     expect((await harnessState(page)).queueActions).toEqual([]);
     // Esc inside the editor must not also stop the run.
     expect((await harnessState(page)).stops).toEqual([]);
@@ -479,6 +482,7 @@ test.describe('desktop composer', () => {
     await page.keyboard.type('（简短）');
     await page.keyboard.press('Control+Enter');
     await expect(editor).toHaveCount(0);
+    await expect(editOther).toBeEnabled();
     expect((await harnessState(page)).queueActions).toEqual([
       { id: 'q2', action: 'edit', content: `${second}（简短）` },
     ]);
@@ -1104,7 +1108,9 @@ test.describe('touch composer', () => {
     expect(await conversationHeight(page)).toBeGreaterThan(150);
   });
 
-  test('editing from the item menu focuses the editor', async ({ page }) => {
+  test('editing from the item menu focuses the editor and protects the draft', async ({
+    page,
+  }) => {
     await openHarness(page);
     await callHarness(page, 'setRunning', true);
     await callHarness(page, 'setQueue', 2);
@@ -1122,6 +1128,16 @@ test.describe('touch composer', () => {
     await simulateKeyboard(page, 320);
     await expect(panel).toHaveAttribute('data-state', 'open');
     await expect(editor).toBeVisible();
+
+    await editor.fill('还没保存的修改');
+    await panel.getByRole('button', { name: /^更多操作：排队消息 1/ }).click();
+    const menu = page.getByRole('dialog', { name: '排队消息操作' });
+    await expect(menu.getByRole('button', { name: '编辑' })).toBeDisabled();
+    await expect(menu.getByRole('button', { name: '下移' })).toBeEnabled();
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
+    await expect(editor).toHaveValue('还没保存的修改');
+    expect((await harnessState(page)).queueActions).toEqual([]);
   });
 
   test('pinch-zoom is not mistaken for the keyboard', async ({ page }) => {

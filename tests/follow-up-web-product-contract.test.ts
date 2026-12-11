@@ -72,8 +72,8 @@ describe('Codex-style Web follow-up product contract', () => {
     const input = read('web/src/components/chat/MessageInput.tsx');
 
     expect(input).toMatch(/未保存的修改已移到输入框/);
-    expect(input).toMatch(/editingFollowUpInitialContentRef/);
-    expect(input).toMatch(/editingFollowUpContentRef/);
+    expect(input).toContain('const recovered = followUpEdit.content.trim()');
+    expect(input).toContain('recovered === followUpEdit.initial.trim()');
     expect(input).toMatch(/appendComposerText\(editor, recovered/);
   });
 
