@@ -219,7 +219,7 @@ export function CommandPalette({
                 key={item.id}
                 value={item.id}
                 onSelect={expand}
-                className="text-muted-foreground"
+                className="text-foreground/70"
               >
                 <ChevronDown />
                 显示更多{heading}（{items.length - limit}）
@@ -238,13 +238,13 @@ export function CommandPalette({
                 <span className="flex items-baseline gap-2.5">
                   <span className="min-w-0 truncate">{item.label}</span>
                   {item.hint && (
-                    <span className="max-w-[45%] truncate text-caption text-faint-foreground">
+                    <span className="max-w-[45%] truncate text-caption text-foreground/70">
                       {item.hint}
                     </span>
                   )}
                 </span>
                 {item.excerpt && (
-                  <span className="block truncate text-caption text-muted-foreground">
+                  <span className="block truncate text-caption text-foreground/70">
                     {item.excerpt}
                   </span>
                 )}
@@ -299,7 +299,7 @@ export function CommandPalette({
             <CommandEmpty>没有找到匹配的结果</CommandEmpty>
             {ranked.map(renderGroup)}
           </CommandList>
-          <div className="flex h-9 shrink-0 items-center gap-4 border-t phone:hidden border-surface-border px-4 text-caption text-muted-foreground">
+          <div className="flex h-9 shrink-0 items-center gap-4 border-t phone:hidden border-surface-border px-4 text-caption text-foreground/70">
             <span className="flex items-center gap-1.5">
               <Kbd>↑</Kbd>
               <Kbd>↓</Kbd>

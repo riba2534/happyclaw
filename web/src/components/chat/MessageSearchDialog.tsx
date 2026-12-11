@@ -90,7 +90,7 @@ export function MessageSearchDialog({
           />
           <div
             role="status"
-            className="shrink-0 px-4 pt-2.5 pb-1 text-caption text-muted-foreground"
+            className="shrink-0 px-4 pt-2.5 pb-1 text-caption text-foreground/70"
           >
             {searching ? `${hits.length} 条匹配消息` : '最近提问'}
           </div>
@@ -108,7 +108,7 @@ export function MessageSearchDialog({
                 onSelect={() => onJump(hit.id)}
                 className="h-auto flex-col items-stretch gap-0.5 py-2 phone:h-auto"
               >
-                <span className="flex items-center justify-between gap-2 text-caption text-muted-foreground">
+                <span className="flex items-center justify-between gap-2 text-caption text-foreground/70">
                   {hit.reply ? '回复' : '提问'}
                   <time dateTime={hit.timestamp}>
                     {messageTime(hit.timestamp)}
@@ -117,7 +117,7 @@ export function MessageSearchDialog({
                 <span className="line-clamp-2 break-words">
                   {hit.before}
                   {hit.match && (
-                    <mark className="rounded-xs bg-primary/15 font-medium text-primary-text">
+                    <mark className="rounded-xs bg-primary/20 font-semibold text-foreground">
                       {hit.match}
                     </mark>
                   )}
@@ -127,7 +127,7 @@ export function MessageSearchDialog({
             ))}
           </CommandList>
         </Command>
-        <div className="flex min-h-10 items-center justify-between gap-2 border-t border-surface-border pr-2 pl-4 text-caption text-muted-foreground phone:min-h-12">
+        <div className="flex min-h-10 items-center justify-between gap-2 border-t border-surface-border pr-2 pl-4 text-caption text-foreground/70 phone:min-h-12">
           {pageState === 'failed' && hasMore ? (
             <span role="alert" className="text-error">
               加载失败，请重试

@@ -591,7 +591,11 @@ test.describe('desktop', () => {
     await page.goto(`${HARNESS_PATH}?route=/automations&manySessions=1`);
     const search = page.getByRole('button', { name: /^搜索/ });
     await expect(search).toBeVisible();
-    await page.keyboard.press('ControlOrMeta+k');
+    // The browser profile can emulate a different OS than the test host.
+    const shortcut = (await search.innerText()).includes('⌘')
+      ? 'Meta+k'
+      : 'Control+k';
+    await page.keyboard.press(shortcut);
     const palette = page.getByRole('dialog', { name: '命令面板' });
     const input = palette.getByRole('combobox');
     const selected = palette.getByRole('option', { selected: true });
@@ -607,7 +611,7 @@ test.describe('desktop', () => {
     await input.fill('最后一条消息');
     await expect(selected).toContainText('最后一条消息');
     await expect(palette.getByText('显示更多会话（49）')).toBeVisible();
-    await input.press('ControlOrMeta+k');
+    await input.press(shortcut);
     await expect(palette).toHaveCount(0);
     await search.click();
     await expect(input).toHaveValue('');

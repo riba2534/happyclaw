@@ -241,7 +241,18 @@ test('message search dismisses without moving the transcript and stays scoped to
   await settledAtBottom(page);
   await scrollTranscriptTo(page, (await metrics(page)).top - 2200);
   await expect(bottomButton(page)).toBeVisible();
-  const before = await firstVisibleRow(page);
+  // Let the virtual rows at the new position settle before taking the anchor.
+  let before = await firstVisibleRow(page);
+  await expect
+    .poll(async () => {
+      const previous = before;
+      await page.evaluate(
+        () => new Promise<void>((done) => requestAnimationFrame(() => done())),
+      );
+      before = await firstVisibleRow(page);
+      return before.text === previous.text && before.y === previous.y;
+    })
+    .toBe(true);
   const dialog = await openSearch(page, isMobile);
   await dialog.getByRole('combobox').fill('第 16 条提问');
   if (isMobile) {
