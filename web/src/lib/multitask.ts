@@ -24,6 +24,10 @@ const SYNTHETIC_INPUTS: ReadonlySet<string> = new Set([
   'automation_prompt',
 ]);
 
+export function isSyntheticInput(sourceKind?: string | null): boolean {
+  return SYNTHETIC_INPUTS.has(sourceKind ?? '');
+}
+
 interface TranscriptMessage {
   sender: string;
   timestamp: string;
@@ -40,7 +44,7 @@ export function lastPersonMessageAt(
     if (
       message.is_from_me ||
       message.sender === '__system__' ||
-      (message.source_kind && SYNTHETIC_INPUTS.has(message.source_kind))
+      isSyntheticInput(message.source_kind)
     )
       continue;
     const at = Date.parse(message.timestamp);

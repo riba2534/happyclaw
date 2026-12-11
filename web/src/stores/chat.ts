@@ -33,6 +33,7 @@ import type {
 } from '../types';
 import {
   applyFollowUpTransition,
+  isSearchableMessage,
   syncFollowUpContent,
 } from '../lib/message-timeline';
 import {
@@ -739,6 +740,36 @@ const announcedDuringLoad = new Map<
 /** Keep an announced message for the session's history load in flight. */
 function noteAnnounced(agentId: string, message: Message): void {
   announcedDuringLoad.get(agentId)?.messages.push(message);
+}
+
+// A page (or its local snapshot) may already contain a message when a
+// withdrawal arrives. Replay only changes seen during that particular read.
+type HistoryEdit = (messages: Message[]) => Message[];
+const historyReads = new Set<{ chatJid: string; edits: HistoryEdit[] }>();
+
+function noteHistoryEdit(chatJid: string, edit: HistoryEdit) {
+  for (const read of historyReads) {
+    if (read.chatJid === chatJid) read.edits.push(edit);
+  }
+}
+
+async function readHistory<T extends { messages: Message[] } | null>(
+  chatJid: string,
+  request: Promise<T>,
+): Promise<T> {
+  const edits: HistoryEdit[] = [];
+  const read = { chatJid, edits };
+  historyReads.add(read);
+  try {
+    const page = await request;
+    if (!page || edits.length === 0) return page;
+    return {
+      ...page,
+      messages: edits.reduce((rows, edit) => edit(rows), page.messages),
+    };
+  } finally {
+    historyReads.delete(read);
+  }
 }
 
 function noteConversationViewed(jid: string, agentId: string) {
@@ -1451,7 +1482,7 @@ interface ChatState {
     jid: string,
     agentId: string,
     loadMore?: boolean,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   hydrateAgentMessages: (jid: string, agentId: string) => Promise<void>;
   sendAgentMessage: (
     jid: string,
@@ -2116,6 +2147,49 @@ function capStreamingText(text: string, max: number): string {
   return text.length > max ? markdownTail(text, Math.floor(max * 0.9)) : text;
 }
 
+/** Match getLatestMessagePreviewPerChat, including its timestamp/id order. */
+function latestPreview(messages: readonly Message[]) {
+  let last: Message | undefined;
+  for (const message of messages) {
+    if (
+      isSearchableMessage(message) &&
+      (!last ||
+        message.timestamp > last.timestamp ||
+        (message.timestamp === last.timestamp && message.id > last.id))
+    ) {
+      last = message;
+    }
+  }
+  if (!last) return null;
+  // SQLite substr counts code points. Bound the input too for long live replies.
+  const { content, timestamp } = last;
+  const limit = 280;
+  return {
+    content:
+      content.length <= limit
+        ? content
+        : Array.from(content.slice(0, limit * 2))
+            .slice(0, limit)
+            .join(''),
+    timestamp,
+  };
+}
+
+function withLatestPreview(
+  s: ChatState,
+  jid: string,
+  agentId: string,
+  messages: readonly Message[],
+) {
+  return withSessionList(s, jid, (sessions) =>
+    sessions.map((agent) =>
+      agent.id === agentId
+        ? { ...agent, latest_message: latestPreview(messages) }
+        : agent,
+    ),
+  );
+}
+
 /**
  * Message-list updates for a follow-up queue change: edited queue content is
  * copied onto the hidden rows, then the release/cancel transition applies.
@@ -2132,11 +2206,37 @@ function patchFollowUpMessages(
   };
   const agentId = sessionIdOf(chatJid);
   if (!agentId) return {};
+  if (transition || items.length) noteHistoryEdit(chatJid, apply);
+  const announced = announcedDuringLoad.get(agentId);
+  if (announced) announced.messages = apply(announced.messages);
   const existing = s.agentMessages[agentId] || [];
   const updated = apply(existing);
-  return updated === existing
-    ? {}
-    : { agentMessages: { ...s.agentMessages, [agentId]: updated } };
+  const patch: Partial<ChatState> = {};
+  if (updated !== existing) {
+    patch.agentMessages = { ...s.agentMessages, [agentId]: updated };
+  }
+  const jid = workspaceJidOf(chatJid);
+  const agent = s.agents[jid]?.find((a) => a.id === agentId);
+  if (!agent) return patch;
+  const current = agent.latest_message;
+  const changed = transition && updated.find((m) => m.id === transition.id);
+  const cancelled = transition?.delivery_status === 'cancelled';
+  const previous = cancelled
+    ? (changed ?? s.followUps[chatJid]?.find((m) => m.id === transition.id))
+    : undefined;
+  // A quota wait can put a previously visible input back in the queue.
+  const withdrawn =
+    current &&
+    (items.some((item) => item.timestamp === current.timestamp) ||
+      (cancelled && (!previous || previous.timestamp === current.timestamp)));
+  const released =
+    changed &&
+    isSearchableMessage(changed) &&
+    (!current || changed.timestamp >= current.timestamp);
+  if (withdrawn || released) {
+    patch.agents = withLatestPreview(s, jid, agentId, updated);
+  }
+  return patch;
 }
 const MAX_EVENT_LOG = 30;
 const MAX_TRACE_EVENTS = 200;
@@ -3494,6 +3594,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
       followUps: { ...s.followUps, [chatJid]: items },
       ...patchFollowUpMessages(s, chatJid, items, transition),
     }));
+    // A transition has no text. For an unloaded session, refresh only its
+    // workspace's existing list; never materialize a partial chat history.
+    const jid = workspaceJidOf(chatJid);
+    const agentId = sessionIdOf(chatJid);
+    if (!agentId || (!transition && !items.length)) return;
+    // A recall also invalidates the offline copy, even for an evicted chat.
+    if (transition?.delivery_status === 'cancelled') {
+      void deleteAgentMessageSnapshot(jid, agentId);
+    }
+    const { agents, agentMessages, loadAgents } = get();
+    const missing =
+      transition &&
+      agents[jid]?.some((a) => a.id === agentId) &&
+      !agentMessages[agentId]?.some((m) => m.id === transition.id);
+    if (missing || loadAgentsInFlight.has(jid)) {
+      void loadAgents(jid, { force: true });
+    }
   },
 
   actOnFollowUp: async (chatJid, messageId, action, expectedRunId, content) => {
@@ -3638,6 +3755,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const workspaceJid = workspaceJidOf(messageChatJid);
     const kept = (message: Message) =>
       message.id !== messageId || message.chat_jid !== messageChatJid;
+    noteHistoryEdit(messageChatJid, (messages) => messages.filter(kept));
     const announced = announcedDuringLoad.get(agentId);
     if (announced) announced.messages = announced.messages.filter(kept);
 
@@ -3650,27 +3768,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // The Session sidebar has its own latest-message projection. Update it
       // immediately from the loaded page, then force an authoritative refresh
       // below in case the previous message is outside that page.
-      const latest = loaded?.[loaded.length - 1];
-      const agents = { ...s.agents };
-      if (agents[workspaceJid]) {
-        agents[workspaceJid] = agents[workspaceJid].map((agent) =>
-          agent.id === agentId
-            ? {
-                ...agent,
-                latest_message: latest
-                  ? { content: latest.content, timestamp: latest.timestamp }
-                  : null,
-              }
-            : agent,
-        );
-      }
+      const agents = withLatestPreview(s, workspaceJid, agentId, loaded ?? []);
       return { agentMessages, agents };
     });
 
     // A deleted sensitive message must not survive in the PWA's persisted
     // hydrate cache. Await invalidation so an immediate reload cannot race it.
-    await deleteAgentMessageSnapshot(workspaceJid, agentId);
-    await get().loadAgents(workspaceJid, { force: true });
+    await Promise.all([
+      deleteAgentMessageSnapshot(workspaceJid, agentId),
+      get().loadAgents(workspaceJid, { force: true }),
+    ]);
   },
 
   handleMessageTrace: (messageChatJid, messageId) => {
@@ -4524,7 +4631,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     noteAnnounced(agentId, msg);
     set((s) => {
       const existing = s.agentMessages[agentId];
-      const isNewMessage = !existing?.some((item) => item.id === msg.id);
+      const earlier = existing?.find((item) => item.id === msg.id);
+      const isNewMessage = !earlier;
       const usagePending = resetsContext
         ? clearPendingMessageUsage(s.pendingMessageUsage, chatJid, agentId)
         : s.pendingMessageUsage;
@@ -4594,18 +4702,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
             }
           : s.unreadReplies;
       const currentAgents = s.agents[chatJid];
-      const nextAgents = currentAgents?.map((agent) =>
-        agent.id === agentId
-          ? {
-              ...agent,
-              last_active_at: msg.timestamp,
-              latest_message: {
-                content: msg.content,
-                timestamp: msg.timestamp,
-              },
-            }
-          : agent,
-      );
+      const nextAgents = currentAgents?.map((agent) => {
+        if (agent.id !== agentId) return agent;
+        const previous = agent.latest_message;
+        const visible = isSearchableMessage(msg);
+        const replaces =
+          previous &&
+          (earlier?.timestamp === previous.timestamp ||
+            (previous.timestamp === msg.timestamp &&
+              msg.content.startsWith(previous.content)));
+        const latest =
+          replaces ||
+          (visible && (!previous || msg.timestamp >= previous.timestamp))
+            ? latestPreview(mergedUsage?.messages ?? [msg])
+            : previous;
+        return {
+          ...agent,
+          last_active_at: msg.timestamp,
+          latest_message: latest,
+        };
+      });
 
       return {
         ...(settlement?.source
@@ -4736,12 +4852,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // one request instead of fetching it twice.
     const inFlight = loadAgentsInFlight.get(jid);
     if (inFlight && !opts?.force) return inFlight;
+    const before = new Map(
+      get().agents[jid]?.map((a) => [a.id, a.latest_message]),
+    );
     const request = (async () => {
       try {
         const data = await api.get<{ agents: AgentInfo[] }>(
           `/api/groups/${encodeURIComponent(jid)}/agents`,
         );
         set((s) => {
+          // A refresh after cancellation or deletion supersedes an older page.
+          if (loadAgentsInFlight.get(jid) !== request) return s;
           // title_generating comes only with status updates; a reload keeps
           // it while the title it waits for has not been written yet.
           const previous = new Map(
@@ -4755,6 +4876,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
             )
             .map((a) => {
               const prev = previous.get(a.id);
+              // A newer live preview arrived after this list was requested.
+              const latest = prev?.latest_message;
+              if (
+                latest &&
+                latest !== before.get(a.id) &&
+                (!a.latest_message ||
+                  latest.timestamp >= a.latest_message.timestamp)
+              ) {
+                a = {
+                  ...a,
+                  latest_message: latest,
+                  last_active_at: prev.last_active_at,
+                };
+              }
               return prev?.title_generating &&
                 a.title_generating === undefined &&
                 prev.name === a.name
@@ -4944,8 +5079,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ? { before: String(before), limit: '50', agentId }
             : { limit: '50', agentId },
       );
-      const data = await api.get<{ messages: Message[]; hasMore: boolean }>(
-        `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
+      const data = await readHistory(
+        sessionJidOf(jid, agentId),
+        api.get<{ messages: Message[]; hasMore: boolean }>(
+          `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
+        ),
       );
       forgetSendsSeenIn(sessionJidOf(jid, agentId), data.messages);
       const sorted = [...data.messages].reverse();
@@ -4986,8 +5124,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
           data.hasMore,
         );
       }
+      return true;
     } catch (err) {
       set({ error: extractErrorMessage(err) });
+      return false;
     } finally {
       if (announced && --announced.loads === 0) {
         announcedDuringLoad.delete(agentId);
@@ -5007,7 +5147,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (Object.prototype.hasOwnProperty.call(get().agentMessages, agentId)) {
       return;
     }
-    const snapshot = await loadAgentMessageSnapshot(jid, agentId);
+    const snapshot = await readHistory(
+      sessionJidOf(jid, agentId),
+      loadAgentMessageSnapshot(jid, agentId),
+    );
     if (!snapshot || snapshot.messages.length === 0) return;
     // Re-check after the async IDB read: clearHistory, network load, or delete
     // may have run while we were awaiting.
@@ -5176,8 +5319,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
         params.set('after', lastTs);
       }
 
-      const data = await api.get<{ messages: Message[] }>(
-        `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
+      const data = await readHistory(
+        sessionJidOf(jid, agentId),
+        api.get<{ messages: Message[] }>(
+          `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
+        ),
       );
       forgetSendsSeenIn(sessionJidOf(jid, agentId), data.messages);
 

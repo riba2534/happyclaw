@@ -308,14 +308,14 @@ useChatStore.setState({
     loadMore?: boolean,
   ) => {
     if (!loadMore) {
-      if (!late) return;
+      if (!late) return true;
       await new Promise((resolve) => setTimeout(resolve, 400));
       useChatStore.setState((s) => ({
         agentMessages: { ...s.agentMessages, [agentId]: firstPage() },
       }));
-      return;
+      return true;
     }
-    if (loadedOlderPages >= olderPages) return;
+    if (loadedOlderPages >= olderPages) return true;
     await new Promise((resolve) => setTimeout(resolve, 100));
     loadedOlderPages += 1;
     const older = page(loadedOlderPages, 30);
@@ -329,6 +329,7 @@ useChatStore.setState({
         [agentId]: loadedOlderPages < olderPages,
       },
     }));
+    return true;
   },
   refreshAgentMessages: async () => undefined,
   restoreActiveState: async () => undefined,

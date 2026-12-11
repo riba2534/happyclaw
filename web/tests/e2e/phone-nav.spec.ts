@@ -101,6 +101,21 @@ test.describe('phone', () => {
     ).toHaveCount(0);
   });
 
+  test('home search expands the recent list and opens a session by touch', async ({
+    page,
+  }) => {
+    await openShell(page, '/chat');
+    await page.getByRole('button', { name: '搜索会话与操作' }).tap();
+    const palette = page.getByRole('dialog', { name: '命令面板' });
+    await expect(palette).toBeVisible();
+    const older = palette.getByRole('option', { name: /alpha 会话 7/ });
+    await expect(older).toHaveCount(0);
+    await palette.getByRole('option', { name: '显示更多会话（4）' }).tap();
+    await older.tap();
+    await expect(routeProbe(page)).toHaveText('/chat/alpha?agent=alpha-s7');
+    await expect(palette).toHaveCount(0);
+  });
+
   test('a collapsed workspace stays collapsed after a reload', async ({
     page,
   }) => {
@@ -569,6 +584,43 @@ test.describe('phone', () => {
 
 test.describe('desktop', () => {
   test.skip(({ isMobile }) => isMobile, 'desktop layout guard');
+
+  test('palette searches past the first 50 and keeps keyboard selection when expanding', async ({
+    page,
+  }) => {
+    await page.goto(`${HARNESS_PATH}?route=/automations&manySessions=1`);
+    const search = page.getByRole('button', { name: /^搜索/ });
+    await expect(search).toBeVisible();
+    // The browser profile can emulate a different OS than the test host.
+    const shortcut = (await search.innerText()).includes('⌘')
+      ? 'Meta+k'
+      : 'Control+k';
+    await page.keyboard.press(shortcut);
+    const palette = page.getByRole('dialog', { name: '命令面板' });
+    const input = palette.getByRole('combobox');
+    const selected = palette.getByRole('option', { selected: true });
+    await input.fill('alpha 会话');
+    await expect(selected).toContainText('alpha 会话 1');
+    await input.press('End');
+    await expect(selected).toHaveText('显示更多会话（40）');
+    await input.press('Enter');
+    await expect(selected).toContainText('alpha 会话 31');
+    await expect(input).toBeFocused();
+    await expect(palette.getByText('显示更多会话（10）')).toBeVisible();
+
+    await input.fill('最后一条消息');
+    await expect(selected).toContainText('最后一条消息');
+    await expect(palette.getByText('显示更多会话（49）')).toBeVisible();
+    await input.press(shortcut);
+    await expect(palette).toHaveCount(0);
+    await search.click();
+    await expect(input).toHaveValue('');
+    await expect(palette.getByText('显示更多会话（67）')).toBeVisible();
+    await input.fill('alpha 会话 70');
+    await expect(selected).toContainText('alpha 会话 70');
+    await input.press('Enter');
+    await expect(routeProbe(page)).toHaveText('/chat/alpha?agent=alpha-s70');
+  });
 
   test('a desktop window keeps the sidebar and no phone chrome', async ({
     page,

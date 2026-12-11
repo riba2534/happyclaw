@@ -184,7 +184,7 @@ useChatStore.setState({
   currentGroup: null,
   agents: {
     'web:main': sessions('main'),
-    'web:alpha': sessions('alpha', 7),
+    'web:alpha': sessions('alpha', params.has('manySessions') ? 70 : 7),
     'web:beta': sessions('beta'),
     'web:post': sessions('post', 1),
     'web:bill1': sessions('bill1'),

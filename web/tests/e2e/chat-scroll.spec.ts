@@ -8,6 +8,7 @@ interface ScrollMetrics {
 }
 
 interface ScrollHarness {
+  switchTo: (jid: string) => void;
   pushMessage: (content: string, sender?: string) => void;
   loadedOlderPages: () => number;
   startStreaming: (intervalMs?: number, initialText?: string) => void;
@@ -166,6 +167,114 @@ async function settledAtBottom(page: Page) {
   // Let the first page finish its bottom-pinning window before acting.
   await page.waitForTimeout(800);
 }
+
+async function openSearch(page: Page, isMobile: boolean) {
+  if (isMobile) await page.getByRole('button', { name: '更多选项' }).click();
+  await page.getByRole('button', { name: '查找消息' }).click();
+  const dialog = page.getByRole('dialog', { name: '查找消息' });
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
+
+test('message search jumps to an unmounted question and lets the reader stay there during a reply', async ({
+  page,
+  isMobile,
+}) => {
+  await openHarness(page, { n: '120' });
+  const target = page.locator('[data-message-id="p0-m14"]');
+  await expect(target).toHaveCount(0);
+  await harness(page, 'startStreaming', 0, '正在处理');
+  const dialog = await openSearch(page, isMobile);
+  await expect(dialog.getByRole('option').first()).toContainText(
+    '第 118 条提问',
+  );
+  const input = dialog.getByRole('combobox');
+  await input.fill('第 14 条提问');
+  await expect(dialog.getByRole('option')).toHaveCount(1);
+  await input.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(target).toBeInViewport({ ratio: 0.9 });
+  await harness(page, 'appendStream', LONG_REPLY);
+  await harness(page, 'finishStreaming');
+  await harness(page, 'pushMessage', '新的进展');
+  await expect(bottomButton(page)).toHaveAccessibleName(/有 \d+ 条新消息/);
+  await expect(target).toBeInViewport({ ratio: 0.9 });
+  const header = await page
+    .locator('[data-hc-chat-view] header')
+    .first()
+    .boundingBox();
+  expect((await target.boundingBox())!.y).toBeGreaterThanOrEqual(
+    header!.y + header!.height,
+  );
+  await bottomButton(page).click();
+  await expect.poll(async () => (await metrics(page)).gap).toBeLessThan(24);
+});
+
+test('message search keeps the query while paging and opens an older reply by id', async ({
+  page,
+  isMobile,
+}) => {
+  await openHarness(page, { n: '80', hasMore: '1' });
+  const dialog = await openSearch(page, isMobile);
+  const input = dialog.getByRole('combobox');
+  const query = '第 1 页第 11 条回复';
+  await input.fill(query);
+  await expect(dialog.getByRole('option')).toHaveCount(0);
+  expect(await harness(page, 'loadedOlderPages')).toBe(0);
+  await dialog.getByRole('button', { name: '加载更早的消息' }).click();
+  const result = dialog.getByRole('option').filter({ hasText: query });
+  await expect(result).toBeVisible();
+  await expect(input).toHaveValue(query);
+  expect(await harness(page, 'loadedOlderPages')).toBe(1);
+  await result.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('[data-message-id="p1-m11"]')).toBeInViewport({
+    ratio: 0.8,
+  });
+});
+
+test('message search dismisses without moving the transcript and stays scoped to its session', async ({
+  page,
+  isMobile,
+}) => {
+  await openHarness(page, { n: '60' });
+  await settledAtBottom(page);
+  await scrollTranscriptTo(page, (await metrics(page)).top - 2200);
+  await expect(bottomButton(page)).toBeVisible();
+  // Let the virtual rows at the new position settle before taking the anchor.
+  let before = await firstVisibleRow(page);
+  await expect
+    .poll(async () => {
+      const previous = before;
+      await page.evaluate(
+        () => new Promise<void>((done) => requestAnimationFrame(() => done())),
+      );
+      before = await firstVisibleRow(page);
+      return before.text === previous.text && before.y === previous.y;
+    })
+    .toBe(true);
+  const dialog = await openSearch(page, isMobile);
+  await dialog.getByRole('combobox').fill('第 16 条提问');
+  if (isMobile) {
+    // Android's software keyboard shrinks the viewport under the dialog.
+    const view = page.viewportSize()!;
+    await page.setViewportSize({ ...view, height: view.height - 300 });
+    await expect
+      .poll(() => page.evaluate(() => window.innerHeight))
+      .toBe(view.height - 300);
+    await page.setViewportSize(view);
+    await page.goBack();
+  } else await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect
+    .poll(() => rowOffset(page, before.text))
+    .toBeCloseTo(before.y, 0);
+  await openSearch(page, isMobile);
+  await expect(dialog.getByRole('combobox')).toHaveValue('');
+  await harness(page, 'switchTo', 'web:e2e-scroll-other');
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('[data-message-id="p9-m0"]')).toBeVisible();
+});
 
 test('a new message does not pull a history reader back down', async ({
   page,

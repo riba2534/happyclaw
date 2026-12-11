@@ -557,7 +557,8 @@ describe('a session whose history is not loaded', () => {
     const loading = useChatStore.getState().loadAgentMessages(JID, 's3');
     useChatStore.getState().handleWsNewMessage(JID, row('m4', 4), 's3');
     await useChatStore.getState().handleMessageDeleted(`${JID}#agent:s3`, 'm4');
-    answer(page([row('m1', 1)]));
+    // The response was prepared before the deletion.
+    answer(page([row('m1', 1), row('m4', 4)]));
     await loading;
     expect(ids()).toEqual(['m1']);
   });
