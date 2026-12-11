@@ -4602,9 +4602,22 @@ export async function runHostAgent(
     }
 
     const mergedConfig = mergeClaudeEnvConfig(globalConfig, containerOverride);
+    // The official API-key mode is the one non-OAuth launch with no custom
+    // endpoint. Claude Code falls back to the session credential file when its
+    // Keychain item is missing, so both stores must be cleared before spawn.
+    // Workspace auth and custom endpoints keep their existing strict cleanup
+    // semantics; only a pure global official API-key launch opts into the
+    // conservative harvest-failure preservation policy.
+    const pureOfficialApiKeyLaunch =
+      !mergedConfig.anthropicBaseUrl &&
+      !hasExplicitWorkspaceClaudeAuth(containerOverride) &&
+      Boolean(hostEnv['ANTHROPIC_API_KEY']?.trim()) &&
+      !mergedConfig.claudeOAuthCredentials &&
+      !mergedConfig.claudeCodeOauthToken;
     const clearSessionOAuth =
       !!mergedConfig.anthropicBaseUrl ||
-      hasExplicitWorkspaceClaudeAuth(containerOverride);
+      hasExplicitWorkspaceClaudeAuth(containerOverride) ||
+      pureOfficialApiKeyLaunch;
 
     // Host runners reconcile the Keychain only at spawn. When this spawn hands
     // the item to another owner (or removes OAuth on a non-OAuth override),
@@ -4620,6 +4633,10 @@ export async function runHostAgent(
           ? buildClaudeAiOauthPayload(providerToConfig(provider))
           : null;
       },
+      providerOAuthGrantIdIfCurrent: (
+        providerId: string,
+        expected: ClaudeOAuthCredentials,
+      ) => providerOAuthGrantIdIfCurrent(providerId, expected),
       persistProviderRefresh: (
         providerId: string,
         expected: ClaudeOAuthCredentials,
@@ -4661,6 +4678,9 @@ export async function runHostAgent(
           hostSelectedProfileId ??
             workspaceRuntimeCredentialOwnerId(group.folder),
           hostKeychainPreviousOwnerHarvest,
+          pureOfficialApiKeyLaunch
+            ? { preserveOnHarvestFailure: true }
+            : undefined,
         );
       } catch (err) {
         logger.error(

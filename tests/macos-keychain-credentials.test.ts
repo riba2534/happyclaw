@@ -1091,6 +1091,539 @@ describe('previous-owner Keychain refresh harvest', () => {
     expect(log.warn).toHaveBeenCalled();
   });
 
+  async function pendingRefreshState(grantId?: string | null) {
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    const ownershipService = claudeKeychainOwnershipServiceName(CONFIG_DIR);
+    fake.items.set(
+      service,
+      JSON.stringify({ claudeAiOauth: OAUTH_A, mcpOAuth: { keep: true } }),
+    );
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+      ...(grantId !== undefined ? { grantId } : {}),
+    });
+    const ownership = fake.items.get(ownershipService)!;
+    fake.items.set(
+      service,
+      JSON.stringify({
+        claudeAiOauth: REFRESHED_A,
+        mcpOAuth: { keep: true },
+      }),
+    );
+    return { fake, store, service, ownershipService, ownership };
+  }
+
+  test.each([
+    [
+      'load failure',
+      () => {
+        throw new Error('config file unreadable');
+      },
+      vi.fn(() => true),
+    ],
+    [
+      'persist failure',
+      () => normalizeClaudeAiOauth(OAUTH_A),
+      async () => {
+        throw new Error('disk full');
+      },
+    ],
+    [
+      'persist CAS mismatch',
+      () => normalizeClaudeAiOauth(OAUTH_A),
+      () => false,
+    ],
+  ] as const)(
+    '%s preserves credentials and ownership for API-key cleanup',
+    async (_name, load, persist) => {
+      log.warn.mockClear();
+      const { fake, store, service, ownershipService, ownership } =
+        await pendingRefreshState();
+
+      await store.remove(
+        CONFIG_DIR,
+        'official-api-key',
+        {
+          loadProviderCredentials: load,
+          persistProviderRefresh: persist,
+        },
+        { preserveOnHarvestFailure: true },
+      );
+
+      expect(JSON.parse(fake.items.get(service)!)).toEqual({
+        claudeAiOauth: normalizeClaudeAiOauth(REFRESHED_A),
+        mcpOAuth: { keep: true },
+      });
+      expect(fake.items.get(ownershipService)).toBe(ownership);
+      expect(log.warn).toHaveBeenCalled();
+    },
+  );
+
+  test('unknown ownership is preserved for API-key cleanup', async () => {
+    log.warn.mockClear();
+    const { fake, store, service, ownershipService } =
+      await pendingRefreshState();
+    fake.items.set(ownershipService, '{not-json');
+
+    await store.remove(CONFIG_DIR, 'official-api-key', undefined, {
+      preserveOnHarvestFailure: true,
+    });
+
+    expect(JSON.parse(fake.items.get(service)!)).toMatchObject({
+      claudeAiOauth: normalizeClaudeAiOauth(REFRESHED_A),
+    });
+    expect(fake.items.get(ownershipService)).toBe('{not-json');
+    expect(log.warn).toHaveBeenCalled();
+  });
+
+  test('Claude Code cleared OAuth is treated as no live credential during API-key cleanup', async () => {
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    const ownershipService = claudeKeychainOwnershipServiceName(CONFIG_DIR);
+    fake.items.set(
+      service,
+      JSON.stringify({ claudeAiOauth: OAUTH_A, mcpOAuth: { keep: true } }),
+    );
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+    });
+    fake.items.set(
+      service,
+      JSON.stringify({
+        claudeAiOauth: CLEARED_BY_CLAUDE_CODE,
+        mcpOAuth: { keep: true },
+      }),
+    );
+
+    await store.remove(CONFIG_DIR, 'official-api-key', undefined, {
+      preserveOnHarvestFailure: true,
+    });
+
+    expect(JSON.parse(fake.items.get(service)!)).toEqual({
+      mcpOAuth: { keep: true },
+    });
+    expect(JSON.parse(fake.items.get(ownershipService)!)).toMatchObject({
+      providerId: 'official-api-key',
+      credentialFingerprint: null,
+    });
+  });
+
+  test('an unmapped owner is preserved even when the Keychain credential is unchanged', async () => {
+    log.warn.mockClear();
+    const { fake, store, service, ownershipService, ownership } =
+      await pendingRefreshState();
+    fake.items.set(
+      service,
+      JSON.stringify({ claudeAiOauth: OAUTH_A, mcpOAuth: { keep: true } }),
+    );
+
+    await store.remove(
+      CONFIG_DIR,
+      'official-api-key',
+      {
+        loadProviderCredentials: () => null,
+        persistProviderRefresh: () => true,
+      },
+      { preserveOnHarvestFailure: true },
+    );
+
+    expect(JSON.parse(fake.items.get(service)!)).toEqual({
+      claudeAiOauth: normalizeClaudeAiOauth(OAUTH_A),
+      mcpOAuth: { keep: true },
+    });
+    expect(fake.items.get(ownershipService)).toBe(ownership);
+    expect(log.warn).toHaveBeenCalled();
+  });
+
+  test('a known distinct provider login makes an older Keychain credential safe to strip', async () => {
+    const { fake, store, service } = await pendingRefreshState('old-grant');
+    const newerProviderLogin = {
+      ...OAUTH_A,
+      accessToken: 'sk-ant-oat01-a-new-login',
+      refreshToken: 'sk-ant-ort01-a-new-login',
+      expiresAt: REFRESHED_A.expiresAt + 3_600_000,
+    };
+
+    await store.remove(
+      CONFIG_DIR,
+      'official-api-key',
+      {
+        loadProviderCredentials: () =>
+          normalizeClaudeAiOauth(newerProviderLogin),
+        persistProviderRefresh: () => false,
+        providerOAuthGrantIdIfCurrent: () => 'new-grant',
+      },
+      { preserveOnHarvestFailure: true },
+    );
+
+    expect(JSON.parse(fake.items.get(service)!)).toEqual({
+      mcpOAuth: { keep: true },
+    });
+  });
+
+  test('an already persisted provider payload is safe to strip even with stale ownership', async () => {
+    const { fake, store, service } = await pendingRefreshState();
+
+    await store.remove(
+      CONFIG_DIR,
+      'official-api-key',
+      {
+        loadProviderCredentials: () => normalizeClaudeAiOauth(REFRESHED_A),
+        persistProviderRefresh: () => false,
+      },
+      { preserveOnHarvestFailure: true },
+    );
+
+    expect(JSON.parse(fake.items.get(service)!)).toEqual({
+      mcpOAuth: { keep: true },
+    });
+  });
+
+  test('a newer provider credential supersedes an unchanged Keychain payload', async () => {
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    fake.items.set(service, JSON.stringify({ claudeAiOauth: OAUTH_A }));
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+    });
+    const newerProviderLogin = {
+      ...OAUTH_A,
+      accessToken: 'sk-ant-oat01-a-new-login-2',
+      refreshToken: 'sk-ant-ort01-a-new-login-2',
+      expiresAt: OAUTH_A.expiresAt + 3_600_000,
+    };
+
+    await store.remove(
+      CONFIG_DIR,
+      'official-api-key',
+      {
+        loadProviderCredentials: () =>
+          normalizeClaudeAiOauth(newerProviderLogin),
+        persistProviderRefresh: () => false,
+      },
+      { preserveOnHarvestFailure: true },
+    );
+
+    expect(JSON.parse(fake.items.get(service)!)).toEqual({});
+  });
+
+  test('a newer Keychain credential remains for a later OAuth conflict check', async () => {
+    const { fake, store, service, ownershipService, ownership } =
+      await pendingRefreshState();
+    const providerLogin = {
+      ...OAUTH_A,
+      accessToken: 'sk-ant-oat01-a-old-login',
+      refreshToken: 'sk-ant-ort01-a-old-login',
+      expiresAt: REFRESHED_A.expiresAt - 3_600_000,
+    };
+
+    await store.remove(
+      CONFIG_DIR,
+      'official-api-key',
+      {
+        loadProviderCredentials: () => normalizeClaudeAiOauth(providerLogin),
+        persistProviderRefresh: () => false,
+      },
+      { preserveOnHarvestFailure: true },
+    );
+
+    expect(JSON.parse(fake.items.get(service)!)).toEqual({
+      claudeAiOauth: normalizeClaudeAiOauth(REFRESHED_A),
+      mcpOAuth: { keep: true },
+    });
+    expect(fake.items.get(ownershipService)).toBe(ownership);
+  });
+
+  test('equal-expiry token changes remain when API-key harvest cannot prove persistence', async () => {
+    log.warn.mockClear();
+    const fake = new FakeKeychain();
+    const store = fake.store();
+    const service = claudeKeychainServiceName(CONFIG_DIR);
+    const ownershipService = claudeKeychainOwnershipServiceName(CONFIG_DIR);
+    fake.items.set(service, JSON.stringify({ claudeAiOauth: OAUTH_A }));
+    await store.reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH_A,
+    });
+    const ownership = fake.items.get(ownershipService)!;
+    const equalExpiryRewrite = {
+      ...OAUTH_A,
+      accessToken: 'sk-ant-oat01-a-equal-expiry-rewrite',
+      refreshToken: 'sk-ant-ort01-a-equal-expiry-rewrite',
+    };
+    fake.items.set(
+      service,
+      JSON.stringify({
+        claudeAiOauth: equalExpiryRewrite,
+        mcpOAuth: { keep: true },
+      }),
+    );
+
+    await store.remove(
+      CONFIG_DIR,
+      'official-api-key',
+      {
+        loadProviderCredentials: () => normalizeClaudeAiOauth(OAUTH_A),
+        persistProviderRefresh: () => true,
+      },
+      { preserveOnHarvestFailure: true },
+    );
+
+    expect(JSON.parse(fake.items.get(service)!)).toEqual({
+      claudeAiOauth: normalizeClaudeAiOauth(equalExpiryRewrite),
+      mcpOAuth: { keep: true },
+    });
+    expect(fake.items.get(ownershipService)).toBe(ownership);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    const warned = JSON.stringify(log.warn.mock.calls);
+    expect(warned).not.toContain(equalExpiryRewrite.accessToken);
+    expect(warned).not.toContain(equalExpiryRewrite.refreshToken);
+  });
+
+  test.each([
+    ['earlier', OAUTH_A.expiresAt - 1],
+    ['equal', OAUTH_A.expiresAt],
+    ['zero', 0],
+  ] as const)(
+    'provider-only update is authoritative with %s expiry',
+    async (_label, expiresAt) => {
+      log.warn.mockClear();
+      const { fake, store, service, ownershipService } =
+        await pendingRefreshState('old-grant');
+      const providerUpdate = normalizeClaudeAiOauth({
+        ...OAUTH_A,
+        accessToken: `sk-ant-oat01-a-provider-${_label}`,
+        refreshToken: `sk-ant-ort01-a-provider-${_label}`,
+        expiresAt,
+      });
+      fake.items.set(
+        service,
+        JSON.stringify({ claudeAiOauth: OAUTH_A, mcpOAuth: { keep: true } }),
+      );
+
+      await store.remove(
+        CONFIG_DIR,
+        'official-api-key',
+        {
+          loadProviderCredentials: () => providerUpdate,
+          persistProviderRefresh: vi.fn(() => false),
+        },
+        { preserveOnHarvestFailure: true },
+      );
+
+      expect(JSON.parse(fake.items.get(service)!)).toEqual({
+        mcpOAuth: { keep: true },
+      });
+      expect(JSON.parse(fake.items.get(ownershipService)!)).toMatchObject({
+        providerId: 'official-api-key',
+        credentialFingerprint: null,
+      });
+      expect(log.warn).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each([
+    ['earlier', OAUTH_A.expiresAt - 1],
+    ['equal', OAUTH_A.expiresAt],
+    ['zero', 0],
+  ] as const)(
+    'Keychain-only update with %s expiry is preserved',
+    async (_label, expiresAt) => {
+      log.warn.mockClear();
+      const { fake, store, service, ownershipService, ownership } =
+        await pendingRefreshState('old-grant');
+      const keychainUpdate = normalizeClaudeAiOauth({
+        ...OAUTH_A,
+        accessToken: `sk-ant-oat01-a-keychain-${_label}`,
+        refreshToken: `sk-ant-ort01-a-keychain-${_label}`,
+        expiresAt,
+      });
+      fake.items.set(
+        service,
+        JSON.stringify({
+          claudeAiOauth: keychainUpdate,
+          mcpOAuth: { keep: true },
+        }),
+      );
+      const persist = vi.fn(() => true);
+
+      await store.remove(
+        CONFIG_DIR,
+        'official-api-key',
+        {
+          loadProviderCredentials: () => normalizeClaudeAiOauth(OAUTH_A),
+          persistProviderRefresh: persist,
+        },
+        { preserveOnHarvestFailure: true },
+      );
+
+      expect(fake.items.get(service)).toBe(
+        JSON.stringify({
+          claudeAiOauth: keychainUpdate,
+          mcpOAuth: { keep: true },
+        }),
+      );
+      expect(fake.items.get(ownershipService)).toBe(ownership);
+      expect(persist).not.toHaveBeenCalled();
+      expect(log.warn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  test('same-generation two-sided changes preserve both stores even when provider expires later', async () => {
+    log.warn.mockClear();
+    const { fake, store, service, ownershipService, ownership } =
+      await pendingRefreshState('same-grant');
+    const providerRenewal = normalizeClaudeAiOauth({
+      ...OAUTH_A,
+      accessToken: 'sk-ant-oat01-a-same-grant-renewal',
+      refreshToken: 'sk-ant-ort01-a-same-grant-renewal',
+      expiresAt: REFRESHED_A.expiresAt + 1_000,
+    });
+    fake.items.set(
+      service,
+      JSON.stringify({ claudeAiOauth: REFRESHED_A, mcpOAuth: { keep: true } }),
+    );
+    const previousOwner = {
+      loadProviderCredentials: () => providerRenewal,
+      persistProviderRefresh: vi.fn(() => true),
+      providerOAuthGrantIdIfCurrent: vi.fn(() => 'same-grant'),
+    };
+
+    await store.remove(CONFIG_DIR, 'official-api-key', previousOwner, {
+      preserveOnHarvestFailure: true,
+    });
+
+    expect(JSON.parse(fake.items.get(service)!)).toEqual({
+      claudeAiOauth: normalizeClaudeAiOauth(REFRESHED_A),
+      mcpOAuth: { keep: true },
+    });
+    expect(fake.items.get(ownershipService)).toBe(ownership);
+    expect(previousOwner.providerOAuthGrantIdIfCurrent).toHaveBeenCalledWith(
+      'official-a',
+      providerRenewal,
+    );
+    expect(log.warn).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ['known old marker', 'old-grant', 'old-grant', false],
+    ['known null marker', null, null, false],
+    ['unknown provider marker', 'old-grant', undefined, false],
+    ['unknown ownership marker', undefined, 'new-grant', false],
+    ['distinct known markers', 'old-grant', 'new-grant', true],
+    ['known null replaced by new marker', null, 'new-grant', true],
+  ] as const)(
+    'two-sided changes require distinct known grants: %s',
+    async (_label, ownershipGrant, providerGrant, shouldStrip) => {
+      log.warn.mockClear();
+      const { fake, store, service, ownershipService, ownership } =
+        await pendingRefreshState(ownershipGrant);
+      const providerUpdate = normalizeClaudeAiOauth({
+        ...OAUTH_A,
+        accessToken: `sk-ant-oat01-a-two-sided-${_label}`,
+        refreshToken: `sk-ant-ort01-a-two-sided-${_label}`,
+        expiresAt: 0,
+      });
+      fake.items.set(
+        service,
+        JSON.stringify({
+          claudeAiOauth: REFRESHED_A,
+          mcpOAuth: { keep: true },
+        }),
+      );
+      const previousOwner = {
+        loadProviderCredentials: () => providerUpdate,
+        persistProviderRefresh: vi.fn(() => true),
+        providerOAuthGrantIdIfCurrent: vi.fn(() => providerGrant),
+      };
+
+      await store.remove(CONFIG_DIR, 'official-api-key', previousOwner, {
+        preserveOnHarvestFailure: true,
+      });
+
+      if (shouldStrip) {
+        expect(JSON.parse(fake.items.get(service)!)).toEqual({
+          mcpOAuth: { keep: true },
+        });
+        expect(log.warn).not.toHaveBeenCalled();
+      } else {
+        expect(JSON.parse(fake.items.get(service)!)).toEqual({
+          claudeAiOauth: normalizeClaudeAiOauth(REFRESHED_A),
+          mcpOAuth: { keep: true },
+        });
+        expect(fake.items.get(ownershipService)).toBe(ownership);
+        expect(log.warn).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
+
+  test('an expected-but-stale provider snapshot returns undefined and preserves both stores', async () => {
+    log.warn.mockClear();
+    const { fake, store, service, ownershipService, ownership } =
+      await pendingRefreshState('old-grant');
+    const providerUpdate = normalizeClaudeAiOauth({
+      ...OAUTH_A,
+      accessToken: 'sk-ant-oat01-a-stale-snapshot',
+      refreshToken: 'sk-ant-ort01-a-stale-snapshot',
+      expiresAt: 0,
+    });
+    fake.items.set(
+      service,
+      JSON.stringify({ claudeAiOauth: REFRESHED_A, mcpOAuth: { keep: true } }),
+    );
+    const snapshot = vi.fn(() => undefined);
+
+    await store.remove(
+      CONFIG_DIR,
+      'official-api-key',
+      {
+        loadProviderCredentials: () => providerUpdate,
+        persistProviderRefresh: vi.fn(() => true),
+        providerOAuthGrantIdIfCurrent: snapshot,
+      },
+      { preserveOnHarvestFailure: true },
+    );
+
+    expect(snapshot).toHaveBeenCalledWith('official-a', providerUpdate);
+    expect(JSON.parse(fake.items.get(service)!)).toEqual({
+      claudeAiOauth: normalizeClaudeAiOauth(REFRESHED_A),
+      mcpOAuth: { keep: true },
+    });
+    expect(fake.items.get(ownershipService)).toBe(ownership);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+  });
+
+  test('Keychain read and write failures still reject API-key cleanup', async () => {
+    const readFailure = await pendingRefreshState();
+    readFailure.fake.failReads = true;
+    await expect(
+      readFailure.store.remove(CONFIG_DIR, 'official-api-key', undefined, {
+        preserveOnHarvestFailure: true,
+      }),
+    ).rejects.toThrow(MacosKeychainCredentialError);
+
+    const writeFailure = await pendingRefreshState();
+    writeFailure.fake.failWrites = true;
+    await expect(
+      writeFailure.store.remove(
+        CONFIG_DIR,
+        'official-api-key',
+        {
+          loadProviderCredentials: () => normalizeClaudeAiOauth(OAUTH_A),
+          persistProviderRefresh: () => true,
+        },
+        { preserveOnHarvestFailure: true },
+      ),
+    ).rejects.toThrow(MacosKeychainCredentialError);
+  });
+
   test('CAS mismatch / stale expiresAt: not saved, warned, B still runs', async () => {
     log.warn.mockClear();
     const fake = new FakeKeychain();
