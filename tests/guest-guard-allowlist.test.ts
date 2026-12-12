@@ -13,6 +13,7 @@ const WS = 'web:flow-x';
 describe('guest route allowlist', () => {
   test.each([
     ['GET', '/api/auth/status'],
+    ['GET', '/api/inbox/pending-questions'],
     ['GET', '/api/auth/me'],
     ['GET', '/api/build'],
     ['PUT', '/api/auth/password'],

@@ -1,6 +1,8 @@
+import { pageSessions, parseSessionPageQuery } from '../session-list-page.js';
 import { Hono, type Context } from 'hono';
 import type { Variables } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { respondJsonWithWeakEtag } from '../http-etag.js';
 import {
   hasBoundWorkspaceReference,
   resolveBoundWorkspaceJid,
@@ -37,7 +39,7 @@ import {
   canDeleteGroup,
 } from '../group-acl.js';
 import { MAX_GROUP_NAME_LEN } from '../group-constants.js';
-import { sessionActivityAt } from '../session-order.js';
+import { sessionActivityAt, sortSessionsForList } from '../session-order.js';
 import {
   dirtyWorktreesConflict,
   findDirtySessionWorktrees,
@@ -70,6 +72,7 @@ import {
   getMessagesAfter,
   getLatestMessagePreviewPerChat,
   listConversationAgentsByJids,
+  listQueuedFollowUps,
   getAgent,
   listAgentsByJid,
   getGroupsByTargetAgent,
@@ -80,6 +83,7 @@ import {
   getMessageAttachments,
   deleteMessage,
   getUserPinnedGroups,
+  getUserPinnedSessions,
   pinGroup,
   unpinGroup,
   assignWorkspaceAgentProfile,
@@ -400,9 +404,27 @@ interface GroupPayloadItem {
   agent_profile_avatar_url?: string | null;
 }
 
-function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
-  const groups = getAllRegisteredGroups();
-  const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
+interface GroupSessionSummaryItem {
+  id: string;
+  name: string;
+  status: string;
+  kind: 'conversation';
+  created_at: string;
+  last_active_at: string | null;
+  pinned_at: string | null;
+  source_kind: string | null;
+  latest_message: { content: string; timestamp: string } | null;
+}
+
+/**
+ * The registered groups a user sees in the workspace list, in registry order:
+ * a guest's granted workspaces, otherwise the user's own workspaces and the
+ * IM rows not folded under a home folder. Shared with the inbox routes.
+ */
+export function listVisibleGroupEntries(
+  user: AuthUser,
+  groups: ReturnType<typeof getAllRegisteredGroups> = getAllRegisteredGroups(),
+): Array<[string, ReturnType<typeof getAllRegisteredGroups>[string]]> {
   const isAdmin = hasHostExecutionPermission(user);
   const homeFolders = new Set(
     Object.entries(groups)
@@ -410,7 +432,6 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
       .map(([_, group]) => group.folder),
   );
 
-  const result: Record<string, GroupPayloadItem> = {};
   const isGuest = user.role === 'guest';
   const guestGrants = isGuest
     ? new Set(listActiveGuestGrantJids(user.id))
@@ -448,6 +469,30 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
 
     visibleEntries.push([jid, group]);
   }
+
+  return visibleEntries;
+}
+
+interface GroupSessionsPageInfo {
+  total: number;
+  limit: number;
+  hasMore: boolean;
+}
+
+function buildGroupsPayload(
+  user: AuthUser,
+  options?: { includeSessions?: boolean; sessionsLimit?: number | null },
+): {
+  groups: Record<string, GroupPayloadItem>;
+  sessionsByGroup?: Record<string, GroupSessionSummaryItem[]>;
+  sessionsPageByGroup?: Record<string, GroupSessionsPageInfo>;
+} {
+  const groups = getAllRegisteredGroups();
+  const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
+  const isAdmin = hasHostExecutionPermission(user);
+  const result: Record<string, GroupPayloadItem> = {};
+  const isGuest = user.role === 'guest';
+  const visibleEntries = listVisibleGroupEntries(user, groups);
 
   // A workspace is as recent as its most recent session: the latest message
   // over its sessions and their own activity. An IM row has its own chat.
@@ -493,6 +538,14 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
 
   // Fetch user's pinned groups
   const pins = getUserPinnedGroups(user.id);
+  const sessionPins = options?.includeSessions
+    ? getUserPinnedSessions(user.id)
+    : null;
+  const sessionsByGroup: Record<string, GroupSessionSummaryItem[]> | undefined =
+    options?.includeSessions ? {} : undefined;
+  const sessionsLimit = options?.sessionsLimit ?? null;
+  const sessionsPageByGroup: Record<string, GroupSessionsPageInfo> | undefined =
+    sessionsByGroup && sessionsLimit !== null ? {} : undefined;
 
   for (const [jid, group] of visibleEntries) {
     const isHome = !!group.is_home;
@@ -533,9 +586,49 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
       agent_profile_avatar_color: agentProfile?.avatar_color,
       agent_profile_avatar_url: agentProfile?.avatar_url,
     };
+
+    if (sessionsByGroup && sessionPins && isWeb) {
+      const ordered = sortSessionsForList(
+        sessionsOf(jid).map((session) => ({
+          ...session,
+          pinned_at: sessionPins[session.id] ?? null,
+        })),
+      );
+      const page = pageSessions(ordered, {
+        limit: sessionsLimit,
+        offset: 0,
+        after: null,
+      });
+      if (sessionsPageByGroup) {
+        sessionsPageByGroup[jid] = {
+          total: page.total,
+          limit: sessionsLimit as number,
+          hasMore: page.hasMore,
+        };
+      }
+      sessionsByGroup[jid] = page.items.map((session) => {
+        const preview = previewByJid.get(`${jid}#agent:${session.id}`);
+        return {
+          id: session.id,
+          name: session.name,
+          status: session.status,
+          kind: 'conversation',
+          created_at: session.created_at,
+          last_active_at: session.last_active_at ?? null,
+          pinned_at: session.pinned_at ?? null,
+          source_kind: session.source_kind ?? null,
+          latest_message: preview
+            ? {
+                content: preview.content,
+                timestamp: preview.timestamp,
+              }
+            : null,
+        };
+      });
+    }
   }
 
-  return result;
+  return { groups: result, sessionsByGroup, sessionsPageByGroup };
 }
 
 import { removeFlowArtifacts } from '../file-manager.js';
@@ -824,9 +917,26 @@ function toPublicContainerEnvForUser(
 // GET /api/groups - 获取群组列表
 groupRoutes.get('/', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
-  const groups = buildGroupsPayload(user);
-  return c.json({
+  const includeSessionsParam = c.req.query('include_sessions');
+  const includeSessions =
+    includeSessionsParam === '1' || includeSessionsParam === 'true';
+  let sessionsLimit: number | null = null;
+  const sessionsLimitParam = c.req.query('sessions_limit');
+  if (includeSessions && sessionsLimitParam) {
+    const parsed = parseSessionPageQuery({ limit: sessionsLimitParam });
+    if (!parsed.ok) return c.json({ error: 'Invalid sessions_limit' }, 400);
+    sessionsLimit = parsed.value.limit;
+  }
+  const { groups, sessionsByGroup, sessionsPageByGroup } = buildGroupsPayload(
+    user,
+    { includeSessions, sessionsLimit },
+  );
+  return respondJsonWithWeakEtag(c, {
     groups,
+    ...(sessionsByGroup ? { sessions_by_group: sessionsByGroup } : {}),
+    ...(sessionsPageByGroup
+      ? { sessions_page_by_group: sessionsPageByGroup }
+      : {}),
     admin_host_only_mode: user.role === 'admin' && isAdminHostOnlyEffective(),
     // Where a new Host workspace without a custom directory is created;
     // null also when no root is usable (it goes to data/groups/<folder>).
@@ -2491,7 +2601,8 @@ groupRoutes.get('/:jid/model-selection', authMiddleware, (c) => {
     false,
   );
   if ('error' in scope) return scope.error;
-  return c.json(
+  return respondJsonWithWeakEtag(
+    c,
     buildSessionModelSelectionView(
       scope.group,
       scope.agentId,
@@ -2499,6 +2610,82 @@ groupRoutes.get('/:jid/model-selection', authMiddleware, (c) => {
     ),
   );
 });
+
+// GET /api/groups/:jid/sessions/:sessionId/hydrate - 单 RTT 聚合拉取会话首屏数据
+// Collapses messages + modelSelection + followUps + contextUsage into 1 round trip.
+groupRoutes.get(
+  '/:jid/sessions/:sessionId/hydrate',
+  authMiddleware,
+  async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+
+    const jid = c.req.param('jid');
+    const sessionId = c.req.param('sessionId');
+    const group = getRegisteredGroup(jid);
+    if (!group) {
+      return c.json({ error: 'Group not found' }, 404);
+    }
+    const authUser = c.get('user') as AuthUser;
+    if (!canViewGroup({ id: authUser.id, role: authUser.role }, group)) {
+      return c.json({ error: 'Group not found' }, 404);
+    }
+    if (isHostExecutionGroup(group) && !canViewHostGroup(authUser, group)) {
+      return c.json(
+        { error: 'Insufficient permissions for host execution mode' },
+        403,
+      );
+    }
+    const agent = getAgent(sessionId);
+    if (!agent || agent.chat_jid !== jid) {
+      return c.json({ error: 'Agent not found' }, 404);
+    }
+
+    const limitRaw = parseInt(c.req.query('limit') || '50', 10);
+    const limit = Math.min(
+      Number.isFinite(limitRaw) ? Math.max(1, limitRaw) : 50,
+      200,
+    );
+    const virtualJid = `${jid}#agent:${sessionId}`;
+    const agentExposure = resolveTurnTraceExposure(group.folder, {
+      agentKind: agent.kind,
+    });
+
+    const rows = getMessagesPage(virtualJid, undefined, limit + 1, undefined);
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const [messages, contextUsage] = await Promise.all([
+      presentWebMessages(
+        markMessagesWithTrace(
+          attachSessionWorkflowRuns(pageRows, {
+            groupFolder: group.folder,
+            agentId: sessionId,
+          }),
+          agentExposure,
+        ),
+        authUser,
+      ),
+      authUser.role === 'guest'
+        ? Promise.resolve(null)
+        : readSessionContextUsage(group.folder, sessionId).catch(() => null),
+    ]);
+
+    const modelSelection =
+      authUser.role === 'guest'
+        ? null
+        : buildSessionModelSelectionView(group, sessionId, authUser);
+    const followUps = listQueuedFollowUps(virtualJid).map(
+      presentAutomationMessage,
+    );
+
+    return c.json({
+      messages,
+      hasMore,
+      modelSelection,
+      followUps,
+      contextUsage,
+    });
+  },
+);
 
 // GET /api/groups/:jid/context-usage?agentId= - 会话上下文占用（输入框旁的圆环）
 groupRoutes.get('/:jid/context-usage', authMiddleware, async (c) => {
