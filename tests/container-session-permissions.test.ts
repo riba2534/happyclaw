@@ -1348,5 +1348,97 @@ describe.skipIf(!integrationImageAvailable)(
       expect(elapsed).toBeGreaterThan(0);
       expect(elapsed).toBeLessThan(10_000);
     }, 30_000);
+
+    test('watcher stops calling fchown on mounts where fchown is a no-op while still repairing modes', () => {
+      const group = fs.mkdtempSync(path.join(testRoot, 'noop-group-'));
+      const extra = fs.mkdtempSync(path.join(testRoot, 'native-extra-'));
+      expect(
+        runHelper(
+          `
+            mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
+            chmod 0700 /home/node/.claude /workspace/group /workspace/ipc /workspace/extra
+            chown node:node /home/node/.claude /workspace/ipc /workspace/extra
+            test "$(stat -c %d /workspace/group)" = "$(stat -c %d /workspace/extra)"
+            mkdir -p /workspace/group/bulk
+            chmod 0700 /workspace/group/bulk
+            node -e "const fs=require('fs'); for(let i=0;i<600;i++) fs.writeFileSync('/workspace/group/bulk/f'+i,'',{mode:0o600})"
+            cat >/tmp/run-noop-chown.mjs <<'EOF'
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const counts = { chown: 0, chmod: 0 };
+const { fchownSync, fchmodSync } = fs;
+const entryPath = (fd) => fs.readlinkSync('/proc/self/fd/' + fd);
+const isNoopMount = (entry) => entry === '/workspace/group' || entry.startsWith('/workspace/group/');
+let partialChange = false;
+fs.fchownSync = (fd, uid, gid) => {
+  const entry = entryPath(fd);
+  if (isNoopMount(entry)) {
+    counts.chown += 1;
+    // Emit IN_ATTRIB while retaining both the original mode and owner.
+    return fchmodSync(fd, fs.fstatSync(fd).mode & 0o7777);
+  }
+  if (entry === '/workspace/extra/partial' && !partialChange) {
+    partialChange = true;
+    return fchownSync(fd, uid, -1);
+  }
+  return fchownSync(fd, uid, gid);
+};
+fs.fchmodSync = (fd, mode) => {
+  if (isNoopMount(entryPath(fd))) counts.chmod += 1;
+  return fchmodSync(fd, mode);
+};
+syncBuiltinESMExports();
+const writeCounts = () => {
+  fs.writeFileSync('/tmp/noop-counts.tmp', JSON.stringify(counts));
+  fs.renameSync('/tmp/noop-counts.tmp', '/tmp/noop-counts.json');
+};
+const timer = setInterval(writeCounts, 50);
+timer.unref();
+process.on('exit', writeCounts);
+process.argv.push('--watch-node-owned-mounts');
+await import('/app/session-permissions-watcher.mjs');
+EOF
+            node /tmp/run-noop-chown.mjs &
+            watcher_pid=$!
+            for attempt in $(seq 1 500); do
+              [ -e /run/happyclaw-session-watcher.ready ] && break
+              kill -0 "$watcher_pid"
+              sleep 0.02
+            done
+            sleep 0.3
+            before=$(cat /tmp/noop-counts.json)
+            install -o 0 -g 0 -m 0644 /dev/null /workspace/extra/partial
+            kill -STOP "$watcher_pid"
+            chmod 0644 /workspace/group/bulk/f*
+            kill -CONT "$watcher_pid"
+            expected_native="$(id -u node):$(id -g node):600"
+            for attempt in $(seq 1 200); do
+              [ -z "$(find /workspace/group/bulk -type f ! -perm 0600 -print -quit)" ] &&
+                [ "$(stat -c '%u:%g:%a' /workspace/extra/partial)" = "$expected_native" ] && break
+              sleep 0.02
+            done
+            sleep 0.3
+            native=$(stat -c '%u:%g:%a' /workspace/extra/partial)
+            test -z "$(find /workspace/group/bulk -type f ! -perm 0600 -print -quit)"
+            after=$(cat /tmp/noop-counts.json)
+            kill "$watcher_pid"
+            wait "$watcher_pid"
+            node -e "
+              const b = JSON.parse(process.argv[1]);
+              const a = JSON.parse(process.argv[2]);
+              const validCounts = b.chown === 1 && b.chmod === 0 && a.chown === b.chown && a.chmod === 600;
+              const validOwner = process.argv[3] === process.argv[4];
+              process.stdout.write(validCounts && validOwner ? 'ok' : 'bad: ' + process.argv.slice(1).join(' '));
+            " "$before" "$after" "$native" "$expected_native"
+          `,
+          [
+            '-v',
+            `${group}:/workspace/group`,
+            '-v',
+            `${extra}:/workspace/extra`,
+          ],
+        ),
+      ).toBe('ok');
+    }, 30_000);
   },
 );
