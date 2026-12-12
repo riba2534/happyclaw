@@ -37,6 +37,12 @@ import { isSingleUserHost } from './deployment-mode.js';
 
 export const SINGLE_USER_HOST_CONTAINER_REFUSAL =
   '单人宿主机模式不运行 Docker 工作区；请把工作区改为宿主机模式或切回多人模式。';
+/**
+ * Host launch blocked by MacosKeychainCredentialConflictError. Retrying reads
+ * the same Keychain and provider state, so the turn ends here with this hint.
+ */
+export const KEYCHAIN_OAUTH_CONFLICT_NOTICE =
+  '无法安全同步 macOS Keychain OAuth 凭据：这个模型连接保存的登录和本机 Claude Code 刷新过的登录都变了，无法判断该用哪一份，重试也不会好。请切回原来的模型，或在设置里重新登录这个连接，然后重新发送。';
 import { logger } from './logger.js';
 import {
   isCodexGatewayBaseUrl,
@@ -78,11 +84,13 @@ import {
   shellQuoteEnvLines,
   writeCredentialsFile,
   buildClaudeAiOauthPayload,
+  providerOAuthGrantIdIfCurrent,
   providerToConfig,
   updateProviderOAuthCredentialsIfCurrent,
 } from './runtime-config.js';
 import { updateProviderSessionCredentials } from './provider-session-credentials.js';
 import {
+  MacosKeychainCredentialConflictError,
   removeClaudeKeychainOAuth,
   syncClaudeKeychainOAuth,
 } from './macos-keychain-credentials.js';
@@ -4675,6 +4683,14 @@ export async function runHostAgent(
         effectiveOauth = await syncClaudeKeychainOAuth(resolvedSessionsDir, {
           providerId: hostSelectedProfileId ?? '',
           claudeAiOauth: effectiveOauth,
+          // Which sign-in this credential is, so a new one since the last
+          // Keychain write can replace a stale refresh left in the item.
+          grantId: hostSelectedProfileId
+            ? providerOAuthGrantIdIfCurrent(
+                hostSelectedProfileId,
+                effectiveOauth,
+              )
+            : undefined,
           folder: group.folder,
           persistRefreshedCredentials: (expected, refreshed) => {
             if (!hostSelectedProfileId) return false;
@@ -4691,6 +4707,14 @@ export async function runHostAgent(
           { folder: group.folder, err },
           'Failed to reconcile macOS Keychain OAuth credentials',
         );
+        if (err instanceof MacosKeychainCredentialConflictError) {
+          // Deterministic: settled at once with the hint, no retry.
+          return {
+            status: 'error',
+            result: `宿主机模式启动失败：${KEYCHAIN_OAUTH_CONFLICT_NOTICE}`,
+            error: `agent_profile_unavailable: ${KEYCHAIN_OAUTH_CONFLICT_NOTICE}`,
+          };
+        }
         return hostModeSetupError(
           '无法安全同步 macOS Keychain OAuth 凭据，已阻止启动',
         );

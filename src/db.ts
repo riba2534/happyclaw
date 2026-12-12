@@ -421,7 +421,9 @@ function tableExists(tableName: string): boolean {
  * The sequence lives in a separate table so upgrading an existing installation
  * never rebuilds the large messages table. The mapping intentionally survives
  * message deletion and INSERT OR REPLACE: re-observing the same provider
- * message remains idempotent and cannot jump past a committed cursor.
+ * message remains idempotent and cannot jump past a committed cursor. A
+ * reply replaced in place is moved explicitly (`storeMessageDirect`'s
+ * `resequenceReplacedReply`).
  */
 function ensureMessageIngestSequenceSchema(backfill: boolean): void {
   db.transaction(() => {
@@ -3371,6 +3373,14 @@ export function storeMessageDirect(
     sourceJid?: string;
     channelContext?: ChannelTurnContext;
     meta?: StoredMessageMeta;
+    /**
+     * A reply that may replace one already stored under the same id (a held
+     * reply's checkpoint upgraded in place) moves to the chat's ingest tail
+     * when it does, in the same transaction, so a Web reader whose
+     * `afterSequence` cursor passed the earlier text reads the new one.
+     * Ignored for inputs: an input's sequence is its processing position.
+     */
+    resequenceReplacedReply?: boolean;
   },
 ): string {
   const { attachments, tokenUsage, sourceJid, channelContext, meta } =
@@ -3388,33 +3398,50 @@ export function storeMessageDirect(
           | undefined)
       : undefined;
   const effectiveMsgId = existingFinalRow?.id || msgId;
-  stmts().storeMessageInsert.run(
-    effectiveMsgId,
-    chatJid,
-    sourceJid ?? chatJid,
-    sender,
-    senderName,
-    toUtf8String(content, 'messages.content'),
-    timestamp,
-    isFromMe ? 1 : 0,
-    attachments ?? null,
-    tokenUsage ?? null,
-    channelContext ? JSON.stringify(channelContext) : null,
-    meta?.turnId ?? null,
-    meta?.sessionId ?? null,
-    meta?.sdkMessageUuid ?? null,
-    meta?.sourceKind ?? null,
-    meta?.finalizationReason ?? null,
-    meta?.taskId ?? null,
-    meta?.deliveryMode ?? null,
-    meta?.deliveryStatus ?? null,
-    meta?.deliveryRunId ?? null,
-    meta?.deliveryPriority ?? 0,
-    meta?.deliveryUpdatedAt ?? null,
-    meta?.automationRunId ?? null,
-    effectiveMsgId,
-    chatJid,
-  );
+  const insert = () =>
+    stmts().storeMessageInsert.run(
+      effectiveMsgId,
+      chatJid,
+      sourceJid ?? chatJid,
+      sender,
+      senderName,
+      toUtf8String(content, 'messages.content'),
+      timestamp,
+      isFromMe ? 1 : 0,
+      attachments ?? null,
+      tokenUsage ?? null,
+      channelContext ? JSON.stringify(channelContext) : null,
+      meta?.turnId ?? null,
+      meta?.sessionId ?? null,
+      meta?.sdkMessageUuid ?? null,
+      meta?.sourceKind ?? null,
+      meta?.finalizationReason ?? null,
+      meta?.taskId ?? null,
+      meta?.deliveryMode ?? null,
+      meta?.deliveryStatus ?? null,
+      meta?.deliveryRunId ?? null,
+      meta?.deliveryPriority ?? 0,
+      meta?.deliveryUpdatedAt ?? null,
+      meta?.automationRunId ?? null,
+      effectiveMsgId,
+      chatJid,
+    );
+  if (!(opts?.resequenceReplacedReply && isFromMe)) {
+    insert();
+    return effectiveMsgId;
+  }
+  db.transaction(() => {
+    // The sequence outlives the row it was given to; one that exists means
+    // this write replaces what a reader may already hold.
+    const replaces =
+      prepareCached(`SELECT 1 FROM message_ingest_sequences
+         WHERE chat_jid = ? AND message_id = ?`).get(
+        chatJid,
+        effectiveMsgId,
+      ) !== undefined;
+    insert();
+    if (replaces) moveMessagesToIngestTail(chatJid, [effectiveMsgId]);
+  })();
   return effectiveMsgId;
 }
 
@@ -3833,7 +3860,7 @@ export function getQueuedFollowUpChatJids(): string[] {
 export function prioritizeQueuedFollowUp(
   chatJid: string,
   messageId: string,
-  runId: string,
+  runId: string | null,
 ): QueuedFollowUp | null {
   const select = db.prepare(
     `${FOLLOW_UP_SELECT}
@@ -4208,8 +4235,8 @@ export function cancelQueuedFollowUpsAtCutoff(
 
 /**
  * Give stored messages new ingest sequences after every existing one in
- * their chat, so a cursor that passed them while they waited in the queue
- * reads them again once they are released.
+ * their chat, so a cursor that passed them reads them again: inputs that
+ * waited in the queue once they are released, and a reply replaced in place.
  */
 export function moveMessagesToIngestTail(
   chatJid: string,

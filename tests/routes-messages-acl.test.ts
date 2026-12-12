@@ -100,7 +100,7 @@ const stopGroupCalls: Array<{ jid: string; opts?: { force?: boolean } }> = [];
 const promoteFollowUpCalls: Array<{
   chatJid: string;
   messageId: string;
-  expectedRunId: string;
+  expectedRunId: string | null;
 }> = [];
 const editFollowUpCalls: Array<{
   chatJid: string;
@@ -132,7 +132,7 @@ const testDeps = {
   promoteFollowUp: (
     chatJid: string,
     messageId: string,
-    expectedRunId: string,
+    expectedRunId: string | null,
   ) => {
     promoteFollowUpCalls.push({ chatJid, messageId, expectedRunId });
     return {
@@ -318,6 +318,65 @@ describe('GET /api/groups/:jid/messages — stable sequence cursor', () => {
     expect(poll.messages.map((message) => message.id)).toEqual([
       'late-old-provider-clock',
     ]);
+  });
+
+  test('a reply replaced in place is read again by a poll past it, by its owner only', async () => {
+    seedTestGroup();
+    asUser(OWNER_ID);
+    db.ensureChatExists(SESSION_JID);
+    db.storeMessageDirect(
+      'held-input',
+      SESSION_JID,
+      OWNER_ID,
+      'Alice',
+      'Run the CI and tell me',
+      '2026-12-10T00:00:00.000Z',
+      false,
+    );
+    const storeReply = (content: string, timestamp: string) =>
+      db.storeMessageDirect(
+        'held-reply',
+        SESSION_JID,
+        'happyclaw-agent',
+        'HappyClaw',
+        content,
+        timestamp,
+        true,
+        {
+          meta: { turnId: 'held-input', sourceKind: 'sdk_final' },
+          resequenceReplacedReply: true,
+        },
+      );
+    storeReply(
+      'Started CI.\n\n> ⏳ 1 个后台任务运行中，完成后将继续汇总',
+      '2026-12-10T00:00:01.000Z',
+    );
+    const url = (query: string) =>
+      `/api/groups/${encodeURIComponent(GROUP_JID)}/messages?agentId=${SESSION_ID}&${query}`;
+    type Page = {
+      messages: Array<{ id: string; content: string; ingest_sequence: number }>;
+    };
+    const shown = (await (await app.request(url('limit=50'))).json()) as Page;
+    const cursor = Math.max(...shown.messages.map((m) => m.ingest_sequence));
+    expect(shown.messages.find((m) => m.id === 'held-reply')?.content).toMatch(
+      /后台任务运行中/,
+    );
+
+    storeReply('CI passed: 12/12.', '2026-12-10T00:05:00.000Z');
+    const poll = (await (
+      await app.request(url(`limit=50&afterSequence=${cursor}`))
+    ).json()) as Page;
+    expect(poll.messages).toEqual([
+      expect.objectContaining({
+        id: 'held-reply',
+        content: 'CI passed: 12/12.',
+        timestamp: '2026-12-10T00:05:00.000Z',
+      }),
+    ]);
+
+    asUser(OUTSIDER_ID);
+    const outsider = await app.request(url(`limit=50&afterSequence=${cursor}`));
+    expect(outsider.status).toBe(404);
   });
 
   test('a workspace has no history of its own: no session is 400 session_required', async () => {
@@ -508,6 +567,74 @@ describe('POST /api/messages — active-run steering', () => {
         expectedRunId: 'run-current',
       },
     ]);
+  });
+
+  test('promotes a queued input when the session has no run to steer', async () => {
+    seedTestGroup();
+    asUser(OWNER_ID);
+    activeQueryId = null;
+
+    // The client has no run id between queries either: neither side knows a
+    // run, and the click must still reach the promote path, not a 400.
+    const sendNow = await postFollowUpAction('queued-message', {
+      chatJid: SESSION_JID,
+      action: 'steer',
+    });
+    expect(sendNow.status).toBe(200);
+    expect(promoteFollowUpCalls).toEqual([
+      {
+        chatJid: SESSION_JID,
+        messageId: 'queued-message',
+        expectedRunId: null,
+      },
+    ]);
+  });
+
+  test('a blank run id is no run id; one that is not a string is refused', async () => {
+    seedTestGroup();
+    asUser(OWNER_ID);
+    activeQueryId = null;
+
+    for (const expectedRunId of [null, '', '   ']) {
+      const sendNow = await postFollowUpAction('queued-message', {
+        chatJid: SESSION_JID,
+        action: 'steer',
+        expectedRunId,
+      });
+      expect(sendNow.status).toBe(200);
+    }
+    const hinted = await postFollowUpAction('queued-message', {
+      chatJid: SESSION_JID,
+      action: 'steer',
+      expectedRunId: ' run-stale ',
+    });
+    expect(hinted.status).toBe(200);
+    expect(promoteFollowUpCalls.map((call) => call.expectedRunId)).toEqual([
+      null,
+      null,
+      null,
+      'run-stale',
+    ]);
+
+    promoteFollowUpCalls.length = 0;
+    for (const expectedRunId of [42, false, {}, ['run-a']]) {
+      const sendNow = await postFollowUpAction('queued-message', {
+        chatJid: SESSION_JID,
+        action: 'steer',
+        expectedRunId,
+      });
+      expect(sendNow.status).toBe(400);
+      expect(sendNow.body.error).toBe('expectedRunId must be a string');
+    }
+    expect(promoteFollowUpCalls).toEqual([]);
+
+    // Interrupt-and-run still names the run it stops.
+    const interrupt = await postFollowUpAction('queued-message', {
+      chatJid: SESSION_JID,
+      action: 'interrupt_and_run',
+    });
+    expect(interrupt.status).toBe(400);
+    expect(interrupt.body.error).toBe('expectedRunId is required');
   });
 
   test('routes queued edit and reorder operations', async () => {

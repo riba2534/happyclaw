@@ -388,6 +388,80 @@ describe('every conversation is a session', () => {
   });
 });
 
+describe('a held reply replaced while its frame was lost', () => {
+  // The server moves a reply it replaces in place behind every sequence the
+  // page has read, so the catch-up after a reconnect or a return to the tab
+  // (`afterSequence`) brings the new text under the same id.
+  const held = {
+    ...reply('held', 's1'),
+    content: '开始跑 CI。\n\n> ⏳ 1 个后台任务运行中，完成后将继续汇总',
+    ingest_sequence: 11,
+  };
+  const followUp = {
+    id: 'follow-up',
+    chat_jid: `${JID}#agent:s1`,
+    sender: 'u1',
+    sender_name: '主人',
+    content: '进度？',
+    timestamp: '2026-01-01T00:02:00.000Z',
+    is_from_me: false,
+    ingest_sequence: 12,
+  };
+  const summary = {
+    ...held,
+    content: 'CI 通过：12/12。',
+    timestamp: '2026-01-01T00:05:00.000Z',
+    ingest_sequence: 13,
+  };
+  const shown = () =>
+    useChatStore
+      .getState()
+      .agentMessages.s1?.map((message) => [message.id, message.content]);
+
+  it('the catch-up read replaces the same bubble, in time order', async () => {
+    useChatStore.setState({ agentMessages: { s1: [held, followUp] } });
+    apiGetMock.mockResolvedValueOnce({ messages: [summary] });
+    await useChatStore.getState().refreshAgentMessages(JID, 's1');
+    expect(apiGetMock.mock.calls[0][0]).toContain('afterSequence=12');
+    expect(shown()).toEqual([
+      ['follow-up', '进度？'],
+      ['held', 'CI 通过：12/12。'],
+    ]);
+
+    // Read again (a replayed write moved it once more): still one bubble.
+    apiGetMock.mockResolvedValueOnce({
+      messages: [{ ...summary, ingest_sequence: 14 }],
+    });
+    await useChatStore.getState().refreshAgentMessages(JID, 's1');
+    expect(apiGetMock.mock.calls[1][0]).toContain('afterSequence=13');
+    expect(shown()).toEqual([
+      ['follow-up', '进度？'],
+      ['held', 'CI 通过：12/12。'],
+    ]);
+  });
+
+  it('a page that got the frame reads the moved row once more as the same bubble', async () => {
+    useChatStore.setState({ agentMessages: { s1: [held, followUp] } });
+    useChatStore.getState().handleWsNewMessage(JID, summary, 's1');
+    expect(shown()).toEqual([
+      ['follow-up', '进度？'],
+      ['held', 'CI 通过：12/12。'],
+    ]);
+    // The frame's row keeps the sequence the page knew it by.
+    apiGetMock.mockResolvedValueOnce({ messages: [summary] });
+    await useChatStore.getState().refreshAgentMessages(JID, 's1');
+    expect(apiGetMock.mock.calls[0][0]).toContain('afterSequence=12');
+    expect(
+      useChatStore.getState().agentMessages.s1?.find((m) => m.id === 'held')
+        ?.ingest_sequence,
+    ).toBe(13);
+    expect(shown()).toEqual([
+      ['follow-up', '进度？'],
+      ['held', 'CI 通过：12/12。'],
+    ]);
+  });
+});
+
 describe('a session whose history is not loaded', () => {
   const at = (minute: number) =>
     `2026-01-01T00:${String(minute).padStart(2, '0')}:00.000Z`;

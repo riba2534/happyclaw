@@ -45,7 +45,6 @@ import {
   unpinSession,
 } from '../db.js';
 import { sortSessionsForList } from '../session-order.js';
-import { pageSessions, parseSessionPageQuery } from '../session-list-page.js';
 import { SessionCreateModelChoiceSchema } from '../schemas.js';
 import {
   checkSessionModelChoice,
@@ -264,6 +263,78 @@ function automationFields(
   };
 }
 
+const DEFAULT_SESSIONS_PAGE_LIMIT = 50;
+const MAX_SESSIONS_PAGE_LIMIT = 200;
+
+interface SessionListPagination {
+  limit: number | null;
+  offset: number;
+}
+
+function parseClampedInt(
+  raw: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (!/^[+-]?\d+$/.test(raw)) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(n, min), max);
+}
+
+/**
+ * Parse optional `limit` and `offset` query parameters for session listing.
+ * Omitting `limit` preserves the legacy full-list response (`limit: null`).
+ */
+function parseSessionListPagination(
+  c: Context<{ Variables: Variables }>,
+): SessionListPagination {
+  const limitRaw = c.req.query('limit')?.trim();
+  const offsetRaw = c.req.query('offset')?.trim();
+  const limit =
+    limitRaw === undefined || limitRaw === ''
+      ? null
+      : parseClampedInt(
+          limitRaw,
+          DEFAULT_SESSIONS_PAGE_LIMIT,
+          1,
+          MAX_SESSIONS_PAGE_LIMIT,
+        );
+  const offset =
+    offsetRaw === undefined || offsetRaw === ''
+      ? 0
+      : parseClampedInt(offsetRaw, 0, 0, Number.MAX_SAFE_INTEGER);
+  return { limit, offset };
+}
+
+function sliceSessionPage<T>(
+  items: T[],
+  pagination: SessionListPagination,
+): {
+  items: T[];
+  total: number;
+  offset: number;
+  limit: number | null;
+  hasMore: boolean;
+} {
+  const total = items.length;
+  const { limit, offset } = pagination;
+  const page =
+    limit === null
+      ? offset === 0
+        ? items
+        : items.slice(offset)
+      : items.slice(offset, offset + limit);
+  return {
+    items: page,
+    total,
+    offset,
+    limit,
+    hasMore: offset + page.length < total,
+  };
+}
+
 router.get('/:jid/agents', authMiddleware, async (c) => {
   const jid = decodeURIComponent(c.req.param('jid'));
   const user = c.get('user');
@@ -277,41 +348,54 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
     return guestAwareForbidden(c, user);
   }
 
-  const pageQuery = parseSessionPageQuery(c.req.query());
-  if (!pageQuery.ok) return c.json({ error: pageQuery.error }, 400);
-  const pageReq = pageQuery.value;
-
+  const pagination = parseSessionListPagination(c);
   const all = listAgentsByJid(jid);
-  const ordered = orderSessions(
+  const conversations = orderSessions(
     all.filter((a) => a.kind === 'conversation'),
     getUserPinnedSessions(user.id),
   );
-  const page = pageSessions(ordered, pageReq);
-  const conversations = page.items;
-  // Conversation sessions first, in the shared list order; then /sw tasks
-  // (only on the last page when paged). Rows of the retired `task` kind stay
-  // in the database but are not listed.
-  const agents: Array<SubAgent & { pinned_at?: string | null }> = [
+  // Conversation sessions first, in the shared list order; then /sw tasks.
+  // Rows of the retired `task` kind stay in the database but are not listed.
+  const orderedAgents: Array<SubAgent & { pinned_at?: string | null }> = [
     ...conversations,
-    ...(page.hasMore ? [] : all.filter((a) => a.kind === 'spawn')),
+    ...all.filter((a) => a.kind === 'spawn'),
   ];
-  const automationNames = automationNamesFor(user, jid, agents);
-  const latestByChatJid = getLatestMessagePreviewPerChat(
-    conversations.map((a) => `${jid}#agent:${a.id}`),
+  const {
+    items: pageAgents,
+    total,
+    offset,
+    limit,
+    hasMore,
+  } = sliceSessionPage(orderedAgents, pagination);
+  const pageConversations = pageAgents.filter((a) => a.kind === 'conversation');
+  const pageConversationIds = pageConversations.map((a) => a.id);
+  const automationNames = automationNamesFor(user, jid, pageAgents);
+  const latestByChatJid: ReturnType<typeof getLatestMessagePreviewPerChat> =
+    pageConversationIds.length > 0
+      ? getLatestMessagePreviewPerChat(
+          pageConversations.map((a) => `${jid}#agent:${a.id}`),
+        )
+      : new Map();
+  const linkedByAgent: ReturnType<typeof getGroupsByTargetAgents> =
+    pageConversationIds.length > 0
+      ? getGroupsByTargetAgents(pageConversationIds)
+      : new Map();
+  const worktrees = worktreesBySession(
+    group.folder,
+    user,
+    new Set(pageConversationIds),
   );
-  const linkedByAgent = getGroupsByTargetAgents(conversations.map((a) => a.id));
-  const worktrees = worktreesBySession(group.folder, user);
   return c.json({
-    agents: agents.map((a) => {
+    agents: pageAgents.map((a) => {
       const base = {
         id: a.id,
         name: a.name,
-        ...(pageReq.listView ? {} : { prompt: a.prompt }),
+        prompt: a.prompt,
         status: a.status,
         kind: a.kind,
         created_at: a.created_at,
         completed_at: a.completed_at,
-        ...(pageReq.listView ? {} : { result_summary: a.result_summary }),
+        result_summary: a.result_summary,
         source_kind: a.source_kind ?? null,
         thread_id: a.thread_id ?? null,
         root_message_id: a.root_message_id ?? null,
@@ -343,13 +427,10 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
       }
       return base;
     }),
-    ...(pageReq.paged
-      ? {
-          total: page.total,
-          hasMore: page.hasMore,
-          nextCursor: page.nextCursor,
-        }
-      : {}),
+    total,
+    offset,
+    limit,
+    hasMore,
   });
 });
 
@@ -366,43 +447,59 @@ router.get('/:jid/sessions', authMiddleware, async (c) => {
     return guestAwareForbidden(c, user);
   }
 
-  const pageQuery = parseSessionPageQuery(c.req.query());
-  if (!pageQuery.ok) return c.json({ error: pageQuery.error }, 400);
-  const pageReq = pageQuery.value;
-
-  const page = pageSessions(
-    orderSessions(
-      listAgentsByJid(jid).filter((a) => a.kind === 'conversation'),
-      getUserPinnedSessions(user.id),
-    ),
-    pageReq,
+  const pagination = parseSessionListPagination(c);
+  const orderedSessions = orderSessions(
+    listAgentsByJid(jid).filter((a) => a.kind === 'conversation'),
+    getUserPinnedSessions(user.id),
   );
-  const agents = page.items;
-  const automationNames = automationNamesFor(user, jid, agents);
-  const virtualChatJids = agents.map((a) => `${jid}#agent:${a.id}`);
-  const latestByChatJid = getLatestMessagePreviewPerChat(virtualChatJids);
-  const mountsBySession = listChannelMountsBySessions(agents.map((a) => a.id));
-  const mountNames = getRegisteredGroupNames([
+  const {
+    items: pageSessions,
+    total,
+    offset,
+    limit,
+    hasMore,
+  } = sliceSessionPage(orderedSessions, pagination);
+  const pageSessionIds = pageSessions.map((a) => a.id);
+  const automationNames = automationNamesFor(user, jid, pageSessions);
+  const latestByChatJid: ReturnType<typeof getLatestMessagePreviewPerChat> =
+    pageSessionIds.length > 0
+      ? getLatestMessagePreviewPerChat(
+          pageSessions.map((a) => `${jid}#agent:${a.id}`),
+        )
+      : new Map();
+  const mountsBySession: ReturnType<typeof listChannelMountsBySessions> =
+    pageSessionIds.length > 0
+      ? listChannelMountsBySessions(pageSessionIds)
+      : new Map();
+  const mountChannelJids = [
     ...new Set(
       [...mountsBySession.values()].flat().map((mount) => mount.channel_jid),
     ),
-  ]);
-  const worktrees = worktreesBySession(group.folder, user);
+  ];
+  const mountNames: ReturnType<typeof getRegisteredGroupNames> =
+    mountChannelJids.length > 0
+      ? getRegisteredGroupNames(mountChannelJids)
+      : new Map();
+  const worktrees = worktreesBySession(
+    group.folder,
+    user,
+    new Set(pageSessionIds),
+  );
 
   return c.json({
     sessions: [
-      ...agents.map((a) => {
+      ...pageSessions.map((a) => {
         const latest = latestByChatJid.get(`${jid}#agent:${a.id}`);
         return {
           id: a.id,
           name: a.name,
-          ...(pageReq.listView ? {} : { prompt: a.prompt }),
+          prompt: a.prompt,
           status: a.status,
           kind: 'conversation',
           chat_jid: jid,
           created_at: a.created_at,
           completed_at: a.completed_at,
-          ...(pageReq.listView ? {} : { result_summary: a.result_summary }),
+          result_summary: a.result_summary,
           source_kind: a.source_kind ?? null,
           thread_id: a.thread_id ?? null,
           root_message_id: a.root_message_id ?? null,
@@ -424,13 +521,10 @@ router.get('/:jid/sessions', authMiddleware, async (c) => {
         };
       }),
     ],
-    ...(pageReq.paged
-      ? {
-          total: page.total,
-          hasMore: page.hasMore,
-          nextCursor: page.nextCursor,
-        }
-      : {}),
+    total,
+    offset,
+    limit,
+    hasMore,
   });
 });
 
@@ -595,10 +689,16 @@ async function createRequestedSession(
 function worktreesBySession(
   folder: string,
   user: { role: string },
+  sessionIds?: ReadonlySet<string>,
 ): Map<string, SessionWorktree> {
   if (user.role === 'guest') return new Map();
+  if (sessionIds && sessionIds.size === 0) return new Map();
+  const records = listSessionWorktreesByFolder(folder);
+  const filtered = sessionIds
+    ? records.filter((record) => sessionIds.has(record.agent_id))
+    : records;
   return new Map(
-    listSessionWorktreesByFolder(folder).map((record) => [
+    filtered.map((record) => [
       record.agent_id,
       refreshSessionWorktreeStatus(record),
     ]),

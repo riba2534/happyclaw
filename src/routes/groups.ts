@@ -477,8 +477,6 @@ interface GroupSessionsPageInfo {
   total: number;
   limit: number;
   hasMore: boolean;
-  /** Cursor for `GET /api/groups/:jid/agents?cursor=`; null on the last page. */
-  nextCursor: string | null;
 }
 
 function buildGroupsPayload(
@@ -606,7 +604,6 @@ function buildGroupsPayload(
           total: page.total,
           limit: sessionsLimit as number,
           hasMore: page.hasMore,
-          nextCursor: page.nextCursor,
         };
       }
       sessionsByGroup[jid] = page.items.map((session) => {

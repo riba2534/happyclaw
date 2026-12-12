@@ -705,6 +705,15 @@ export class AutomationEngine implements AutomationScheduler {
     );
     if (this.stopped || result.status === 'cancelled') return;
     const sessionJid = run.sessionJid!;
+    // Quiet mode: a successful script with no output posts nothing.
+    if (
+      result.status === 'success' &&
+      automation.silentWhenIdle &&
+      !(result.output || '').trim()
+    ) {
+      this.finishRun(run.id, 'success', { resultText: null });
+      return;
+    }
     const text =
       result.status === 'success'
         ? result.output || '（脚本没有输出）'

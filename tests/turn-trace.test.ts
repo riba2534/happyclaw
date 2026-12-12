@@ -1033,6 +1033,40 @@ describe('stored traces and the messages that carry them', () => {
     ).toBeUndefined();
   });
 
+  test('the batched lookup answers every turn as the per-turn lookup does', () => {
+    storeMessage('b1-user', 'batch-1', { fromMe: false });
+    storeMessage('b1-a', 'batch-1');
+    storeMessage('b1-b', 'batch-1');
+    storeMessage('b1-notice', 'batch-1', { sender: '__system__' });
+    storeMessage('b2-user', 'batch-2', { fromMe: false });
+    storeMessage('b3-a', 'batch-3', { chatJid: 'web:other' });
+    // Same timestamp: the later ingest wins, as in the per-turn query.
+    for (const id of ['b4-a', 'b4-b']) {
+      db.storeMessageDirect(
+        id,
+        JID,
+        'happyclaw-agent',
+        'HappyClaw',
+        `content ${id}`,
+        '2026-10-12T01:00:00.000Z',
+        true,
+        { meta: { turnId: 'batch-4' } },
+      );
+    }
+    const turns = ['batch-1', 'batch-2', 'batch-3', 'batch-4', 'missing'];
+    const batched = db.getLastAgentMessageIdsForTurns(JID, turns);
+    expect(Object.fromEntries(batched)).toEqual({
+      'batch-1': 'b1-b',
+      'batch-4': 'b4-b',
+    });
+    for (const turn of turns) {
+      expect(batched.get(turn)).toBe(
+        db.getLastAgentMessageIdForTurn(JID, turn),
+      );
+    }
+    expect(db.getLastAgentMessageIdsForTurns(JID, []).size).toBe(0);
+  });
+
   test('has_trace goes on the last agent message of a traced turn only', () => {
     storeMessage('t2-user', 'turn-2', { fromMe: false });
     storeMessage('t2-a', 'turn-2');
@@ -1049,6 +1083,20 @@ describe('stored traces and the messages that carry them', () => {
     expect(marked.filter((m) => m.has_trace).map((m) => m.id)).toEqual([
       't2-b',
     ]);
+
+    // several traced turns on one page are each flagged on their last message
+    storeMessage('t5-a', 'turn-5');
+    storeMessage('t5-b', 'turn-5');
+    storeTrace('turn-5');
+    const twoTurns = db
+      .getMessagesPage(JID, undefined, 200)
+      .filter((m) => [...wanted, 't5-a', 't5-b'].includes(m.id));
+    expect(
+      markMessagesWithTrace(twoTurns, { includeThinking: true })
+        .filter((m) => m.has_trace)
+        .map((m) => m.id)
+        .sort(),
+    ).toEqual(['t2-b', 't5-b']);
 
     // a page that ends before the turn does: the flag waits for the page that
     // holds the true last message

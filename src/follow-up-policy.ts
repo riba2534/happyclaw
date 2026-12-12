@@ -1,4 +1,4 @@
-import type { FollowUpMode } from './types.js';
+import type { FollowUpMode, NewMessage } from './types.js';
 
 /**
  * No channel exposes a persistent composer mode switch. Ordinary messages
@@ -9,6 +9,36 @@ export function resolveFollowUpMode(
   requestedMode: FollowUpMode | undefined,
 ): FollowUpMode {
   return requestedMode ?? 'queue';
+}
+
+/**
+ * A batch in the order its Agent turn presents it. The cold reader reads in
+ * arrival order, but inputs one queue release handed it (same released run
+ * id) keep the order the queue gave them, "send now" first, in the places
+ * they hold in the batch. Every other input keeps its place.
+ */
+export function inQueueOrder<T extends NewMessage>(messages: T[]): T[] {
+  const releases = new Map<string, T[]>();
+  for (const message of messages) {
+    if (message.delivery_status !== 'released' || !message.delivery_run_id) {
+      continue;
+    }
+    const release = releases.get(message.delivery_run_id);
+    if (release) release.push(message);
+    else releases.set(message.delivery_run_id, [message]);
+  }
+  for (const release of releases.values()) {
+    release.sort(
+      (a, b) =>
+        (a.delivery_priority ?? 0) - (b.delivery_priority ?? 0) ||
+        (a.ingest_sequence ?? 0) - (b.ingest_sequence ?? 0),
+    );
+  }
+  return messages.map((message) =>
+    message.delivery_status === 'released' && message.delivery_run_id
+      ? releases.get(message.delivery_run_id)!.shift()!
+      : message,
+  );
 }
 
 /**

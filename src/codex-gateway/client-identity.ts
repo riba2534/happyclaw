@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 
 /** Version of the official Codex CLI whose client behavior this gateway mirrors. */
-export const CODEX_CLIENT_VERSION = '0.162.1';
+export const CODEX_CLIENT_VERSION = '0.166.0';
 
 /** `originator` the official interactive client (codex-tui) sends. */
 export const CODEX_ORIGINATOR = 'codex-tui';
@@ -69,7 +69,7 @@ function terminalDescription(env: CodexUserAgentHost['env']): string {
 /**
  * Official User-Agent (default_client.rs get_codex_user_agent plus the
  * app-server's `{clientInfo.name}; {clientInfo.version}` suffix the TUI sets):
- * `codex-tui/0.162.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.162.1)`.
+ * `codex-tui/0.166.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.166.0)`.
  * The OS, architecture and terminal describe the host running HappyClaw.
  */
 export function buildCodexUserAgent(host: CodexUserAgentHost): string {

@@ -579,6 +579,71 @@ describe('what a test describes', () => {
   });
 });
 
+describe('the login a launch credential comes from', () => {
+  const expiresAt = Date.now() + 3_600_000;
+  function oauth(suffix: string) {
+    return {
+      accessToken: `sk-ant-oat01-access-${suffix}`,
+      refreshToken: `sk-ant-ort01-refresh-${suffix}`,
+      expiresAt,
+      scopes: ['user:inference', 'user:profile'],
+    };
+  }
+
+  test('is kept through renewals, new on a sign-in, and only for the credential held', () => {
+    const created = runtimeConfig.createProvider({
+      name: 'Claude',
+      type: 'official',
+      claudeOAuthCredentials: oauth('a'),
+    });
+    const login = created.claudeOAuthGrantId!;
+    expect(login).toMatch(/^[0-9a-f]{16}$/);
+    expect(
+      runtimeConfig.providerOAuthGrantIdIfCurrent(created.id, oauth('a')),
+    ).toBe(login);
+
+    runtimeConfig.updateProviderOAuthCredentialsIfCurrent(
+      created.id,
+      oauth('a'),
+      oauth('b'),
+    );
+    expect(
+      runtimeConfig.providerOAuthGrantIdIfCurrent(created.id, oauth('b')),
+    ).toBe(login);
+    // A launch still holding the renewed-away credential gets no login.
+    expect(
+      runtimeConfig.providerOAuthGrantIdIfCurrent(created.id, oauth('a')),
+    ).toBeUndefined();
+
+    runtimeConfig.updateProviderSecrets(created.id, {
+      claudeOAuthCredentials: oauth('c'),
+    });
+    const signedIn = runtimeConfig.providerOAuthGrantIdIfCurrent(
+      created.id,
+      oauth('c'),
+    );
+    expect(signedIn).toMatch(/^[0-9a-f]{16}$/);
+    expect(signedIn).not.toBe(login);
+    expect(
+      runtimeConfig.providerOAuthGrantIdIfCurrent('missing', oauth('c')),
+    ).toBeUndefined();
+  });
+
+  test('is null for a credential stored before logins were tracked', () => {
+    const created = runtimeConfig.createProvider({
+      name: 'Claude',
+      type: 'official',
+      claudeOAuthCredentials: oauth('a'),
+    });
+    const file = readFile();
+    delete file.providers[0].claudeOAuthGrantId;
+    writeFile(file);
+    expect(
+      runtimeConfig.providerOAuthGrantIdIfCurrent(created.id, oauth('a')),
+    ).toBeNull();
+  });
+});
+
 describe('reading a connection saved before models carried their settings', () => {
   /** Writes the file an earlier release left: env keys, `[1m]`, no marker. */
   function legacy(patch: Record<string, unknown>): void {

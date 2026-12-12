@@ -318,6 +318,41 @@ Runner 启动时，选中的模型取代配置的默认模型成为 `ANTHROPIC_M
 `/fresh` 会进入与 `reset-session` 相同的 owner 级破坏性检查。`/fresh` 会开启
 新的 SDK 窗口并写入零摘要交接说明，不删除库中的旧历史，也不关闭 auto-compact。
 
+请求体是 JSON，按 `src/schemas.ts` 的 `MessageCreateSchema` 校验，不通过时返回 400
+`{ "error": "Invalid request body", "details": … }`：
+
+| 字段               | 约束                                                                                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `chatJid`          | 工作区 JID，必填                                                                                                                                       |
+| `agentId`          | 会话 id（UUID）；缺少时返回 400 `{ "code": "session_required" }`，不入库                                                                               |
+| `content`          | 最多 65,536 个字符；带附件时可以为空                                                                                                                   |
+| `attachments`      | 最多 10 项，每项 `{ "type": "image", "data": "<base64>", "mimeType": "image/…" }`，`mimeType` 可省略；`data` 不超过 6,990,506 个字符，原图须小于 5 MiB |
+| `followUpBehavior` | `queue`（默认）或 `steer`                                                                                                                              |
+| `clientMessageId`  | 可选 UUID，见下文的去重                                                                                                                                |
+
+这条 HTTP 路由不受 WebSocket 单帧上限约束，一条消息可以带满 10 张图片，带图片的消息
+都应从这里发送：
+
+```bash
+curl https://<host>/api/messages \
+  -H 'Content-Type: application/json' \
+  -b '__Host-happyclaw_session=<会话 Cookie>' \
+  --data @message.json
+```
+
+```json
+{
+  "chatJid": "web:<folder>",
+  "agentId": "<会话 id>",
+  "content": "对比这两张截图",
+  "attachments": [
+    { "type": "image", "mimeType": "image/png", "data": "<base64>" },
+    { "type": "image", "mimeType": "image/jpeg", "data": "<base64>" }
+  ],
+  "clientMessageId": "<UUID>"
+}
+```
+
 Web 客户端每次发送带一个 `clientMessageId`（UUID）；超时或网关错误后重发同一内容时
 沿用它。服务端按 `(用户, chatJid, clientMessageId)` 去重 24 小时：同一 id 且内容、
 附件、目标会话和 `followUpBehavior` 都相同的重复请求返回第一次的结果并带
@@ -781,6 +816,20 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 工作区没有主会话：列表只返回真实会话，每行带当前用户的置顶时间 `pinned_at`（未置顶为
 `null`），按「置顶的在前，再按最近活跃」排序（`shared/session-order.ts`）。
 
+- `GET /api/groups/:jid/sessions` 与 `GET /api/groups/:jid/agents` 接受可选的分页参数
+  `limit` 与 `offset`。两个都不传时与旧调用一样返回全部会话（Web 客户端就这样调用）；
+  只传 `offset` 时返回从它开始的全部剩余项。`limit` 取 1–200 的整数，超出范围按边界
+  夹紧，不是整数时按 `50`；`offset` 是非负整数，负数或不是整数时按 `0`。响应在原有的
+  `sessions` / `agents` 数组之外多出 `total`（总条数）、`offset`、`limit`（没传时为
+  `null`）与 `hasMore`（`offset + 本页条数 < total`）。`/agents` 的分页包含排在会话之后的
+  `/sw` 任务行。服务端先排序再切片，最新消息摘要、绑定渠道与 worktree 状态只为当前页
+  查询，自动化名称只在当前页有自动化会话时才查。
+- 分页按偏移量切片，而排序随活跃时间变化，两次翻页之间列表变了就可能错位：有会话变得
+  活跃、被置顶或新建（包括新的 `/sw` 任务）时，后面的行下移，下一页会重复上一页末尾的行，
+  移到前面的会话落在已经取过的页里，不会再出现；有会话被删除或取消置顶时，后面的行上移，
+  下一页会跳过一行。客户端应按 `id` 去重合并，收到会话变化（例如 WebSocket 的
+  `new_message`、`agent_status`）后从第一页重新翻；需要一次拿到完整列表时不传分页参数。
+
 - `PATCH /api/groups/:jid/sessions/:sessionId` 接受 `{ "pinned": true | false }`，返回
   `{ "success": true, "pinned_at": … }`；置顶按用户记录，访客不能置顶。
 - `DELETE` 可删除任何会话，包括原生话题会话。会话绑定了私聊/普通群、原生话题或自动化时
@@ -792,18 +841,9 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   worktree 的 409 确认。
 - `GET /api/groups/:jid/agents` 的 spawn 行带 `spawned_from_jid`（发起它的会话地址）。
 
-分页（`GET /api/groups/:jid/sessions` 与 `/agents` 相同）：
-
-- 不带下面任何参数时返回完整列表，响应与以前完全一致（没有分页字段）。
-- `limit`（1–200，超出按 200）、`cursor`（不透明的键集游标，取上一页的 `nextCursor`）、
-  `offset`（旧客户端用；带了 `cursor` 时忽略）。带了其中任何一个，响应多出
-  `total`（会话总数）、`hasMore`、`nextCursor`（最后一页为 `null`）。游标记的是上一页最后一行
-  在共享排序里的位置（置顶、最近活跃时间、id），行在两次请求之间移动也不会重复或漏掉剩下的行。
-  `/agents` 的 spawn 行只出现在最后一页。非法参数返回 400。
-- `view=list` 省略每行的 `prompt` 与 `result_summary`。
-- `GET /api/groups?include_sessions=1&sessions_limit=<n>` 每个工作区只带前 n 个会话，另返回
-  `sessions_page_by_group[jid] = { total, limit, hasMore, nextCursor }`，`nextCursor` 可直接用于
-  `GET /api/groups/:jid/agents?cursor=`。不带 `sessions_limit` 时与以前一致。
+首屏打包：`GET /api/groups?include_sessions=1&sessions_limit=<n>` 每个工作区只带前 n 个会话
+（按上面的共享排序），另返回 `sessions_page_by_group[jid] = { total, limit, hasMore }`，后续页用
+`GET /api/groups/:jid/agents?limit=&offset=` 继续取。不带 `sessions_limit` 时与以前一致。
 
 约束：
 
@@ -1679,7 +1719,6 @@ Web 和 Runtime 不再把它们当作第二个可写真相源。
 - `GET /api/usage/filters`：只计算归因列表
 - `GET /api/usage/records`
 - `GET /api/usage/export.csv`
-- `GET /api/usage/users`
 - `GET /api/usage/cache`：与 `/stats` 相同的筛选参数，返回提示缓存命中率
   `{ window, semantics: 'anthropic', summary, daily[], models[], connections[] }`；
   每行含 `inputTokens`、`cacheCreationTokens`、`cacheReadTokens` 和
@@ -1687,6 +1726,12 @@ Web 和 Runtime 不再把它们当作第二个可写真相源。
   `null`）。`daily[].date`、`models[].model`、`connections[]` 的 `connectionId`
   （未记录连接时为 `null`）与 `name`（连接已删除时为 `null`）。按 Anthropic 用量语义
   计算（input 不含缓存）；网关把缓存计入 input 时命中率偏低
+
+以上接口支持 `from`/`to`（`YYYY-MM-DD`）。显式起止日期须成对给出，范围包含首尾两天，
+最多 365 天。参数不合法时返回 400
+`{ error, code: 'INVALID_USAGE_QUERY', field: 'from' | 'to' | 'range' }`，`error` 是中文提示。
+
+- `GET /api/usage/users`
 
 计费用户侧：
 
@@ -1769,7 +1814,11 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 
 客户端主要操作：
 
-- `send_message`
+- `send_message`：正文、附件和 `followUpBehavior` 与 `POST /api/messages` 按同一个 schema
+  校验，`agentId` 不做 UUID 校验，`clientMessageId` 被忽略、不做去重。每条 WebSocket
+  消息（整段 JSON）不能超过 8 MiB（`src/web.ts` 的 `maxPayload`），超出时服务端以 1009
+  关闭连接，这条消息不会入库；base64 编码后一张接近 5 MiB 的图片就占去大半。发送图片，
+  尤其是多张图片，请用 `POST /api/messages`。
 - `terminal_start`
 - `terminal_input`
 - `terminal_resize`
