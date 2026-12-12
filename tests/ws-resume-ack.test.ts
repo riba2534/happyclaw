@@ -198,3 +198,55 @@ describe('ws_resume_ack on connect', () => {
     });
   });
 });
+
+describe('live delivery stamping', () => {
+  /** Open a socket and resolve once its ws_resume_ack arrived. */
+  function open(): Promise<{
+    ws: WebSocket;
+    frames: any[];
+    extensions: string;
+  }> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+        headers: { cookie },
+      });
+      const frames: any[] = [];
+      let extensions = '';
+      ws.once('upgrade', (res) => {
+        extensions = String(res.headers['sec-websocket-extensions'] ?? '');
+      });
+      ws.on('message', (data) => {
+        const message = JSON.parse(data.toString());
+        if (message.type === 'ws_resume_ack') {
+          resolve({ ws, frames, extensions });
+          return;
+        }
+        frames.push(message);
+      });
+      ws.once('error', reject);
+    });
+  }
+
+  test('negotiates permessage-deflate without context takeover', async () => {
+    const { ws, extensions } = await open();
+    ws.close();
+    expect(extensions).toContain('permessage-deflate');
+    expect(extensions).toContain('server_no_context_takeover');
+    expect(extensions).toContain('client_no_context_takeover');
+  });
+
+  test('two sockets of one user receive one frame with the same seq', async () => {
+    const a = await open();
+    const b = await open();
+    web.broadcastWhatsAppStatus(USER, 'account-a', statusFrame(20));
+    await new Promise((r) => setTimeout(r, 100));
+    a.ws.close();
+    b.ws.close();
+    const seqA = replayed(a.frames);
+    const seqB = replayed(b.frames);
+    expect(seqA).toHaveLength(1);
+    expect(seqB).toEqual(seqA);
+    const { ack } = await connect();
+    expect(ack.latestSeq).toBe(seqA[0]);
+  });
+});

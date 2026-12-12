@@ -70,6 +70,7 @@ import monitorRoutes, { injectMonitorDeps } from './routes/monitor.js';
 import skillsRoutes from './routes/skills.js';
 import browseRoutes from './routes/browse.js';
 import agentRoutes from './routes/agents.js';
+import inboxRoutes from './routes/inbox.js';
 import mcpServersRoutes from './routes/mcp-servers.js';
 import pluginsRoutes from './routes/plugins.js';
 import workspaceConfigRoutes from './routes/workspace-config.js';
@@ -378,6 +379,7 @@ app.route('/api/mcp-servers', mcpServersRoutes);
 app.route('/api/plugins', pluginsRoutes);
 app.route('/api/agent-profiles', agentProfileRoutes);
 app.route('/api/workspaces', workspaceRoutes);
+app.route('/api/inbox', inboxRoutes);
 app.route('/api/groups', agentRoutes); // Workspace session routes; /agents paths remain compatibility aliases
 app.route('/api/groups', workspaceConfigRoutes); // Workspace config under /api/groups/:jid/workspace-config
 app.route('/api/groups', turnTraceRoutes); // Stored thinking/trace of a finished turn
@@ -1433,6 +1435,7 @@ function setupWebSocket(server: any): WebSocketServer {
     // while leaving tiny delta/control frames uncompressed for minimal CPU overhead.
     perMessageDeflate: {
       threshold: 1024,
+      zlibDeflateOptions: { level: 1 },
       concurrencyLimit: 10,
       clientNoContextTakeover: true,
       serverNoContextTakeover: true,
@@ -2423,17 +2426,32 @@ function safeBroadcast(
   adminOnly = false,
   allowedUserIds?: Set<string> | null,
 ): void {
-  // Stamp per-user monotonic `seq` into the resume ring buffer for every
-  // authorized recipient (even if currently disconnected) so mobile clients
-  // reconnecting with `?afterSeq=N` recover missed frames losslessly.
+  // Stamp a per-user monotonic `seq` into the resume ring buffer for every
+  // user that will receive this frame — also while disconnected, so a mobile
+  // client reconnecting with `?afterSeq=N` recovers it. A seq is only ever
+  // stamped for a user the frame is delivered to: the client treats any skipped
+  // seq as a gap and resyncs. One seq per user, however many sockets it has.
+  const recordObj = msg as unknown as Record<string, unknown>;
   const perUserData = new Map<string, string>();
+  const stampFor = (userId: string): string => {
+    let json = perUserData.get(userId);
+    if (json === undefined) {
+      json = wsResumeBuffer.record(userId, recordObj).json;
+      perUserData.set(userId, json);
+    }
+    return json;
+  };
   if (allowedUserIds && allowedUserIds.size > 0) {
-    const recordObj = msg as unknown as Record<string, unknown>;
     for (const userId of allowedUserIds) {
-      perUserData.set(userId, wsResumeBuffer.record(userId, recordObj).json);
+      // Admin-only frames reach admins and the guests granted this workspace
+      // (they are in allowedUserIds); the same rule as the live filter below.
+      if (adminOnly) {
+        const role = getUserById(userId)?.role;
+        if (role !== 'admin' && role !== 'guest') continue;
+      }
+      stampFor(userId);
     }
   }
-  const fallbackData = perUserData.size === 0 ? JSON.stringify(msg) : undefined;
 
   for (const [client, clientInfo] of wsClients) {
     if (client.readyState !== WebSocket.OPEN) {
@@ -2497,13 +2515,7 @@ function safeBroadcast(
       continue;
     }
 
-    const payloadToSend =
-      perUserData.get(session.user_id) ??
-      fallbackData ??
-      wsResumeBuffer.record(
-        session.user_id,
-        msg as unknown as Record<string, unknown>,
-      ).json;
+    const payloadToSend = stampFor(session.user_id);
 
     try {
       client.send(payloadToSend);

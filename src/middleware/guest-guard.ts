@@ -40,6 +40,11 @@ export const GUEST_ROUTE_ALLOWLIST: ReadonlyArray<{
   { method: 'GET', pattern: /^\/api\/auth\/status$/, note: 'init status' },
   {
     method: 'GET',
+    pattern: /^\/api\/inbox\/pending-questions$/,
+    note: 'pending questions of granted workspaces',
+  },
+  {
+    method: 'GET',
     pattern: /^\/api\/auth\/register\/status$/,
     note: 'registration status',
   },

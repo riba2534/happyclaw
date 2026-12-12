@@ -13670,3 +13670,63 @@ export function closeDatabase(): void {
     db.close();
   }
 }
+
+/** User-input delivery states the timeline hides (not yet run, or dropped). */
+const HIDDEN_USER_INPUT_STATES = [
+  'queued',
+  'promoting',
+  'cancelled',
+  'subsumed',
+] as const;
+
+export interface QuestionTurnCandidate {
+  chat_jid: string;
+  turn_id: string;
+  timestamp: string;
+  steps_json: string;
+}
+
+/**
+ * Per chat, the agent turns after the newest visible user input whose stored
+ * steps mention a question tool, newest first. One indexed read for all
+ * chats: the newest visible user input comes from a correlated lookup on
+ * idx_message_ingest_sequences_chat_sequence, the later agent rows from a
+ * range scan of the same index, and the steps from the turn_traces primary
+ * key. The caller still parses the steps to find the actual question.
+ */
+export function listQuestionTurnCandidates(
+  chatJids: string[],
+): QuestionTurnCandidate[] {
+  if (chatJids.length === 0) return [];
+  const hidden = HIDDEN_USER_INPUT_STATES.map((s) => `'${s}'`).join(', ');
+  return prepareCached(
+    `WITH last_user AS (
+       SELECT j.value AS chat_jid,
+              COALESCE((
+                SELECT seq.sequence
+                FROM message_ingest_sequences seq
+                JOIN messages u
+                  ON u.chat_jid = seq.chat_jid AND u.id = seq.message_id
+                WHERE seq.chat_jid = j.value
+                  AND u.is_from_me = 0
+                  AND COALESCE(u.delivery_status, '') NOT IN (${hidden})
+                ORDER BY seq.sequence DESC
+                LIMIT 1
+              ), 0) AS user_seq
+       FROM json_each(?) j
+     )
+     SELECT m.chat_jid AS chat_jid,
+            m.turn_id AS turn_id,
+            m.timestamp AS timestamp,
+            t.steps_json AS steps_json
+     FROM last_user lu
+     JOIN message_ingest_sequences seq
+       ON seq.chat_jid = lu.chat_jid AND seq.sequence > lu.user_seq
+     JOIN messages m ON m.chat_jid = seq.chat_jid AND m.id = seq.message_id
+     JOIN turn_traces t ON t.chat_jid = m.chat_jid AND t.turn_id = m.turn_id
+     WHERE m.is_from_me = 1
+       AND m.turn_id IS NOT NULL
+       AND instr(t.steps_json, 'AskUserQuestion') > 0
+     ORDER BY m.chat_jid, seq.sequence DESC`,
+  ).all(JSON.stringify(chatJids)) as QuestionTurnCandidate[];
+}

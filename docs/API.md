@@ -20,6 +20,7 @@
 | `/api/groups`                      | `src/routes/groups.ts`           | 工作区兼容模型、消息和环境    |
 | `/api/groups`                      | `src/routes/files.ts`            | 工作区文件                    |
 | `/api/groups`                      | `src/routes/agents.ts`           | Runtime Session 与渠道绑定    |
+| `/api/inbox`                       | `src/routes/inbox.ts`            | 跨工作区的待处理事项          |
 | `/api/groups`                      | `src/routes/turn-traces.ts`      | 回合的思考摘要与执行轨迹      |
 | `/api/groups`                      | `src/routes/workspace-config.ts` | 项目 Skills/MCP               |
 | `/api/groups`                      | `src/routes/git-review.ts`       | 代码改动与会话 worktree       |
@@ -791,6 +792,19 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   worktree 的 409 确认。
 - `GET /api/groups/:jid/agents` 的 spawn 行带 `spawned_from_jid`（发起它的会话地址）。
 
+分页（`GET /api/groups/:jid/sessions` 与 `/agents` 相同）：
+
+- 不带下面任何参数时返回完整列表，响应与以前完全一致（没有分页字段）。
+- `limit`（1–200，超出按 200）、`cursor`（不透明的键集游标，取上一页的 `nextCursor`）、
+  `offset`（旧客户端用；带了 `cursor` 时忽略）。带了其中任何一个，响应多出
+  `total`（会话总数）、`hasMore`、`nextCursor`（最后一页为 `null`）。游标记的是上一页最后一行
+  在共享排序里的位置（置顶、最近活跃时间、id），行在两次请求之间移动也不会重复或漏掉剩下的行。
+  `/agents` 的 spawn 行只出现在最后一页。非法参数返回 400。
+- `view=list` 省略每行的 `prompt` 与 `result_summary`。
+- `GET /api/groups?include_sessions=1&sessions_limit=<n>` 每个工作区只带前 n 个会话，另返回
+  `sessions_page_by_group[jid] = { total, limit, hasMore, nextCursor }`，`nextCursor` 可直接用于
+  `GET /api/groups/:jid/agents?cursor=`。不带 `sessions_limit` 时与以前一致。
+
 约束：
 
 - `POST /api/groups/:jid/sessions`（及 `/agents`）只接受工作区 `web:*` JID；IM 聊天
@@ -851,6 +865,40 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 - 绑定管理 `PUT /api/config/user-im/bindings/:imJid` 用 `target_session_id` 选择会话；
   仅指定 `target_main_jid` 表示话题群的 Workspace 绑定（只接受原生话题群）。
 - 请求必须携带或解析出正确的 `channel_account_id`，不能跨机器人账号绑定。
+
+## 跨工作区收件箱
+
+- `GET /api/inbox/pending-questions`：当前用户能看到的全部会话里还没回答的
+  AskUserQuestion，按提问时间从新到旧：
+
+```json
+{
+  "questions": [
+    {
+      "chatJid": "web:ws#agent:s1",
+      "workspaceJid": "web:ws",
+      "sessionId": "s1",
+      "turnId": "turn-1",
+      "toolUseId": "toolu_…",
+      "questions": [
+        {
+          "question": "选哪个？",
+          "multiSelect": false,
+          "options": [{ "label": "A", "description": "说明或 null" }]
+        }
+      ],
+      "askedAt": "2026-12-12T08:00:00.000Z"
+    }
+  ]
+}
+```
+
+「未回答」与客户端时间线的判定相同：取会话里最新一条可见的用户输入（排除
+`delivery_status` 为 `queued`、`promoting`、`cancelled`、`subsumed` 的输入），其后最新一条
+回合步骤里带问题的 Agent 回复，取该回合最后一个 AskUserQuestion 步骤。用户之后发过可见消息
+就不再列出。`toolUseId` 缺失时为 `null`；`askedAt` 取步骤开始时间。所有会话一次 SQL 读出
+（`message_ingest_sequences` 与 `turn_traces` 的索引），不按会话逐个查询。访客只看到已授权的
+工作区（`canViewGroup`）。
 
 ## Agent Profiles
 
@@ -1754,9 +1802,14 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 
 ### 断线恢复
 
+连接协商 `permessage-deflate`：1 KiB 以下的帧不压缩，压缩级别 1，服务端与客户端都不保留
+上下文（`server_no_context_takeover`、`client_no_context_takeover`）。
+
 服务端给每个用户维护一条帧流：发给某个用户的工作区事件（广播时带用户名单的帧）都带该用户
 单调递增的 `seq`，并在内存里保留最近 256 帧、5 分钟（单帧超过 128KB 的只占号不保留）；
-系统级广播不带 `seq`，也不参与恢复。帧流有自己的 `streamId`，服务重启或该用户的缓冲被
+系统级广播（不带用户名单）只给当时在线的连接各打一次 `seq`、记进各自的缓冲。只给真正会
+收到这一帧的用户占号：仅 admin 可见的 Host 工作区事件不会给收不到它的 owner 留下空号，同一
+用户的多个连接拿到同一个 `seq`；客户端把跳号当作缺口处理。帧流有自己的 `streamId`，服务重启或该用户的缓冲被
 淘汰后换一条新流、`seq` 从 1 重新计数，旧流的 `seq` 在新流里没有意义。
 
 连接时在查询串里带上上次的位置：`/ws?afterSeq=<最后处理的 seq>&streamId=<上次 ack 的 streamId>`，

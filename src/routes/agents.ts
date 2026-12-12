@@ -45,6 +45,7 @@ import {
   unpinSession,
 } from '../db.js';
 import { sortSessionsForList } from '../session-order.js';
+import { pageSessions, parseSessionPageQuery } from '../session-list-page.js';
 import { SessionCreateModelChoiceSchema } from '../schemas.js';
 import {
   checkSessionModelChoice,
@@ -276,16 +277,23 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
     return guestAwareForbidden(c, user);
   }
 
+  const pageQuery = parseSessionPageQuery(c.req.query());
+  if (!pageQuery.ok) return c.json({ error: pageQuery.error }, 400);
+  const pageReq = pageQuery.value;
+
   const all = listAgentsByJid(jid);
-  const conversations = orderSessions(
+  const ordered = orderSessions(
     all.filter((a) => a.kind === 'conversation'),
     getUserPinnedSessions(user.id),
   );
-  // Conversation sessions first, in the shared list order; then /sw tasks.
-  // Rows of the retired `task` kind stay in the database but are not listed.
+  const page = pageSessions(ordered, pageReq);
+  const conversations = page.items;
+  // Conversation sessions first, in the shared list order; then /sw tasks
+  // (only on the last page when paged). Rows of the retired `task` kind stay
+  // in the database but are not listed.
   const agents: Array<SubAgent & { pinned_at?: string | null }> = [
     ...conversations,
-    ...all.filter((a) => a.kind === 'spawn'),
+    ...(page.hasMore ? [] : all.filter((a) => a.kind === 'spawn')),
   ];
   const automationNames = automationNamesFor(user, jid, agents);
   const latestByChatJid = getLatestMessagePreviewPerChat(
@@ -298,12 +306,12 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
       const base = {
         id: a.id,
         name: a.name,
-        prompt: a.prompt,
+        ...(pageReq.listView ? {} : { prompt: a.prompt }),
         status: a.status,
         kind: a.kind,
         created_at: a.created_at,
         completed_at: a.completed_at,
-        result_summary: a.result_summary,
+        ...(pageReq.listView ? {} : { result_summary: a.result_summary }),
         source_kind: a.source_kind ?? null,
         thread_id: a.thread_id ?? null,
         root_message_id: a.root_message_id ?? null,
@@ -335,6 +343,13 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
       }
       return base;
     }),
+    ...(pageReq.paged
+      ? {
+          total: page.total,
+          hasMore: page.hasMore,
+          nextCursor: page.nextCursor,
+        }
+      : {}),
   });
 });
 
@@ -351,10 +366,18 @@ router.get('/:jid/sessions', authMiddleware, async (c) => {
     return guestAwareForbidden(c, user);
   }
 
-  const agents = orderSessions(
-    listAgentsByJid(jid).filter((a) => a.kind === 'conversation'),
-    getUserPinnedSessions(user.id),
+  const pageQuery = parseSessionPageQuery(c.req.query());
+  if (!pageQuery.ok) return c.json({ error: pageQuery.error }, 400);
+  const pageReq = pageQuery.value;
+
+  const page = pageSessions(
+    orderSessions(
+      listAgentsByJid(jid).filter((a) => a.kind === 'conversation'),
+      getUserPinnedSessions(user.id),
+    ),
+    pageReq,
   );
+  const agents = page.items;
   const automationNames = automationNamesFor(user, jid, agents);
   const virtualChatJids = agents.map((a) => `${jid}#agent:${a.id}`);
   const latestByChatJid = getLatestMessagePreviewPerChat(virtualChatJids);
@@ -373,13 +396,13 @@ router.get('/:jid/sessions', authMiddleware, async (c) => {
         return {
           id: a.id,
           name: a.name,
-          prompt: a.prompt,
+          ...(pageReq.listView ? {} : { prompt: a.prompt }),
           status: a.status,
           kind: 'conversation',
           chat_jid: jid,
           created_at: a.created_at,
           completed_at: a.completed_at,
-          result_summary: a.result_summary,
+          ...(pageReq.listView ? {} : { result_summary: a.result_summary }),
           source_kind: a.source_kind ?? null,
           thread_id: a.thread_id ?? null,
           root_message_id: a.root_message_id ?? null,
@@ -401,6 +424,13 @@ router.get('/:jid/sessions', authMiddleware, async (c) => {
         };
       }),
     ],
+    ...(pageReq.paged
+      ? {
+          total: page.total,
+          hasMore: page.hasMore,
+          nextCursor: page.nextCursor,
+        }
+      : {}),
   });
 });
 

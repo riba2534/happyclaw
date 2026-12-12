@@ -1,3 +1,4 @@
+import { pageSessions, parseSessionPageQuery } from '../session-list-page.js';
 import { Hono, type Context } from 'hono';
 import type { Variables } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
@@ -415,15 +416,15 @@ interface GroupSessionSummaryItem {
   latest_message: { content: string; timestamp: string } | null;
 }
 
-function buildGroupsPayload(
+/**
+ * The registered groups a user sees in the workspace list, in registry order:
+ * a guest's granted workspaces, otherwise the user's own workspaces and the
+ * IM rows not folded under a home folder. Shared with the inbox routes.
+ */
+export function listVisibleGroupEntries(
   user: AuthUser,
-  options?: { includeSessions?: boolean },
-): {
-  groups: Record<string, GroupPayloadItem>;
-  sessionsByGroup?: Record<string, GroupSessionSummaryItem[]>;
-} {
-  const groups = getAllRegisteredGroups();
-  const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
+  groups: ReturnType<typeof getAllRegisteredGroups> = getAllRegisteredGroups(),
+): Array<[string, ReturnType<typeof getAllRegisteredGroups>[string]]> {
   const isAdmin = hasHostExecutionPermission(user);
   const homeFolders = new Set(
     Object.entries(groups)
@@ -431,7 +432,6 @@ function buildGroupsPayload(
       .map(([_, group]) => group.folder),
   );
 
-  const result: Record<string, GroupPayloadItem> = {};
   const isGuest = user.role === 'guest';
   const guestGrants = isGuest
     ? new Set(listActiveGuestGrantJids(user.id))
@@ -469,6 +469,32 @@ function buildGroupsPayload(
 
     visibleEntries.push([jid, group]);
   }
+
+  return visibleEntries;
+}
+
+interface GroupSessionsPageInfo {
+  total: number;
+  limit: number;
+  hasMore: boolean;
+  /** Cursor for `GET /api/groups/:jid/agents?cursor=`; null on the last page. */
+  nextCursor: string | null;
+}
+
+function buildGroupsPayload(
+  user: AuthUser,
+  options?: { includeSessions?: boolean; sessionsLimit?: number | null },
+): {
+  groups: Record<string, GroupPayloadItem>;
+  sessionsByGroup?: Record<string, GroupSessionSummaryItem[]>;
+  sessionsPageByGroup?: Record<string, GroupSessionsPageInfo>;
+} {
+  const groups = getAllRegisteredGroups();
+  const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
+  const isAdmin = hasHostExecutionPermission(user);
+  const result: Record<string, GroupPayloadItem> = {};
+  const isGuest = user.role === 'guest';
+  const visibleEntries = listVisibleGroupEntries(user, groups);
 
   // A workspace is as recent as its most recent session: the latest message
   // over its sessions and their own activity. An IM row has its own chat.
@@ -519,6 +545,9 @@ function buildGroupsPayload(
     : null;
   const sessionsByGroup: Record<string, GroupSessionSummaryItem[]> | undefined =
     options?.includeSessions ? {} : undefined;
+  const sessionsLimit = options?.sessionsLimit ?? null;
+  const sessionsPageByGroup: Record<string, GroupSessionsPageInfo> | undefined =
+    sessionsByGroup && sessionsLimit !== null ? {} : undefined;
 
   for (const [jid, group] of visibleEntries) {
     const isHome = !!group.is_home;
@@ -567,7 +596,20 @@ function buildGroupsPayload(
           pinned_at: sessionPins[session.id] ?? null,
         })),
       );
-      sessionsByGroup[jid] = ordered.map((session) => {
+      const page = pageSessions(ordered, {
+        limit: sessionsLimit,
+        offset: 0,
+        after: null,
+      });
+      if (sessionsPageByGroup) {
+        sessionsPageByGroup[jid] = {
+          total: page.total,
+          limit: sessionsLimit as number,
+          hasMore: page.hasMore,
+          nextCursor: page.nextCursor,
+        };
+      }
+      sessionsByGroup[jid] = page.items.map((session) => {
         const preview = previewByJid.get(`${jid}#agent:${session.id}`);
         return {
           id: session.id,
@@ -589,7 +631,7 @@ function buildGroupsPayload(
     }
   }
 
-  return { groups: result, sessionsByGroup };
+  return { groups: result, sessionsByGroup, sessionsPageByGroup };
 }
 
 import { removeFlowArtifacts } from '../file-manager.js';
@@ -881,12 +923,23 @@ groupRoutes.get('/', authMiddleware, (c) => {
   const includeSessionsParam = c.req.query('include_sessions');
   const includeSessions =
     includeSessionsParam === '1' || includeSessionsParam === 'true';
-  const { groups, sessionsByGroup } = buildGroupsPayload(user, {
-    includeSessions,
-  });
+  let sessionsLimit: number | null = null;
+  const sessionsLimitParam = c.req.query('sessions_limit');
+  if (includeSessions && sessionsLimitParam) {
+    const parsed = parseSessionPageQuery({ limit: sessionsLimitParam });
+    if (!parsed.ok) return c.json({ error: 'Invalid sessions_limit' }, 400);
+    sessionsLimit = parsed.value.limit;
+  }
+  const { groups, sessionsByGroup, sessionsPageByGroup } = buildGroupsPayload(
+    user,
+    { includeSessions, sessionsLimit },
+  );
   return respondJsonWithWeakEtag(c, {
     groups,
     ...(sessionsByGroup ? { sessions_by_group: sessionsByGroup } : {}),
+    ...(sessionsPageByGroup
+      ? { sessions_page_by_group: sessionsPageByGroup }
+      : {}),
     admin_host_only_mode: user.role === 'admin' && isAdminHostOnlyEffective(),
     // Where a new Host workspace without a custom directory is created;
     // null also when no root is usable (it goes to data/groups/<folder>).
