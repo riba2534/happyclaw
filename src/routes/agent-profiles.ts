@@ -7,6 +7,7 @@ import type { z } from 'zod';
 import type { Variables, WebDeps } from '../web-context.js';
 import { getWebDeps } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { respondJsonWithWeakEtag } from '../http-etag.js';
 import {
   AGENT_NAME_MAX_CHARS,
   AGENT_PROMPT_MAX_CHARS,
@@ -165,7 +166,7 @@ agentProfileRoutes.get('/', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
   const profiles = listAgentProfilesForUser(user.id);
   const systemMain = peekSystemMainAgentProfile();
-  return c.json({
+  return respondJsonWithWeakEtag(c, {
     profiles: profiles.map((profile) => ({
       ...profile,
       // Persisted policy is kept for editing. The effective policy includes
