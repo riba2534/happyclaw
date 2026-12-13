@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Message } from '../web/src/stores/chat';
+import { indexMessages } from '../web/src/lib/message-search';
 
 const {
   apiGetMock,
@@ -342,6 +343,201 @@ describe('deleteMessage', () => {
 
     expect(useChatStore.getState().agentMessages.s1).toEqual([]);
     expect(apiDeleteMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('visible session previews', () => {
+  const jid = 'web:main';
+  const id = 'agent-1';
+  const first = message('first', '2026-01-01T00:00:00.000Z');
+  const next = message('second', '2026-01-01T00:01:00.000Z');
+  const agent = {
+    id,
+    name: '会话',
+    prompt: '',
+    status: 'idle',
+    kind: 'conversation',
+    created_at: first.timestamp,
+  } as const;
+  const preview = () => useChatStore.getState().agents[jid][0]?.latest_message;
+  const push = (row: Message) =>
+    useChatStore.getState().handleWsNewMessage(jid, row, id);
+  const transition = (delivery_status: 'cancelled' | 'released') =>
+    useChatStore.getState().handleFollowUpUpdate(next.chat_jid, [], {
+      id: next.id,
+      delivery_status,
+      delivery_updated_at: '2026-01-01T00:02:00.000Z',
+    });
+  beforeEach(() => {
+    vi.clearAllMocks();
+    apiGetMock.mockReset().mockRejectedValue(new Error('offline'));
+    resetChatStore();
+    useChatStore.setState({
+      agents: { [jid]: [agent] },
+      agentMessages: { [id]: [] },
+    });
+    push(first);
+  });
+  afterEach(() => {
+    apiGetMock.mockReset();
+  });
+
+  it('skips hidden rows on arrival and on deletion fallback', async () => {
+    for (const delivery_status of [
+      'queued',
+      'promoting',
+      'cancelled',
+      'subsumed',
+    ] as const) {
+      push({ ...next, delivery_status });
+      expect(preview()?.content).toBe(first.content);
+    }
+    push({ ...next, sender: '__system__' });
+    push({ ...next, sender: '__billing__', is_from_me: true });
+    push({ ...next, source_kind: 'automation_prompt' });
+    expect(preview()?.content).toBe(first.content);
+    const reply = message('reply', '2026-01-01T00:03:00.000Z');
+    push(reply);
+    expect(preview()?.content).toBe(reply.content);
+    await useChatStore
+      .getState()
+      .handleMessageDeleted(reply.chat_jid, reply.id);
+    expect(preview()?.content).toBe(first.content);
+  });
+
+  it('shows the edited input on release and drops it on a return to the queue or cancellation', () => {
+    const queued = {
+      ...next,
+      delivery_status: 'queued',
+      delivery_mode: 'queue',
+      delivery_priority: 0,
+    } as const;
+    const edit = () =>
+      useChatStore
+        .getState()
+        .handleFollowUpUpdate(next.chat_jid, [
+          { ...queued, content: '改后的问题' },
+        ]);
+    push(queued);
+    edit();
+    expect(preview()?.content).toBe(first.content);
+    transition('released');
+    expect(preview()).toEqual({
+      content: '改后的问题',
+      timestamp: next.timestamp,
+    });
+    edit();
+    expect(preview()?.content).toBe(first.content);
+    transition('released');
+    transition('cancelled');
+    expect(preview()?.content).toBe(first.content);
+    expect(apiGetMock).not.toHaveBeenCalled();
+  });
+
+  it('refreshes an unloaded session on release and clears a deletion even offline', async () => {
+    useChatStore.setState({ agentMessages: {} });
+    push({ ...next, delivery_status: 'queued' });
+    expect(preview()?.content).toBe(first.content);
+    apiGetMock.mockResolvedValueOnce({
+      agents: [
+        {
+          ...agent,
+          latest_message: { content: '已投递', timestamp: next.timestamp },
+        },
+      ],
+    });
+    transition('released');
+    await vi.waitFor(() => expect(preview()?.content).toBe('已投递'));
+    await useChatStore.getState().handleMessageDeleted(next.chat_jid, next.id);
+    expect(preview()).toBeNull();
+    expect(useChatStore.getState().agentMessages[id]).toBeUndefined();
+  });
+
+  it('clears an uncertain cancellation without loading a partial session or restoring a stale response', async () => {
+    useChatStore.setState({ agentMessages: {} });
+    push(next);
+    expect(preview()?.content).toBe(next.content);
+    let finish!: (data: unknown) => void;
+    apiGetMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const pending = useChatStore.getState().loadAgents(jid, { force: true });
+    transition('cancelled');
+    expect(preview()).toBeNull();
+    finish({ agents: [{ ...agent, latest_message: next }] });
+    await pending;
+    expect(preview()).toBeNull();
+    expect(useChatStore.getState().agentMessages[id]).toBeUndefined();
+  });
+
+  it('keeps the newest visible row by timestamp and id, capped at 280 code points', () => {
+    push({ ...next, id: 'z', content: '字'.repeat(279) + '😀额外' });
+    push({ ...next, id: 'a' });
+    push(first);
+    expect(preview()?.content).toBe('字'.repeat(279) + '😀');
+  });
+
+  it.each(['first', 'older', 'refresh', 'snapshot'])(
+    'does not restore a withdrawal from an in-flight %s read',
+    async (source) => {
+      push(next);
+      let finish!: () => void;
+      const response = new Promise((resolve) => {
+        finish = () => resolve({ messages: [next, first], hasMore: false });
+      });
+      const store = useChatStore.getState();
+      if (source === 'snapshot') {
+        useChatStore.setState({ agentMessages: {} });
+        loadAgentMessageSnapshotMock.mockReturnValueOnce(response);
+      } else {
+        apiGetMock.mockReturnValueOnce(response);
+      }
+      const read =
+        source === 'snapshot'
+          ? store.hydrateAgentMessages(jid, id)
+          : source === 'refresh'
+            ? store.refreshAgentMessages(jid, id)
+            : store.loadAgentMessages(jid, id, source === 'older');
+      transition('cancelled');
+      expect(deleteAgentMessageSnapshotMock).toHaveBeenCalledWith(jid, id);
+      finish();
+      await read;
+      const visible = (messages: Message[]) =>
+        indexMessages(messages).map((m) => m.id);
+      expect(visible(useChatStore.getState().agentMessages[id])).toEqual([
+        first.id,
+      ]);
+      if (source !== 'snapshot') {
+        expect(
+          visible(saveAgentMessageSnapshotMock.mock.calls.at(-1)![2]),
+        ).toEqual([first.id]);
+      }
+    },
+  );
+
+  it('does not replace a new live preview with the list requested on withdrawal', async () => {
+    useChatStore.setState({ agentMessages: {} });
+    push(next);
+    let finish!: () => void;
+    apiGetMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({
+              agents: [{ ...agent, latest_message: first, name: '已刷新' }],
+            });
+        }),
+    );
+    transition('cancelled');
+    push(message('third', '2026-01-01T00:02:00.000Z'));
+    finish();
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().agents[jid][0].name).toBe('已刷新'),
+    );
+    expect(preview()?.content).toBe('third');
   });
 });
 

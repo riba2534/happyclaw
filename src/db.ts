@@ -10372,6 +10372,14 @@ export function getLatestMessagePreviewPerChat(
      JOIN messages m ON m.rowid = (
        SELECT x.rowid FROM messages x INDEXED BY idx_messages_jid_ts
        WHERE x.chat_jid = j.value
+         AND COALESCE(x.sender, '') NOT IN ('__system__', '__billing__')
+         AND COALESCE(x.source_kind, '') NOT IN (
+           'work_item_input', 'automation_prompt', 'input_rejection_warning',
+           'provider_fallback_notice', 'scheduled_task_prompt', 'scheduled_task_result'
+         )
+         AND (x.is_from_me = 1 OR COALESCE(x.delivery_status, '') NOT IN (
+           'queued', 'promoting', 'cancelled', 'subsumed'
+         ))
        ORDER BY x.timestamp DESC, x.id DESC
        LIMIT 1
      )`,

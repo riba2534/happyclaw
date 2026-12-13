@@ -14,11 +14,14 @@ import {
   Users,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
+import { defaultFilter } from 'cmdk';
 import type { AgentInfo, GroupInfo } from '../types';
 import type { ColorScheme, Theme } from '../hooks/useTheme';
 import { SHORTCUTS } from './shortcuts';
 import { compareSessionsForList } from './session-order';
-import { sessionDisplayName } from './session-presentation';
+import { messagePreview, sessionDisplayName } from './session-presentation';
+import { isHeldBackgroundAcknowledgement } from './message-presentation';
+import { resolveSystemMessage } from './system-message-registry';
 import { getAgentProfileDisplayName } from '../utils/agent-product';
 import { compareWorkspaces, type GroupEntry } from '../utils/group-utils';
 
@@ -50,6 +53,9 @@ export interface CommandItemSpec {
   /** Secondary text, e.g. the owning workspace. */
   hint?: string;
   keywords: string[];
+  /** Only the matched part of a preview is shown, never a raw search field. */
+  preview?: string;
+  excerpt?: string;
   icon: LucideIcon;
   shortcut?: string;
   action: CommandAction;
@@ -77,8 +83,6 @@ export interface CommandSourceInput {
   canManageUsers: boolean;
   theme: Theme;
   colorScheme: ColorScheme;
-  /** Max sessions listed across all workspaces. */
-  sessionLimit?: number;
   /** The session open on the chat page, if any. */
   currentSession?: { workspaceJid: string; sessionJid: string } | null;
   /** False for read-only guests: no create actions (conversation, workspace, automation). */
@@ -105,6 +109,99 @@ function workspaceLabel(group: GroupInfo): string {
   return group.is_my_home
     ? getAgentProfileDisplayName(group.agent_profile_name)
     : group.name;
+}
+
+function sessionPreview(agent: AgentInfo): string {
+  const text = messagePreview(agent);
+  // The list API has no sender field and can cut a message mid-block.
+  if (
+    !text ||
+    text.startsWith('context_overflow:') ||
+    resolveSystemMessage(text).text !== text ||
+    isHeldBackgroundAcknowledgement(text)
+  ) {
+    return '';
+  }
+  return text
+    .replace(
+      /<(internal|process|thinking|system-reminder)>.*?(?:<\/\1>|$)/gi,
+      ' ',
+    )
+    .replace(/<details>\s*<summary>💭.*?(?:<\/details>|$)/gi, ' ')
+    .trim();
+}
+
+function excerptAt(text: string, index: number): string {
+  const start = Math.max(0, index - 8);
+  const end = index + 64;
+  const excerpt = text
+    .slice(start, end)
+    .replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '');
+  return (start ? '…' : '') + excerpt + (end < text.length ? '…' : '');
+}
+
+// cmdk's recursive scorer gets expensive on repeated text. Scan message
+// previews, long names and pasted queries once, in character order.
+function inOrder(text: string, needle: string): boolean {
+  if (needle.length > text.length) return false;
+  let start = 0;
+  for (const char of needle) {
+    const index = text.indexOf(char, start);
+    if (index === -1) return false;
+    start = index + char.length;
+  }
+  return true;
+}
+
+/** Search the full set first. Equal scores keep the sidebar's pin/recency order. */
+export function rankCommandGroups(
+  groups: CommandGroupSpec[],
+  search: string,
+): CommandGroupSpec[] {
+  const query = search.trim();
+  if (!query) return groups;
+  const needle = query.toLowerCase();
+  const useScorer = query.length <= 24 && !/(.+)\1/u.test(needle);
+
+  function match(item: CommandItemSpec) {
+    const label = item.label.toLowerCase();
+    if (label === needle) return { item, score: 5 };
+    if (label.includes(needle)) return { item, score: 4 };
+    const fields = [item.label, ...item.keywords].join(' ');
+    const lowerFields = fields.toLowerCase();
+    if (lowerFields.includes(needle)) return { item, score: 3 };
+    const preview = item.preview?.toLowerCase();
+    const index = preview?.indexOf(needle) ?? -1;
+    if (item.preview && index >= 0) {
+      return {
+        item: { ...item, excerpt: excerptAt(item.preview, index) },
+        score: 2,
+      };
+    }
+    const score =
+      useScorer && fields.length <= 96
+        ? defaultFilter(fields, query)
+        : Number(inOrder(lowerFields, needle));
+    if (!score && preview && inOrder(lowerFields + ' ' + preview, needle)) {
+      return { item: { ...item, excerpt: '匹配最近一条消息' }, score: 0.1 };
+    }
+    return { item, score };
+  }
+
+  return groups
+    .map(({ heading, items }) => {
+      const matches = items
+        .map(match)
+        .filter((m) => m.score > 0)
+        .sort((a, b) => b.score - a.score);
+      return {
+        heading,
+        best: matches[0]?.score ?? 0,
+        items: matches.map((m) => m.item),
+      };
+    })
+    .filter((group) => group.items.length > 0)
+    .sort((a, b) => b.best - a.best);
 }
 
 /** Everything ⌘K can reach, grouped and ordered for display. */
@@ -214,12 +311,12 @@ export function buildCommandGroups(
     )
     // The session lists' order: pinned first, then by recent activity.
     .sort((a, b) => compareSessionsForList(a.agent, b.agent))
-    .slice(0, input.sessionLimit ?? 50)
     .map<CommandItemSpec>(({ jid, group, agent }) => ({
       id: `session:${jid}:${agent.id}`,
       label: sessionDisplayName(agent),
       hint: workspaceLabel(group),
-      keywords: [workspaceLabel(group), agent.latest_message?.content ?? ''],
+      keywords: [workspaceLabel(group)],
+      preview: sessionPreview(agent),
       icon: Hash,
       action: {
         type: 'openSession',
