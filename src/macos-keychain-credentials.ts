@@ -19,6 +19,20 @@ import { logger } from './logger.js';
 const SECURITY_BIN = '/usr/bin/security';
 const SECURITY_TIMEOUT_MS = 10_000;
 const NOT_FOUND_MARKER = 'could not be found';
+/**
+ * Exact `security` results: exit status and the only stderr line
+ * (SecurityTool's sec_perror for errSecItemNotFound / errSecNoDefaultKeychain).
+ */
+const ITEM_NOT_FOUND = {
+  exitCode: 44,
+  stderr:
+    'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.',
+};
+const NO_DEFAULT_KEYCHAIN = {
+  exitCode: 1,
+  stderr:
+    'security: SecKeychainCopyDefault: A default keychain could not be found.',
+};
 const OWNERSHIP_SUFFIX = '.happyclaw-provider-owner';
 /**
  * `security -i` reads each command through a fixed 4096-byte line buffer.
@@ -50,6 +64,12 @@ interface KeychainOwnership {
    * provider held then. Absent when unknown.
    */
   grantId?: string | null;
+}
+
+interface KeychainRead {
+  value: string | null;
+  /** `security` reported exactly "item not found", not just a similar error. */
+  confirmedMissing: boolean;
 }
 
 interface SecurityCommandRequest {
@@ -132,6 +152,23 @@ class SecurityCommandError extends Error {
   ) {
     super(message);
   }
+}
+
+/**
+ * Whether a failed `security` run is exactly this result: its exit status and
+ * nothing on stderr but this one line. A timeout (no exit status), another
+ * message, or extra output does not match.
+ */
+function isExactSecurityFailure(
+  err: unknown,
+  expected: { exitCode: number; stderr: string },
+): boolean {
+  const failure = err as { exitCode?: unknown; stderr?: unknown } | null;
+  return (
+    failure?.exitCode === expected.exitCode &&
+    typeof failure.stderr === 'string' &&
+    failure.stderr.trim() === expected.stderr
+  );
 }
 
 /** Service name used by Claude Code for a non-default CLAUDE_CONFIG_DIR. */
@@ -446,7 +483,38 @@ export class MacosKeychainCredentialStore {
     }
   }
 
-  private async read(service: string): Promise<string | null> {
+  /**
+   * With HOME pointed somewhere without `Library/Keychains` (a scratch HOME in
+   * tests, a service account) there is no default Keychain, and creating an
+   * item makes macOS put up a modal "cannot find the keychain to store <user>"
+   * dialog and then fails. When `security` confirmed that neither item is in
+   * the search list and that there is no default Keychain, Claude Code under
+   * the same HOME reads nothing from the Keychain and uses the credentials
+   * file, so there is nothing to sync and the ownership record is not created.
+   * Anything less certain (an item that exists or could not be confirmed
+   * missing, a timeout, another error) keeps the Keychain path and its
+   * fail-closed errors. Existing items are updated in place, which works
+   * without a default Keychain.
+   */
+  private async nothingToSyncWithoutDefaultKeychain(
+    existing: KeychainRead,
+    ownership: KeychainRead,
+  ): Promise<boolean> {
+    if (!existing.confirmedMissing || !ownership.confirmedMissing) {
+      return false;
+    }
+    try {
+      await this.runSecurity({
+        args: ['default-keychain'],
+        timeoutMs: SECURITY_TIMEOUT_MS,
+      });
+      return false;
+    } catch (err) {
+      return isExactSecurityFailure(err, NO_DEFAULT_KEYCHAIN);
+    }
+  }
+
+  private async read(service: string): Promise<KeychainRead> {
     let account: string;
     try {
       account = this.account();
@@ -460,7 +528,7 @@ export class MacosKeychainCredentialStore {
         args: ['find-generic-password', '-s', service, '-a', account, '-w'],
         timeoutMs: SECURITY_TIMEOUT_MS,
       });
-      return output.stdout.trim();
+      return { value: output.stdout.trim(), confirmedMissing: false };
     } catch (err) {
       const stderr =
         err instanceof SecurityCommandError
@@ -472,7 +540,10 @@ export class MacosKeychainCredentialStore {
         (err instanceof SecurityCommandError && err.exitCode === 44) ||
         stderr.toLowerCase().includes(NOT_FOUND_MARKER)
       ) {
-        return null;
+        return {
+          value: null,
+          confirmedMissing: isExactSecurityFailure(err, ITEM_NOT_FOUND),
+        };
       }
       throw new MacosKeychainCredentialError(
         `Unable to read macOS Keychain item ${service}`,
@@ -566,14 +637,24 @@ export class MacosKeychainCredentialStore {
 
     const service = claudeKeychainServiceName(configDir);
     return await this.withServiceLock(service, async () => {
-      const [existingJson, ownershipJson] = await Promise.all([
+      const [existingRead, ownershipRead] = await Promise.all([
         this.read(service),
         this.read(`${service}${OWNERSHIP_SUFFIX}`),
       ]);
+      const existingJson = existingRead.value;
+      const ownershipJson = ownershipRead.value;
       const desiredFingerprint = oauthFingerprint(desired);
       const ownership = ownershipJson ? parseOwnership(ownershipJson) : null;
 
       if (existingJson === null) {
+        if (
+          await this.nothingToSyncWithoutDefaultKeychain(
+            existingRead,
+            ownershipRead,
+          )
+        ) {
+          return desired;
+        }
         await this.writeOwnership(
           service,
           options.providerId,
@@ -913,10 +994,20 @@ export class MacosKeychainCredentialStore {
     }
     const service = claudeKeychainServiceName(configDir);
     await this.withServiceLock(service, async () => {
-      const [existingJson, ownershipJson] = await Promise.all([
+      const [existingRead, ownershipRead] = await Promise.all([
         this.read(service),
         this.read(`${service}${OWNERSHIP_SUFFIX}`),
       ]);
+      if (
+        await this.nothingToSyncWithoutDefaultKeychain(
+          existingRead,
+          ownershipRead,
+        )
+      ) {
+        return;
+      }
+      const existingJson = existingRead.value;
+      const ownershipJson = ownershipRead.value;
       const ownership =
         ownershipJson !== null ? parseOwnership(ownershipJson) : null;
       if (existingJson !== null) {
