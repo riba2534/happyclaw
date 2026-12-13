@@ -121,7 +121,7 @@ export function MobilePairingSection() {
 
             <div className="flex-1 min-w-0 space-y-2.5 text-sm">
               <div className="flex items-center gap-2 font-medium">
-                <Smartphone className="size-4 text-primary" />
+                <Smartphone className="size-4 text-primary-text" />
                 <span>打开 HappyClaw App →「扫码配对」扫描左侧二维码</span>
               </div>
               <p className="text-xs text-muted-foreground">
@@ -138,7 +138,7 @@ export function MobilePairingSection() {
                   onClick={() => void copyLink()}
                 >
                   {copied ? (
-                    <Check className="size-3.5 text-emerald-600" />
+                    <Check className="size-3.5 text-success" />
                   ) : (
                     <Copy className="size-3.5" />
                   )}
