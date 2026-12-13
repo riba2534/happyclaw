@@ -109,6 +109,7 @@ import {
   HAPPYCLAW_OWNER_INTRODUCTION_FLOW_KEY,
   reconcileLegacyOwnerProfileMemory,
 } from './owner-profile-store.js';
+import { initEscalationStore } from './escalation-store.js';
 import { initSessionWorktreeStore } from './session-worktree-store.js';
 import {
   assignWorkspaceRootDirIfNew,
@@ -2632,6 +2633,10 @@ export function initDatabase(
   // v93 -> v94: passkeys (webauthn_credentials). The tables are new and
   // additive, nothing is backfilled.
   initAuthFactorStore(db);
+  // v94 -> v95: escalation_requests, the idempotency fence of the Feishu
+  // escalate button. escalation-store.ts owns the table; it is new and
+  // additive, nothing is backfilled.
+  initEscalationStore(db);
 
   // v63 -> v64: early Feishu reply enrichment embedded quoted ancestors in
   // messages.content, leaking prompt scaffolding into Web history and then
@@ -13681,6 +13686,7 @@ export function closeDatabase(): void {
   initWorkItemStore(null);
   initWebPushStore(null);
   initWorkspaceDirStore(null);
+  initEscalationStore(null);
   if (db) {
     db.close();
   }

@@ -12,11 +12,24 @@ import type { ChatReachability } from './im-channel.js';
 import {
   answerQuestionMessage,
   CARD_ACTION_ANSWER_QUESTION,
+  CARD_ACTION_ESCALATE,
   CARD_ACTION_INTERRUPT_STREAM,
   parseCardActionValue,
   type AnswerQuestionPayload,
 } from './feishu-card-actions.js';
 import { FeishuDualDeliveryCoordinator } from './feishu-dual-delivery.js';
+import {
+  createEscalationHandler,
+  type EscalationContact,
+  type EscalationHandler,
+  type EscalationHostHooks,
+} from './feishu-escalation.js';
+import {
+  escalationAppliesToChat,
+  escalationButtonLabel,
+} from './escalation-config.js';
+import { resolveEscalationSource } from './escalation-source.js';
+import type { EscalationButtonInput } from './feishu-cards/types.js';
 import {
   feishuSdkDomain,
   normalizeFeishuBrand,
@@ -138,6 +151,8 @@ import {
   getChannelCursor,
   getChannelInboxByExternalMessage,
   getChannelInboxItem,
+  getChannelTurnRun,
+  getStreamingCardByMessage,
   ignoreDeferredChannelInbox,
   ignoreChannelInbox,
   listChannelCursors,
@@ -312,6 +327,12 @@ export interface ConnectOptions {
    * only recipient of missing-permission notices. Read on every notice.
    */
   getOwnerOpenId?: () => string | undefined;
+  /**
+   * The escalate button (docs/escalation-webhook.md): this account's webhook
+   * settings, read live, and the host facts the click needs. Without it no
+   * card carries the button.
+   */
+  escalation?: EscalationHostHooks;
 }
 
 export interface FeishuChatInfo {
@@ -361,6 +382,14 @@ export interface FeishuConnection {
   ): Promise<FeishuCapabilityResult>;
   /** Get the underlying Lark SDK client (for streaming cards) */
   getLarkClient(): lark.Client | null;
+  /**
+   * The escalate button for the reply cards of `chatId`, or undefined: the
+   * account has it enabled for this chat, the chat is a group (not a private
+   * chat) and team mode is off there.
+   */
+  resolveEscalationButton(
+    chatId: string,
+  ): Promise<EscalationButtonInput | undefined>;
   /**
    * Reply anchor for a route. An explicit root always wins; in a private chat
    * the current turn's input message is used when it is a Feishu message of
@@ -464,7 +493,9 @@ const FEISHU_CARD_ANSWER_ACK_MS = 2_500;
 const FEISHU_CARD_LOOKUP_TIMEOUT_MS = 1_500;
 const CARD_EXPIRED_TOAST = '这张卡片已过期';
 
-type CardToast = { toast: { type: 'success' | 'warning'; content: string } };
+type CardToast = {
+  toast: { type: 'success' | 'warning' | 'info'; content: string };
+};
 
 function cardToast(type: 'success' | 'warning', content: string): CardToast {
   return { toast: { type, content } };
@@ -5972,6 +6003,163 @@ export function createFeishuConnection(
     }
   }
 
+  // ─── Escalate button (docs/escalation-webhook.md) ─────────────────
+
+  const ESCALATION_CONTACT_TIMEOUT_MS = 5_000;
+  const ESCALATION_CONTACT_TTL_MS = 6 * 60 * 60 * 1000;
+  const ESCALATION_CONTACT_MISS_TTL_MS = 5 * 60 * 1000;
+  const ESCALATION_REPLY_TIMEOUT_MS = 15_000;
+  const escalationContacts = new Map<
+    string,
+    { at: number; ttl: number; contact: EscalationContact }
+  >();
+
+  /**
+   * The requester's email and name from the directory. Needs a contact scope
+   * the app may not have; any failure leaves them out and never blocks.
+   */
+  async function lookupEscalationContact(
+    openId: string,
+  ): Promise<EscalationContact> {
+    const cached = escalationContacts.get(openId);
+    if (cached && Date.now() - cached.at < cached.ttl) return cached.contact;
+    let contact: EscalationContact = {};
+    let ttl = ESCALATION_CONTACT_TTL_MS;
+    try {
+      if (!client) throw new Error('Feishu client is not initialized');
+      const response = await withTimeout(
+        client.contact.v3.user.get({
+          path: { user_id: openId },
+          params: { user_id_type: 'open_id' },
+        }),
+        ESCALATION_CONTACT_TIMEOUT_MS,
+        'Feishu contact lookup',
+      );
+      const user = response?.data?.user as
+        | {
+            name?: string;
+            email?: string;
+            enterprise_email?: string;
+            user_id?: string;
+            union_id?: string;
+          }
+        | undefined;
+      const email = user?.email || user?.enterprise_email;
+      contact = {
+        ...(user?.name ? { name: user.name } : {}),
+        ...(email ? { email } : {}),
+        ...(user?.user_id ? { user_id: user.user_id } : {}),
+        ...(user?.union_id ? { union_id: user.union_id } : {}),
+      };
+    } catch (err) {
+      ttl = ESCALATION_CONTACT_MISS_TTL_MS;
+      logger.debug(
+        { err: err instanceof Error ? err.message : String(err) },
+        'Feishu contact lookup failed; the escalation omits email and name',
+      );
+    }
+    escalationContacts.set(openId, { at: Date.now(), ttl, contact });
+    if (escalationContacts.size > 500) {
+      const oldest = escalationContacts.keys().next().value;
+      if (oldest !== undefined) escalationContacts.delete(oldest);
+    }
+    return contact;
+  }
+
+  /** One text reply quoted under the card (inside its topic, if it has one). */
+  async function replyTextUnderCard(input: {
+    cardMessageId: string;
+    text: string;
+    uuid: string;
+    replyInThread: boolean;
+  }): Promise<{ messageId: string }> {
+    const activeClient = client;
+    if (!activeClient) {
+      throw new DefinitiveChannelDeliveryError(
+        'Feishu client is not initialized',
+      );
+    }
+    try {
+      let messageId: unknown;
+      await withSendRateLimitRetry(
+        async () => {
+          const result = await withTimeout(
+            activeClient.im.message.reply({
+              path: { message_id: input.cardMessageId },
+              data: {
+                content: JSON.stringify({
+                  text: neutralizeFeishuMentions(input.text, 'text'),
+                }),
+                msg_type: 'text',
+                uuid: input.uuid,
+                ...(input.replyInThread ? { reply_in_thread: true } : {}),
+              },
+            }),
+            ESCALATION_REPLY_TIMEOUT_MS,
+            'Feishu escalation reply',
+          );
+          assertFeishuApiSuccess('Feishu message.reply', result);
+          messageId = result?.data?.message_id;
+        },
+        { chatId: input.cardMessageId, msgType: 'text' },
+      );
+      if (typeof messageId !== 'string' || !messageId) {
+        throw new Error('Feishu message.reply returned no message id');
+      }
+      return { messageId };
+    } catch (err) {
+      throw definitiveFeishuChannelDeliveryError(err) ?? err;
+    }
+  }
+
+  let escalationHandler: EscalationHandler | null = null;
+  function getEscalationHandler(): EscalationHandler | null {
+    const hooks = connectOptions?.escalation;
+    if (!hooks) return null;
+    escalationHandler ??= createEscalationHandler({
+      accountId: reliabilityAccountId,
+      brand,
+      // Read through the live connect options on every use: a reconnect or a
+      // settings change must never leave this handler on stale hooks.
+      getSettings: () => connectOptions?.escalation?.getSettings() ?? null,
+      isTeamModeChat: (chatJid) =>
+        connectOptions?.escalation?.isTeamModeChat(chatJid) ?? true,
+      admitChatJid: (chatId) => admitIncomingJid(`feishu:${chatId}`),
+      isSenderAllowed: (chatJid, openId) =>
+        connectOptions?.isSenderAllowedInGroup?.(chatJid, openId) ?? true,
+      findCard: (messageId) =>
+        getStreamingCardByMessage({
+          provider: 'feishu',
+          accountId: reliabilityAccountId,
+          messageId,
+        }),
+      getTurn: getChannelTurnRun,
+      resolveSource: resolveEscalationSource,
+      resolveWorkspace: (chatJid) =>
+        connectOptions?.escalation?.resolveWorkspace(chatJid) ?? null,
+      resolveContact: lookupEscalationContact,
+      sendReply: replyTextUnderCard,
+    });
+    return escalationHandler;
+  }
+
+  async function resolveEscalationButton(
+    chatId: string,
+  ): Promise<EscalationButtonInput | undefined> {
+    const hooks = connectOptions?.escalation;
+    const settings = hooks?.getSettings();
+    if (!hooks || !escalationAppliesToChat(settings, chatId)) return undefined;
+    const chatJid = admitIncomingJid(`feishu:${chatId}`);
+    if (!chatJid || hooks.isTeamModeChat(chatJid)) return undefined;
+    // Group chats only; a chat whose type cannot be told gets no button.
+    const chatType = await resolveBackfillChatType(chatId, {
+      remaining: 1,
+      exhausted: false,
+    });
+    if (chatType !== 'group') return undefined;
+    return { label: escalationButtonLabel(settings) };
+  }
+
   const connection: FeishuConnection = {
     async connect(opts: ConnectOptions): Promise<boolean> {
       const { onReady } = opts;
@@ -6153,6 +6341,18 @@ export function createFeishuConnection(
                 cardMessageId,
                 cardChatId,
                 operatorImId,
+              );
+            }
+            if (payload?.action === CARD_ACTION_ESCALATE) {
+              const handler = getEscalationHandler();
+              return (
+                handler?.handleClick({
+                  cardMessageId,
+                  cardChatId,
+                  operatorOpenId: operatorImId,
+                  operatorUserId: data?.operator?.user_id,
+                  operatorUnionId: data?.operator?.union_id,
+                }) ?? cardToast('warning', '这个按钮当前不可用。')
               );
             }
             if (payload?.action === CARD_ACTION_ANSWER_QUESTION) {
@@ -6692,6 +6892,8 @@ export function createFeishuConnection(
     getLarkClient(): lark.Client | null {
       return client;
     },
+
+    resolveEscalationButton,
 
     getLastMessageId(
       chatId: string,

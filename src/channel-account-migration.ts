@@ -88,7 +88,7 @@ export function ensureLegacyDefaultChannelAccount(input: {
  */
 const ACCOUNT_OPTION_KEYS: Partial<Record<ChannelProvider, readonly string[]>> =
   {
-    feishu: ['domain'],
+    feishu: ['domain', 'escalation'],
     telegram: ['streamingMode'],
     dingtalk: ['streamingMode'],
     discord: ['streamingMode'],

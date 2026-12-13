@@ -228,6 +228,8 @@ export interface ConnectFeishuOptions {
     chatJid: string,
     operatorImId: string,
   ) => FollowUpActionResult;
+  /** The escalate button of the account (docs/escalation-webhook.md). */
+  escalation?: IMChannelConnectOpts['escalation'];
   onP2pSender?: (senderOpenId: string) => void;
   /** A Feishu message in a bound chat was recalled (cancel/break its input). */
   onMessageRecalled?: (
@@ -689,6 +691,24 @@ export class IMConnectionManager {
               inboundAllowed()
                 ? opts.onCardInterrupt!(scope(jid), operatorImId)
                 : { ok: false, message: '当前连接已停用，无法执行操作。' },
+          }
+        : {}),
+      ...(opts.escalation
+        ? {
+            escalation: {
+              // A disabled or replaced connection offers no button and
+              // refuses clicks.
+              getSettings: () =>
+                inboundAllowed() ? opts.escalation!.getSettings() : null,
+              isTeamModeChat: (jid: string) =>
+                inboundAllowed()
+                  ? opts.escalation!.isTeamModeChat(scope(jid))
+                  : true,
+              resolveWorkspace: (jid: string) =>
+                inboundAllowed()
+                  ? opts.escalation!.resolveWorkspace(scope(jid))
+                  : null,
+            },
           }
         : {}),
       ...(opts.onP2pSender
@@ -1462,6 +1482,7 @@ export class IMConnectionManager {
         isGroupOwnerMessage: options?.isGroupOwnerMessage,
         isSenderAllowedInGroup: options?.isSenderAllowedInGroup,
         onCardInterrupt: options?.onCardInterrupt,
+        escalation: options?.escalation,
         onP2pSender: options?.onP2pSender,
         onMessageRecalled: options?.onMessageRecalled,
         getOwnerOpenId: options?.getOwnerOpenId,

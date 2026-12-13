@@ -13,6 +13,13 @@ export const CARD_ACTION_INTERRUPT_STREAM = 'interrupt_stream';
  */
 export const CARD_ACTION_ANSWER_QUESTION = 'answer_question';
 
+/**
+ * Sends the card's question and answer to the account's escalation webhook
+ * (docs/escalation-webhook.md). Only terminal reply cards of enabled group
+ * chats carry it.
+ */
+export const CARD_ACTION_ESCALATE = 'escalate_oncall';
+
 /** Longest question/option text carried in a button payload. */
 export const CARD_ANSWER_TEXT_LIMIT = 300;
 
@@ -26,7 +33,13 @@ export interface AnswerQuestionPayload {
 
 export type CardActionPayload =
   | { action: typeof CARD_ACTION_INTERRUPT_STREAM }
+  | { action: typeof CARD_ACTION_ESCALATE }
   | AnswerQuestionPayload;
+
+/** The button value of the escalate button. */
+export function escalateValue(): { action: typeof CARD_ACTION_ESCALATE } {
+  return { action: CARD_ACTION_ESCALATE };
+}
 
 function clip(text: string): string {
   const trimmed = text.trim();
@@ -53,6 +66,9 @@ export function parseCardActionValue(value: unknown): CardActionPayload | null {
   const record = value as Record<string, unknown>;
   if (record.action === CARD_ACTION_INTERRUPT_STREAM) {
     return { action: CARD_ACTION_INTERRUPT_STREAM };
+  }
+  if (record.action === CARD_ACTION_ESCALATE) {
+    return escalateValue();
   }
   if (
     record.action === CARD_ACTION_ANSWER_QUESTION &&

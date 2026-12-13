@@ -13,8 +13,17 @@ import type {
 import {
   ChannelAccountCreateSchema,
   ChannelAccountPatchSchema,
+  ChannelEscalationPutSchema,
   FeishuAppRegistrationCreateSchema,
 } from '../schemas.js';
+import {
+  applyEscalationInput,
+  ESCALATION_SECRET_KEY,
+  parseStoredEscalation,
+  publicEscalation,
+  serializeEscalation,
+  type EscalationPublicSettings,
+} from '../escalation-config.js';
 import {
   countChannelAccountBindings,
   createChannelAccount,
@@ -204,6 +213,7 @@ const PROVIDER_NAMES: Record<ChannelProvider, string> = {
 type PublicChannelAccount = Omit<ChannelAccountPublic, 'options'> & {
   options?: NonNullable<ChannelAccountPublic['options']> & {
     domain?: FeishuBrand;
+    escalation?: EscalationPublicSettings;
   };
 };
 
@@ -217,6 +227,8 @@ function publicAccount(account: ChannelAccount): PublicChannelAccount {
   const options: PublicChannelAccount['options'] = {};
   if (account.provider === 'feishu') {
     options.domain = normalizeFeishuBrand(secret.domain);
+    const escalation = parseStoredEscalation(secret[ESCALATION_SECRET_KEY]);
+    if (escalation) options.escalation = publicEscalation(escalation);
   } else if (account.provider === 'wechat') {
     options.bypassProxy = secret.bypassProxy !== 'false';
   } else if (account.provider === 'dingtalk') {
@@ -269,7 +281,8 @@ function credentialsError(
       'appId',
       'appSecret',
       'domain',
-      ...(allowInternalQrSecrets ? ['ownerOpenId'] : []),
+      // ownerOpenId is learned by the host; escalation has its own route.
+      ...(allowInternalQrSecrets ? ['ownerOpenId', 'escalation'] : []),
     ],
     telegram: ['botToken', 'proxyUrl', 'streamingMode'],
     qq: ['appId', 'appSecret'],
@@ -1208,6 +1221,41 @@ routes.patch('/:id', authMiddleware, async (c) => {
   return c.json({
     account: publicAccount(getChannelAccountForUser(id, user.id)!),
   });
+});
+
+/**
+ * The Feishu escalate button (docs/escalation-webhook.md): chats, label, HTTPS
+ * endpoint and signing secret. It takes effect on the next card and click
+ * without a reconnect; the secret is write-only.
+ */
+routes.put('/:id/escalation', authMiddleware, async (c) => {
+  const user = c.get('user') as AuthUser;
+  const account = getChannelAccountForUser(c.req.param('id'), user.id);
+  if (!account) return c.json({ error: 'Channel account not found' }, 404);
+  if (account.provider !== 'feishu') {
+    return c.json({ error: '只有飞书账号支持此设置' }, 400);
+  }
+  const parsed = ChannelEscalationPutSchema.safeParse(
+    await c.req.json().catch(() => ({})),
+  );
+  if (!parsed.success) {
+    return c.json(
+      { error: 'Invalid request', details: parsed.error.format() },
+      400,
+    );
+  }
+  const secret = loadChannelAccountSecret(account.secret_ref);
+  if (!secret) return c.json({ error: 'Credentials are missing' }, 409);
+  const applied = applyEscalationInput(
+    parseStoredEscalation(secret[ESCALATION_SECRET_KEY]),
+    parsed.data,
+  );
+  if (!applied.ok) return c.json({ error: applied.error }, 400);
+  saveChannelAccountSecret(account.secret_ref, {
+    ...secret,
+    [ESCALATION_SECRET_KEY]: serializeEscalation(applied.settings),
+  });
+  return c.json({ escalation: publicEscalation(applied.settings) });
 });
 
 routes.post('/:id/test', authMiddleware, async (c) => {

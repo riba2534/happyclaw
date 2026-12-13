@@ -81,7 +81,26 @@ export interface ChannelAccount {
     streamingMode?: 'card' | 'text' | 'edit' | 'off';
     phoneNumber?: string;
     domain?: FeishuBrand;
+    escalation?: EscalationSettings;
   };
+}
+
+/** The escalate button of a Feishu account; the signing secret is write-only. */
+export interface EscalationSettings {
+  enabled: boolean;
+  chatIds: string[];
+  buttonLabel?: string;
+  endpoint: string;
+  secretConfigured: boolean;
+}
+
+export interface EscalationInput {
+  enabled?: boolean;
+  chatIds?: string[];
+  buttonLabel?: string | null;
+  endpoint?: string | null;
+  /** Omit to keep the stored secret. */
+  secret?: string;
 }
 
 export type FeishuBrand = 'feishu' | 'lark';
@@ -151,6 +170,10 @@ interface ChannelAccountsState {
     id: string,
   ) => Promise<{ account: ChannelAccount; onboarding: ChannelOnboardingState }>;
   toggleAccount: (id: string) => Promise<ChannelAccount>;
+  saveEscalation: (
+    id: string,
+    input: EscalationInput,
+  ) => Promise<EscalationSettings>;
   deleteAccount: (id: string) => Promise<void>;
   applyStatusEvent: (event: ChannelAccountStatusEvent) => void;
   beginFeishuRegistration: (input: {
@@ -307,6 +330,25 @@ export const useChannelAccountsStore = create<ChannelAccountsState>((set) => ({
       error: null,
     }));
     return result.account;
+  },
+
+  saveEscalation: async (id, input) => {
+    const result = await api.put<{ escalation: EscalationSettings }>(
+      `/api/channel-accounts/${encodeURIComponent(id)}/escalation`,
+      input,
+    );
+    set((state) => ({
+      accounts: state.accounts.map((account) =>
+        account.id === id
+          ? {
+              ...account,
+              options: { ...account.options, escalation: result.escalation },
+            }
+          : account,
+      ),
+      error: null,
+    }));
+    return result.escalation;
   },
 
   deleteAccount: async (id) => {

@@ -92,34 +92,36 @@ Agent Profile（身份、四段 Prompt、能力策略）
 
 ### 3.1 主服务
 
-| 文件/目录                          | 职责                                                   |
-| ---------------------------------- | ------------------------------------------------------ |
-| `src/index.ts`                     | 启动、消息消费、渠道路由、IPC、调度与 Agent 运行编排   |
-| `src/web.ts`                       | Hono 应用、路由挂载、Cookie 认证、WebSocket 与静态资源 |
-| `src/db.ts`                        | SQLite Schema、迁移和持久化访问器                      |
-| `src/group-queue.ts`               | Session 串行、Runner 生命周期、重试与容量控制          |
-| `src/container-runner.ts`          | Host/Container Runner、挂载、环境与能力快照            |
-| `src/automation-runtime.ts`        | 自动化运行接入会话：注入输入、终态回写、Agent 工具 IPC |
-| `src/channel-mount-service.ts`     | 工作区/会话绑定和原生线程路由                          |
-| `src/channel-reliability-store.ts` | Inbox、Turn、Outbox、Streaming Card 的持久状态机       |
-| `src/im-manager.ts`                | 多用户、多账号渠道连接池                               |
-| `src/agent-capability-preview.ts`  | Agent 最终上下文和能力预览                             |
-| `src/claude-context-resolver.ts`   | Claude 上下文、Skills 与来源解析                       |
-| `src/session-worktree.ts`          | 会话 worktree、工作区项目根与清理                      |
-| `src/git-review.ts`                | Review 面板的只读 git 状态与单文件 diff                |
-| `src/usage-limit-wait.ts`          | 撞用量上限后的等待与自动继续                           |
-| `src/automation-scheduler.ts`      | 自动化的到期触发、前置检查、错过与重启恢复             |
-| `src/automation-service.ts`        | 自动化的校验、权限，REST 与 Agent 工具共用             |
-| `src/memory-service.ts`            | Workspace Memory 召回、目录、提议与审计                |
-| `src/workspace-owner-identity.ts`  | 工作区主人本人的判定：Web 用户 id、IM 可信身份         |
-| `src/team-gate.ts`                 | 团队模式入站：订阅键、名单与 @ 判定、准入表            |
-| `src/work-item-service.ts`         | 工作项的路由、生命周期、回复门控，REST 与 IPC 共用     |
-| `src/work-item-runtime.ts`         | 团队输入注入各 lane、团队回复经 Outbox 投递            |
-| `src/workspace-root.ts`            | 工作区根目录的解析、回退与候选校验                     |
-| `src/workspace-dir.ts`             | 工作区目录记录、`workspaceDirOf` 与删除前的安全检查    |
-| `src/deployment-mode.ts`           | 部署方式（多人 / 单人宿主机）的解析与生效开关          |
-| `src/single-user-host-guard.ts`    | 单人宿主机模式只留一个启用账号的路由守卫               |
-| `src/web-push.ts`                  | Web Push：端点校验、推送判定与投递（VAPID、限时请求）  |
+| 文件/目录                          | 职责                                                     |
+| ---------------------------------- | -------------------------------------------------------- |
+| `src/index.ts`                     | 启动、消息消费、渠道路由、IPC、调度与 Agent 运行编排     |
+| `src/web.ts`                       | Hono 应用、路由挂载、Cookie 认证、WebSocket 与静态资源   |
+| `src/db.ts`                        | SQLite Schema、迁移和持久化访问器                        |
+| `src/group-queue.ts`               | Session 串行、Runner 生命周期、重试与容量控制            |
+| `src/container-runner.ts`          | Host/Container Runner、挂载、环境与能力快照              |
+| `src/automation-runtime.ts`        | 自动化运行接入会话：注入输入、终态回写、Agent 工具 IPC   |
+| `src/channel-mount-service.ts`     | 工作区/会话绑定和原生线程路由                            |
+| `src/channel-reliability-store.ts` | Inbox、Turn、Outbox、Streaming Card 的持久状态机         |
+| `src/im-manager.ts`                | 多用户、多账号渠道连接池                                 |
+| `src/agent-capability-preview.ts`  | Agent 最终上下文和能力预览                               |
+| `src/claude-context-resolver.ts`   | Claude 上下文、Skills 与来源解析                         |
+| `src/session-worktree.ts`          | 会话 worktree、工作区项目根与清理                        |
+| `src/git-review.ts`                | Review 面板的只读 git 状态与单文件 diff                  |
+| `src/usage-limit-wait.ts`          | 撞用量上限后的等待与自动继续                             |
+| `src/automation-scheduler.ts`      | 自动化的到期触发、前置检查、错过与重启恢复               |
+| `src/automation-service.ts`        | 自动化的校验、权限，REST 与 Agent 工具共用               |
+| `src/memory-service.ts`            | Workspace Memory 召回、目录、提议与审计                  |
+| `src/workspace-owner-identity.ts`  | 工作区主人本人的判定：Web 用户 id、IM 可信身份           |
+| `src/team-gate.ts`                 | 团队模式入站：订阅键、名单与 @ 判定、准入表              |
+| `src/work-item-service.ts`         | 工作项的路由、生命周期、回复门控，REST 与 IPC 共用       |
+| `src/work-item-runtime.ts`         | 团队输入注入各 lane、团队回复经 Outbox 投递              |
+| `src/workspace-root.ts`            | 工作区根目录的解析、回退与候选校验                       |
+| `src/workspace-dir.ts`             | 工作区目录记录、`workspaceDirOf` 与删除前的安全检查      |
+| `src/deployment-mode.ts`           | 部署方式（多人 / 单人宿主机）的解析与生效开关            |
+| `src/single-user-host-guard.ts`    | 单人宿主机模式只留一个启用账号的路由守卫                 |
+| `src/web-push.ts`                  | Web Push：端点校验、推送判定与投递（VAPID、限时请求）    |
+| `src/feishu-escalation.ts`         | 飞书卡片「升级处理」按钮：点击校验、Webhook、Outbox 回复 |
+| `src/escalation-*.ts`              | 升级处理的账号设置、签名请求、问答来源与幂等状态表       |
 
 渠道实现位于：
 
@@ -604,6 +606,17 @@ preset 的身份和默认风格，只低于平台的安全、权限、工具和�
 - 在已订阅的话题里 `/break` 停的是该工作项执行会话的当前轮次，不是工作项；停止工作项走路由
   会话或 Web。
 
+飞书「升级处理」按钮（`docs/escalation-webhook.md`）：
+
+- 配置在飞书渠道账号上（加密凭证的 `escalation` 键，`PUT /api/channel-accounts/:id/escalation`
+  读写，密钥只以 `secretConfigured` 返回）。按钮只挂在白名单普通群里**已结束**的最终回复卡片上，
+  私聊和开启团队模式的群没有；它借用卡片的 `ask` 区块渲染，三种卡片后端共用。
+- 点击回调 3 秒内只返回 toast；校验（卡片/群/白名单一致、受众、回复已结束）通过后，在
+  `escalation_requests` 事务里认领，Webhook 与卡片下的回复异步进行，回复经卡片所属 Turn 的 Outbox。
+  问答取自库内记录（输入消息、`resolveStreamingCardRecoveryBody`），不调用飞书接口。
+- 幂等键对 (账号, 群, Turn) 固定，失败或结果未知可用同一个键重试，要求接收方按键去重；
+  启动时仍为 `pending` 的请求置为 `unknown`。
+
 飞书话题群：
 
 - 绑定到工作区；每个原生话题拥有独立 Runtime Session，同一话题复用其 Session。
@@ -783,6 +796,8 @@ v88 把每个工作区的旧主会话迁成普通会话，映射记在 router_st
   执行轨迹与有序步骤，按 `(chat_jid, turn_id)` 存放，随消息一起清理）、
   `usage_limit_waits`、`web_message_dedup`（Web 发送的幂等键，保留 24 小时）
 - 自动化：`automations`、`automation_runs`、`automation_failure_streaks`
+- 升级处理：`escalation_requests`（主键 `(account_id, chat_id, turn_run_id)`，状态 pending、
+  succeeded、failed、unknown，保留 180 天）
 - 团队模式：`team_mounts`、`work_items`、`work_item_subscriptions`、`work_item_events`、
   `work_decisions`
 - 记忆：`workspace_memory_*`（含召回索引 `workspace_memory_recall_fts`）
@@ -794,7 +809,7 @@ v88 把每个工作区的旧主会话迁成普通会话，映射记在 router_st
 Channel Reliability 的 Inbox/Turn/Outbox/Card 表由
 `src/channel-reliability-store.ts` 在同一数据库连接上创建；同样，`session_worktrees` 由
 `src/session-worktree-store.ts`，自动化表由 `src/automation-store.ts`，团队模式表由 `src/work-item-store.ts`，
-`web_push_subscriptions` 由 `src/web-push-store.ts`，登录因子表由 `src/auth-factor-store.ts`，等待、补注、用量连接
+`web_push_subscriptions` 由 `src/web-push-store.ts`，登录因子表由 `src/auth-factor-store.ts`，升级处理的 `escalation_requests` 由 `src/escalation-store.ts`，等待、补注、用量连接
 和 Web 发送去重表由 `src/runtime-state-store.ts` 创建。
 
 ## 8. 认证与权限

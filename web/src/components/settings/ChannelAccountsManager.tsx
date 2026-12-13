@@ -4,6 +4,7 @@ import {
   ExternalLink,
   KeyRound,
   Loader2,
+  MessageSquareWarning,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -79,6 +80,7 @@ import {
   ProviderConnectionFields,
 } from './channel-accounts/ProviderConnectionFields';
 import { QrOnboardingPanel } from './channel-accounts/QrOnboardingPanel';
+import { EscalationDialog } from './channel-accounts/EscalationDialog';
 import {
   FeishuRegistrationPanel,
   type FeishuRegistrationResult,
@@ -103,6 +105,7 @@ export function ChannelAccountsManager() {
   const [createOpen, setCreateOpen] = useState(false);
   const [settingsId, setSettingsId] = useState<string | null>(null);
   const [connectionId, setConnectionId] = useState<string | null>(null);
+  const [escalationId, setEscalationId] = useState<string | null>(null);
   const [autoStartConnectionId, setAutoStartConnectionId] = useState<
     string | null
   >(null);
@@ -151,6 +154,8 @@ export function ChannelAccountsManager() {
     accounts.find((item) => item.id === settingsId) ?? null;
   const connectionAccount =
     accounts.find((item) => item.id === connectionId) ?? null;
+  const escalationAccount =
+    accounts.find((item) => item.id === escalationId) ?? null;
 
   const handleTest = async (account: ChannelAccount) => {
     setActionId(`test:${account.id}`);
@@ -292,6 +297,7 @@ export function ChannelAccountsManager() {
                 setConnectionId(account.id);
               }}
               onSettings={() => setSettingsId(account.id)}
+              onEscalation={() => setEscalationId(account.id)}
               onDelete={handleDelete}
             />
           ))}
@@ -328,6 +334,11 @@ export function ChannelAccountsManager() {
         onClose={() => setSettingsId(null)}
       />
 
+      <EscalationDialog
+        account={escalationAccount}
+        onClose={() => setEscalationId(null)}
+      />
+
       <AccountConnectionDialog
         account={connectionAccount}
         autoStart={connectionAccount?.id === autoStartConnectionId}
@@ -355,6 +366,7 @@ function ChannelAccountRow({
   onToggle,
   onConnection,
   onSettings,
+  onEscalation,
   onDelete,
 }: {
   account: ChannelAccount;
@@ -364,6 +376,7 @@ function ChannelAccountRow({
   onToggle: (account: ChannelAccount) => Promise<void>;
   onConnection: () => void;
   onSettings: () => void;
+  onEscalation: () => void;
   onDelete: (account: ChannelAccount) => Promise<void>;
 }) {
   const busy = !!actionId;
@@ -458,6 +471,15 @@ function ChannelAccountRow({
                     ]
                   : []),
                 { label: '默认规则', icon: Settings2, onSelect: onSettings },
+                ...(account.provider === 'feishu'
+                  ? [
+                      {
+                        label: '升级处理按钮',
+                        icon: MessageSquareWarning,
+                        onSelect: onEscalation,
+                      },
+                    ]
+                  : []),
               ],
               [
                 {

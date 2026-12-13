@@ -44,6 +44,13 @@ export function feishuAppConsoleUrl(
   return `${feishuOpenBaseUrl(brand)}/app/${encodeURIComponent(appId)}/${page}`;
 }
 
+/** Applink host: deep links that open a chat in the Feishu / Lark client. */
+export function feishuApplinkBaseUrl(brand: FeishuBrand): string {
+  return brand === 'lark'
+    ? 'https://applink.larksuite.com'
+    : 'https://applink.feishu.cn';
+}
+
 /** Display name of the brand in user-facing text. */
 export function feishuBrandLabel(brand: FeishuBrand): string {
   return brand === 'lark' ? 'Lark' : '飞书';

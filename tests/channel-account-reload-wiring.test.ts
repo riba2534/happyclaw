@@ -87,6 +87,10 @@ function reloadHarness(provider: Provider, secret: Record<string, string>) {
     normalizeFeishuBrand: (value: unknown) =>
       value === 'lark' ? 'lark' : 'feishu',
     saveChannelAccountSecret: vi.fn(),
+    ESCALATION_SECRET_KEY: 'escalation',
+    parseStoredEscalation: vi.fn(() => null),
+    mayRunTeamMode: vi.fn(() => false),
+    resolveEscalationWorkspace: vi.fn(),
     saveFeishuOwnerOpenId: vi.fn(),
     backfillEmptyAllowlistsForChannelAccount: vi.fn(() => []),
     getUserWeChatConfig: vi.fn(),
@@ -201,6 +205,32 @@ describe('Telegram account wiring', () => {
 });
 
 describe('Feishu account wiring', () => {
+  test('the escalation hooks read the account secret on every use', async () => {
+    const secret: Record<string, string> = {
+      appId: 'cli_a',
+      appSecret: 'secret',
+      escalation: 'first',
+    };
+    const h = reloadHarness('feishu', secret);
+    const { options } = await h.connect();
+    const hooks = options.escalation as {
+      getSettings(): unknown;
+      isTeamModeChat(jid: string): boolean;
+      resolveWorkspace: unknown;
+    };
+    const parse = h.globals.parseStoredEscalation as ReturnType<typeof vi.fn>;
+    parse.mockImplementation((raw: string | undefined) =>
+      raw ? { raw } : null,
+    );
+    expect(hooks.getSettings()).toEqual({ raw: 'first' });
+    // A save that does not reconnect the account is seen by the next click.
+    secret.escalation = 'second';
+    expect(hooks.getSettings()).toEqual({ raw: 'second' });
+    expect(hooks.isTeamModeChat('feishu:acc:oc_a')).toBe(false);
+    expect(h.globals.mayRunTeamMode).toHaveBeenCalledWith('feishu:acc:oc_a');
+    expect(hooks.resolveWorkspace).toBe(h.globals.resolveEscalationWorkspace);
+  });
+
   test('brand from the secret, lazy owner and the conflict status mapping', async () => {
     const secret: Record<string, string> = {
       appId: 'cli_a',

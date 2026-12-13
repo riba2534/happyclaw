@@ -43,6 +43,18 @@ export interface AskCardInput {
   questions: AskQuestionView[];
   /** False lists every option as text instead of buttons. */
   buttons: boolean;
+  /**
+   * The escalate button (docs/escalation-webhook.md). It rides this block
+   * because every card transport already renders the block after the answer
+   * on terminal cards; a card with only the button has no questions.
+   */
+  escalation?: EscalationButtonInput;
+}
+
+/** The escalate button of a terminal group-chat reply card. */
+export interface EscalationButtonInput {
+  /** Button text, already validated (≤ 20 characters). */
+  label: string;
 }
 
 export interface AgentCardInput {

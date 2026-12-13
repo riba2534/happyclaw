@@ -23,6 +23,7 @@ import {
 import { neutralizeFeishuMentions } from '../feishu-errors.js';
 import {
   answerQuestionValue,
+  escalateValue,
   CARD_ANSWER_TEXT_LIMIT,
 } from '../feishu-card-actions.js';
 
@@ -563,7 +564,30 @@ function askAnswerColumn(question: string, label: string): El {
  * card; multi-choice and remaining options are listed as text.
  */
 export function buildAskQuestionElements(ask: AskCardInput | undefined): El[] {
-  if (!ask?.questions.length) return [];
+  if (!ask) return [];
+  const elements = buildQuestionBlocks(ask);
+  if (ask.escalation) {
+    elements.push({
+      tag: 'button',
+      element_id: `ask_${elements.length}`,
+      text: {
+        tag: 'plain_text',
+        content: neutralizeFeishuMentions(
+          truncate(ask.escalation.label, ESCALATION_LABEL_DISPLAY_CHARS),
+          'text',
+        ),
+      },
+      type: 'default',
+      behaviors: [{ type: 'callback', value: escalateValue() }],
+    });
+  }
+  return elements;
+}
+
+const ESCALATION_LABEL_DISPLAY_CHARS = 20;
+
+function buildQuestionBlocks(ask: AskCardInput): El[] {
+  if (!ask.questions.length) return [];
   const shown = ask.questions.slice(0, ASK_MAX_QUESTIONS);
   const hidden = ask.questions.length - shown.length;
   let budget = ask.buttons ? CARDKIT_ANSWER_BUTTONS_MAX_BYTES : 0;
