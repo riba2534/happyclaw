@@ -4482,17 +4482,18 @@ function admitComposedLaneInput(input: {
   laneJid: string;
   messageId: string;
   sourceJid: string;
-}): 'started' | 'queued' {
+  mode?: 'queue' | 'steer';
+}): 'started' | 'queued' | 'steered' {
   const { disposition } = handleIncomingFollowUp({
     targetJid: input.laneJid,
     sourceJid: input.sourceJid,
     messageId: input.messageId,
     senderImId: '',
-    requestedMode: 'queue',
+    requestedMode: input.mode ?? 'queue',
   });
   if (disposition === 'started') return 'started';
   broadcastFollowUpUpdate(input.laneJid);
-  return 'queued';
+  return disposition === 'steered' ? 'steered' : 'queued';
 }
 
 /**
@@ -9356,7 +9357,7 @@ function ipcReceiptMessageIds(
 function settleDelegatedWorkerTurn(
   laneJid: string,
   agentId: string,
-  output: Pick<ContainerOutput, 'ipcReceipts'>,
+  output: Pick<ContainerOutput, 'ipcReceipts' | 'proactiveFinalCandidate'>,
 ): void {
   const answered = new Set(ipcReceiptMessageIds(output));
   if (
@@ -9368,7 +9369,9 @@ function settleDelegatedWorkerTurn(
   ) {
     return;
   }
-  failDelegatedWorkerRun(agentId, null);
+  failDelegatedWorkerRun(agentId, null, {
+    finalText: output.proactiveFinalCandidate ?? null,
+  });
 }
 
 /**
@@ -19706,7 +19709,9 @@ async function main(): Promise<void> {
   const automationCore = createAutomationCore(
     createAutomationRuntimeDeps({
       getGroup: (jid) => registeredGroups[jid] ?? getRegisteredGroup(jid),
-      admitInput: admitComposedLaneInput,
+      // Automation runs always queue, so never come back steered.
+      admitInput: (input) =>
+        admitComposedLaneInput(input) === 'started' ? 'started' : 'queued',
       wake: (session) =>
         buildOnAgentMessage()(session.workspaceJid, session.agentId),
       broadcastNewMessage: (laneJid, message) =>

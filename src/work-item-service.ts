@@ -2213,6 +2213,15 @@ const DELEGATED_STOP_REASON: Record<DelegatedStopCause, string> = {
 
 const WORKER_GONE_REPORT = 'Worker 会话已不存在，任务没有完成。';
 const WORKER_NO_RESULT_REPORT = 'Worker 结束了这一轮，但没有交回结果。';
+const WORKER_NUDGE_TEXT =
+  '你这一轮结束了，但没有用 work_report 交回结果。请现在调用 work_report：做完了交 ready（附结果摘要和产物位置），做不下去交 failed（写明原因和已完成的部分），需要用户决定交 blocked。还有工作没做完就继续做，做完再交。';
+/** The longest excerpt of a worker's last words in its failure report. */
+const WORKER_FINAL_EXCERPT_CHARS = 500;
+
+/** The id of an item's one reminder to hand back a result. */
+export function workerNudgeMessageId(workItemId: string): string {
+  return `work-nudge-${workItemId}`;
+}
 
 // One delegation at a time per workspace, so concurrent calls cannot pass
 // the open-item limits together. The checks and the item's insert run with
@@ -2651,6 +2660,10 @@ function handleWorkFollowup(
     'message',
     DELEGATE_FOLLOWUP_CHAR_LIMIT,
   );
+  if (payload.steer !== undefined && typeof payload.steer !== 'boolean') {
+    fail('steer must be a boolean.');
+  }
+  const steer = payload.steer === true;
   const eventId = recordWorkEvent({
     workItemId: item.id,
     kind: 'input',
@@ -2682,6 +2695,7 @@ function handleWorkFollowup(
       ],
       facts: { workItemId: item.id },
     },
+    ...(steer ? { mode: 'steer' as const } : {}),
   });
   broadcast(updated);
   return {};
@@ -2830,16 +2844,61 @@ function failDelegatedItem(item: WorkItem, text: string): void {
 export function failDelegatedWorkerRun(
   agentId: string,
   failure: string | null,
+  options: { finalText?: string | null } = {},
 ): void {
   const item = getWorkItemByAgent(agentId);
   if (item?.origin !== 'delegated' || item.status !== 'open') return;
   if (failure === null && item.lastReport === 'blocked') return;
+  // A turn that ended without a report is usually a model that closed with
+  // plain text: remind it once (the message id keeps it once, restarts too)
+  // before the item fails.
+  if (failure === null && nudgeDelegatedWorker(item)) return;
   failDelegatedItem(
     item,
     failure === null
-      ? WORKER_NO_RESULT_REPORT
+      ? withFinalExcerpt(WORKER_NO_RESULT_REPORT, options.finalText)
       : `Worker 运行失败：${briefReason(failure)}`,
   );
+}
+
+/** Remind a worker to report; false when it was reminded already. */
+function nudgeDelegatedWorker(item: WorkItem): boolean {
+  const injected = injectTeamInput({
+    workspaceJid: item.workspaceJid,
+    agentId: item.agentId,
+    messageId: workerNudgeMessageId(item.id),
+    content: WORKER_NUDGE_TEXT,
+    item: {
+      tag: 'work_followup',
+      attrs: [
+        ['item', `#${item.seq}`],
+        ['id', item.id],
+        ['origin', 'delegated'],
+      ],
+      facts: { workItemId: item.id },
+    },
+  });
+  if (injected) {
+    recordWorkEvent({
+      workItemId: item.id,
+      kind: 'input',
+      text: WORKER_NUDGE_TEXT,
+      now: now(),
+    });
+  }
+  return injected;
+}
+
+/** The no-result report, with the worker's last words when it left some. */
+function withFinalExcerpt(report: string, finalText?: string | null): string {
+  const text = finalText?.trim();
+  if (!text) return report;
+  const chars = [...text];
+  const excerpt =
+    chars.length > WORKER_FINAL_EXCERPT_CHARS
+      ? `…${chars.slice(-WORKER_FINAL_EXCERPT_CHARS).join('')}`
+      : text;
+  return `${report}它最后说：\n${excerpt}`;
 }
 
 /** The first line of an error, at most 200 characters. */
