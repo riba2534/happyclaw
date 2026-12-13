@@ -446,6 +446,34 @@ export class MacosKeychainCredentialStore {
     }
   }
 
+  /**
+   * Whether this process has a default Keychain to write to. With HOME pointed
+   * somewhere without `Library/Keychains` (a scratch HOME in tests, a service
+   * account) `security` finds no default Keychain: reads report "not found",
+   * but every write makes macOS put up a modal "cannot find the keychain to
+   * store <user>" dialog and then fails. Claude Code started under the same
+   * HOME cannot use the Keychain either and falls back to the credentials
+   * file, so the Keychain step is skipped as on other platforms. Any other
+   * failure (a timeout) keeps the Keychain path and its fail-closed errors.
+   */
+  private async hasDefaultKeychain(): Promise<boolean> {
+    try {
+      await this.runSecurity({
+        args: ['default-keychain'],
+        timeoutMs: SECURITY_TIMEOUT_MS,
+      });
+      return true;
+    } catch (err) {
+      const stderr =
+        err instanceof SecurityCommandError
+          ? err.stderr
+          : typeof (err as { stderr?: unknown })?.stderr === 'string'
+            ? (err as { stderr: string }).stderr
+            : '';
+      return !stderr.toLowerCase().includes(NOT_FOUND_MARKER);
+    }
+  }
+
   private async read(service: string): Promise<string | null> {
     let account: string;
     try {
@@ -563,6 +591,8 @@ export class MacosKeychainCredentialStore {
         'A provider ID is required for macOS Keychain OAuth reconciliation',
       );
     }
+
+    if (!(await this.hasDefaultKeychain())) return desired;
 
     const service = claudeKeychainServiceName(configDir);
     return await this.withServiceLock(service, async () => {
@@ -911,6 +941,8 @@ export class MacosKeychainCredentialStore {
         'A provider ID is required for macOS Keychain OAuth cleanup',
       );
     }
+    if (!(await this.hasDefaultKeychain())) return;
+
     const service = claudeKeychainServiceName(configDir);
     await this.withServiceLock(service, async () => {
       const [existingJson, ownershipJson] = await Promise.all([

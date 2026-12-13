@@ -73,11 +73,27 @@ class FakeKeychain {
   readonly requests: SecurityRequest[] = [];
   failReads = false;
   failWrites = false;
+  /** Models a HOME without Library/Keychains: `security default-keychain` fails. */
+  noDefaultKeychain = false;
   beforeRequest?: (request: SecurityRequest) => Promise<void> | void;
 
   readonly runner: SecurityCommandRunner = async (request) => {
     this.requests.push(request);
     await this.beforeRequest?.(request);
+    if (request.args[0] === 'default-keychain') {
+      if (this.noDefaultKeychain) {
+        const error = new Error('security exit 1') as Error & {
+          stderr: string;
+        };
+        error.stderr =
+          'security: SecKeychainCopyDefault: A default keychain could not be found.';
+        throw error;
+      }
+      return {
+        stdout: '    "/Users/test-user/Library/Keychains/login.keychain-db"\n',
+        stderr: '',
+      };
+    }
     if (request.args[0] === 'find-generic-password') {
       if (this.failReads) throw new Error('keychain locked');
       const service = request.args[request.args.indexOf('-s') + 1];
@@ -191,6 +207,43 @@ describe('MacosKeychainCredentialStore', () => {
       expect(fake.requests).toHaveLength(0);
     },
   );
+
+  test('skips the Keychain without writing when HOME has no default Keychain', async () => {
+    // A write here makes macOS show a modal "cannot find the keychain" dialog.
+    const fake = new FakeKeychain();
+    fake.noDefaultKeychain = true;
+    const store = fake.store();
+    await expect(
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: OAUTH,
+      }),
+    ).resolves.toEqual(normalizeClaudeAiOauth(OAUTH));
+    await expect(
+      store.remove(CONFIG_DIR, 'gateway-a'),
+    ).resolves.toBeUndefined();
+    expect(fake.requests.map((r) => r.args[0])).toEqual([
+      'default-keychain',
+      'default-keychain',
+    ]);
+    expect(fake.items.size).toBe(0);
+  });
+
+  test('keeps the Keychain path when the default-Keychain probe fails otherwise', async () => {
+    const fake = new FakeKeychain();
+    fake.beforeRequest = (request) => {
+      if (request.args[0] === 'default-keychain') {
+        throw new Error('security command timed out');
+      }
+    };
+    await fake.store().reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH,
+    });
+    expect(fake.items.has(claudeKeychainOwnershipServiceName(CONFIG_DIR))).toBe(
+      true,
+    );
+  });
 
   test('records ownership when the Claude item is missing and keeps secrets out of argv', async () => {
     const fake = new FakeKeychain();
@@ -1261,7 +1314,9 @@ describe('same-provider Keychain reconcile after both sides changed', () => {
 
   function writes(fake: FakeKeychain): SecurityRequest[] {
     return fake.requests.filter(
-      (request) => request.args[0] !== 'find-generic-password',
+      (request) =>
+        request.args[0] !== 'find-generic-password' &&
+        request.args[0] !== 'default-keychain',
     );
   }
 
