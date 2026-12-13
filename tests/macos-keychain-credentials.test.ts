@@ -68,26 +68,52 @@ function parseInteractiveWrite(stdin: string): {
   };
 }
 
+/** A failed `security` run as the default runner reports it. */
+function securityError(
+  stderr: string,
+  exitCode: number | null,
+): Error & { stderr: string; exitCode: number | null } {
+  return Object.assign(new Error(`security exited with ${exitCode}`), {
+    stderr,
+    exitCode,
+  });
+}
+
 class FakeKeychain {
   readonly items = new Map<string, string>();
   readonly requests: SecurityRequest[] = [];
   failReads = false;
   failWrites = false;
-  /** Models a HOME without Library/Keychains: `security default-keychain` fails. */
+  /**
+   * Models a HOME without Library/Keychains: `security default-keychain`
+   * fails, and `add-generic-password -U` can still update an item it finds in
+   * the search list but cannot create one (macOS shows a modal dialog then).
+   */
   noDefaultKeychain = false;
+  /** Writes that would have created an item with no default Keychain. */
+  readonly failedCreates: string[] = [];
   beforeRequest?: (request: SecurityRequest) => Promise<void> | void;
+
+  private setItem(service: string, payload: string): void {
+    if (this.noDefaultKeychain && !this.items.has(service)) {
+      this.failedCreates.push(service);
+      throw securityError(
+        'security: SecKeychainItemCreateFromContent (<default>): A default keychain could not be found.',
+        1,
+      );
+    }
+    this.items.set(service, payload);
+  }
 
   readonly runner: SecurityCommandRunner = async (request) => {
     this.requests.push(request);
     await this.beforeRequest?.(request);
     if (request.args[0] === 'default-keychain') {
       if (this.noDefaultKeychain) {
-        const error = new Error('security exit 1') as Error & {
-          stderr: string;
-        };
-        error.stderr =
-          'security: SecKeychainCopyDefault: A default keychain could not be found.';
-        throw error;
+        throw securityError(
+          'security: SecKeychainCopyDefault: A default keychain could not be found.\n',
+          1,
+        );
       }
       return {
         stdout: '    "/Users/test-user/Library/Keychains/login.keychain-db"\n',
@@ -99,12 +125,10 @@ class FakeKeychain {
       const service = request.args[request.args.indexOf('-s') + 1];
       const value = this.items.get(service);
       if (value === undefined) {
-        const error = new Error('security exit 44') as Error & {
-          stderr: string;
-        };
-        error.stderr =
-          'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.';
-        throw error;
+        throw securityError(
+          'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n',
+          44,
+        );
       }
       return { stdout: value, stderr: '' };
     }
@@ -119,13 +143,13 @@ class FakeKeychain {
         throw new Error('security: unknown command (line truncated at 4096)');
       }
       const { service, payload } = parseInteractiveWrite(line);
-      this.items.set(service, payload);
+      this.setItem(service, payload);
       return { stdout: '', stderr: '' };
     }
     expect(request.args[0]).toBe('add-generic-password');
     const service = request.args[request.args.indexOf('-s') + 1];
     const payload = request.args[request.args.indexOf('-w') + 1];
-    this.items.set(service, payload);
+    this.setItem(service, payload);
     return { stdout: '', stderr: '' };
   };
 
@@ -207,43 +231,6 @@ describe('MacosKeychainCredentialStore', () => {
       expect(fake.requests).toHaveLength(0);
     },
   );
-
-  test('skips the Keychain without writing when HOME has no default Keychain', async () => {
-    // A write here makes macOS show a modal "cannot find the keychain" dialog.
-    const fake = new FakeKeychain();
-    fake.noDefaultKeychain = true;
-    const store = fake.store();
-    await expect(
-      store.reconcile(CONFIG_DIR, {
-        providerId: 'official-a',
-        claudeAiOauth: OAUTH,
-      }),
-    ).resolves.toEqual(normalizeClaudeAiOauth(OAUTH));
-    await expect(
-      store.remove(CONFIG_DIR, 'gateway-a'),
-    ).resolves.toBeUndefined();
-    expect(fake.requests.map((r) => r.args[0])).toEqual([
-      'default-keychain',
-      'default-keychain',
-    ]);
-    expect(fake.items.size).toBe(0);
-  });
-
-  test('keeps the Keychain path when the default-Keychain probe fails otherwise', async () => {
-    const fake = new FakeKeychain();
-    fake.beforeRequest = (request) => {
-      if (request.args[0] === 'default-keychain') {
-        throw new Error('security command timed out');
-      }
-    };
-    await fake.store().reconcile(CONFIG_DIR, {
-      providerId: 'official-a',
-      claudeAiOauth: OAUTH,
-    });
-    expect(fake.items.has(claudeKeychainOwnershipServiceName(CONFIG_DIR))).toBe(
-      true,
-    );
-  });
 
   test('records ownership when the Claude item is missing and keeps secrets out of argv', async () => {
     const fake = new FakeKeychain();
@@ -523,6 +510,297 @@ describe('MacosKeychainCredentialStore', () => {
     releaseFirst();
     await Promise.all([first, second]);
     expect(reads).toBe(4);
+  });
+});
+
+describe('Keychain sync without a default Keychain', () => {
+  const SERVICE = claudeKeychainServiceName(CONFIG_DIR);
+  const OWNER = claudeKeychainOwnershipServiceName(CONFIG_DIR);
+  const NO_DEFAULT =
+    'security: SecKeychainCopyDefault: A default keychain could not be found.';
+  const ITEM_NOT_FOUND =
+    'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.';
+  const OTHER = {
+    ...OAUTH,
+    accessToken: 'sk-ant-oat01-other',
+    refreshToken: 'sk-ant-ort01-other',
+  };
+
+  function kinds(fake: FakeKeychain): string[] {
+    return fake.requests.map((request) => request.args[0]);
+  }
+
+  /** Synced through a login Keychain that is no longer the default. */
+  async function syncedThenNoDefault(): Promise<FakeKeychain> {
+    const fake = new FakeKeychain();
+    fake.items.set(
+      SERVICE,
+      JSON.stringify({
+        claudeAiOauth: OAUTH,
+        mcpOAuth: { keep: { clientId: 'mcp-client' } },
+      }),
+    );
+    await fake.store().reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH,
+    });
+    fake.noDefaultKeychain = true;
+    fake.requests.length = 0;
+    return fake;
+  }
+
+  function freshNoDefault(): FakeKeychain {
+    const fake = new FakeKeychain();
+    fake.noDefaultKeychain = true;
+    return fake;
+  }
+
+  test('skips only the ownership write when both items are confirmed missing', async () => {
+    // Creating the ownership item here makes macOS show a modal "cannot find
+    // the keychain" dialog and then fail; Claude Code finds no item either.
+    const fake = freshNoDefault();
+    const store = fake.store();
+    await expect(
+      store.reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: OAUTH,
+      }),
+    ).resolves.toEqual(normalizeClaudeAiOauth(OAUTH));
+    await expect(
+      store.remove(CONFIG_DIR, 'gateway-a'),
+    ).resolves.toBeUndefined();
+    expect(kinds(fake)).toEqual([
+      'find-generic-password',
+      'find-generic-password',
+      'default-keychain',
+      'find-generic-password',
+      'find-generic-password',
+      'default-keychain',
+    ]);
+    expect(fake.items.size).toBe(0);
+    expect(fake.failedCreates).toEqual([]);
+  });
+
+  test('still records ownership when there is a default Keychain', async () => {
+    const fake = new FakeKeychain();
+    await fake.store().reconcile(CONFIG_DIR, {
+      providerId: 'official-a',
+      claudeAiOauth: OAUTH,
+    });
+    expect(kinds(fake)).toEqual([
+      'find-generic-password',
+      'find-generic-password',
+      'default-keychain',
+      '-i',
+    ]);
+    expect(JSON.parse(fake.items.get(OWNER)!)).toMatchObject({
+      providerId: 'official-a',
+    });
+  });
+
+  test('third-party cleanup still strips a readable old login', async () => {
+    const fake = await syncedThenNoDefault();
+    await fake.store().remove(CONFIG_DIR, 'gateway-a');
+    const payload = JSON.parse(fake.items.get(SERVICE)!);
+    expect(payload).not.toHaveProperty('claudeAiOauth');
+    expect(payload.mcpOAuth.keep.clientId).toBe('mcp-client');
+    expect(JSON.parse(fake.items.get(OWNER)!)).toMatchObject({
+      providerId: 'gateway-a',
+      credentialFingerprint: null,
+    });
+    expect(kinds(fake)).not.toContain('default-keychain');
+  });
+
+  test('a provider switch still replaces a readable old login', async () => {
+    const fake = await syncedThenNoDefault();
+    await expect(
+      fake.store().reconcile(CONFIG_DIR, {
+        providerId: 'official-b',
+        claudeAiOauth: OTHER,
+      }),
+    ).resolves.toEqual(normalizeClaudeAiOauth(OTHER));
+    expect(JSON.parse(fake.items.get(SERVICE)!).claudeAiOauth).toEqual(
+      normalizeClaudeAiOauth(OTHER),
+    );
+    expect(JSON.parse(fake.items.get(OWNER)!)).toMatchObject({
+      providerId: 'official-b',
+    });
+    expect(kinds(fake)).not.toContain('default-keychain');
+  });
+
+  test('an SDK refresh left in the item is still saved to the provider', async () => {
+    const fake = await syncedThenNoDefault();
+    fake.items.set(SERVICE, JSON.stringify({ claudeAiOauth: REFRESHED }));
+    const persist = vi.fn(() => true);
+    await expect(
+      fake.store().reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: OAUTH,
+        persistRefreshedCredentials: persist,
+      }),
+    ).resolves.toEqual(normalizeClaudeAiOauth(REFRESHED));
+    expect(persist).toHaveBeenCalledOnce();
+  });
+
+  test('a conflict still fails closed', async () => {
+    const fake = await syncedThenNoDefault();
+    fake.items.set(SERVICE, JSON.stringify({ claudeAiOauth: REFRESHED }));
+    await expect(
+      fake.store().reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: { ...OTHER, expiresAt: REFRESHED.expiresAt + 1 },
+        persistRefreshedCredentials: () => true,
+      }),
+    ).rejects.toBeInstanceOf(MacosKeychainCredentialConflictError);
+  });
+
+  test('only the Claude item left: it is still handled and the missing ownership record fails closed', async () => {
+    const removing = freshNoDefault();
+    removing.items.set(SERVICE, JSON.stringify({ claudeAiOauth: OAUTH }));
+    await expect(
+      removing.store().remove(CONFIG_DIR, 'gateway-a'),
+    ).rejects.toBeInstanceOf(MacosKeychainCredentialError);
+    expect(JSON.parse(removing.items.get(SERVICE)!)).not.toHaveProperty(
+      'claudeAiOauth',
+    );
+    expect(removing.failedCreates).toEqual([OWNER]);
+
+    const switching = freshNoDefault();
+    switching.items.set(SERVICE, JSON.stringify({ claudeAiOauth: OAUTH }));
+    await expect(
+      switching.store().reconcile(CONFIG_DIR, {
+        providerId: 'official-b',
+        claudeAiOauth: OTHER,
+      }),
+    ).rejects.toBeInstanceOf(MacosKeychainCredentialError);
+    expect(switching.failedCreates).toEqual([OWNER]);
+
+    expect(kinds(removing)).not.toContain('default-keychain');
+    expect(kinds(switching)).not.toContain('default-keychain');
+  });
+
+  test('only the ownership record left: it is still updated in place', async () => {
+    const fake = await syncedThenNoDefault();
+    fake.items.delete(SERVICE);
+    await fake.store().remove(CONFIG_DIR, 'gateway-a');
+    expect(JSON.parse(fake.items.get(OWNER)!)).toMatchObject({
+      providerId: 'gateway-a',
+      credentialFingerprint: null,
+    });
+    await fake.store().reconcile(CONFIG_DIR, {
+      providerId: 'official-b',
+      claudeAiOauth: OTHER,
+    });
+    expect(JSON.parse(fake.items.get(OWNER)!)).toMatchObject({
+      providerId: 'official-b',
+      credentialFingerprint: expect.any(String),
+    });
+    expect(fake.failedCreates).toEqual([]);
+    expect(kinds(fake)).not.toContain('default-keychain');
+  });
+
+  test.each([
+    [
+      'another "could not be found" message',
+      securityError(
+        'security: SecKeychainSearchCopyNext: The specified keychain could not be found.\n',
+        1,
+      ),
+    ],
+    [
+      'exit code 44 with another message',
+      securityError(
+        'security: SecKeychainSearchCopyNext: The operation could not be completed.\n',
+        44,
+      ),
+    ],
+    [
+      'the not-found message without its exit code',
+      securityError(ITEM_NOT_FOUND, null),
+    ],
+    [
+      'the not-found message after other output',
+      securityError(`security: warning\n${ITEM_NOT_FOUND}\n`, 44),
+    ],
+  ])(
+    'a read without exact not-found evidence keeps the Keychain path: %s',
+    async (_label, error) => {
+      for (const target of [SERVICE, OWNER]) {
+        const fake = freshNoDefault();
+        fake.beforeRequest = (request) => {
+          if (
+            request.args[0] === 'find-generic-password' &&
+            request.args.includes(target)
+          ) {
+            throw error;
+          }
+        };
+        await expect(
+          fake.store().remove(CONFIG_DIR, 'gateway-a'),
+        ).rejects.toBeInstanceOf(MacosKeychainCredentialError);
+        expect(kinds(fake)).not.toContain('default-keychain');
+      }
+    },
+  );
+
+  test.each([
+    ['a timeout', securityError('', null)],
+    ['a timeout after the no-default message', securityError(NO_DEFAULT, null)],
+    [
+      'a missing default Keychain file',
+      securityError(
+        'security: SecKeychainCopyDefault: The specified keychain could not be found.\n',
+        1,
+      ),
+    ],
+    [
+      'a locked or denied Keychain',
+      securityError(
+        'security: SecKeychainCopyDefault: User interaction is not allowed.\n',
+        1,
+      ),
+    ],
+    ['an unknown exit code', securityError(NO_DEFAULT, 2)],
+    [
+      'extra output',
+      securityError(`${NO_DEFAULT}\nsecurity: something else\n`, 1),
+    ],
+    ['an error without security output', new Error('spawn EACCES')],
+  ])(
+    'a default-Keychain probe that fails otherwise keeps the Keychain path: %s',
+    async (_label, error) => {
+      for (const op of ['reconcile', 'remove'] as const) {
+        const fake = freshNoDefault();
+        fake.beforeRequest = (request) => {
+          if (request.args[0] === 'default-keychain') throw error;
+        };
+        const store = fake.store();
+        const run =
+          op === 'reconcile'
+            ? store.reconcile(CONFIG_DIR, {
+                providerId: 'official-a',
+                claudeAiOauth: OAUTH,
+              })
+            : store.remove(CONFIG_DIR, 'gateway-a');
+        await expect(run).rejects.toBeInstanceOf(MacosKeychainCredentialError);
+        expect(fake.failedCreates).toEqual([OWNER]);
+      }
+    },
+  );
+
+  test('a failed read still fails closed without probing', async () => {
+    const fake = freshNoDefault();
+    fake.failReads = true;
+    await expect(
+      fake.store().remove(CONFIG_DIR, 'gateway-a'),
+    ).rejects.toBeInstanceOf(MacosKeychainCredentialError);
+    await expect(
+      fake.store().reconcile(CONFIG_DIR, {
+        providerId: 'official-a',
+        claudeAiOauth: OAUTH,
+      }),
+    ).rejects.toBeInstanceOf(MacosKeychainCredentialError);
+    expect(kinds(fake)).not.toContain('default-keychain');
   });
 });
 
