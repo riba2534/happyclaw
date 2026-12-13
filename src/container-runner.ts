@@ -59,6 +59,10 @@ import {
 } from './effective-mcp-manifest.js';
 import { resolveHostNodeBinary } from './node-resolver.js';
 import {
+  buildAgentRunner,
+  isAgentRunnerDistStale,
+} from './agent-runner-build.js';
+import {
   AdditionalMountValidationError,
   loadMountAllowlist,
   parseContainerConfig,
@@ -4845,36 +4849,27 @@ export async function runHostAgent(
       );
     }
 
-    // Auto-rebuild if dist is stale (src newer than dist)
+    // Auto-rebuild if dist is stale. 异步编译，不阻塞事件循环；见 agent-runner-build.ts。
+    let distStale = false;
     try {
-      const distMtime = fs.statSync(agentRunnerDist).mtimeMs;
-      const srcDir = path.join(agentRunnerRoot, 'src');
-      const srcFiles = fs.readdirSync(srcDir);
-      const newestSrc = Math.max(
-        ...srcFiles.map((f) => fs.statSync(path.join(srcDir, f)).mtimeMs),
-      );
-      if (newestSrc > distMtime) {
-        logger.info(
-          { group: group.name },
-          'agent-runner dist 已过期，自动重新编译...',
-        );
-        try {
-          const { execSync } = await import('child_process');
-          execSync('npm run build', {
-            cwd: agentRunnerRoot,
-            stdio: 'pipe',
-            timeout: 30_000,
-          });
-          logger.info({ group: group.name }, 'agent-runner 自动编译完成');
-        } catch (buildErr) {
-          logger.warn(
-            { group: group.name, err: buildErr },
-            `agent-runner 自动编译失败，使用旧版 dist。手动执行：${setupBuildHint}`,
-          );
-        }
-      }
+      distStale = isAgentRunnerDistStale(agentRunnerRoot);
     } catch {
       // Best effort, don't block execution
+    }
+    if (distStale) {
+      logger.info(
+        { group: group.name },
+        'agent-runner dist 已过期，自动重新编译...',
+      );
+      try {
+        await buildAgentRunner(agentRunnerRoot);
+        logger.info({ group: group.name }, 'agent-runner 自动编译完成');
+      } catch (buildErr) {
+        logger.warn(
+          { group: group.name, err: buildErr },
+          `agent-runner 自动编译失败，使用旧版 dist。手动执行：${setupBuildHint}`,
+        );
+      }
     }
 
     logger.info(
