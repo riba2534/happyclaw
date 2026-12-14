@@ -542,7 +542,6 @@ import { removeFlowArtifacts } from '../file-manager.js';
 import {
   assertRecordedWorkdirRemovable,
   assignWorkspaceRootDirIfNew,
-  ensureWorkspaceDirs,
   getRecordedWorkdirRecord,
   releaseUnusedWorkdir,
   UnsafeWorkdirError,
@@ -1354,8 +1353,12 @@ groupRoutes.post('/', authMiddleware, async (c) => {
             setRegisteredGroup(jid, group);
             assignWorkspaceRootDirIfNew(jid, group);
             // The file panel works before the first run: an upload into a new
-            // workspace must find its directory.
-            ensureWorkspaceDirs(folder);
+            // workspace must find its directory. A custom directory already
+            // exists, and logs wait for the first run as before, so a copied
+            // project with a file named logs still creates.
+            if (!group.customCwd) {
+              fs.mkdirSync(workspaceDirOf(folder), { recursive: true });
+            }
             updateChatName(jid, name);
             deps.getRegisteredGroups()[jid] = group;
             return lockedProfile;
