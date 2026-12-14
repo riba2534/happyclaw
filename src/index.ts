@@ -8898,6 +8898,11 @@ function startIpcWatcher(): void {
                   const displayText = caption
                     ? `[图片: ${fileName || 'image'}]\n${caption}`
                     : `[图片: ${fileName || 'image'}]`;
+                  // Keep the picture itself on the message so Web and the apps show it,
+                  // not only the "[图片: name]" placeholder (same shape as IM inbound images).
+                  const imgAttachments = JSON.stringify([
+                    { type: 'image', data: data.imageBase64, mimeType },
+                  ]);
                   const imgMsgId = crypto.randomUUID();
                   const imgTimestamp = new Date().toISOString();
                   ensureChatExists(imgChatJid);
@@ -8909,7 +8914,10 @@ function startIpcWatcher(): void {
                     displayText,
                     imgTimestamp,
                     true,
-                    { meta: { sourceKind: 'sdk_send_message' } },
+                    {
+                      attachments: imgAttachments,
+                      meta: { sourceKind: 'sdk_send_message' },
+                    },
                   );
                   broadcastNewMessage(imgChatJid, {
                     id: persistedImgMsgId,
@@ -8917,6 +8925,7 @@ function startIpcWatcher(): void {
                     sender: 'happyclaw-agent',
                     sender_name: ASSISTANT_NAME,
                     content: displayText,
+                    attachments: imgAttachments,
                     timestamp: imgTimestamp,
                     is_from_me: true,
                     turn_id: null,
