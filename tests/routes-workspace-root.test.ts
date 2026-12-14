@@ -63,6 +63,7 @@ const { ensureMarkedWorkspaceRoot } =
   await import('../src/workspace-root-fs.js');
 const webContext = await import('../src/web-context.js');
 const groupRoutes = (await import('../src/routes/groups.js')).default;
+const fileRoutes = (await import('../src/routes/files.js')).default;
 
 const NOW = '2026-11-04T00:00:00.000Z';
 
@@ -182,6 +183,70 @@ describe('creating workspaces', () => {
     );
   });
 
+  test('a new Container workspace takes an upload before its first run', async () => {
+    auth.role = 'member';
+    const { status, json } = await create({ name: 'Upload first' });
+    expect(status).toBe(200);
+    const form = new FormData();
+    form.append('files', new File(['hello\n'], 'hello.txt'));
+    const upload = await fileRoutes.request(
+      `/${encodeURIComponent(json.jid)}/files`,
+      { method: 'POST', body: form },
+    );
+    expect(upload.status).toBe(200);
+    const folder = json.group.folder as string;
+    expect(
+      fs.readFileSync(path.join(groupsDir, folder, 'hello.txt'), 'utf8'),
+    ).toBe('hello\n');
+    // Run logs still wait for the first run.
+    expect(fs.existsSync(path.join(groupsDir, folder, 'logs'))).toBe(false);
+  });
+
+  test('a copied project with a file named logs still creates', async () => {
+    const source = path.join(projects, 'logs-file');
+    fs.mkdirSync(source, { recursive: true });
+    fs.writeFileSync(path.join(source, 'logs'), 'not a directory');
+    const { status, json } = await create({
+      name: 'Logs file',
+      execution_mode: 'container',
+      init_source_path: source,
+    });
+    expect(status).toBe(200);
+    const folder = json.group.folder as string;
+    expect(fs.statSync(path.join(groupsDir, folder, 'logs')).isFile()).toBe(
+      true,
+    );
+  });
+
+  test('a directory that cannot be made rolls the workspace back', async () => {
+    auth.role = 'member';
+    const conn = new Database(path.join(storeDir, 'messages.db'), {
+      readonly: true,
+    });
+    const count = (table: string) =>
+      (
+        conn.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as {
+          n: number;
+        }
+      ).n;
+    const before = {
+      groups: count('registered_groups'),
+      profiles: count('workspace_agent_profiles'),
+      dirs: fs.readdirSync(groupsDir).sort(),
+    };
+    fs.chmodSync(groupsDir, 0o555);
+    try {
+      const { status } = await create({ name: 'No directory' });
+      expect(status).toBe(500);
+    } finally {
+      fs.chmodSync(groupsDir, 0o755);
+    }
+    expect(count('registered_groups')).toBe(before.groups);
+    expect(count('workspace_agent_profiles')).toBe(before.profiles);
+    expect(fs.readdirSync(groupsDir).sort()).toEqual(before.dirs);
+    conn.close();
+  });
+
   test('a custom directory inside the workspace root is refused', async () => {
     fs.mkdirSync(path.join(workspaceRoot, 'inside'), { recursive: true });
     const { status, json } = await create({
@@ -256,6 +321,9 @@ describe('creating workspaces', () => {
       const folder = json.group.folder as string;
       expect(dir.getRecordedWorkdir(folder)).toBeNull();
       expect(dir.workspaceDirOf(folder)).toBe(path.join(groupsDir, folder));
+      expect(fs.statSync(path.join(groupsDir, folder)).isDirectory()).toBe(
+        true,
+      );
       expect(fs.existsSync(path.join(home, 'happyclaw-workspaces'))).toBe(
         false,
       );
