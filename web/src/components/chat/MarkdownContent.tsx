@@ -14,14 +14,18 @@ import ReactMarkdown, {
   type ExtraProps,
   type UrlTransform,
 } from 'react-markdown';
-import { Check, Copy, Download } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Check, Copy, Download, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useIsPhone } from '../layout/phone';
-import { DetailSheet } from './DetailSheet';
-import { downloadFromUrl, downloadTextFile } from '../../utils/download';
+import {
+  DownloadError,
+  downloadFromUrl,
+  downloadTextFile,
+} from '../../utils/download';
 import { ImageLightbox } from './ImageLightbox';
-import { isOfficeFile, OfficePreview } from './OfficePreview';
+import { isOfficeFile } from './OfficePreview';
+import { WorkspaceFilePreview } from './WorkspaceFilePreview';
+import { isPreviewableFileName } from '../../lib/file-preview';
 import { useFileStore } from '../../stores/files';
 import { workspaceJidOf } from '../../lib/session-jid';
 import {
@@ -548,16 +552,13 @@ function scrollToMarkdownAnchor(event: React.MouseEvent<HTMLAnchorElement>) {
   }
 }
 
-/** Workspace files a phone shows in the image viewer rather than a sheet. */
-const IMAGE_FILE = /\.(?:avif|bmp|gif|jpe?g|png|svg|webp)$/i;
-
 /**
  * A link in Markdown. In-page links (footnotes) jump within the message, with
- * a finger-sized hit area; links elsewhere open in a new tab. Workspace Office
- * documents open in the OfficePreview overlay on both desktop and phone (with
- * server-side PDF conversion and original-file download fallback). Other
- * workspace files on a phone open inside the app instead of leaving the PWA:
- * images in the image viewer, anything else in a sheet with a download button.
+ * a finger-sized hit area; external links open in a new tab. Previewable
+ * workspace files (images, PDF, Office, Markdown, CSV/TSV, JSON, code, text,
+ * video, audio) open in the unified in-app WorkspaceFilePreview overlay on both
+ * desktop and phone, while keeping a dedicated inline direct-download button
+ * (and Cmd/Ctrl+click native behavior).
  */
 function MarkdownLink({
   href,
@@ -569,6 +570,7 @@ function MarkdownLink({
 }) {
   const isPhone = useIsPhone();
   const [preview, setPreview] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const inPage = href?.startsWith('#') ?? false;
   const baseJid = workspaceJidOf(groupJid ?? '');
   const fileScopeAgentId = useWorkspaceFileScope(groupJid);
@@ -582,18 +584,27 @@ function MarkdownLink({
     !!href && !inPage && resolved !== href && relativePath !== null;
   const name = (href && markdownFileName(href)) || '文件';
   const isOffice = workspaceFile && isOfficeFile(name);
+  const previewable = workspaceFile && isPreviewableFileName(name);
   const downloadUrl =
     workspaceFile && href
       ? resolveMarkdownDownloadHref(href, groupJid, fileScopeAgentId)
       : resolved;
-  const inApp = workspaceFile && (isPhone || isOffice);
+  const inApp = workspaceFile && (previewable || isPhone);
   const triggerDownload = () => {
-    if (!downloadUrl) return;
+    if (!downloadUrl || downloading) return;
+    setDownloading(true);
     // iOS and an installed app ignore a link's `download`.
-    void downloadFromUrl(
-      new URL(downloadUrl, window.location.href).href,
-      name,
-    ).catch(() => toast.error('下载失败'));
+    void downloadFromUrl(new URL(downloadUrl, window.location.href).href, name)
+      .catch((err: unknown) => {
+        if (err instanceof DownloadError && err.status === 404) {
+          toast.error('文件不存在或已被移除');
+          return;
+        }
+        toast.error(err instanceof Error ? err.message : '下载失败');
+      })
+      .finally(() => {
+        setDownloading(false);
+      });
   };
 
   return (
@@ -603,8 +614,10 @@ function MarkdownLink({
         href={isOffice ? downloadUrl : resolved}
         title={
           rest.title ??
-          (isOffice && !isPhone
-            ? '点击预览（Cmd/Ctrl+点击下载原文件）'
+          (inApp && !isPhone
+            ? isOffice
+              ? '点击预览（Cmd/Ctrl+点击下载原文件）'
+              : '点击预览（Cmd/Ctrl+点击在新标签页打开）'
             : undefined)
         }
         {...(inPage
@@ -635,50 +648,40 @@ function MarkdownLink({
       >
         {children}
       </a>
-      {preview &&
-        resolved &&
-        (isOffice && baseJid && relativePath ? (
-          <OfficePreview
-            groupJid={baseJid}
-            file={{
-              name,
-              path: relativePath,
-              type: 'file',
-              size: 0,
-              modifiedAt: '',
-              isSystem: false,
-            }}
-            onClose={() => setPreview(false)}
-            onDownload={triggerDownload}
-          />
-        ) : IMAGE_FILE.test(name) ? (
-          <ImageLightbox
-            images={[resolved]}
-            names={[name]}
-            initialIndex={0}
-            onClose={() => setPreview(false)}
-          />
-        ) : (
-          <DetailSheet
-            title={name}
-            onClose={() => setPreview(false)}
-            className="h-[calc(var(--vvh,100dvh)-4rem)]"
-            bodyClassName="flex flex-col p-0"
-            action={
-              <Button variant="outline" size="sm" onClick={triggerDownload}>
-                <Download aria-hidden="true" />
-                下载
-              </Button>
-            }
-          >
-            <iframe
-              title={name}
-              src={resolved}
-              data-hc-file-preview=""
-              className="min-h-0 w-full flex-1 border-t border-surface-border bg-background"
+      {workspaceFile && downloadUrl && (
+        <button
+          type="button"
+          onClick={triggerDownload}
+          disabled={downloading}
+          aria-label={`直接下载 ${name}`}
+          title={`直接下载 ${name}`}
+          data-hc-direct-download=""
+          className={cn(
+            'ml-1.5 inline-flex cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-0.5 align-baseline font-sans text-caption font-medium text-muted-foreground ring-1 ring-surface-border transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none disabled:cursor-wait disabled:opacity-60 [.share-card-content_&]:hidden',
+            "pointer-coarse:relative pointer-coarse:px-2 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-11 pointer-coarse:after:-translate-1/2 pointer-coarse:after:content-['']",
+          )}
+        >
+          {downloading ? (
+            <Loader2
+              className="size-3 shrink-0 animate-spin"
+              aria-hidden="true"
             />
-          </DetailSheet>
-        ))}
+          ) : (
+            <Download className="size-3 shrink-0" aria-hidden="true" />
+          )}
+          <span>下载</span>
+        </button>
+      )}
+      {preview && baseJid && relativePath && (
+        <WorkspaceFilePreview
+          groupJid={baseJid}
+          filePath={relativePath}
+          fileName={name}
+          agentId={fileScopeAgentId}
+          onClose={() => setPreview(false)}
+          onDownload={triggerDownload}
+        />
+      )}
     </>
   );
 }

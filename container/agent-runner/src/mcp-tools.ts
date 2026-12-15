@@ -1202,8 +1202,8 @@ export function createMcpTools(ctx: McpContext): SdkMcpToolDefinition<any>[] {
     // --- send_file ---
     tool(
       'send_file',
-      `Send a file to the current native IM conversation through its bound account (Feishu/Telegram/DingTalk/QQ/Discord/WeChat/WhatsApp). The file path must stay inside the workspace/group directory.
-The actual file types and size limit are enforced by the selected provider.`,
+      `Send a file to the current conversation. On Web/App it posts a clickable download card in the chat stream; when the turn is bound to a native IM conversation (Feishu/Telegram/DingTalk/QQ/Discord/WeChat/WhatsApp), it also delivers the file through the bound account. The file path must stay inside the workspace/group directory.
+For IM delivery, the actual file types and size limit are enforced by the selected provider.`,
       {
         filePath: z
           .string()
