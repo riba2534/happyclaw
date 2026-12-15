@@ -46,6 +46,11 @@ import { ProcessCard, hasProcess } from './ProcessCard';
 import { LazyTurnTrace } from './LazyTurnTrace';
 import { MessageContextMenu } from './MessageContextMenu';
 import { ImageLightbox } from './ImageLightbox';
+import {
+  FileAttachmentCard,
+  type FileAttachmentItem,
+} from './FileAttachmentCard';
+import { useFileStore } from '../../stores/files';
 import { CollapsibleUserText } from './CollapsibleUserText';
 import { InfoTip } from '../common/InfoTip';
 import { useIsPhone } from '../layout/phone';
@@ -114,7 +119,7 @@ interface MessageBubbleProps {
   agentAvatarColor?: string | null;
 }
 
-interface MessageAttachment {
+interface ImageMessageAttachment {
   type: 'image';
   /**
    * base64. For stored history this is a downscaled thumbnail — a page of
@@ -127,6 +132,18 @@ interface MessageAttachment {
   name?: string;
   hasOriginal?: boolean;
   originalBytes?: number;
+}
+
+type MessageAttachment = ImageMessageAttachment | FileAttachmentItem;
+
+function isFilePlaceholderOnly(
+  content: string,
+  files: FileAttachmentItem[],
+): boolean {
+  const trimmed = content.trim();
+  if (!trimmed) return true;
+  const expected = files.map((file) => `[文件: ${file.name}]`).join('\n');
+  return trimmed === expected;
 }
 
 // Shared formatters: toLocaleString with options builds a new formatter on
@@ -398,6 +415,9 @@ export const MessageBubble = memo(
     // with, so its blocks' rendered trees are reused (links resolve against
     // the workspace either way).
     const workspaceJid = workspaceJidOf(message.chat_jid);
+    const fileScopeAgentId = useFileStore((s) =>
+      workspaceJid ? s.fileScope[workspaceJid] : undefined,
+    );
     const process = useChatStore((s) => {
       const group = s.groups[workspaceJid];
       return normalizeInteractionMode(group?.interaction_mode) === 'proactive'
@@ -488,11 +508,12 @@ export const MessageBubble = memo(
       : FULL_TIME_FORMATTER.format(displayDate).replace(/\//g, '-');
     const shortTime = formatShortTime(getMessageDisplayTimestamp(message));
 
-    // Parse image attachments
+    // Parse image & file attachments
     const attachments: MessageAttachment[] = message.attachments
       ? (() => {
           try {
-            return JSON.parse(message.attachments);
+            const parsed = JSON.parse(message.attachments);
+            return Array.isArray(parsed) ? parsed : [];
           } catch {
             return [];
           }
@@ -503,7 +524,18 @@ export const MessageBubble = memo(
     // a mixed-attachment message at the wrong entry.
     const images = attachments
       .map((att, attachmentIndex) => ({ ...att, attachmentIndex }))
-      .filter((att) => att.type === 'image');
+      .filter(
+        (att): att is ImageMessageAttachment & { attachmentIndex: number } =>
+          att.type === 'image',
+      );
+    const files = attachments.filter(
+      (att): att is FileAttachmentItem =>
+        att.type === 'file' &&
+        typeof att.path === 'string' &&
+        att.path.length > 0 &&
+        typeof att.name === 'string' &&
+        att.name.length > 0,
+    );
     // Inline `src` stays the thumbnail; the lightbox is what needs full
     // resolution, so it pulls the original on open instead of inflating the
     // history payload for every image on screen.
@@ -513,8 +545,10 @@ export const MessageBubble = memo(
         : `data:${img.mimeType || 'image/png'};base64,${img.data}`,
     );
 
-    // Check if content is empty (only whitespace) and we have images
-    const hasOnlyImages = !presentedContent.trim() && images.length > 0;
+    // Check if content is empty (or only the send_file fallback placeholder)
+    const hasOnlyAttachments =
+      (!presentedContent.trim() && images.length > 0) ||
+      (files.length > 0 && isFilePlaceholderOnly(presentedContent, files));
     const executionTrace = processShown &&
       !settledSteps &&
       traceEvents &&
@@ -724,6 +758,20 @@ export const MessageBubble = memo(
         </div>
       );
 
+    const renderFiles = (className?: string) =>
+      files.length > 0 && (
+        <div className={cn('mb-2 flex flex-col gap-2', className)}>
+          {files.map((file, i) => (
+            <FileAttachmentCard
+              key={`${file.path}-${i}`}
+              file={file}
+              groupJid={workspaceJid}
+              fileScopeAgentId={fileScopeAgentId}
+            />
+          ))}
+        </div>
+      );
+
     const menuButton = (
       <Button
         variant="ghost"
@@ -761,7 +809,7 @@ export const MessageBubble = memo(
             )}
             {incompleteBadge}
             <div className="flex items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 has-[[aria-expanded=true]]:opacity-100 pointer-coarse:opacity-100">
-              {!hasOnlyImages && (
+              {!hasOnlyAttachments && (
                 <IconButton
                   label="复制"
                   size="icon-xs"
@@ -828,9 +876,10 @@ export const MessageBubble = memo(
           ))}
 
           {renderImages()}
+          {renderFiles()}
 
           {/* Content — strip first-child top margin for consistent spacing */}
-          {!hasOnlyImages && (
+          {!hasOnlyAttachments && (
             <div
               className="min-w-0 overflow-hidden [&>div>*:first-child]:!mt-0"
               {...pressToOpenMenu}
@@ -889,8 +938,9 @@ export const MessageBubble = memo(
               <AutomationOriginLink automation={automationOrigin} />
             )}
             <div className="relative flex flex-col items-end">
-              {renderImages(cn('justify-end', hasOnlyImages && 'mb-0'))}
-              {!hasOnlyImages && (
+              {renderImages(cn('justify-end', hasOnlyAttachments && 'mb-0'))}
+              {renderFiles(cn('items-end', hasOnlyAttachments && 'mb-0'))}
+              {!hasOnlyAttachments && (
                 <div
                   className="rounded-[1.25rem] bg-muted px-4 py-2.5 text-foreground phone:rounded-xl phone:border phone:border-surface-border phone:bg-surface-raised phone:p-3"
                   {...pressToOpenMenu}
@@ -987,8 +1037,9 @@ export const MessageBubble = memo(
           ))}
 
           {renderImages('mb-3')}
+          {renderFiles('mb-3')}
 
-          {!hasOnlyImages && (
+          {!hasOnlyAttachments && (
             <div className={REPLY_BODY_CLASS} {...pressToOpenMenu}>
               <FinalMarkdown
                 content={presentedContent}
@@ -1015,13 +1066,17 @@ export const MessageBubble = memo(
             <TokenUsageDisplay view={usageView} className="phone:hidden" />
           )}
           <div className="flex items-center gap-0.5 transition-opacity lg:opacity-0 lg:group-hover:opacity-100 lg:focus-within:opacity-100 lg:has-[[aria-expanded=true]]:opacity-100 phone:gap-0">
-            <IconButton
-              label="复制消息"
-              size="icon-xs"
-              icon={copied ? <Check className="text-primary-text" /> : <Copy />}
-              onClick={handleCopy}
-              className="text-muted-foreground pointer-coarse:size-10 phone:size-11"
-            />
+            {!hasOnlyAttachments && (
+              <IconButton
+                label="复制消息"
+                size="icon-xs"
+                icon={
+                  copied ? <Check className="text-primary-text" /> : <Copy />
+                }
+                onClick={handleCopy}
+                className="text-muted-foreground pointer-coarse:size-10 phone:size-11"
+              />
+            )}
             <IconButton
               label="生成分享图片"
               size="icon-xs"

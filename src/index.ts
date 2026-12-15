@@ -10908,104 +10908,178 @@ async function processTaskIpc(
             }
           }
 
+          // Symlink-escape protection: the lexical startsWith check above does
+          // not stop a symlink (inside the workspace) pointing at host/other-user
+          // files. Re-verify the final path (original OR downloads fallback)
+          // resolves inside the workspace before delivering or exposing it.
+          if (!isRealpathInside(resolvedPath, sendRoot)) {
+            logger.warn(
+              { sourceGroup, filePath: data.filePath, resolvedPath },
+              'Symlink traversal attempt blocked in send_file IPC',
+            );
+            finishSendFile(false, 'Invalid file path.');
+            break;
+          }
+
+          const fileStat = fs.statSync(resolvedPath);
+          if (!fileStat.isFile()) {
+            logger.warn(
+              { sourceGroup, filePath: data.filePath, resolvedPath },
+              'send_file target is not a regular file',
+            );
+            finishSendFile(false, 'Target path is not a regular file.');
+            break;
+          }
+
+          if (
+            !canDeliverTurnUtterance(sourceGroup, ipcAgentId, data.inputTurnId)
+          ) {
+            // Runaway-loop fuse, sharing send_message's budget. A delivered
+            // file is user-visible speech and is recorded against the turn,
+            // so it must be gated by the same bound.
+            logger.warn(
+              {
+                sourceGroup,
+                agentId: ipcAgentId,
+                inputTurnId: data.inputTurnId,
+              },
+              'Suppressed IPC send_file: per-turn reply limit reached',
+            );
+            finishSendFile(false, REPLY_LIMIT_REACHED_ERROR);
+            break;
+          }
+
+          const sourceChatJid = data.chatJid;
+          const imFileName = data.fileName || path.basename(resolvedPath);
+          const relativeFilePath = path
+            .relative(sendRoot, resolvedPath)
+            .split(path.sep)
+            .join('/');
+          const isWorktreeFile =
+            Boolean(ipcAgentId) &&
+            sendRoot !== path.resolve(agentWorkingRoot(sourceGroup, null));
+
+          const persistSentFileMessage = (): void => {
+            const fileChatJid = resolveHostIpcLogicalChatJid({
+              sourceChatJid,
+              agentId: ipcAgentId,
+              agentChatJid: getAgent(ipcAgentId)?.chat_jid,
+              resolveWorkspaceJid: resolveIpcOutputWorkspaceJid,
+            });
+            const displayText = `[文件: ${imFileName}]`;
+            const fileAttachments = JSON.stringify([
+              {
+                type: 'file',
+                path: relativeFilePath,
+                name: imFileName,
+                size: fileStat.size,
+                ...(isWorktreeFile && ipcAgentId
+                  ? { agentId: ipcAgentId }
+                  : {}),
+              },
+            ]);
+            const fileMsgId = crypto.randomUUID();
+            const fileTimestamp = new Date().toISOString();
+            ensureChatExists(fileChatJid);
+            const persistedFileMsgId = storeMessageDirect(
+              fileMsgId,
+              fileChatJid,
+              'happyclaw-agent',
+              ASSISTANT_NAME,
+              displayText,
+              fileTimestamp,
+              true,
+              {
+                attachments: fileAttachments,
+                meta: { sourceKind: 'sdk_send_message' },
+              },
+            );
+            broadcastNewMessage(fileChatJid, {
+              id: persistedFileMsgId,
+              chat_jid: fileChatJid,
+              sender: 'happyclaw-agent',
+              sender_name: ASSISTANT_NAME,
+              content: displayText,
+              attachments: fileAttachments,
+              timestamp: fileTimestamp,
+              is_from_me: true,
+              turn_id: null,
+              session_id: null,
+              sdk_message_uuid: null,
+              source_kind: 'sdk_send_message',
+              finalization_reason: null,
+            });
+            broadcastToWebClients(fileChatJid, displayText);
+          };
+
           const regularFileImRoute = resolveImRoute({
             inputTurnId: data.inputTurnId,
             ipcAgentId,
             sourceGroup,
           });
           if (regularFileImRoute) {
-            // Symlink-escape protection: the lexical startsWith check above does
-            // not stop a symlink (inside the workspace) pointing at host/other-user
-            // files. Re-verify the final path (original OR downloads fallback)
-            // resolves inside the workspace before reading it for delivery.
-            if (!isRealpathInside(resolvedPath, sendRoot)) {
-              logger.warn(
-                { sourceGroup, filePath: data.filePath, resolvedPath },
-                'Symlink traversal attempt blocked in send_file IPC',
-              );
-              finishSendFile(false, 'Invalid file path.');
-              break;
-            }
-            const imFileName = data.fileName || path.basename(resolvedPath);
-            if (
-              !canDeliverTurnUtterance(
-                sourceGroup,
-                ipcAgentId,
-                data.inputTurnId,
-              )
-            ) {
-              // Runaway-loop fuse, sharing send_message's budget. A delivered
-              // file is user-visible speech and is recorded against the turn,
-              // so it must be gated by the same bound.
-              logger.warn(
-                {
-                  sourceGroup,
-                  agentId: ipcAgentId,
-                  inputTurnId: data.inputTurnId,
-                },
-                'Suppressed IPC send_file: per-turn reply limit reached',
-              );
-              finishSendFile(false, REPLY_LIMIT_REACHED_ERROR);
-            } else {
-              const regularFileOutboxRef = channelOutboxRefForInput(
-                channelTurnScope(sourceGroup, ipcAgentId),
-                regularFileImRoute,
-                data.inputTurnId,
-                `ipc-file:${data.requestId ?? data.filePath}`,
-              );
-              const durableScopedFile = Boolean(regularFileOutboxRef);
-              const sent = await sendTaskFileWithRetry(
-                regularFileImRoute,
-                resolvedPath,
-                imFileName,
-                regularFileOutboxRef,
-              );
-              if (!sent) {
-                const failMsg = durableScopedFile
-                  ? `⚠️ 文件 "${data.fileName}" 的投递结果待确认，系统不会自动重发，以免产生重复文件。`
-                  : `⚠️ 文件 "${data.fileName}" 发送失败，请稍后重试。`;
-                broadcastToWebClients(sourceGroup, failMsg);
-                if (!durableScopedFile) {
-                  try {
-                    await imManager.sendMessage(regularFileImRoute, failMsg);
-                  } catch {
-                    // ignore — failure notification itself failing should not crash
-                  }
+            const regularFileOutboxRef = channelOutboxRefForInput(
+              channelTurnScope(sourceGroup, ipcAgentId),
+              regularFileImRoute,
+              data.inputTurnId,
+              `ipc-file:${data.requestId ?? data.filePath}`,
+            );
+            const durableScopedFile = Boolean(regularFileOutboxRef);
+            const sent = await sendTaskFileWithRetry(
+              regularFileImRoute,
+              resolvedPath,
+              imFileName,
+              regularFileOutboxRef,
+            );
+            if (!sent) {
+              const failMsg = durableScopedFile
+                ? `⚠️ 文件 "${data.fileName}" 的投递结果待确认，系统不会自动重发，以免产生重复文件。`
+                : `⚠️ 文件 "${data.fileName}" 发送失败，请稍后重试。`;
+              broadcastToWebClients(sourceGroup, failMsg);
+              if (!durableScopedFile) {
+                try {
+                  await imManager.sendMessage(regularFileImRoute, failMsg);
+                } catch {
+                  // ignore — failure notification itself failing should not crash
                 }
               }
-              // A delivered file is user-visible speech; record it so the turn
-              // is not treated as silent and replayed.
-              if (
-                sent &&
-                typeof data.inputTurnId === 'string' &&
-                data.inputTurnId
-              ) {
-                activeTurnOutputs.recordDeliveredUtterance({
-                  scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
-                  inputTurnId: data.inputTurnId,
-                });
-              }
-              finishSendFile(
-                sent,
-                sent
-                  ? undefined
-                  : durableScopedFile
-                    ? 'File delivery outcome is uncertain; do not retry automatically.'
-                    : 'File delivery failed.',
-              );
             }
+            if (sent) {
+              persistSentFileMessage();
+            }
+            // A delivered file is user-visible speech; record it so the turn
+            // is not treated as silent and replayed.
+            if (
+              sent &&
+              typeof data.inputTurnId === 'string' &&
+              data.inputTurnId
+            ) {
+              activeTurnOutputs.recordDeliveredUtterance({
+                scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
+                inputTurnId: data.inputTurnId,
+              });
+            }
+            finishSendFile(
+              sent,
+              sent
+                ? undefined
+                : durableScopedFile
+                  ? 'File delivery outcome is uncertain; do not retry automatically.'
+                  : 'File delivery failed.',
+            );
           } else {
             logger.debug(
               { chatJid: data.chatJid, sourceGroup },
               'No IM route for send_file, skipped IM delivery',
             );
-            // Notify the user that file delivery to IM was skipped
-            const skipMsg = `⚠️ 文件 "${data.fileName}" 未发送到 IM 通道（当前会话无 IM 路由绑定，文件仅保存在工作区）。`;
-            broadcastToWebClients(data.chatJid ?? sourceGroup, skipMsg);
-            finishSendFile(
-              false,
-              'No IM route is available for file delivery.',
-            );
+            persistSentFileMessage();
+            if (typeof data.inputTurnId === 'string' && data.inputTurnId) {
+              activeTurnOutputs.recordDeliveredUtterance({
+                scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
+                inputTurnId: data.inputTurnId,
+              });
+            }
+            finishSendFile(true);
           }
           logger.info(
             {
