@@ -474,3 +474,56 @@ export function copySessionModelSelection(
     setNewSessionModelChoice(groupFolder, toAgentId, stored, stored.updatedBy);
   }
 }
+
+/**
+ * The choice a delegated Worker starts on when its delegating session names
+ * a model or an effort (work_delegate). The pick stays on the connection the
+ * delegating session runs on now: one Claude Code process talks to one
+ * endpoint, so a delegation cannot reach another connection's credential,
+ * as for subagents. A missing model keeps the session's own (on that
+ * connection), so an effort alone changes only the effort. Checked exactly
+ * as a session pick by its owner.
+ */
+export function resolveDelegatedModelChoice(
+  group: RegisteredGroup,
+  fromAgentId: string,
+  requested: { model: string | null; effort: string | null },
+  chooser: SessionModelChooser,
+):
+  | { ok: true; choice: SessionModelChoice }
+  | { ok: false; error: string; models: string[] } {
+  const profile = workspaceProfile(group);
+  const binding = resolveModelBinding(
+    { modelConfigId: profile?.model_config_id, model: profile?.model },
+    { groupFolder: group.folder, agentId: fromAgentId },
+    { ownerUserId: group.created_by ?? null },
+  );
+  const provider = binding.provider;
+  if (!provider) {
+    return {
+      ok: false,
+      error:
+        '当前会话没有使用可选择模型的连接（例如使用工作区环境变量），不能为后台任务指定模型。',
+      models: [],
+    };
+  }
+  const models = listConnectionModels(provider).map((entry) => entry.id);
+  const stored = getSessionModelSelectionDetail(group.folder, fromAgentId);
+  const sameConnection = stored?.modelConfigId === provider.id;
+  const checked = checkSessionModelChoice(
+    group,
+    {
+      modelConfigId: provider.id,
+      model: requested.model ?? (sameConnection ? stored.model : null),
+      // A new model takes its own default effort, not the session's.
+      effort:
+        requested.effort ??
+        (sameConnection && !requested.model ? stored.effort : null),
+    },
+    chooser,
+  );
+  if (!checked.ok) {
+    return { ok: false, error: checked.rejection.error, models };
+  }
+  return { ok: true, choice: checked.choice };
+}
