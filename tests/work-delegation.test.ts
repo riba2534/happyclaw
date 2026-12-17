@@ -40,6 +40,27 @@ vi.mock('../src/session-worktree.js', async (importOriginal) => ({
   createSessionWorktree: (...args: unknown[]) => createSessionWorktree(...args),
 }));
 
+// One connection with a model list, for delegations that name a model.
+vi.mock('../src/runtime-config.js', async (importOriginal) => ({
+  ...((await importOriginal()) as Record<string, unknown>),
+  getProviders: () => [
+    {
+      id: 'glm',
+      name: 'GLM',
+      type: 'third_party',
+      enabled: true,
+      anthropicBaseUrl: 'https://glm.example.test',
+      anthropicModel: 'glm-5.3',
+      anthropicAuthToken: 'glm-token',
+      models: [
+        { id: 'glm-5.3', efforts: ['low', 'high'] },
+        { id: 'glm-5.3-air', efforts: ['low'] },
+      ],
+      codexOAuthCredentials: null,
+    },
+  ],
+}));
+
 const db = await import('../src/db.js');
 const store = await import('../src/work-item-store.js');
 const service = await import('../src/work-item-service.js');
@@ -395,6 +416,60 @@ describe('work_delegate', () => {
     ).toBeNull();
   });
 
+  test("a named model runs the worker on it, on the session's connection", async () => {
+    db.setSessionModelSelection(FOLDER, MAIN, 'glm', OWNER, {
+      model: 'glm-5.3',
+      effort: 'high',
+    });
+    const item = await delegateOk(MAIN, { model: 'glm-5.3-air' });
+    // A new model takes its own default effort, not the session's high.
+    expect(db.getSessionModelSelectionDetail(FOLDER, item.agentId)).toEqual({
+      modelConfigId: 'glm',
+      model: 'glm-5.3-air',
+      effort: null,
+      updatedBy: OWNER,
+    });
+    // An effort alone keeps the session's model.
+    const effortOnly = await delegateOk(MAIN, { effort: 'low' });
+    expect(
+      db.getSessionModelSelectionDetail(FOLDER, effortOnly.agentId),
+    ).toMatchObject({ modelConfigId: 'glm', model: 'glm-5.3', effort: 'low' });
+    // work_delegations shows it.
+    const listed = await service.handleWorkIpc(
+      callerOf(MAIN, ownerInput(MAIN)),
+      {
+        type: 'work_delegations',
+      },
+    );
+    expect(
+      (listed as { data: Array<{ seq: number; model: string | null }> }).data,
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ seq: item.seq, model: 'glm-5.3-air' }),
+      ]),
+    );
+    db.setSessionModelSelection(FOLDER, MAIN, null);
+  });
+
+  test('a model outside the connection, or an effort it does not take, is refused before anything is made', async () => {
+    db.setSessionModelSelection(FOLDER, MAIN, 'glm', OWNER, {});
+    const unknown = await delegate(callerOf(MAIN, ownerInput(MAIN)), {
+      model: 'claude-opus-5-5',
+    });
+    expect(unknown).toMatchObject({ ok: false });
+    const error = (unknown as { error: string }).error;
+    expect(error).toContain('claude-opus-5-5');
+    expect(error).toContain('可选模型：glm-5.3、glm-5.3-air');
+    const badEffort = await delegate(callerOf(MAIN, ownerInput(MAIN)), {
+      model: 'glm-5.3-air',
+      effort: 'high',
+    });
+    expect(badEffort).toMatchObject({ ok: false });
+    // Refused before the item: nothing is open.
+    expect(store.listOpenDelegatedWorkItems(MAIN)).toEqual([]);
+    db.setSessionModelSelection(FOLDER, MAIN, null);
+  });
+
   test('the task alone when no background or files are given', async () => {
     const item = await delegateOk();
     expect(rows(laneOf(item.agentId))[0].content).toBe('整理三家竞品的定价');
@@ -577,6 +652,7 @@ describe('work_delegations', () => {
           lastReport: null,
           lastSummary: null,
           createdAt: newer.createdAt,
+          model: null,
         },
         {
           workItemId: older.id,
@@ -586,6 +662,7 @@ describe('work_delegations', () => {
           lastReport: 'blocked',
           lastSummary: '需要你确认预算',
           createdAt: older.createdAt,
+          model: null,
         },
       ],
     });

@@ -29,6 +29,7 @@ import {
   getUserById,
   getWorkspaceWorkMode,
   listChannelMountsByWorkspace,
+  getSessionModelSelectionDetail,
 } from './db.js';
 import { getChannelType } from './im-channel.js';
 import { logger } from './logger.js';
@@ -36,7 +37,12 @@ import {
   createConversationSession,
   deleteConversationSession,
 } from './session-factory.js';
-import { copySessionModelSelection } from './session-model-service.js';
+import {
+  copySessionModelSelection,
+  resolveDelegatedModelChoice,
+  setNewSessionModelChoice,
+  type SessionModelChoice,
+} from './session-model-service.js';
 import {
   createSessionWorktree,
   WorktreeUnavailableError,
@@ -108,6 +114,7 @@ import {
   countImWords,
   DELEGATE_CONTEXT_CHAR_LIMIT,
   DELEGATE_FILES_LIMIT,
+  DELEGATE_MODEL_CHAR_LIMIT,
   DELEGATE_FOLLOWUP_CHAR_LIMIT,
   DELEGATE_TASK_CHAR_LIMIT,
   DELEGATED_OPEN_PER_SESSION,
@@ -2418,6 +2425,8 @@ function parseDelegateRequest(payload: Record<string, unknown>): {
   task: string;
   context: string | null;
   files: string[];
+  model: string | null;
+  effort: string | null;
 } {
   const title = requireText(payload.title, 'title', WORK_TITLE_CHAR_LIMIT);
   const task = requireText(payload.task, 'task', DELEGATE_TASK_CHAR_LIMIT);
@@ -2441,7 +2450,13 @@ function parseDelegateRequest(payload: Record<string, unknown>): {
       fail(`files is limited to ${DELEGATE_FILES_LIMIT} paths.`);
     }
   }
-  return { title, task, context, files };
+  const model = boundedText(payload.model, 'model', DELEGATE_MODEL_CHAR_LIMIT);
+  const effort = boundedText(
+    payload.effort,
+    'effort',
+    DELEGATE_MODEL_CHAR_LIMIT,
+  );
+  return { title, task, context, files, model, effort };
 }
 
 /**
@@ -2516,6 +2531,24 @@ async function delegate(
   ) {
     fail(DELEGATION_ERRORS.billing);
   }
+  // A model named for the Worker is checked before anything is made.
+  let modelChoice: SessionModelChoice | null = null;
+  if (request.model || request.effort) {
+    const resolved = resolveDelegatedModelChoice(
+      lane.workspace,
+      lane.agentId,
+      { model: request.model, effort: request.effort },
+      owner,
+    );
+    if (!resolved.ok) {
+      fail(
+        resolved.models.length > 0
+          ? `${resolved.error}\n可选模型：${resolved.models.join('、')}`
+          : resolved.error,
+      );
+    }
+    modelChoice = resolved.choice;
+  }
   const originRow = getAgentBuilderInputMessage(lane.laneJid, origin.messageId);
   // The item before its session: a crash in between leaves an item without
   // a worker, which startup fails, never a session no item names.
@@ -2569,8 +2602,18 @@ async function delegate(
       sessionId: agentId,
       sourceKind: 'work_item',
     });
-    // The Worker runs on the model its delegating session has chosen now.
-    copySessionModelSelection(lane.workspace.folder, lane.agentId, agentId);
+    if (modelChoice) {
+      // The model the delegation named, on the session's connection.
+      setNewSessionModelChoice(
+        lane.workspace.folder,
+        agentId,
+        modelChoice,
+        owner.id,
+      );
+    } else {
+      // The Worker runs on the model its delegating session has chosen now.
+      copySessionModelSelection(lane.workspace.folder, lane.agentId, agentId);
+    }
   } catch (error) {
     abandon(error);
   }
@@ -2630,6 +2673,9 @@ function handleWorkDelegations(caller: WorkIpcCaller): DelegatedWorkSummary[] {
     lastReport: item.lastReport,
     lastSummary: item.lastSummary,
     createdAt: item.createdAt,
+    model:
+      getSessionModelSelectionDetail(lane.workspace.folder, item.agentId)
+        ?.model ?? null,
   }));
 }
 
