@@ -809,6 +809,33 @@ export class MacosKeychainCredentialStore {
       }
 
       if (ownership.credentialFingerprint === desiredFingerprint) {
+        // Only a token that outlives the confirmed one is Claude Code's
+        // refresh. A different, shorter-lived token is an older credential
+        // written back over the item (a write that raced the hand-off of a
+        // host rotation to a live runner); adopting it would roll the
+        // provider back to a token the rotation already retired.
+        if (
+          existingOauth.refreshToken !== desired.refreshToken &&
+          existingOauth.expiresAt <= desired.expiresAt
+        ) {
+          logger.warn(
+            {
+              folder: options.folder ?? null,
+              service,
+              providerId: options.providerId,
+            },
+            'Replacing an older Keychain OAuth credential written back over the provider credential',
+          );
+          const merged = mergeClaudeKeychainPayload(existingJson, desired);
+          if (merged !== null) await this.write(service, merged);
+          await this.writeOwnership(
+            service,
+            options.providerId,
+            desiredFingerprint,
+            options.grantId,
+          );
+          return desired;
+        }
         await this.persistRefresh(options, desired, existingOauth);
         await this.writeOwnership(
           service,
