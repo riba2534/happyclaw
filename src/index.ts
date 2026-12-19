@@ -616,6 +616,7 @@ import {
 import {
   agentIdOfJid,
   ensureAgentDirectories,
+  isInternalOnlyAgentOutput,
   isRealpathInside,
   isSystemMaintenanceNoise,
   stripAgentInternalTags,
@@ -13762,11 +13763,22 @@ async function processAgentConversation(
         automationTurns.runOf(proactiveInputId)
       ) {
         // The run's result is the agent's own final text, archived on the
-        // run (the native messages it sent are the delivery).
-        automationTurns.recordResult(
-          proactiveInputId,
-          (output.proactiveFinalCandidate ?? output.result ?? '').trim(),
-        );
+        // run (the native messages it sent are the delivery). A final of
+        // nothing but <internal> blocks is no result: the run ends quietly.
+        const runFinalText = (
+          output.proactiveFinalCandidate ??
+          output.result ??
+          ''
+        ).trim();
+        if (!isInternalOnlyAgentOutput(runFinalText)) {
+          automationTurns.recordResult(proactiveInputId, runFinalText);
+        } else if (
+          !agentTurnOutputCoordinators.get(proactiveInputId)
+            ?.hasDeliveredUtterance
+        ) {
+          // It sent nothing either: nothing to report.
+          automationTurns.markSilent(proactiveInputId);
+        }
       } else if (output.proactiveFinalCandidate?.trim()) {
         // Strict delivery boundary: only send_message may create a
         // user-visible utterance.
@@ -13993,6 +14005,67 @@ async function processAgentConversation(
           { chatJid, agentId, textLen: text.length },
           'auto_continue output suppressed (system maintenance noise)',
         );
+        return;
+      }
+      if (
+        !text &&
+        !outputAgentReplySourceJid &&
+        output.status === 'success' &&
+        output.inputTurnCompleted === true &&
+        (output.pendingBgTasks ?? 0) === 0 &&
+        isGenuineReplyResult({
+          holdReason: null,
+          sourceKind: output.sourceKind,
+          finalizationReason: output.finalizationReason,
+        }) &&
+        automationTurns.runOf(outputAgentScope.inputId) !== null &&
+        // No earlier answer or held checkpoint of this input is on display.
+        agentAnyReplyProjectedByInput.get(outputAgentScope.inputId) !== true &&
+        heldAgentDbMsgId === null &&
+        heldAgentParts.length === 0 &&
+        isInternalOnlyAgentOutput(raw)
+      ) {
+        // An automation run whose final is nothing but <internal> blocks has
+        // finished without an answer. There is no reply to deliver, so
+        // nothing below would settle the turn: the runner would stay warm
+        // until the idle timeout and the run would be recorded as
+        // interrupted. Settle it now. Only a turn without a chat to answer in
+        // is settled here; one answering on an IM route still owes that
+        // route's Turn and card their own close.
+        //
+        // A run that said nothing at all had nothing to report: a quiet
+        // success. One that spoke through send_message on the way (a patrol
+        // raising a single finding) is an ordinary success without a result
+        // text, unread and announced like any other.
+        if (
+          !agentTurnOutputCoordinators.get(outputAgentScope.inputId)
+            ?.hasDeliveredUtterance
+        ) {
+          automationTurns.markSilent(outputAgentScope.inputId);
+        }
+        if (!(await completeAgentChannelRuntimesForOutput(output))) {
+          throw new Error(
+            'host_turn_settlement_failed: silent automation final did not reach a durable terminal state',
+          );
+        }
+        commitCursor(outputAgentScope.inputId);
+        clearStreamingSnapshot(virtualChatJid);
+        broadcastStreamEvent(
+          chatJid,
+          {
+            eventType: 'status',
+            statusText: 'idle',
+            turnId: output.inputTurnId ?? lastProcessed.id,
+            inputTurnId: outputAgentScope.inputId,
+            sessionId: currentAgentSessionId,
+          },
+          agentId,
+        );
+        logger.info(
+          { chatJid, agentId, inputTurnId: outputAgentScope.inputId },
+          'Automation final was <internal>-only; run settled without a reply',
+        );
+        resetIdleTimer();
         return;
       }
       if (text) {
