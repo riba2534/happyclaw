@@ -1,10 +1,12 @@
 /**
- * Keeping a gateway connection's model list in step with the gateway.
+ * Keeping a third-party gateway connection's model list in step with upstream.
  *
- * Every third-party connection is checked once for a gateway: its model list
- * says magpie when its rows carry `magpie_label`. A magpie connection's list
- * is then synced every few hours and whenever its detail opens
- * (mergeCatalogModels says what a sync takes).
+ * Every third-party connection with credentials and a model list endpoint is
+ * synced every few hours and whenever its detail opens (mergeCatalogModels
+ * says what a sync takes). Responses carrying `magpie_label` also mark the
+ * connection as magpie. Endpoints that do not expose a usable model list
+ * (404/405/501, non-list body, empty list on a non-magpie relay) back off
+ * steeply without log spam or affecting normal inference.
  *
  * A sync changes model metadata only. Like an edit of a model's window or
  * efforts, it stops no runner and clears no session: the next launch reads
@@ -15,14 +17,17 @@ import { discoverEndpointModels } from './provider-connectivity.js';
 import {
   discoveredModelEntry,
   effectiveProviderModels,
+  effortSuffixedBaseModel,
   findPresetsByBaseUrl,
   getModelPreset,
   MAX_PROVIDER_MODELS,
   MODEL_EFFORTS,
   modelsUrlFor,
+  resolveModelCapabilities,
   type CatalogSyncResult,
   type DiscoveredModel,
   type ModelEffort,
+  type ProviderErrorCode,
   type ProviderGateway,
   type ProviderModelEntry,
 } from './model-providers.js';
@@ -47,6 +52,9 @@ const CATALOG_SYNC_TICK_MS = 15 * 60 * 1000;
 const CATALOG_SYNC_RECENT_MS = 60 * 1000;
 const CATALOG_BACKOFF_BASE_MS = 15 * 60 * 1000;
 const CATALOG_BACKOFF_MAX_MS = 24 * 60 * 60 * 1000;
+/** Longer backoff for non-magpie endpoints that do not expose `/v1/models`. */
+const CATALOG_UNSUPPORTED_BACKOFF_BASE_MS = 6 * 60 * 60 * 1000;
+const CATALOG_UNSUPPORTED_BACKOFF_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 /** Upstream ids remembered to tell a new model from a known one. */
 const MAX_KNOWN_IDS = 500;
 
@@ -82,6 +90,36 @@ function withSyncedRecord(entry: ProviderModelEntry): ProviderModelEntry {
     ...(entry.efforts ? { efforts: entry.efforts } : {}),
   };
   return Object.keys(synced).length > 0 ? { ...entry, synced } : entry;
+}
+
+/**
+ * Fill known capability defaults for a newly discovered third-party model when
+ * upstream omitted them (e.g. a relay returning only `{ id: 'claude-opus-5-6' }`):
+ * registry/suffixed context window and pinned effort-suffix effort, matching the
+ * Web add flow without modifying `synced` so future sparse syncs keep them.
+ */
+function enrichNewCatalogEntry(entry: ProviderModelEntry): ProviderModelEntry {
+  const known = resolveModelCapabilities(entry);
+  const suffixed =
+    !known.suggestedContextWindow || known.effortsSource === 'none'
+      ? effortSuffixedBaseModel(entry.id)
+      : null;
+  const next: ProviderModelEntry = { ...entry };
+  if (!next.contextWindow) {
+    const suggestedWindow =
+      known.suggestedContextWindow ??
+      suffixed?.capabilities.suggestedContextWindow ??
+      null;
+    if (suggestedWindow) next.contextWindow = suggestedWindow;
+  }
+  if (
+    next.efforts === undefined &&
+    known.effortsSource === 'none' &&
+    suffixed
+  ) {
+    next.efforts = [suffixed.effort];
+  }
+  return next;
 }
 
 /** A field the sync owns outright: the gateway's value, or none. */
@@ -149,7 +187,11 @@ export function mergeCatalogModels(input: {
         sameEfforts(current.efforts, MODEL_EFFORTS))
     ) {
       mirror(next, 'efforts', found.efforts);
-      if (next.defaultEffort && !next.efforts?.includes(next.defaultEffort)) {
+      if (
+        next.defaultEffort &&
+        next.efforts !== undefined &&
+        !next.efforts.includes(next.defaultEffort)
+      ) {
         delete next.defaultEffort;
       }
     }
@@ -170,11 +212,12 @@ export function mergeCatalogModels(input: {
     if (listed.has(entry.id)) continue;
     const appeared = !firstSync && !known.has(entry.id);
     if (!appeared && !waiting.has(entry.id)) continue;
+    const enriched = enrichNewCatalogEntry(entry);
     if (input.autoAdd && appeared && models.length < MAX_PROVIDER_MODELS) {
-      models.push(entry);
-      added.push(entry.id);
+      models.push(enriched);
+      added.push(enriched.id);
     } else {
-      newModels.push(entry);
+      newModels.push(enriched);
     }
   }
   return {
@@ -257,6 +300,34 @@ function backoffMs(failures: number): number {
   );
 }
 
+function unsupportedBackoffMs(failures: number): number {
+  return Math.min(
+    CATALOG_UNSUPPORTED_BACKOFF_BASE_MS * 2 ** Math.max(0, failures - 1),
+    CATALOG_UNSUPPORTED_BACKOFF_MAX_MS,
+  );
+}
+
+/**
+ * Whether a failed `/v1/models` read indicates a gateway that does not expose
+ * a usable model list (404/405/501, invalid URL, or a 2xx non-list body)
+ * rather than a transient network, auth or upstream outage.
+ */
+function isUnsupportedCatalogEndpoint(result: {
+  code: ProviderErrorCode;
+  status: number | null;
+}): boolean {
+  return (
+    result.code === 'ENDPOINT_NOT_FOUND' ||
+    result.status === 404 ||
+    result.status === 405 ||
+    result.status === 501 ||
+    (result.code === 'UNKNOWN' &&
+      result.status !== null &&
+      result.status >= 200 &&
+      result.status < 300)
+  );
+}
+
 /** Keep the outcome and tell runners when the gateway's default flipped. */
 function commit(
   provider: UnifiedProvider,
@@ -276,47 +347,75 @@ function commit(
 /**
  * Record a model list read for a saved connection elsewhere (the model
  * discovery route): a magpie list marks the connection, any successful read
- * counts as its gateway check. The list itself is not merged here.
+ * records `checkedAt` and lifts an earlier unsupported/error backoff when the
+ * endpoint returned models. The list itself is not merged here.
  */
 export function noteConnectionModelList(
   provider: UnifiedProvider,
   gateway: ProviderGateway | null,
   now = Date.now(),
+  hasModels = true,
 ): void {
   if (!storedConnectionAccess(provider)) return;
   commit(provider, (current) => {
     const newlyMarked = gateway === 'magpie' && current.gateway !== 'magpie';
-    if (!newlyMarked && current.catalog?.checkedAt) return null;
+    const clearBackoff =
+      hasModels &&
+      (!!current.catalog?.unsupported ||
+        !!current.catalog?.error ||
+        !!current.catalog?.retryAt ||
+        !!current.catalog?.failures);
+    if (!newlyMarked && !clearBackoff && current.catalog?.checkedAt) {
+      return null;
+    }
+    const nextCatalog: ProviderCatalogState = {
+      ...(current.catalog ?? {}),
+      checkedAt: new Date(now).toISOString(),
+    };
+    if (clearBackoff) {
+      delete nextCatalog.unsupported;
+      delete nextCatalog.failures;
+      delete nextCatalog.retryAt;
+      delete nextCatalog.error;
+    }
     return {
       ...(newlyMarked ? { gateway } : {}),
-      catalog: {
-        ...(current.catalog ?? {}),
-        checkedAt: new Date(now).toISOString(),
-      },
+      catalog: nextCatalog,
     };
   });
 }
 
 /**
- * Why a sync of this connection would read nothing upstream: it was checked
- * and is not magpie (`checked`), or it is magpie and was synced moments ago
- * (`recent`). Null when it reads the list.
+ * Why a sync of this connection would read nothing upstream right now:
+ * it was synced moments ago (`recent`), or it is a non-magpie endpoint whose
+ * `/v1/models` previously looked unsupported and is still in backoff
+ * (`unsupported`). Null when it reads the list.
  */
 export function catalogSyncSkip(
   provider: UnifiedProvider,
   now = Date.now(),
-): 'checked' | 'recent' | null {
+): 'recent' | 'unsupported' | null {
   const catalog = provider.catalog ?? {};
-  if (provider.gateway !== 'magpie')
-    return catalog.checkedAt ? 'checked' : null;
-  return catalog.syncedAt &&
+  if (
+    catalog.syncedAt &&
     now - Date.parse(catalog.syncedAt) < CATALOG_SYNC_RECENT_MS
-    ? 'recent'
-    : null;
+  ) {
+    return 'recent';
+  }
+  if (
+    provider.gateway !== 'magpie' &&
+    catalog.unsupported &&
+    !catalog.syncedAt &&
+    catalog.retryAt &&
+    Date.parse(catalog.retryAt) > now
+  ) {
+    return 'unsupported';
+  }
+  return null;
 }
 
 /**
- * Check a saved connection for a gateway and, for magpie, sync its list,
+ * Check a saved third-party connection for a gateway and sync its model list
  * now: the schedule decides when (catalogSyncDue), an opened detail asks
  * itself. Never throws: a failure is recorded with a backoff for the
  * schedule.
@@ -338,7 +437,7 @@ export async function syncProviderCatalog(
   const at = new Date(now).toISOString();
   const catalog = provider.catalog ?? {};
   const skipped = catalogSyncSkip(provider, now);
-  if (skipped === 'checked') {
+  if (skipped === 'unsupported') {
     return {
       ok: true,
       gateway: null,
@@ -351,7 +450,7 @@ export async function syncProviderCatalog(
   if (skipped === 'recent') {
     return {
       ok: true,
-      gateway: 'magpie',
+      gateway: provider.gateway ?? null,
       added: [],
       newModels: (catalog.newModels ?? []).map((entry) => entry.id),
       missing: (provider.models ?? [])
@@ -377,23 +476,37 @@ export async function syncProviderCatalog(
       } as const);
 
   if (!result.ok) {
+    const unsupported =
+      provider.gateway !== 'magpie' && isUnsupportedCatalogEndpoint(result);
     let failures = 1;
     commit(provider, (current) => {
       const state = current.catalog ?? {};
       failures = (state.failures ?? 0) + 1;
-      return {
-        catalog: {
-          ...state,
-          failures,
-          retryAt: new Date(now + backoffMs(failures)).toISOString(),
-          error: { code: result.code, message: result.message, at },
-        },
+      const delay = unsupported
+        ? unsupportedBackoffMs(failures)
+        : backoffMs(failures);
+      const nextCatalog: ProviderCatalogState = {
+        ...state,
+        failures,
+        retryAt: new Date(now + delay).toISOString(),
+        error: { code: result.code, message: result.message, at },
       };
+      if (unsupported) nextCatalog.unsupported = true;
+      else delete nextCatalog.unsupported;
+      return { catalog: nextCatalog };
     });
-    logger.warn(
-      { providerId, code: result.code, status: result.status, failures },
-      'Model catalog sync failed',
-    );
+    const logMeta = {
+      providerId,
+      code: result.code,
+      status: result.status,
+      failures,
+      unsupported,
+    };
+    if (unsupported || failures > 1) {
+      logger.debug(logMeta, 'Model catalog sync failed');
+    } else {
+      logger.warn(logMeta, 'Model catalog sync failed');
+    }
     return { ok: false, code: result.code, message: result.message };
   }
 
@@ -406,12 +519,37 @@ export async function syncProviderCatalog(
     delete settled.failures;
     delete settled.retryAt;
     delete settled.error;
+    delete settled.unsupported;
     return settled;
   };
   const gateway = result.gateway ?? provider.gateway ?? null;
-  if (gateway !== 'magpie') {
-    commit(provider, (current) => ({ catalog: settle(current) }));
-    return { ok: true, gateway: null, added: [], newModels: [], missing: [] };
+  // A non-magpie relay returning an empty array typically stubs `/v1/models`;
+  // back off gently rather than marking every configured model missing.
+  if (gateway !== 'magpie' && result.models.length === 0) {
+    commit(provider, (current) => {
+      const state = current.catalog ?? {};
+      const failures = (state.failures ?? 0) + 1;
+      return {
+        catalog: {
+          ...settle(current),
+          unsupported: true,
+          failures,
+          retryAt: new Date(now + unsupportedBackoffMs(failures)).toISOString(),
+        },
+      };
+    });
+    logger.debug(
+      { providerId },
+      'Model catalog endpoint returned empty list; backing off',
+    );
+    return {
+      ok: true,
+      gateway: null,
+      added: [],
+      newModels: [],
+      missing: [],
+      skipped: 'unsupported',
+    };
   }
 
   // Merged into the list as stored when the result is written: a model the
@@ -435,7 +573,11 @@ export async function syncProviderCatalog(
     };
     if (merge.newModels.length > 0) nextCatalog.newModels = merge.newModels;
     else delete nextCatalog.newModels;
-    return { gateway: 'magpie', models: merge.models, catalog: nextCatalog };
+    return {
+      ...(gateway ? { gateway } : {}),
+      models: merge.models,
+      catalog: nextCatalog,
+    };
   });
   if (!stored || !merge) {
     return {
@@ -448,6 +590,7 @@ export async function syncProviderCatalog(
   logger.info(
     {
       providerId,
+      gateway,
       added: merged.added.length,
       newModels: merged.newModels.length,
       missing: merged.missing.length,
@@ -456,7 +599,7 @@ export async function syncProviderCatalog(
   );
   return {
     ok: true,
-    gateway: 'magpie',
+    gateway,
     added: merged.added,
     newModels: merged.newModels.map((entry) => entry.id),
     missing: merged.missing,
@@ -470,19 +613,19 @@ export function catalogSyncDue(
   provider: UnifiedProvider,
   now: number,
 ): boolean {
-  if (!storedConnectionAccess(provider) || !providerHasCredentials(provider)) {
+  if (
+    !storedConnectionAccess(provider) ||
+    !providerHasCredentials(provider) ||
+    !storedModelsUrl(provider)
+  ) {
     return false;
   }
   const catalog = provider.catalog ?? {};
   if (catalog.retryAt && Date.parse(catalog.retryAt) > now) return false;
-  if (provider.gateway === 'magpie') {
-    return (
-      !catalog.syncedAt ||
-      now - Date.parse(catalog.syncedAt) >= CATALOG_SYNC_INTERVAL_MS
-    );
-  }
-  // Any other connection is checked for a gateway once.
-  return !catalog.checkedAt;
+  return (
+    !catalog.syncedAt ||
+    now - Date.parse(catalog.syncedAt) >= CATALOG_SYNC_INTERVAL_MS
+  );
 }
 
 /** One pass over every connection that is due, one at a time. */

@@ -243,9 +243,9 @@ export function discoverModels(
 }
 
 /**
- * Reads a third-party connection's model list again: it tells a magpie
- * gateway from any other endpoint and, for magpie, refreshes what the
- * vendor says about each model and finds the new and the vanished ones.
+ * Reads a third-party connection's model list again: detects magpie and
+ * refreshes what the upstream gateway says about each model, finding new and
+ * vanished ones.
  */
 export function syncConnectionCatalog(id: string): Promise<{
   provider: UnifiedProviderPublic;

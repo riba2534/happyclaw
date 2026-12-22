@@ -104,8 +104,18 @@ export function ProviderList({
         const testing = testingId === provider.id;
         const kind = connectionKind(provider);
         const status = connectionStatus(provider);
-        const modelCount =
-          kind === 'chatgpt' ? null : effectiveProviderModels(provider).length;
+        const listedModels =
+          kind === 'chatgpt' ? null : effectiveProviderModels(provider);
+        const modelCount = listedModels?.length ?? null;
+        const listedIds = listedModels
+          ? new Set(listedModels.map((entry) => entry.id))
+          : null;
+        const newModelCount =
+          listedIds && provider.catalog?.newModels.length
+            ? provider.catalog.newModels.filter(
+                (entry) => !listedIds.has(entry.id),
+              ).length
+            : 0;
         const source = sourceText(provider);
 
         return (
@@ -142,6 +152,9 @@ export function ProviderList({
                     </span>
                   )}
                   {modelCount !== null && <span>{modelCount} 个模型</span>}
+                  {newModelCount > 0 && (
+                    <Badge variant="info">有 {newModelCount} 个新模型</Badge>
+                  )}
                   {!hasCredential(provider) && (
                     <span className="text-warning">未配置凭据</span>
                   )}

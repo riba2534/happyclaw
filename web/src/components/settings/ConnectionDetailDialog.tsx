@@ -140,11 +140,10 @@ function ConnectionDetail({
   const status = connectionStatus(provider);
 
   // ─── Catalog ───
-  // Opening a third-party connection reads its model list again: that is
-  // how an address turns out to be magpie, and how a magpie connection
-  // learns of new and vanished models. A failure here is the sync's own
-  // business (a magpie connection shows it); a refusal, such as 429 for a
-  // sync a moment ago, changes nothing.
+  // Opening a third-party connection reads its model list again: that keeps
+  // any gateway connection (magpie or standard third-party) in step with new
+  // and vanished upstream models. Failures stay on the sync state; a refusal
+  // such as 429 changes nothing.
   const syncProps = useRef({ onChanged, setNotice });
   syncProps.current = { onChanged, setNotice };
   useEffect(() => {

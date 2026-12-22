@@ -7,6 +7,7 @@ import { Switch } from '@/components/ui/switch';
 import {
   MAX_PROVIDER_MODELS,
   type ProviderCatalogPublic,
+  type ProviderGateway,
   type ProviderModelEntry,
 } from '@/lib/model-providers';
 import { formatSessionTime } from '../../lib/session-presentation';
@@ -14,6 +15,7 @@ import { errorCopy } from './model-connections';
 
 interface ConnectionCatalogProps {
   catalog: ProviderCatalogPublic;
+  gateway?: ProviderGateway | null;
   /** The connection's models: an upstream model already listed is not new. */
   listed: readonly ProviderModelEntry[];
   /** Adds the chosen upstream models to the list; true once saved. */
@@ -23,18 +25,20 @@ interface ConnectionCatalogProps {
 }
 
 /**
- * A magpie connection's catalog: when its list was last read from magpie,
- * the upstream models the connection does not offer yet (to add some or
- * all), and whether new ones join by themselves. Models magpie stopped
+ * A third-party connection's upstream model catalog: when its list was last
+ * read, the upstream models the connection does not offer yet (to add some
+ * or all), and whether new ones join by themselves. Models upstream stopped
  * listing are marked in the list itself and never removed here.
  */
 export function ConnectionCatalog({
   catalog,
+  gateway = null,
   listed,
   onAdd,
   onAutoAddChange,
   disabled,
 }: ConnectionCatalogProps) {
+  const sourceName = gateway === 'magpie' ? 'magpie' : '上游';
   const known = new Set(listed.map((entry) => entry.id));
   // The server drops what a save added, but a list saved meanwhile may
   // already hold a model the last sync still calls new.
@@ -67,10 +71,10 @@ export function ConnectionCatalog({
 
   return (
     <section
-      aria-label="magpie 模型目录"
+      aria-label={gateway === 'magpie' ? 'magpie 模型目录' : '上游模型目录'}
       className="space-y-3 rounded-lg p-3 ring-1 ring-surface-border"
     >
-      <SyncLine catalog={catalog} />
+      <SyncLine catalog={catalog} sourceName={sourceName} />
 
       {fresh.length > 0 && (
         <div className="space-y-2">
@@ -164,7 +168,7 @@ export function ConnectionCatalog({
             自动添加上游新模型
           </span>
           <span className="block text-caption leading-5 text-muted-foreground">
-            magpie
+            {sourceName}
             新增的模型自动加入列表；上游不再提供的模型只做标记，不会自动删除。
           </span>
         </label>
@@ -173,7 +177,13 @@ export function ConnectionCatalog({
   );
 }
 
-function SyncLine({ catalog }: { catalog: ProviderCatalogPublic }) {
+function SyncLine({
+  catalog,
+  sourceName,
+}: {
+  catalog: ProviderCatalogPublic;
+  sourceName: string;
+}) {
   if (catalog.error) {
     const copy = errorCopy(catalog.error.code);
     return (
@@ -201,8 +211,10 @@ function SyncLine({ catalog }: { catalog: ProviderCatalogPublic }) {
   return (
     <p className="text-caption text-muted-foreground">
       {catalog.syncedAt
-        ? `已与 magpie 同步 · ${formatSessionTime(catalog.syncedAt)}`
-        : '还没有与 magpie 同步'}
+        ? `${sourceName === 'magpie' ? '已与 magpie 同步' : '已与上游同步'} · ${formatSessionTime(catalog.syncedAt)}`
+        : sourceName === 'magpie'
+          ? '还没有与 magpie 同步'
+          : '还没有与上游同步'}
     </p>
   );
 }
