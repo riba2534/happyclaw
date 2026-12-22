@@ -2483,8 +2483,15 @@ export class StreamEventProcessor {
     usage?: any;
     skip_transcript?: boolean;
     ambient?: boolean;
+    reason?: string;
   }): void {
-    if (this.isSubAgentOwnedTask(message)) {
+    // SDK 0.3.354+ emits `unfinished_at_resume` when a resumed CLI closes a
+    // transcript task that lacked an end record and explicitly starts no
+    // follow-up turn for it; creating a completion debt would stall the turn.
+    if (
+      this.isSubAgentOwnedTask(message) ||
+      message.reason === 'unfinished_at_resume'
+    ) {
       this.backgroundDrain.markNonBlocking(message.task_id);
     }
     this.backgroundDrain.taskNotification(message.task_id);

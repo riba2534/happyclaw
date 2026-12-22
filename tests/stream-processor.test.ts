@@ -408,6 +408,31 @@ describe('StreamEventProcessor observability mapping', () => {
     });
   });
 
+  test('unfinished_at_resume task_notification emits UI event without creating completion debt', () => {
+    const { processor, outputs } = makeProcessor();
+    processor.processSystemMessage({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'orphaned-task-1',
+      tool_use_id: 'toolu_orphaned',
+      status: 'stopped',
+      reason: 'unfinished_at_resume',
+      task_type: 'local_agent',
+      summary: 'Task did not finish before resume',
+    });
+    expect(processor.getBlockingBackgroundCompletionDebtCount()).toBe(0);
+    expect(processor.getBlockingPendingSdkTaskCount()).toBe(0);
+    expect(processor.observeBackgroundResult()).toBe(true);
+    expect(
+      outputs.some(
+        (output) =>
+          output.streamEvent?.eventType === 'task_notification' &&
+          output.streamEvent.taskId === 'toolu_orphaned' &&
+          output.streamEvent.taskStatus === 'stopped',
+      ),
+    ).toBe(true);
+  });
+
   test('background tasks started inside a sub-agent never create main-Agent completion debt', () => {
     const { processor } = makeProcessor();
     // Main Agent launches a background research sub-agent.
