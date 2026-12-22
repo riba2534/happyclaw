@@ -812,24 +812,27 @@ export interface UnifiedProviderPublic {
   toolSearch: ToolSearchSetting;
   /** Whether launches turn Claude Code's tool search on. */
   toolSearchEnabled: boolean;
-  /** magpie only: the catalog sync's state and the models it found. */
+  /** Third-party connections with a synced/magpie catalog: sync state and new models. */
   catalog: ProviderCatalogPublic | null;
   customEnv: Record<string, string>;
   updatedAt: string;
 }
 
 /**
- * A third-party connection's catalog state. Every such connection is checked
- * once for a gateway (its model list says magpie); a magpie connection's
- * list is then kept in step with the gateway's (model-catalog-sync.ts).
+ * A third-party connection's catalog state. Every third-party connection with
+ * credentials and a model list endpoint is synced periodically
+ * (model-catalog-sync.ts); magpie connections are additionally detected from
+ * `magpie_label` rows.
  */
 export interface ProviderCatalogState {
-  /** magpie: new upstream models join the list by themselves. */
+  /** New upstream models join the list by themselves. */
   autoAdd?: true;
   /** When a model list was last read successfully, by a check or a sync. */
   checkedAt?: string;
-  /** When a magpie catalog sync last succeeded. */
+  /** When a catalog sync last succeeded. */
   syncedAt?: string;
+  /** Non-magpie endpoint does not expose a usable model list; backs off steeply. */
+  unsupported?: true;
   /** The last failed check or sync; cleared by a successful one. */
   error?: ProviderCatalogError;
   /** Failed attempts in a row, for the backoff. */
@@ -1762,6 +1765,7 @@ function normalizeCatalogState(raw: unknown): ProviderCatalogState | undefined {
   if (checkedAt) state.checkedAt = checkedAt;
   const syncedAt = normalizeIsoTime(record.syncedAt);
   if (syncedAt) state.syncedAt = syncedAt;
+  if (record.unsupported === true) state.unsupported = true;
   const error =
     record.error && typeof record.error === 'object'
       ? (record.error as Record<string, unknown>)
@@ -3138,14 +3142,25 @@ export function updateProviderSecrets(
       : undefined;
   }
   // The last test vouched for the old credential.
+  const thirdPartyCredentialChanged =
+    current.anthropicAuthToken !== updated.anthropicAuthToken ||
+    current.anthropicApiKey !== updated.anthropicApiKey;
   if (
     claudeGrantChanged ||
-    current.anthropicAuthToken !== updated.anthropicAuthToken ||
-    current.anthropicApiKey !== updated.anthropicApiKey ||
+    thirdPartyCredentialChanged ||
     !!secrets.codexOAuthCredentials ||
     !!secrets.clearCodexOAuthCredentials
   ) {
     delete updated.lastTest;
+  }
+  // A new third-party credential lifts any earlier catalog sync failure backoff.
+  if (thirdPartyCredentialChanged && updated.catalog) {
+    const nextCatalog: ProviderCatalogState = { ...updated.catalog };
+    delete nextCatalog.failures;
+    delete nextCatalog.retryAt;
+    delete nextCatalog.error;
+    delete nextCatalog.unsupported;
+    updated.catalog = normalizeCatalogState(nextCatalog);
   }
 
   state.providers[idx] = updated;
@@ -3530,7 +3545,11 @@ export function toPublicProvider(
     toolSearch: provider.toolSearch ?? 'default',
     toolSearchEnabled: providerToolSearchEnabled(provider),
     catalog:
-      provider.gateway === 'magpie'
+      provider.type === 'third_party' &&
+      !isCodexGatewayProvider(provider) &&
+      (provider.gateway === 'magpie' ||
+        !!provider.catalog?.syncedAt ||
+        (provider.catalog?.newModels?.length ?? 0) > 0)
         ? {
             autoAdd: provider.catalog?.autoAdd === true,
             syncedAt: provider.catalog?.syncedAt ?? null,

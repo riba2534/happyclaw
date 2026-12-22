@@ -426,6 +426,24 @@ describe('upstream errors', () => {
 
 describe('model capabilities', () => {
   test('known models carry their window and efforts', () => {
+    expect(modelCapabilities('claude-opus-5-6')).toMatchObject({
+      name: 'Opus 5.6',
+      contextWindow: 1_000_000,
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      defaultEffort: 'medium',
+    });
+    expect(modelCapabilities('claude-sonnet-5-6')).toMatchObject({
+      name: 'Sonnet 5.6',
+      contextWindow: 1_000_000,
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      defaultEffort: 'medium',
+    });
+    expect(modelCapabilities('claude-fable-5-2')).toMatchObject({
+      name: 'Fable 5.2',
+      contextWindow: 1_000_000,
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      defaultEffort: 'medium',
+    });
     expect(modelCapabilities('claude-opus-5-5')).toMatchObject({
       name: 'Opus 5.5',
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
@@ -449,6 +467,10 @@ describe('model capabilities', () => {
         0,
       );
     }
+    expect(modelCapabilities('opus')?.id).toBe('anthropic/claude-opus-5-6');
+    expect(modelCapabilities('sonnet')?.id).toBe('anthropic/claude-sonnet-5-6');
+    expect(modelCapabilities('fable')?.id).toBe('anthropic/claude-fable-5-2');
+    expect(modelCapabilities('default')?.id).toBe('anthropic/claude-opus-5-6');
     expect(modelCapabilities('z-ai/glm-5.3')?.id).toBe('z-ai/glm-5.3');
     expect(modelCapabilities('deepseek/deepseek-v4-pro')).not.toBeNull();
   });

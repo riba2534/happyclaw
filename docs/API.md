@@ -1142,8 +1142,8 @@ Provider（模型连接：一份凭据和一个端点，提供一组模型）：
   凭据、`ANTHROPIC_CUSTOM_HEADERS` 或轻量后台模型变更后清空）、`gateway`
   （`'magpie' | null`，见下）、`toolSearch`（`'on' | 'off' | 'default'`）、
   `toolSearchEnabled`（启动是否开启 Claude Code 的工具搜索：`default` 对 magpie 为开，
-  其余为关）和 `catalog`（只对 magpie 连接非空：
-  `{ autoAdd, syncedAt, error, newModels }`）。
+  其余为关）和 `catalog`（对 magpie 连接以及已成功同步或有待选新模型的
+  第三方连接非空：`{ autoAdd, syncedAt, error, newModels }`）。
   创建请求可带 `models`（条目同上，`upstreamMissingSince` 除外）、`roles`（指向不在列表里的模型时丢弃）、`presetId`（未知预设
   400）、`gateway: 'magpie'`（创建前的模型发现识别出 magpie 时由 Web 带上）、
   `toolSearch` 和 `catalogAutoAdd`，`models` 不含 `anthropicModel` 时把它加在最前，超过 100 个模型返回 400；模型名
@@ -1241,19 +1241,20 @@ Provider（模型连接：一份凭据和一个端点，提供一组模型）：
   `catalog`；失败仍为 200
   `{ ok: false, code, status, message }`：列表地址 404 为 `ENDPOINT_NOT_FOUND`，
   返回内容不是模型列表为 `UNKNOWN`
-- `POST /api/config/claude/providers/:id/catalog/sync`，打开连接详情时调用。未检测过的
-  第三方连接读一次模型列表，带 `magpie_label` 就标记为 magpie；magpie 连接同步目录：
+- `POST /api/config/claude/providers/:id/catalog/sync`，打开连接详情时调用。所有带
+  凭据的第三方连接都会同步上游模型目录（列表带 `magpie_label` 同时标记为 magpie）：
   已有模型的显示名、最大输出、供应商总是更新，上下文长度和档位只在当前值为空或等于上次
-  同步写入的值时更新（从未同步过、档位是添加向导为未知模型填满的全部五档时也更新）；上游不再
-  提供的模型记下时间、不删除，重新出现时清除；第一次同步之后
-  上游新出现的模型在 `catalogAutoAdd` 开启时加入列表（受 100 个上限约束，放不下的留在
-  `newModels`），否则记入 `newModels` 等管理员挑选。只改模型元数据，不停 Runner、不清会话。
+  同步写入的值时更新（从未同步过、档位是添加向导为未知模型填满的全部五档时也更新，保留
+  管理员配置的 `defaultEffort`）；上游不再提供的模型记下时间、不删除，重新出现时清除；
+  第一次同步之后上游新出现的模型补齐内置能力表建议的上下文长度与后缀档位，在
+  `catalogAutoAdd` 开启时加入列表（受 100 个上限约束，放不下的留在 `newModels`），否则
+  记入 `newModels` 等管理员挑选。只改模型元数据，不停 Runner、不清会话。
   响应 `{ provider, result }`，`result` 为
-  `{ ok: true, gateway, added, newModels, missing, skipped? }`（`skipped: 'recent'` 表示 60 秒内刚同步过，`'checked'` 表示已
-  检测过且不是 magpie，均未请求上游）或 `{ ok: false, code, message }`；官方与 ChatGPT
+  `{ ok: true, gateway, added, newModels, missing, skipped? }`（`skipped: 'recent'` 表示 60 秒内刚同步过，`'unsupported'` 表示非 magpie 端点不支持模型列表且仍在退避期，均未请求上游）或 `{ ok: false, code, message }`；官方与 ChatGPT
   订阅连接返回 400 `{ code: 'CATALOG_UNSUPPORTED' }`。需要请求上游时与测试共用每分钟限额。
-  宿主另有定时同步：启动 2 分钟后开始，每 15 分钟检查一次，magpie 连接每 6 小时同步，
-  其余第三方连接只检测一次；失败按 15 分钟起翻倍、最长 24 小时退避
+  宿主另有定时同步：启动 2 分钟后开始，每 15 分钟检查一次，所有第三方连接每 6 小时同步；
+  瞬时失败按 15 分钟起翻倍、最长 24 小时退避，非 magpie 端点 404/405/501/非列表/空列表
+  按 6 小时起翻倍、最长 7 天退避
 - `GET /api/config/claude/providers/:id/impact`，返回
   `{ activeRunners, stoppedRunners }`：正在使用该连接的 Runner 数，以及修改其
   协议字段（端点、密钥、认证方式、默认模型、环境变量）时实际会停掉的 Runner 数

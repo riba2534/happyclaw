@@ -79,4 +79,70 @@ describe('mergeCatalogModels', () => {
     expect(merged.newModels.map((entry) => entry.id)).toEqual(['new-2']);
     expect(merged.models).toHaveLength(100);
   });
+
+  test('sparse third-party gateways keep admin defaultEffort and fill registry defaults for new models', () => {
+    const first = mergeCatalogModels({
+      models: [
+        {
+          id: 'claude-opus-5-5',
+          contextWindow: 500_000,
+          defaultEffort: 'high',
+        },
+      ],
+      discovered: [
+        { id: 'claude-opus-5-5', vendor: 'anthropic' },
+        { id: 'claude-opus-5-6', vendor: 'anthropic' },
+        { id: 'grok-4.20-high', vendor: 'xai' },
+      ],
+      previous: { knownIds: ['claude-opus-5-5'] },
+      autoAdd: true,
+      now: NOW,
+    });
+    expect(first.models[0]).toMatchObject({
+      id: 'claude-opus-5-5',
+      contextWindow: 500_000,
+      defaultEffort: 'high',
+      vendor: 'anthropic',
+    });
+    expect(first.added).toEqual(['claude-opus-5-6', 'grok-4.20-high']);
+    expect(first.models[1]).toMatchObject({
+      id: 'claude-opus-5-6',
+      contextWindow: 1_000_000,
+      vendor: 'anthropic',
+    });
+    expect(first.models[1].synced).toBeUndefined();
+    expect(first.models[2]).toMatchObject({
+      id: 'grok-4.20-high',
+      contextWindow: 1_000_000,
+      efforts: ['high'],
+      vendor: 'xai',
+    });
+
+    // A subsequent sparse sync preserves the prefilled 1M window and defaultEffort.
+    const second = mergeCatalogModels({
+      models: first.models,
+      discovered: [
+        { id: 'claude-opus-5-5', vendor: 'anthropic' },
+        { id: 'claude-opus-5-6', vendor: 'anthropic' },
+        { id: 'grok-4.20-high', vendor: 'xai' },
+      ],
+      previous: { knownIds: first.knownIds },
+      autoAdd: true,
+      now: '2026-11-16T00:00:00.000Z',
+    });
+    expect(second.models[0].defaultEffort).toBe('high');
+    expect(second.models[1].contextWindow).toBe(1_000_000);
+    expect(second.models[2].efforts).toEqual(['high']);
+
+    // An explicit empty effort list from upstream still clears incompatible defaultEffort.
+    const third = mergeCatalogModels({
+      models: [{ id: 'claude-opus-5-5', defaultEffort: 'high' }],
+      discovered: [{ id: 'claude-opus-5-5', efforts: [] }],
+      previous: { knownIds: ['claude-opus-5-5'] },
+      autoAdd: false,
+      now: NOW,
+    });
+    expect(third.models[0].efforts).toEqual([]);
+    expect(third.models[0].defaultEffort).toBeUndefined();
+  });
 });

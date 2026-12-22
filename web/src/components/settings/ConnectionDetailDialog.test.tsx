@@ -1145,11 +1145,66 @@ describe('magpie catalog', () => {
     );
   });
 
-  test('a connection that is not magpie has no catalog', async () => {
+  test('a non-magpie connection without a synced catalog renders no catalog section', async () => {
     refuseSync();
     await render(legacyProvider);
     expect(document.querySelector('[aria-label="magpie 模型目录"]')).toBeNull();
+    expect(document.querySelector('[aria-label="上游模型目录"]')).toBeNull();
     expect(text()).not.toContain('自动添加上游新模型');
+  });
+
+  test('a synced non-magpie third-party gateway shows upstream catalog, new models, and auto-add', async () => {
+    refuseSync();
+    const relay = makeProvider({
+      id: 'aster',
+      name: 'AsterGate',
+      anthropicBaseUrl: 'https://aster.example.test',
+      anthropicModel: 'claude-opus-5-5',
+      models: [{ id: 'claude-opus-5-5', contextWindow: 1_000_000 }],
+      catalog: {
+        autoAdd: false,
+        syncedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        error: null,
+        newModels: [
+          {
+            id: 'claude-opus-5-6',
+            contextWindow: 1_000_000,
+            vendor: 'anthropic',
+          },
+        ],
+      },
+    });
+    await render(relay);
+    expect(
+      document.querySelector('[aria-label="上游模型目录"]'),
+    ).not.toBeNull();
+    expect(text()).toContain('已与上游同步 · 10 分钟前');
+    expect(text()).toContain('上游有 1 个新模型');
+
+    await click(button('全部添加'));
+    await flush();
+    expect(mocks.patch).toHaveBeenLastCalledWith(
+      `${PROVIDERS}/aster`,
+      {
+        models: [
+          { id: 'claude-opus-5-5', contextWindow: 1_000_000 },
+          {
+            id: 'claude-opus-5-6',
+            contextWindow: 1_000_000,
+            vendor: 'anthropic',
+          },
+        ],
+      },
+      120_000,
+    );
+
+    await click(document.querySelector('#catalog-auto-add'));
+    await flush();
+    expect(mocks.patch).toHaveBeenLastCalledWith(
+      `${PROVIDERS}/aster`,
+      { catalogAutoAdd: true },
+      120_000,
+    );
   });
 
   test('a refusal to leave a magpie connection without models is named', async () => {

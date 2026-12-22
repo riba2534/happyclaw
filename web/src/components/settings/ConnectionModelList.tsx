@@ -209,9 +209,10 @@ export function ConnectionModelList({
 
   return (
     <div className="space-y-3">
-      {provider.gateway === 'magpie' && provider.catalog && (
+      {provider.catalog && (
         <ConnectionCatalog
           catalog={provider.catalog}
+          gateway={provider.gateway}
           listed={models}
           onAdd={addUpstream}
           onAutoAddChange={(next) => void setAutoAdd(next)}

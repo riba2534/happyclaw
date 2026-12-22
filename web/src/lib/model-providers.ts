@@ -729,7 +729,7 @@ export interface ProviderCatalogError {
   at: string;
 }
 
-/** A magpie connection's catalog as the API shows it. */
+/** A third-party connection's catalog as the API shows it. */
 export interface ProviderCatalogPublic {
   /** New upstream models join the list by themselves. */
   autoAdd: boolean;
@@ -749,8 +749,8 @@ export type CatalogSyncResult =
       added: string[];
       newModels: string[];
       missing: string[];
-      /** Nothing was read: synced moments ago, or a checked non-gateway. */
-      skipped?: 'recent' | 'checked';
+      /** Nothing was read: synced moments ago, or endpoint is in unsupported backoff. */
+      skipped?: 'recent' | 'checked' | 'unsupported';
     }
   | { ok: false; code: ProviderErrorCode; message: string };
 
@@ -1619,6 +1619,30 @@ const MODEL_CAPABILITY_ENTRIES: readonly ModelCapabilityEntry[] = [
     defaultEffort: 'medium',
   },
   {
+    id: 'anthropic/claude-opus-5-6',
+    aliases: ['claude-opus-5-6'],
+    name: 'Opus 5.6',
+    contextWindow: 1_000_000,
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultEffort: 'medium',
+  },
+  {
+    id: 'anthropic/claude-sonnet-5-6',
+    aliases: ['claude-sonnet-5-6'],
+    name: 'Sonnet 5.6',
+    contextWindow: 1_000_000,
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultEffort: 'medium',
+  },
+  {
+    id: 'anthropic/claude-fable-5-2',
+    aliases: ['claude-fable-5-2'],
+    name: 'Fable 5.2',
+    contextWindow: 1_000_000,
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultEffort: 'medium',
+  },
+  {
     id: 'anthropic/claude-opus-5-5',
     aliases: ['claude-opus-5-5'],
     name: 'Opus 5.5',
@@ -2280,11 +2304,11 @@ const MODEL_CAPABILITY_ENTRIES: readonly ModelCapabilityEntry[] = [
  * efforts and window, so it reads like Opus.
  */
 const CLAUDE_CODE_ALIASES: Record<string, string> = {
-  default: 'claude-opus-5-5',
-  opus: 'claude-opus-5-5',
-  sonnet: 'claude-sonnet-5-5',
+  default: 'claude-opus-5-6',
+  opus: 'claude-opus-5-6',
+  sonnet: 'claude-sonnet-5-6',
   haiku: 'claude-haiku-5-5',
-  fable: 'claude-fable-5-1',
+  fable: 'claude-fable-5-2',
 };
 
 let capabilityIndex: Map<string, ModelCapabilityEntry> | null = null;

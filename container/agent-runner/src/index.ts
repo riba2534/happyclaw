@@ -3702,6 +3702,8 @@ async function runQueryAttempt(
         const handled = processor.processSystemMessage(sys);
         if (
           sys.subtype === 'background_tasks_changed' ||
+          (sys.subtype === 'task_notification' &&
+            sys.reason === 'unfinished_at_resume') ||
           (sys.subtype === 'session_state_changed' && sys.state === 'idle')
         ) {
           scheduleBackgroundResultCompletion();

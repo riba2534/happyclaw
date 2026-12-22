@@ -207,4 +207,26 @@ describe('模型连接 list', () => {
     await flush();
     expect(mocks.del).not.toHaveBeenCalled();
   });
+
+  test('shows a new-models badge when upstream catalog discovered unadded models', async () => {
+    const syncedRelay = makeProvider({
+      ...relay,
+      catalog: {
+        autoAdd: false,
+        syncedAt: '2026-12-01T00:00:00.000Z',
+        error: null,
+        newModels: [
+          { id: 'relay-a' },
+          { id: 'claude-opus-5-6', contextWindow: 1_000_000 },
+          { id: 'claude-sonnet-5-6', contextWindow: 1_000_000 },
+        ],
+      },
+    });
+    mocks.get.mockImplementation(async (path: string) => {
+      if (path === PROVIDERS) return { providers: [syncedRelay] };
+      throw new Error(`unexpected GET ${path}`);
+    });
+    await render();
+    expect(text()).toContain('有 2 个新模型');
+  });
 });
