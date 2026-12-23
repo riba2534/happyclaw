@@ -179,6 +179,11 @@ import {
   writeUsageBaseline,
 } from './usage-baseline-store.js';
 import {
+  buildContextUsageFingerprint,
+  readContextUsageCache,
+  writeContextUsageCache,
+} from './context-usage-cache.js';
+import {
   AssistantUsageCollector,
   type AssistantUsageBatch,
   type UsageFlushBoundary,
@@ -3349,26 +3354,66 @@ async function runQueryAttempt(
     let contextAuditStarted = false;
     const publishContextAudit = async (
       pluginWarnings: string[],
+      initMessage: unknown,
     ): Promise<void> => {
       let contextUsage: SDKControlGetContextUsageResponse | undefined;
-      try {
-        contextUsage = await runSdkControlWithTimeout(
-          'getContextUsage',
-          () => q.getContextUsage(),
-          SDK_CONTEXT_USAGE_TIMEOUT_MS,
+      const cacheSessionId = newSessionId ?? sessionId;
+      const transcriptDir = resolveTranscriptDir();
+      const fingerprint = buildContextUsageFingerprint({
+        model: queryModelRuntime.model,
+        initMessage,
+        contextAuditBase,
+        promptAudit,
+        attachmentPassDisabled: isClaudeAttachmentPassDisabled(),
+      });
+      const forceRefresh = process.env.HAPPYCLAW_CONTEXT_AUDIT_FORCE === '1';
+      if (!forceRefresh && cacheSessionId) {
+        const cached = readContextUsageCache(
+          transcriptDir,
+          cacheSessionId,
+          fingerprint,
         );
-        if (contextUsage.skills) {
+        if (cached) {
+          contextUsage = cached;
           log(
-            `Skills: ${contextUsage.skills.includedSkills}/${contextUsage.skills.totalSkills} loaded, ${contextUsage.skills.tokens} tokens`,
+            `[context-audit] reused cached contextUsage for ${cacheSessionId.slice(0, 8)} (fp=${fingerprint.slice(0, 8)})`,
           );
         }
-        log(
-          `Context: ${contextUsage.totalTokens}/${contextUsage.maxTokens} tokens (${contextUsage.percentage.toFixed(1)}%)`,
-        );
-      } catch (ctxErr) {
-        log(
-          `[debug] getContextUsage failed: ${ctxErr instanceof Error ? ctxErr.message : String(ctxErr)}`,
-        );
+      }
+      if (!contextUsage) {
+        try {
+          contextUsage = await runSdkControlWithTimeout(
+            'getContextUsage',
+            () => q.getContextUsage(),
+            SDK_CONTEXT_USAGE_TIMEOUT_MS,
+          );
+          if (cacheSessionId) {
+            try {
+              writeContextUsageCache(
+                transcriptDir,
+                cacheSessionId,
+                fingerprint,
+                contextUsage,
+              );
+            } catch (cacheErr) {
+              logWarn(
+                `[context-audit] failed to persist contextUsage cache: ${cacheErr instanceof Error ? cacheErr.message : String(cacheErr)}`,
+              );
+            }
+          }
+          if (contextUsage.skills) {
+            log(
+              `Skills: ${contextUsage.skills.includedSkills}/${contextUsage.skills.totalSkills} loaded, ${contextUsage.skills.tokens} tokens`,
+            );
+          }
+          log(
+            `Context: ${contextUsage.totalTokens}/${contextUsage.maxTokens} tokens (${contextUsage.percentage.toFixed(1)}%)`,
+          );
+        } catch (ctxErr) {
+          log(
+            `[debug] getContextUsage failed: ${ctxErr instanceof Error ? ctxErr.message : String(ctxErr)}`,
+          );
+        }
       }
       // The query may have ended while the control request was in flight;
       // its frames would then be correlated with a later query.
@@ -4036,7 +4081,7 @@ async function runQueryAttempt(
         // so it runs in the background.
         if (!contextAuditStarted) {
           contextAuditStarted = true;
-          publishContextAudit(pluginLoadWarnings(message)).catch(
+          publishContextAudit(pluginLoadWarnings(message), message).catch(
             (err: unknown) =>
               logWarn(
                 `Context audit failed: ${err instanceof Error ? err.message : String(err)}`,
