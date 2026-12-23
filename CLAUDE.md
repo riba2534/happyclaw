@@ -265,7 +265,8 @@ Web UI 约定：
   等后台 shell 退出。显式停止后（包括先 steer 再停止）3 秒仍有主 Agent 直接启动的子 Agent
   （任务类型 `local_agent`、`remote_agent`、`in_process_teammate`、`local_workflow`）未结清时
   `close()` 兜底；shell、监视器、MCP 任务、未知类型和嵌套子 Agent 不计入。CLI 里已排队后续
-  输入时立即 `close()`。
+  输入时立即 `close()`。被打断的若是自动化的一轮，它的运行在 Runner 确认中断时就
+  结束（插话记为 `interrupted`，显式停止记为 `cancelled`），不等暖 Runner 退出。
 - `CONTAINER_TIMEOUT` 是 Runner 的无输出看门狗：每次有输出都重新计时，超过它（再加 15 秒
   关闭宽限）仍没有任何输出才判定超时，不是单次运行的总时长上限；`IDLE_TIMEOUT` 控制暖
   Runner 的空闲保留时间。
