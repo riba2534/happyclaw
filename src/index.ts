@@ -544,6 +544,7 @@ import {
   isAutomationRunSilenced,
   createAutomationRuntimeDeps,
   deriveAutomationActor,
+  endsBeforeUsageLimitReset,
   handleAutomationIpc,
   isAutomationIpcType,
   isLegacyTaskIpcType,
@@ -2579,6 +2580,9 @@ function usageLimitParkedMessageIds(
  * Put an input waiting for a usage-limit reset back in its lane's durable
  * queue, where it stays visible, editable, reorderable and cancellable until
  * the resume timer releases it, and tell its channel once when it continues.
+ * With `runEnds` all that is parked is the input of an automation run the
+ * scheduler is about to end instead of letting it wait: nothing continues, so
+ * the channel is not told it does. The run's own failure notice covers it.
  * Returns the note for the input's streaming card.
  */
 function parkInputForUsageLimitWait(input: {
@@ -2586,6 +2590,7 @@ function parkInputForUsageLimitWait(input: {
   agentId: string;
   inputId: string;
   messageIds: readonly string[];
+  runEnds: boolean;
   replySourceImJid: string | null;
   turnScope: string;
   presentation: 'native' | 'default';
@@ -2603,6 +2608,8 @@ function parkInputForUsageLimitWait(input: {
   broadcastFollowUpUpdate(input.laneJid);
   armUsageLimitResume(wait);
   broadcastUsageLimitWait(input.laneJid, wait);
+  const resumeTime = formatUsageLimitResumeTime(wait.resumeAt);
+  if (input.runEnds) return `额度用尽，预计 ${resumeTime} 恢复`;
   if (input.replySourceImJid) {
     // Keyed by the input: later waits of the same input send nothing.
     void deliverTerminalFailureNotice({
@@ -2621,7 +2628,7 @@ function parkInputForUsageLimitWait(input: {
       ),
     );
   }
-  return `额度用尽，预计 ${formatUsageLimitResumeTime(wait.resumeAt)} 自动继续`;
+  return `额度用尽，预计 ${resumeTime} 自动继续`;
 }
 
 /**
@@ -13839,18 +13846,26 @@ async function processAgentConversation(
           !healthyAgentCompletedInputTurns.has(providerFailureInputId);
         if (output.providerUsageLimitResumeAt !== undefined) {
           parkedForUsageLimitWait = true;
+          const parkedRunId = automationTurns.runOf(providerFailureInputId);
           // The input waits in the durable queue; its run is not over.
           automationTurns.forget(providerFailureInputId);
           await clearAgentProcessingIndicatorForInput(providerFailureInputId);
+          const parkedMessageIds = usageLimitParkedMessageIds(
+            virtualChatJid,
+            output,
+            missedMessages,
+          );
           agentUsageLimitWaitNote = parkInputForUsageLimitWait({
             laneJid: virtualChatJid,
             agentId,
             inputId: parkedInputMessageId,
-            messageIds: usageLimitParkedMessageIds(
-              virtualChatJid,
-              output,
-              missedMessages,
-            ),
+            messageIds: parkedMessageIds,
+            runEnds:
+              parkedMessageIds.length === 1 &&
+              endsBeforeUsageLimitReset(
+                parkedRunId,
+                new Date(output.providerUsageLimitResumeAt).toISOString(),
+              ),
             replySourceImJid: replySourceImJid ?? null,
             turnScope: channelTurnScope(effectiveGroup.folder, agentId),
             presentation:

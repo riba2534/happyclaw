@@ -58,6 +58,7 @@ import {
   storeMessageDirect,
 } from './db.js';
 import { resolveInputChannelReplySource } from './channel-reply-source.js';
+import { getUsageLimitWait } from './runtime-state-store.js';
 import { canExecuteOnHost } from './host-execution-policy.js';
 import { getChannelType } from './im-channel.js';
 import { logger } from './logger.js';
@@ -503,6 +504,11 @@ export function createAutomationRuntimeDeps(
         group: session.group,
         session: session.agent,
       });
+    },
+
+    usageLimitResumeAt(sessionJid) {
+      const wait = getUsageLimitWait(sessionJid);
+      return wait?.state === 'waiting' ? wait.resumeAt : null;
     },
 
     async cancelAutomationInput({ sessionJid, inputMessageId }) {

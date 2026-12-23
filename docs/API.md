@@ -217,7 +217,8 @@ active 的 admin 可以为自己创建只读访客（`role=guest`），并授权
 3 次、单次不超过 7 天，超出则按原方式失败；新消息、`send_now`（`promote`）立即结束
 等待并与排队输入合批，`/break`、取消最后一条排队输入、停止、`/clear`、`/fresh`、删除
 工作区或会话取消等待。来源是 IM 的输入在开始等待时收到一条说明（同一输入只发一次）。
-自动化的输入与其他输入一样留在队列里等待，运行保持 `queued`。
+自动化的输入与其他输入一样留在队列里等待，运行保持 `queued`；重置晚于下一次触发时
+（那次触发会被跳过），运行记为 `failed` 并撤回输入，之后每次到点再试。
 
 `model-selection` 以 `agentId`（GET 查询参数、PUT 请求体）指定 Runtime Session，必填，
 缺失时 400 `{ "code": "session_required" }`；`context-usage`、`messages`、`reset-session`

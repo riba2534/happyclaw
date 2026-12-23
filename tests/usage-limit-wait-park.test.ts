@@ -18,6 +18,10 @@ import {
   vi,
 } from 'vitest';
 
+import {
+  AutomationTurnTracker,
+  setAutomationRuntimeService,
+} from '../src/automation-run-ledger.js';
 import { parseChannelAddress } from '../src/channel-address.js';
 import { resolveContainerOutputInputTurnId } from '../src/channel-output-correlation.js';
 import { getChannelType } from '../src/im-channel.js';
@@ -340,6 +344,48 @@ describe('the session loop honours a waiting lane', () => {
   );
 });
 
+/** What handleAgentOutput reads when a provider failure reaches it. */
+function outputGlobals(
+  l: ReturnType<typeof lane>,
+  missedMessages: ReturnType<typeof db.getMessagesSince>,
+): void {
+  Object.assign(l.g, {
+    chatJid: l.chatJid,
+    virtualChatJid: l.jid,
+    virtualJid: l.jid,
+    agentId: l.agentId,
+    group: { name: 'Wait lane' },
+    effectiveGroup: { folder: 'wait-lane' },
+    lastProcessed: missedMessages[0],
+    missedMessages,
+    interactionMode: 'assistant',
+    replySourceImJid: null,
+    steeringTransitions: { shouldSuppressOutput: () => false },
+    takeRecallStop: () => undefined,
+    agentRecallSuppression: false,
+    agentRecalledInputIds: new Set(),
+    activateAgentProjectionForInput: vi.fn(async () => {}),
+    resolveContainerOutputInputTurnId,
+    isProviderQuotaControlOutput: () => false,
+    bindRunnerActiveIpcCoverage: vi.fn(),
+    resolveProviderFailureClass: () => 'quota',
+    rollbackIdleAgentCardReservation: vi.fn(),
+    admittedWarmAgentInputs: new Map(),
+    clearAgentProcessingIndicatorForInput: vi.fn(async () => {}),
+    channelTurnScope: (folder: string, agentId?: string) =>
+      `${folder}:${agentId ?? ''}`,
+    resetIdleTimer: vi.fn(),
+    agentProviderFailoverPending: false,
+    retryUnfinishedTurn: true,
+    parkedForUsageLimitWait: false,
+    agentUsageLimitWaitNote: null,
+  });
+  l.g.queue.markRunnerActivity = vi.fn();
+  l.g.queue.markRunnerBackgroundHold = vi.fn();
+  l.g.queue.markRunnerServingQuery = vi.fn();
+  l.runtime.install('handleAgentOutput', 'processAgentConversation');
+}
+
 describe('a provider failure that waits parks the input', () => {
   function outputRuntime() {
     const l = lane();
@@ -351,41 +397,7 @@ describe('a provider failure that waits parks the input', () => {
       l.jid,
       l.g.lastCommittedCursor[l.jid],
     );
-    Object.assign(l.g, {
-      chatJid: l.chatJid,
-      virtualChatJid: l.jid,
-      virtualJid: l.jid,
-      agentId: l.agentId,
-      group: { name: 'Wait lane' },
-      effectiveGroup: { folder: 'wait-lane' },
-      lastProcessed: missedMessages[0],
-      missedMessages,
-      interactionMode: 'assistant',
-      replySourceImJid: null,
-      steeringTransitions: { shouldSuppressOutput: () => false },
-      takeRecallStop: () => undefined,
-      agentRecallSuppression: false,
-      agentRecalledInputIds: new Set(),
-      activateAgentProjectionForInput: vi.fn(async () => {}),
-      resolveContainerOutputInputTurnId,
-      isProviderQuotaControlOutput: () => false,
-      bindRunnerActiveIpcCoverage: vi.fn(),
-      resolveProviderFailureClass: () => 'quota',
-      rollbackIdleAgentCardReservation: vi.fn(),
-      admittedWarmAgentInputs: new Map(),
-      clearAgentProcessingIndicatorForInput: vi.fn(async () => {}),
-      channelTurnScope: (folder: string, agentId?: string) =>
-        `${folder}:${agentId ?? ''}`,
-      resetIdleTimer: vi.fn(),
-      agentProviderFailoverPending: false,
-      retryUnfinishedTurn: true,
-      parkedForUsageLimitWait: false,
-      agentUsageLimitWaitNote: null,
-    });
-    l.g.queue.markRunnerActivity = vi.fn();
-    l.g.queue.markRunnerBackgroundHold = vi.fn();
-    l.g.queue.markRunnerServingQuery = vi.fn();
-    l.runtime.install('handleAgentOutput', 'processAgentConversation');
+    outputGlobals(l, missedMessages);
     return { ...l, emit: l.g.handleAgentOutput };
   }
 
@@ -443,6 +455,83 @@ describe('a provider failure that waits parks the input', () => {
       expect(run.g.runVerdict()).toBe(false);
     },
   );
+});
+
+describe('an automation run that hits the limit on an IM route', () => {
+  /** The run's input is the last of its lane; the scheduler's rule is `ends`. */
+  async function hitLimit(ends: boolean, backlog = false) {
+    const l = lane();
+    l.inbound('m1');
+    l.answeredThrough('m1');
+    l.automationInput('run-input');
+    if (backlog) l.inbound('m2');
+    const missedMessages = db
+      .getMessagesSince(l.jid, l.g.lastCommittedCursor[l.jid])
+      .slice(0, 1);
+    const runId = `run-of-${l.jid}`;
+    const sink = {
+      onRunInputStarted: vi.fn(),
+      onRunInputSettled: vi.fn(),
+      endsBeforeUsageLimitReset: vi.fn(() => ends),
+    };
+    setAutomationRuntimeService({
+      runSink: sink,
+    } as unknown as Parameters<typeof setAutomationRuntimeService>[0]);
+    const automationTurns = new AutomationTurnTracker();
+    automationTurns.remember('run-input', [
+      { source_kind: 'automation_prompt', automation_run_id: runId },
+    ]);
+    outputGlobals(l, missedMessages);
+    Object.assign(l.g, {
+      automationTurns,
+      replySourceImJid: 'telegram:1',
+      deliverTerminalFailureNotice: vi.fn(async () => {}),
+    });
+    const resumeAt = LATER();
+    store.reserveUsageLimitWait({
+      scopeKey: l.jid,
+      inputKey: 'run-input',
+      resetAt: resumeAt,
+      resumeAt,
+      maxWaits: 3,
+    });
+    await l.g.handleAgentOutput({
+      status: 'error',
+      result: null,
+      error: 'usage limit',
+      inputTurnId: 'run-input',
+      providerFailure: true,
+      providerFailureTerminal: false,
+      providerUsageLimitResumeAt: Date.parse(resumeAt),
+    });
+    // Parked either way: ending the run and withdrawing it is the scheduler's.
+    expect(l.queued()[0]).toEqual(['run-input', 'usage-limit:run-input']);
+    expect(sink.onRunInputSettled).not.toHaveBeenCalled();
+    return { g: l.g, sink, runId, resumeAt };
+  }
+  afterEach(() => setAutomationRuntimeService(null));
+
+  test('is announced as continuing when the run waits for the reset', async () => {
+    const { g, sink, runId, resumeAt } = await hitLimit(false);
+    expect(sink.endsBeforeUsageLimitReset).toHaveBeenCalledWith(
+      runId,
+      resumeAt,
+    );
+    expect(g.deliverTerminalFailureNotice).toHaveBeenCalledTimes(1);
+    expect(g.agentUsageLimitWaitNote).toMatch(/自动继续$/);
+  });
+
+  test('is not when the run ends before the next fire instead', async () => {
+    const { g } = await hitLimit(true);
+    expect(g.deliverTerminalFailureNotice).not.toHaveBeenCalled();
+    expect(g.agentUsageLimitWaitNote).toMatch(/^额度用尽，预计 .+ 恢复$/);
+  });
+
+  test('still is when a message waits with it', async () => {
+    const { g } = await hitLimit(true, true);
+    expect(g.deliverTerminalFailureNotice).toHaveBeenCalledTimes(1);
+    expect(g.agentUsageLimitWaitNote).toMatch(/自动继续$/);
+  });
 });
 
 describe('every way out of a wait reaches it', () => {

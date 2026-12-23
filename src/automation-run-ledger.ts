@@ -124,6 +124,19 @@ export function isAutomationRunSilenced(runId: string | null): boolean {
   }
 }
 
+/** The scheduler ends the run instead of letting it wait until `resumeAt`. */
+export function endsBeforeUsageLimitReset(
+  runId: string | null,
+  resumeAt: string,
+): boolean {
+  if (!runId || !automationService) return false;
+  try {
+    return automationService.runSink.endsBeforeUsageLimitReset(runId, resumeAt);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A reset (/clear, /fresh) skips every input of these lanes: their runs end
  * as cancelled, whether still queued or executing.

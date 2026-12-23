@@ -31,6 +31,7 @@ vi.mock('../src/logger.js', () => ({
 const db = await import('../src/db.js');
 const runtime = await import('../src/automation-runtime.js');
 const ledger = await import('../src/automation-run-ledger.js');
+const runtimeState = await import('../src/runtime-state-store.js');
 const { selectChannelReplyBatch, resolveBatchChannelReplySource } =
   await import('../src/channel-reply-source.js');
 const { AgentBuilderTurnRegistry, agentBuilderTurnScope } =
@@ -202,6 +203,23 @@ async function inject(
     contextSuffix: '\n[自动化运行上下文]\n- 本次运行 id: ' + runId,
   });
 }
+
+test('a session waits for a usage-limit reset until its input goes on', () => {
+  const deps = runtime.createAutomationRuntimeDeps(hooks());
+  expect(deps.usageLimitResumeAt(SESSION)).toBeNull();
+  const resumeAt = '2026-12-18T20:01:00.000Z';
+  runtimeState.reserveUsageLimitWait({
+    scopeKey: SESSION,
+    inputKey: 'input',
+    resetAt: '2026-12-18T20:00:00.000Z',
+    resumeAt,
+    maxWaits: 3,
+  });
+  expect(deps.usageLimitResumeAt(SESSION)).toBe(resumeAt);
+  runtimeState.markUsageLimitWaitResumed(SESSION);
+  expect(deps.usageLimitResumeAt(SESSION)).toBeNull();
+  runtimeState.clearUsageLimitWait(SESSION);
+});
 
 describe('injecting an automation run input', () => {
   test('stores the prompt for display and the run context for replay', async () => {

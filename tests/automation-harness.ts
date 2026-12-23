@@ -103,6 +103,7 @@ export function createFakeRuntime(
     resolveWorkdir: () => os.tmpdir(),
     isAutomationInputPending: ({ inputMessageId }) =>
       runtime.pendingInputs.has(inputMessageId),
+    usageLimitResumeAt: () => null,
     broadcast: (event) => runtime.events.push(event),
     ...overrides,
   };

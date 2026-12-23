@@ -47,6 +47,7 @@ import {
   inAutomationTransaction,
   insertAutomationRun,
   listActiveAutomations,
+  listAutomationRuns,
   listDueAutomations,
   listEndedAutomationIds,
   listLiveAutomationRuns,
@@ -60,6 +61,8 @@ import { logger } from './logger.js';
 
 const RECONCILE_INTERVAL_MS = 60_000;
 const OVERDUE_RETRY_MS = 1_000;
+/** A run live for this long is told about once it makes a fire skip. */
+export const STALLED_RUN_NOTICE_MS = 2 * 60 * 60_000;
 
 export const OVERLAP_SKIP_ERROR = '上一次运行还没结束';
 const END_AT_REACHED_REASON = '已到结束时间';
@@ -228,6 +231,19 @@ export interface AutomationEngineOptions {
   scriptIdleTimeoutMs?: () => number;
 }
 
+/**
+ * Whether a run parked until `resumeAt` would still be live at the next fire
+ * and make it skip. Interval and once count from the end of their run and
+ * have no next fire meanwhile; a once is deferred by a live run, not skipped.
+ */
+function waitSkipsNextFire(automation: Automation, resumeAt: string): boolean {
+  return (
+    automation.schedule.kind !== 'once' &&
+    !!automation.nextFireAt &&
+    Date.parse(resumeAt) > Date.parse(automation.nextFireAt)
+  );
+}
+
 class RunAbort extends Error {}
 
 /** Run history kept per automation; the Web shows the latest 50. */
@@ -258,6 +274,8 @@ export class AutomationEngine implements AutomationScheduler {
   /** Pre-run checks and scripts in flight, by run id. */
   private readonly commands = new Map<string, AbortController>();
   private readonly inFlight = new Set<Promise<void>>();
+  /** Live runs already told about as holding up their automation. */
+  private readonly stalledRunsTold = new Set<string>();
   readonly now: () => Date;
   private readonly scriptIdleTimeoutMs: () => number;
 
@@ -323,6 +341,7 @@ export class AutomationEngine implements AutomationScheduler {
       for (const id of listEndedAutomationIds(nowIso)) {
         this.completeAutomation(id, END_AT_REACHED_REASON);
       }
+      this.endRunsOutlastedByUsageLimit();
       for (const automation of listDueAutomations(nowIso)) {
         try {
           this.fire(automation.id, 'schedule');
@@ -337,6 +356,48 @@ export class AutomationEngine implements AutomationScheduler {
       logger.error({ err: error }, 'Automation scheduler tick failed');
     }
     if (this.started && !this.stopped) this.arm();
+  }
+
+  /**
+   * A run parked for a usage-limit reset that comes after the next fire
+   * would turn every fire until then into a silent skip (a weekly limit:
+   * days of them). End it as failed, which is told once per streak, and
+   * withdraw its input: each fire then tries again, and the first one after
+   * the reset succeeds. Checked here rather than when the input is parked,
+   * so it also covers a run queued behind another input's wait, a restart
+   * and an edited schedule.
+   */
+  private endRunsOutlastedByUsageLimit(): void {
+    for (const {
+      id,
+      automationId,
+      sessionJid,
+      inputMessageId,
+    } of listLiveAutomationRuns()) {
+      if (!sessionJid || !inputMessageId) continue;
+      const resumeAt = this.deps.usageLimitResumeAt(sessionJid);
+      const automation = resumeAt ? getAutomation(automationId) : null;
+      if (!resumeAt || !automation || !waitSkipsNextFire(automation, resumeAt))
+        continue;
+      const resumeTime = formatAutomationTime(
+        resumeAt,
+        automationTimezone(automation),
+      );
+      const ended = this.finishRun(id, 'failed', {
+        error: `模型额度已用尽，预计 ${resumeTime} 恢复。本次不再等待，之后每次到点会重试`,
+      });
+      if (!ended) continue;
+      const withdrawal = this.deps
+        .cancelAutomationInput({ sessionJid, inputMessageId })
+        .catch((err) => {
+          logger.warn(
+            { err, runId: id },
+            'Withdrawing an automation input failed',
+          );
+        });
+      this.inFlight.add(withdrawal);
+      void withdrawal.finally(() => this.inFlight.delete(withdrawal));
+    }
   }
 
   /**
@@ -505,6 +566,49 @@ export class AutomationEngine implements AutomationScheduler {
     this.emitChanged(claimed.automation);
     this.emitRun(claimed.automation, claimed.run);
     if (claimed.run.status === 'queued') this.launch(claimed.run.id);
+    else this.tellStalledRun(claimed.automation, now);
+  }
+
+  /**
+   * A fire was skipped because the previous run is still live. Once that run
+   * is STALLED_RUN_NOTICE_MS old, say so on IM, once per run. The run is left
+   * alone: a long turn is not a failure.
+   */
+  private tellStalledRun(automation: Automation, now: Date): void {
+    const live = getLiveAutomationRun(automation.id);
+    if (!live || this.stalledRunsTold.has(live.id)) return;
+    const firedAt = live.firedAt ?? live.createdAt;
+    if (now.getTime() - Date.parse(firedAt) < STALLED_RUN_NOTICE_MS) return;
+    // The chat of the run's session, else the stored route while it still
+    // leads into the workspace: a session opened for the run has no chat.
+    const routeJid = [live.sessionJid ?? automation.targetSessionJid, null]
+      .map((sessionJid) =>
+        this.deps.resolveDeliveryRoute({
+          automation,
+          sessionJid,
+          preferredRouteJid: automation.deliveryRouteJid,
+        }),
+      )
+      .find(isImRoute);
+    if (!routeJid) return;
+    this.stalledRunsTold.add(live.id);
+    const skipped = listAutomationRuns(automation.id, RUNS_KEPT).filter(
+      (run) =>
+        run.error === OVERLAP_SKIP_ERROR && run.createdAt >= live.createdAt,
+    ).length;
+    const since = formatAutomationTime(firedAt, automationTimezone(automation));
+    this.deps
+      .sendAutomationNotice({
+        automation,
+        routeJid,
+        text: `自动化「${automation.name}」从 ${since} 开始的那次运行还没结束，已跳过 ${skipped} 次。请到会话里查看，或停止那次运行`,
+      })
+      .catch((err) => {
+        logger.warn(
+          { err, automationId: automation.id },
+          'Sending an automation notice failed',
+        );
+      });
   }
 
   /** Manual run (Web or agent). Throws if a run is still live. */
@@ -864,6 +968,7 @@ export class AutomationEngine implements AutomationScheduler {
       return { run, automation };
     });
     if (!settled) return null;
+    this.stalledRunsTold.delete(runId);
     const { run, automation } = settled;
     if (automation) {
       this.emitChanged(automation);
@@ -954,6 +1059,11 @@ export class AutomationEngine implements AutomationScheduler {
     isRunLive: (runId) => {
       const run = getAutomationRun(runId);
       return !!run && !isTerminalRunStatus(run.status);
+    },
+    endsBeforeUsageLimitReset: (runId, resumeAt) => {
+      const run = getAutomationRun(runId);
+      const automation = run ? getAutomation(run.automationId) : null;
+      return !!automation && waitSkipsNextFire(automation, resumeAt);
     },
   };
 

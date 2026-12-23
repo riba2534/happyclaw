@@ -144,6 +144,11 @@ export interface AutomationRuntimeDeps {
   archiveAutomationSession(sessionJid: string): Promise<void>;
   /** Delete a run session (delete dialog「删除会话」). */
   deleteAutomationSession(sessionJid: string): Promise<void>;
+  /**
+   * When the session's queue goes on after a usage-limit reset; null while
+   * it is not waiting for one.
+   */
+  usageLimitResumeAt(sessionJid: string): string | null;
   /** Withdraw a queued input, or interrupt the turn running it. */
   cancelAutomationInput(req: {
     sessionJid: string;
@@ -214,6 +219,12 @@ export interface AutomationRunSink {
    * after a restart.
    */
   isRunLive(runId: string): boolean;
+  /**
+   * The run cannot wait for a usage-limit reset until `resumeAt`: its
+   * automation fires before that, and the fire would be skipped. The
+   * scheduler ends such a run as failed and withdraws its input.
+   */
+  endsBeforeUsageLimitReset(runId: string, resumeAt: string): boolean;
 }
 
 export interface AutomationCreateInput extends AutomationDraft {
