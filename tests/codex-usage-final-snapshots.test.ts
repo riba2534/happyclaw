@@ -87,7 +87,7 @@ describe('Codex final input snapshots', () => {
     },
   );
   test.each([true, false])(
-    'real gateway start estimate is replaced only in Codex mode (%s)',
+    'real gateway start estimate is replaced in every accounting mode (%s)',
     (codex) => {
       const gateway = new ResponsesToAnthropicConverter(MODEL, {
         inputTokenEstimate: 38_249,
@@ -119,13 +119,85 @@ describe('Codex final input snapshots', () => {
         }
       }
       expect(collector.drain('session')?.tokens).toMatchObject({
-        inputTokens: codex ? 1_302 : 38_249,
+        inputTokens: 1_302,
         cacheReadInputTokens: 27_776,
         outputTokens: 669,
       });
       expect(collector.drain('session')).toBeUndefined();
     },
   );
+
+  test('a third-party gateway estimate is replaced by terminal stream usage', () => {
+    const collector = new AssistantUsageCollector();
+    collector.observeStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'message_start',
+        message: {
+          id: 'relay-message',
+          model: MODEL,
+          usage: { input_tokens: 264_505, output_tokens: 1 },
+        },
+      },
+    });
+    collector.ingest(
+      assistant('relay-message', { input_tokens: 264_505, output_tokens: 1 }),
+    );
+    collector.observeStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: {
+          input_tokens: 2_842,
+          cache_read_input_tokens: 212_185,
+          cache_creation_input_tokens: 0,
+          output_tokens: 756,
+        },
+      },
+    });
+    expect(collector.drain('session')?.tokens).toMatchObject({
+      inputTokens: 2_842,
+      cacheReadInputTokens: 212_185,
+      cacheCreationInputTokens: 0,
+      outputTokens: 756,
+    });
+  });
+
+  test('a third-party gateway estimate yields to a stopped transcript line', () => {
+    const collector = new AssistantUsageCollector();
+    collector.ingest(
+      assistant('relay-transcript', {
+        input_tokens: 264_505,
+        output_tokens: 1,
+      }),
+    );
+    const dir = mkdtempSync(path.join(tmpdir(), 'relay-final-input-'));
+    dirs.push(dir);
+    const transcript = path.join(dir, 's.jsonl');
+    writeFileSync(
+      transcript,
+      `${JSON.stringify(
+        assistant(
+          'relay-transcript',
+          {
+            input_tokens: 2_842,
+            cache_read_input_tokens: 212_185,
+            cache_creation_input_tokens: 0,
+            output_tokens: 756,
+          },
+          true,
+        ),
+      )}\n`,
+    );
+    const loader = createTranscriptUsageLoader(() => transcript);
+    expect(collector.drain('session', loader)?.tokens).toMatchObject({
+      inputTokens: 2_842,
+      cacheReadInputTokens: 212_185,
+      cacheCreationInputTokens: 0,
+      outputTokens: 756,
+    });
+  });
 
   test('explicit zero final input categories replace estimates', () => {
     const collector = new AssistantUsageCollector({ codex: true });
@@ -349,12 +421,12 @@ describe('Codex final input snapshots', () => {
         agent_id: 'side',
       });
       const loader = createTranscriptUsageLoader(() => main, { codex });
-      // In Codex mode the ended line's output survives the larger estimate line.
-      expect(collector.drain('s', loader)?.tokens).toMatchObject(
-        codex
-          ? { inputTokens: 1_302, outputTokens: 669 }
-          : { inputTokens: 38_249 },
-      );
+      // The ended line's final input and output survive the larger estimate line
+      // in every accounting mode.
+      expect(collector.drain('s', loader)?.tokens).toMatchObject({
+        inputTokens: 1_302,
+        outputTokens: 669,
+      });
     },
   );
 

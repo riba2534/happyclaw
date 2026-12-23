@@ -55,7 +55,7 @@ export interface CollectedAssistantUsage extends TokenSnapshot {
    * call, so it proves nothing about modelUsage there.
    */
   stopped?: boolean;
-  /** Input fields explicitly reported by ended Codex assistant snapshots. */
+  /** Input fields explicitly reported by ended assistant snapshots. */
   finalInputTokens?: Partial<InputTokens>;
 }
 
@@ -193,7 +193,6 @@ function maxTokens(
 
 export function parseAssistantUsage(
   sdkMessage: Record<string, unknown>,
-  codex = false,
 ): CollectedAssistantUsage | undefined {
   if (sdkMessage.type !== 'assistant') return undefined;
   const message = sdkMessage.message as Record<string, unknown> | undefined;
@@ -222,10 +221,46 @@ export function parseAssistantUsage(
     ...value,
     total: snapshotTotal(value),
     ...(agentId ? { agentId } : {}),
-    ...(stopped ? { stopped } : {}),
-    ...(codex && stopped
-      ? { finalInputTokens: reportedInputTokens(usage) }
+    ...(stopped
+      ? { stopped, finalInputTokens: reportedInputTokens(usage) }
       : {}),
+  };
+}
+
+/**
+ * Keep the largest snapshot's fields and carry terminal metadata from either
+ * snapshot, so an ended snapshot's explicit input fields survive a smaller
+ * total and can replace a gateway's whole-prompt start estimate.
+ */
+export function mergeAssistantUsage(
+  previous: CollectedAssistantUsage | undefined,
+  current: CollectedAssistantUsage,
+): CollectedAssistantUsage {
+  if (!previous) return current;
+  const best = current.total > previous.total ? current : previous;
+  const stopped = current.stopped || previous.stopped;
+  const final = current.stopped
+    ? current
+    : previous.stopped
+      ? previous
+      : undefined;
+  const finalInputTokens = {
+    ...previous.finalInputTokens,
+    ...current.finalInputTokens,
+  };
+  return {
+    ...best,
+    ...(final
+      ? {
+          outputTokens: Math.max(best.outputTokens, final.outputTokens),
+          reasoningTokens: Math.max(
+            best.reasoningTokens,
+            final.reasoningTokens,
+          ),
+        }
+      : {}),
+    ...(stopped ? { stopped: true } : {}),
+    ...(Object.keys(finalInputTokens).length > 0 ? { finalInputTokens } : {}),
   };
 }
 
@@ -414,8 +449,9 @@ export class AssistantUsageCollector {
   /**
    * One API call's usage from every source seen so far: the live assistant
    * snapshot, its stream events and its transcript line. By default the
-   * field-wise maximum; only the selected Codex gateway lets explicit final
-   * input fields replace the start estimate.
+   * field-wise maximum; explicit final input fields from an ended call
+   * replace the start snapshot, which for Codex-style gateways is a
+   * whole-prompt estimate rather than the cache-exclusive input count.
    */
   private callTokens(
     id: string,
@@ -426,16 +462,14 @@ export class AssistantUsageCollector {
     const base = entry ?? stream;
     if (!base) return undefined;
     const merged = maxTokens(base, stream, transcriptHit);
-    if (this.options.codex) {
-      // The gateway's start count is an estimate of the whole prompt; its
-      // final input count excludes cache and can legitimately be smaller.
-      Object.assign(
-        merged,
-        entry?.finalInputTokens,
-        transcriptHit?.finalInputTokens,
-        this.streamFinalInputById.get(id),
-      );
-    }
+    // A gateway's start count can be a whole-prompt estimate; its final
+    // input count excludes cache and can legitimately be smaller.
+    Object.assign(
+      merged,
+      entry?.finalInputTokens,
+      transcriptHit?.finalInputTokens,
+      this.streamFinalInputById.get(id),
+    );
     return merged;
   }
 
@@ -515,7 +549,7 @@ export class AssistantUsageCollector {
 
   ingest(sdkMessage: Record<string, unknown>): void {
     this.collectContent(sdkMessage);
-    const current = parseAssistantUsage(sdkMessage, this.options.codex);
+    const current = parseAssistantUsage(sdkMessage);
     if (!current || this.flushedIds.has(current.id)) return;
     const previous = this.bestById.get(current.id);
     if (this.options.codex) {
@@ -525,8 +559,8 @@ export class AssistantUsageCollector {
         current.id,
         mergeCodexAssistantUsage(previous, current),
       );
-    } else if (!previous || current.total > previous.total) {
-      this.bestById.set(current.id, current);
+    } else {
+      this.bestById.set(current.id, mergeAssistantUsage(previous, current));
     }
   }
 
@@ -575,11 +609,7 @@ export class AssistantUsageCollector {
     }
     if (!id || this.flushedIds.has(id)) return;
     if (!usage || typeof usage !== 'object') return;
-    if (
-      this.options.codex &&
-      event.type === 'message_delta' &&
-      this.finalIds.has(id)
-    ) {
+    if (event.type === 'message_delta' && this.finalIds.has(id)) {
       this.streamFinalInputById.set(id, {
         ...this.streamFinalInputById.get(id),
         ...reportedInputTokens(usage as Record<string, unknown>),
