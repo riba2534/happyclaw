@@ -21,7 +21,7 @@ import {
 
 /**
  * Scans a transcript JSONL and returns final usage per assistant message ID
- * (largest snapshot wins by default; explicit final input fields are
+ * (largest snapshot wins by default; settled final input fields are
  * retained independently of the size of a provisional snapshot).
  *
  * The CLI persists assistant messages with the final usage from
@@ -108,7 +108,7 @@ function ingestTranscriptLine(
     return;
   }
   if (!parsed || typeof parsed !== 'object') return;
-  const usage = parseAssistantUsage(parsed as Record<string, unknown>);
+  const usage = parseAssistantUsage(parsed as Record<string, unknown>, codex);
   if (!usage) return;
   const previous = usageById.get(usage.id);
   if (codex) {

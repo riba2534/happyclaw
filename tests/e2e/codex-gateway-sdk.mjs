@@ -863,12 +863,10 @@ try {
     check(
       codex
         ? 'codexCollectorUsesFinalInputs'
-        : 'nonCodexCollectorKeepsExistingRule',
-      codex
-        ? input === sdkFreshInputTokens &&
-            cached === sdkCachedInputTokens &&
-            output === sdkOutputTokens
-        : input > sdkFreshInputTokens,
+        : 'nonCodexCollectorUsesFinalInputs',
+      input === sdkFreshInputTokens &&
+        cached === sdkCachedInputTokens &&
+        output === sdkOutputTokens,
     );
   }
   check(

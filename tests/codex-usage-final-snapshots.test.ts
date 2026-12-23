@@ -517,6 +517,122 @@ function usageAtResult(codex = true) {
   };
 }
 
+// `counted` is what Claude Code 2.1.354 writes to modelUsage and the transcript
+// for these streams: a message_delta field replaces the start value only when
+// it is positive. Columns: input / cache read / cache creation / output.
+describe('terminal input on a regular connection', () => {
+  type Row = [number, number, number, number];
+  const usage = ([input, read, created, output]: Row) => ({
+    input_tokens: input,
+    cache_read_input_tokens: read,
+    cache_creation_input_tokens: created,
+    output_tokens: output,
+  });
+  const totals = ([input, read, created, output]: Row) => ({
+    ...tokens(input, output, read),
+    cacheCreationInputTokens: created,
+  });
+  const official: Row = [2_679, 5_000, 100, 3];
+  const officialEnd: Row = [2_679, 5_000, 100, 510];
+  const estimate = { input_tokens: 264_505, output_tokens: 1 };
+
+  test.each<
+    [string, Record<string, number>, Record<string, number | null>, Row, Row?]
+  >([
+    [
+      'official: output only',
+      usage(official),
+      { output_tokens: 510 },
+      officialEnd,
+    ],
+    ['official: cumulative', usage(official), usage(officialEnd), officialEnd],
+    [
+      'official: input grows with server tools',
+      usage([2_679, 0, 0, 3]),
+      usage([10_682, 0, 0, 510]),
+      [10_682, 0, 0, 510],
+    ],
+    ['all zero', usage(official), usage([0, 0, 0, 510]), officialEnd],
+    [
+      'zero input, no cache fields',
+      usage(official),
+      { input_tokens: 0, output_tokens: 510 },
+      officialEnd,
+    ],
+    [
+      'null fields',
+      usage(official),
+      {
+        input_tokens: null,
+        cache_read_input_tokens: null,
+        cache_creation_input_tokens: null,
+        output_tokens: 510,
+      },
+      officialEnd,
+    ],
+    [
+      'zero cache fields',
+      usage(official),
+      usage([2_679, 0, 0, 510]),
+      officialEnd,
+    ],
+    [
+      'zero input after a start that already split the cache',
+      usage(official),
+      usage([0, 5_000, 100, 510]),
+      officialEnd,
+    ],
+    [
+      'an estimate larger than the final input',
+      estimate,
+      usage([2_842, 212_185, 0, 756]),
+      [2_842, 212_185, 0, 756],
+    ],
+    [
+      'an estimate of a fully cached prompt',
+      estimate,
+      usage([0, 212_185, 0, 756]),
+      [0, 212_185, 0, 756],
+      [264_505, 212_185, 0, 756],
+    ],
+  ])('%s', (_name, first, last, expected, counted = expected) => {
+    const run = () => {
+      const result = usageAtResult(false);
+      const { collector } = result;
+      const message = assistant('message', first).message;
+      collector.observeStreamEvent({
+        type: 'stream_event',
+        event: { type: 'message_start', message },
+      });
+      collector.ingest({ type: 'assistant', message });
+      finish(collector, last as Record<string, number>);
+      return result;
+    };
+    const { costUSD: _cost, ...billed } = totals(expected);
+
+    // With a cumulative result: one event, no internal remainder, and
+    // nothing left pending to swallow later usage.
+    const { collector, flush, reconciler } = run();
+    const { reasoningTokens: _reasoning, ...live } = billed;
+    expect(collector.takeUsageProgress()).toMatchObject(live);
+    const cumulative = { [MODEL]: totals(counted) };
+    const events = flush(cumulative);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      eventId: 'claude-code:message',
+      ...billed,
+    });
+    expect(reconciler.pendingAccounted).toEqual({});
+    expect(flush(cumulative)).toEqual([]);
+
+    // Interrupted before any result: the same usage, with no remainder to
+    // make up for a wrong one.
+    const interrupted = run().flush(undefined, 'interrupt');
+    expect(interrupted).toHaveLength(1);
+    expect(interrupted[0]).toMatchObject(billed);
+  });
+});
+
 describe('Codex usage at SDK result boundaries', () => {
   test('a stopped live child is reconciled under the request alias even when the response model has no growth', () => {
     const { child, flush, reconciler } = usageAtResult();
