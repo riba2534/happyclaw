@@ -41,6 +41,30 @@ function reportedInputTokens(
   return result;
 }
 
+/**
+ * Input fields a terminal usage settles. The built-in Codex gateway's are
+ * exact, zeros included. Elsewhere a zero is usually a placeholder, and
+ * Claude Code keeps message_start's value for it (2.1.354), so it settles
+ * nothing. The exception is a fully cached prompt: no uncached input beside
+ * cached tokens that `start` did not report, so its input was an estimate.
+ */
+function settledInputTokens(
+  usage: Record<string, unknown>,
+  codex: boolean,
+  start?: TokenSnapshot,
+): Partial<InputTokens> {
+  const reported = reportedInputTokens(usage);
+  if (codex) return reported;
+  const cached = (tokens: Partial<InputTokens>) =>
+    !!(tokens.cacheReadInputTokens || tokens.cacheCreationInputTokens);
+  const fullyCached = !!start && !cached(start) && cached(reported);
+  return Object.fromEntries(
+    Object.entries(reported).filter(
+      ([field, value]) => value > 0 || (field === 'inputTokens' && fullyCached),
+    ),
+  );
+}
+
 export interface CollectedAssistantUsage extends TokenSnapshot {
   id: string;
   model: string;
@@ -55,7 +79,7 @@ export interface CollectedAssistantUsage extends TokenSnapshot {
    * call, so it proves nothing about modelUsage there.
    */
   stopped?: boolean;
-  /** Input fields explicitly reported by ended Codex assistant snapshots. */
+  /** Input fields settled by ended assistant snapshots. */
   finalInputTokens?: Partial<InputTokens>;
 }
 
@@ -222,10 +246,46 @@ export function parseAssistantUsage(
     ...value,
     total: snapshotTotal(value),
     ...(agentId ? { agentId } : {}),
-    ...(stopped ? { stopped } : {}),
-    ...(codex && stopped
-      ? { finalInputTokens: reportedInputTokens(usage) }
+    ...(stopped
+      ? { stopped, finalInputTokens: settledInputTokens(usage, codex) }
       : {}),
+  };
+}
+
+/**
+ * Keep the largest snapshot's fields and carry terminal metadata from either
+ * snapshot, so an ended snapshot's settled input fields survive a smaller
+ * total and can replace a gateway's whole-prompt start estimate.
+ */
+export function mergeAssistantUsage(
+  previous: CollectedAssistantUsage | undefined,
+  current: CollectedAssistantUsage,
+): CollectedAssistantUsage {
+  if (!previous) return current;
+  const best = current.total > previous.total ? current : previous;
+  const stopped = current.stopped || previous.stopped;
+  const final = current.stopped
+    ? current
+    : previous.stopped
+      ? previous
+      : undefined;
+  const finalInputTokens = {
+    ...previous.finalInputTokens,
+    ...current.finalInputTokens,
+  };
+  return {
+    ...best,
+    ...(final
+      ? {
+          outputTokens: Math.max(best.outputTokens, final.outputTokens),
+          reasoningTokens: Math.max(
+            best.reasoningTokens,
+            final.reasoningTokens,
+          ),
+        }
+      : {}),
+    ...(stopped ? { stopped: true } : {}),
+    ...(Object.keys(finalInputTokens).length > 0 ? { finalInputTokens } : {}),
   };
 }
 
@@ -309,6 +369,12 @@ export interface AssistantUsageBatch {
   > &
     StreamGeneration;
   /**
+   * What Claude Code counted for the call, when that differs from `tokens`:
+   * it keeps the start estimate of a fully cached prompt. The reconciler
+   * needs it, or the estimate returns as internal usage.
+   */
+  countedModelUsage?: ResultUsagePayload['modelUsage'];
+  /**
    * A message_delta with a stop_reason arrived before the flush. Claude
    * Code 2.1.296 adds the call to modelUsage before it yields that event,
    * so every later result includes it.
@@ -333,9 +399,9 @@ export interface AssistantUsageBatch {
  * The live snapshot is not the bill: Claude Code builds each assistant
  * message from message_start, so its output_tokens is a placeholder (often
  * 1) and the real count arrives later in message_delta and in the persisted
- * transcript. By default a flushed entry takes the field-wise maximum of
- * these sources. Only the explicitly selected Codex gateway overrides input
- * fields with final values: its start count is a whole-prompt estimate.
+ * transcript. A flushed entry takes the field-wise maximum of these sources,
+ * then the input fields its terminal usage settled: a gateway's start count
+ * can be a whole-prompt estimate.
  */
 export class AssistantUsageCollector {
   private readonly bestById = new Map<string, CollectedAssistantUsage>();
@@ -413,9 +479,10 @@ export class AssistantUsageCollector {
 
   /**
    * One API call's usage from every source seen so far: the live assistant
-   * snapshot, its stream events and its transcript line. By default the
-   * field-wise maximum; only the selected Codex gateway lets explicit final
-   * input fields replace the start estimate.
+   * snapshot, its stream events and its transcript line. The field-wise
+   * maximum, except that settled final input fields (see settledInputTokens)
+   * replace the start snapshot, which for Codex-style gateways is a
+   * whole-prompt estimate rather than the cache-exclusive input count.
    */
   private callTokens(
     id: string,
@@ -426,16 +493,14 @@ export class AssistantUsageCollector {
     const base = entry ?? stream;
     if (!base) return undefined;
     const merged = maxTokens(base, stream, transcriptHit);
-    if (this.options.codex) {
-      // The gateway's start count is an estimate of the whole prompt; its
-      // final input count excludes cache and can legitimately be smaller.
-      Object.assign(
-        merged,
-        entry?.finalInputTokens,
-        transcriptHit?.finalInputTokens,
-        this.streamFinalInputById.get(id),
-      );
-    }
+    // A gateway's start count can be a whole-prompt estimate; its final
+    // input count excludes cache and can legitimately be smaller.
+    Object.assign(
+      merged,
+      entry?.finalInputTokens,
+      transcriptHit?.finalInputTokens,
+      this.streamFinalInputById.get(id),
+    );
     return merged;
   }
 
@@ -525,8 +590,8 @@ export class AssistantUsageCollector {
         current.id,
         mergeCodexAssistantUsage(previous, current),
       );
-    } else if (!previous || current.total > previous.total) {
-      this.bestById.set(current.id, current);
+    } else {
+      this.bestById.set(current.id, mergeAssistantUsage(previous, current));
     }
   }
 
@@ -575,14 +640,14 @@ export class AssistantUsageCollector {
     }
     if (!id || this.flushedIds.has(id)) return;
     if (!usage || typeof usage !== 'object') return;
-    if (
-      this.options.codex &&
-      event.type === 'message_delta' &&
-      this.finalIds.has(id)
-    ) {
+    if (event.type === 'message_delta' && this.finalIds.has(id)) {
       this.streamFinalInputById.set(id, {
         ...this.streamFinalInputById.get(id),
-        ...reportedInputTokens(usage as Record<string, unknown>),
+        ...settledInputTokens(
+          usage as Record<string, unknown>,
+          this.options.codex === true,
+          this.streamFinalById.get(id),
+        ),
       });
     }
     const tokens = parseUsageTokens(usage as Record<string, unknown>);
@@ -707,6 +772,11 @@ export class AssistantUsageCollector {
     if (child && boundary !== 'interrupt' && !completed) return undefined;
     const merged = this.callTokens(entry.id, entry, transcriptHit)!;
     const generation = this.callGeneration(entry.id, merged);
+    const estimatedInput =
+      !this.options.codex && merged.inputTokens === 0
+        ? maxTokens(entry, this.streamFinalById.get(entry.id), transcriptHit)
+            .inputTokens
+        : 0;
     const effective: CollectedAssistantUsage = {
       ...entry,
       ...merged,
@@ -781,6 +851,16 @@ export class AssistantUsageCollector {
     return {
       eventId: `claude-code:${entry.id}`,
       tokens: { ...root, modelUsage, ...generation },
+      ...(estimatedInput > 0
+        ? {
+            countedModelUsage: {
+              [entry.model]: {
+                ...modelUsage[entry.model],
+                inputTokens: estimatedInput,
+              },
+            },
+          }
+        : {}),
       final,
       completed,
     };

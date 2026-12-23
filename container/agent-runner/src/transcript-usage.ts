@@ -13,6 +13,7 @@ import path from 'node:path';
 
 import {
   parseAssistantUsage,
+  mergeAssistantUsage,
   mergeCodexAssistantUsage,
   type CollectedAssistantUsage,
   type TranscriptUsageLoader,
@@ -20,8 +21,8 @@ import {
 
 /**
  * Scans a transcript JSONL and returns final usage per assistant message ID
- * (largest snapshot wins by default; Codex final input fields are retained
- * independently of the size of a provisional snapshot).
+ * (largest snapshot wins by default; settled final input fields are
+ * retained independently of the size of a provisional snapshot).
  *
  * The CLI persists assistant messages with the final usage from
  * message_delta, while the live SDK messages carry message_start's
@@ -114,11 +115,7 @@ function ingestTranscriptLine(
     usageById.set(usage.id, mergeCodexAssistantUsage(previous, usage));
     return;
   }
-  // Any line with a stop_reason proves the call ended, whichever line
-  // carries the largest snapshot.
-  const stopped = usage.stopped || previous?.stopped;
-  const best = !previous || usage.total > previous.total ? usage : previous;
-  usageById.set(usage.id, stopped ? { ...best, stopped } : best);
+  usageById.set(usage.id, mergeAssistantUsage(previous, usage));
 }
 
 /**

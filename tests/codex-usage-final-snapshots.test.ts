@@ -87,7 +87,7 @@ describe('Codex final input snapshots', () => {
     },
   );
   test.each([true, false])(
-    'real gateway start estimate is replaced only in Codex mode (%s)',
+    'real gateway start estimate is replaced in every accounting mode (%s)',
     (codex) => {
       const gateway = new ResponsesToAnthropicConverter(MODEL, {
         inputTokenEstimate: 38_249,
@@ -119,13 +119,85 @@ describe('Codex final input snapshots', () => {
         }
       }
       expect(collector.drain('session')?.tokens).toMatchObject({
-        inputTokens: codex ? 1_302 : 38_249,
+        inputTokens: 1_302,
         cacheReadInputTokens: 27_776,
         outputTokens: 669,
       });
       expect(collector.drain('session')).toBeUndefined();
     },
   );
+
+  test('a third-party gateway estimate is replaced by terminal stream usage', () => {
+    const collector = new AssistantUsageCollector();
+    collector.observeStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'message_start',
+        message: {
+          id: 'relay-message',
+          model: MODEL,
+          usage: { input_tokens: 264_505, output_tokens: 1 },
+        },
+      },
+    });
+    collector.ingest(
+      assistant('relay-message', { input_tokens: 264_505, output_tokens: 1 }),
+    );
+    collector.observeStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: {
+          input_tokens: 2_842,
+          cache_read_input_tokens: 212_185,
+          cache_creation_input_tokens: 0,
+          output_tokens: 756,
+        },
+      },
+    });
+    expect(collector.drain('session')?.tokens).toMatchObject({
+      inputTokens: 2_842,
+      cacheReadInputTokens: 212_185,
+      cacheCreationInputTokens: 0,
+      outputTokens: 756,
+    });
+  });
+
+  test('a third-party gateway estimate yields to a stopped transcript line', () => {
+    const collector = new AssistantUsageCollector();
+    collector.ingest(
+      assistant('relay-transcript', {
+        input_tokens: 264_505,
+        output_tokens: 1,
+      }),
+    );
+    const dir = mkdtempSync(path.join(tmpdir(), 'relay-final-input-'));
+    dirs.push(dir);
+    const transcript = path.join(dir, 's.jsonl');
+    writeFileSync(
+      transcript,
+      `${JSON.stringify(
+        assistant(
+          'relay-transcript',
+          {
+            input_tokens: 2_842,
+            cache_read_input_tokens: 212_185,
+            cache_creation_input_tokens: 0,
+            output_tokens: 756,
+          },
+          true,
+        ),
+      )}\n`,
+    );
+    const loader = createTranscriptUsageLoader(() => transcript);
+    expect(collector.drain('session', loader)?.tokens).toMatchObject({
+      inputTokens: 2_842,
+      cacheReadInputTokens: 212_185,
+      cacheCreationInputTokens: 0,
+      outputTokens: 756,
+    });
+  });
 
   test('explicit zero final input categories replace estimates', () => {
     const collector = new AssistantUsageCollector({ codex: true });
@@ -349,12 +421,12 @@ describe('Codex final input snapshots', () => {
         agent_id: 'side',
       });
       const loader = createTranscriptUsageLoader(() => main, { codex });
-      // In Codex mode the ended line's output survives the larger estimate line.
-      expect(collector.drain('s', loader)?.tokens).toMatchObject(
-        codex
-          ? { inputTokens: 1_302, outputTokens: 669 }
-          : { inputTokens: 38_249 },
-      );
+      // The ended line's final input and output survive the larger estimate line
+      // in every accounting mode.
+      expect(collector.drain('s', loader)?.tokens).toMatchObject({
+        inputTokens: 1_302,
+        outputTokens: 669,
+      });
     },
   );
 
@@ -444,6 +516,122 @@ function usageAtResult(codex = true) {
     },
   };
 }
+
+// `counted` is what Claude Code 2.1.354 writes to modelUsage and the transcript
+// for these streams: a message_delta field replaces the start value only when
+// it is positive. Columns: input / cache read / cache creation / output.
+describe('terminal input on a regular connection', () => {
+  type Row = [number, number, number, number];
+  const usage = ([input, read, created, output]: Row) => ({
+    input_tokens: input,
+    cache_read_input_tokens: read,
+    cache_creation_input_tokens: created,
+    output_tokens: output,
+  });
+  const totals = ([input, read, created, output]: Row) => ({
+    ...tokens(input, output, read),
+    cacheCreationInputTokens: created,
+  });
+  const official: Row = [2_679, 5_000, 100, 3];
+  const officialEnd: Row = [2_679, 5_000, 100, 510];
+  const estimate = { input_tokens: 264_505, output_tokens: 1 };
+
+  test.each<
+    [string, Record<string, number>, Record<string, number | null>, Row, Row?]
+  >([
+    [
+      'official: output only',
+      usage(official),
+      { output_tokens: 510 },
+      officialEnd,
+    ],
+    ['official: cumulative', usage(official), usage(officialEnd), officialEnd],
+    [
+      'official: input grows with server tools',
+      usage([2_679, 0, 0, 3]),
+      usage([10_682, 0, 0, 510]),
+      [10_682, 0, 0, 510],
+    ],
+    ['all zero', usage(official), usage([0, 0, 0, 510]), officialEnd],
+    [
+      'zero input, no cache fields',
+      usage(official),
+      { input_tokens: 0, output_tokens: 510 },
+      officialEnd,
+    ],
+    [
+      'null fields',
+      usage(official),
+      {
+        input_tokens: null,
+        cache_read_input_tokens: null,
+        cache_creation_input_tokens: null,
+        output_tokens: 510,
+      },
+      officialEnd,
+    ],
+    [
+      'zero cache fields',
+      usage(official),
+      usage([2_679, 0, 0, 510]),
+      officialEnd,
+    ],
+    [
+      'zero input after a start that already split the cache',
+      usage(official),
+      usage([0, 5_000, 100, 510]),
+      officialEnd,
+    ],
+    [
+      'an estimate larger than the final input',
+      estimate,
+      usage([2_842, 212_185, 0, 756]),
+      [2_842, 212_185, 0, 756],
+    ],
+    [
+      'an estimate of a fully cached prompt',
+      estimate,
+      usage([0, 212_185, 0, 756]),
+      [0, 212_185, 0, 756],
+      [264_505, 212_185, 0, 756],
+    ],
+  ])('%s', (_name, first, last, expected, counted = expected) => {
+    const run = () => {
+      const result = usageAtResult(false);
+      const { collector } = result;
+      const message = assistant('message', first).message;
+      collector.observeStreamEvent({
+        type: 'stream_event',
+        event: { type: 'message_start', message },
+      });
+      collector.ingest({ type: 'assistant', message });
+      finish(collector, last as Record<string, number>);
+      return result;
+    };
+    const { costUSD: _cost, ...billed } = totals(expected);
+
+    // With a cumulative result: one event, no internal remainder, and
+    // nothing left pending to swallow later usage.
+    const { collector, flush, reconciler } = run();
+    const { reasoningTokens: _reasoning, ...live } = billed;
+    expect(collector.takeUsageProgress()).toMatchObject(live);
+    const cumulative = { [MODEL]: totals(counted) };
+    const events = flush(cumulative);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      eventId: 'claude-code:message',
+      ...billed,
+    });
+    expect(reconciler.pendingAccounted).toEqual({});
+    expect(flush(cumulative)).toEqual([]);
+
+    // Interrupted before any result: the same usage, with no remainder to
+    // make up for a wrong one.
+    const interrupted = run().flush(undefined, 'interrupt');
+    expect(interrupted).toHaveLength(1);
+    expect(interrupted[0]).toMatchObject(billed);
+  });
+});
 
 describe('Codex usage at SDK result boundaries', () => {
   test('a stopped live child is reconciled under the request alias even when the response model has no growth', () => {

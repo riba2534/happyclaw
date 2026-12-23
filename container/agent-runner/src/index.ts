@@ -2308,10 +2308,10 @@ async function runQueryAttempt(
     const assistantBatches: AssistantUsageBatch[] = [];
     const recordBatch = (batch: AssistantUsageBatch) => {
       assistantBatches.push(batch);
-      usageReconciler.recordAccounted(batch.tokens.modelUsage, {
-        final: batch.final,
-        completed: batch.completed,
-      });
+      usageReconciler.recordAccounted(
+        batch.countedModelUsage ?? batch.tokens.modelUsage,
+        { final: batch.final, completed: batch.completed },
+      );
     };
     const isResult = resultMessage.type === 'result';
     const codexCumulative =
