@@ -13240,6 +13240,9 @@ async function processAgentConversation(
       );
     }
     if (suppressSupersededOutput && output.queryIdle !== true) {
+      if (output.inputTurnCompleted) {
+        automationTurns.settleInterrupted(output, lastProcessed.id, 'steer');
+      }
       logger.info(
         {
           chatJid,
@@ -13370,10 +13373,7 @@ async function processAgentConversation(
     }
 
     if (suppressSupersededOutput) {
-      automationTurns.settle(
-        resolveContainerOutputInputTurnId(output, lastProcessed.id),
-        { status: 'interrupted', error: '运行被插话中断' },
-      );
+      automationTurns.settleInterrupted(output, lastProcessed.id, 'steer');
       if (output.inputTurnCompleted) markAgentOutputSettled(output);
       commitCursor(output.inputTurnId ?? activeAgentInputTurnId);
       logger.info(
@@ -13559,6 +13559,12 @@ async function processAgentConversation(
         );
         agentStreamInterrupted = true;
         agentStreamSteered ||= steered;
+        // No terminal output follows this event: the turn's run ends here.
+        automationTurns.settleInterrupted(
+          output,
+          lastProcessed.id,
+          steered ? 'steer' : 'stop',
+        );
         if (!steered) {
           // Structured stop marker on the card (startup repair trusts only
           // this, never the visible "已停止" text).
@@ -14772,6 +14778,7 @@ async function processAgentConversation(
       agentClosed = false;
       agentStreamInterrupted = true;
       agentStreamSteered = true;
+      automationTurns.settleInterrupted({}, activeAgentInputTurnId, 'steer');
       commitCursor(activeAgentInputTurnId);
       retryUnfinishedTurn = false;
       queue.markRunnerQueryIdle(virtualJid);
