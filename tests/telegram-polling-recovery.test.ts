@@ -213,12 +213,16 @@ describe('Telegram long polling recovery', () => {
     await done;
   }
 
-  async function connect(onPairAttempt = vi.fn(async () => false)) {
+  async function connect(
+    onPairAttempt = vi.fn(async () => false),
+    ignoreMessagesBefore?: number,
+  ) {
     const connection = createTelegramConnection({ botToken: '1:test' });
     const connecting = connection.connect({
       onNewChat: vi.fn(),
       isChatAuthorized: () => true,
       onPairAttempt,
+      ignoreMessagesBefore,
     });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(await connecting).toBe(true);
@@ -277,6 +281,83 @@ describe('Telegram long polling recovery', () => {
     expect(server.maxActiveLongPolls).toBe(1);
     expect(unhandled).toEqual([]);
     await disconnect(connection);
+  });
+
+  /** A handler whose first message hangs until `release` is called. */
+  function stuckOnFirstMessage() {
+    let release!: () => void;
+    const codes: string[] = [];
+    const handler = vi.fn(async (...args: unknown[]) => {
+      codes.push(String(args[2]));
+      if (codes.length === 1) {
+        await new Promise<void>((resolve) => (release = resolve));
+      }
+      return false;
+    });
+    return { codes, handler, release: () => release() };
+  }
+
+  const replies = () =>
+    server.requests.filter((request) => request.method === 'sendMessage')
+      .length;
+
+  test('a handler that returns after its Bot was replaced delivers nothing twice', async () => {
+    const stuck = stuckOnFirstMessage();
+    const connection = await connect(stuck.handler);
+    // One batch: the old loop holds the rest of it behind the stuck handler.
+    for (const code of ['111111', '222222', '333333']) pushPairMessage(code);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(stuck.codes).toEqual(['111111']);
+
+    // The replacement takes over the rest, which Telegram sends again.
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    expect(stuck.codes).toEqual(['111111', '222222', '333333']);
+
+    // The old loop goes on with the batch it holds, then ends.
+    stuck.release();
+    await vi.advanceTimersByTimeAsync(60_000);
+    pushPairMessage('444444');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(stuck.codes).toEqual(['111111', '222222', '333333', '444444']);
+    expect(replies()).toBe(4);
+    expect(connection.isConnected()).toBe(true);
+    expect(server.maxActiveLongPolls).toBe(1);
+    expect(unhandled).toEqual([]);
+    await disconnect(connection);
+  });
+
+  test('a reload does not wait for a stuck handler, and loses or repeats no message', async () => {
+    const stuck = stuckOnFirstMessage();
+    const connection = await connect(stuck.handler);
+    for (const code of ['111111', '222222']) pushPairMessage(code);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(stuck.codes).toEqual(['111111']);
+
+    let disconnected = false;
+    const reloadedAt = Date.now();
+    void connection.disconnect().then(() => {
+      disconnected = true;
+    });
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(disconnected).toBe(true);
+    expect(connection.isConnected()).toBe(false);
+
+    // The new connection leaves older messages to the batch still held.
+    const reloaded = await connect(stuck.handler, reloadedAt);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(stuck.codes).toEqual(['111111']);
+    stuck.release();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(stuck.codes).toEqual(['111111', '222222']);
+
+    pushPairMessage('333333');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(stuck.codes).toEqual(['111111', '222222', '333333']);
+    expect(replies()).toBe(3);
+    expect(connection.isConnected()).toBe(false);
+    expect(server.maxActiveLongPolls).toBe(1);
+    expect(unhandled).toEqual([]);
+    await disconnect(reloaded);
   });
 
   test('bot.stop() failing on the network is not an unhandled rejection', async () => {
