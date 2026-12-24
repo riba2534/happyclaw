@@ -929,6 +929,12 @@ describe('a session on the real queue', () => {
       automation: 'owner_turn',
       delegation: true,
     };
+    /** What only the host's own signature check may still grant. */
+    const SIGNED_ONLY = {
+      memory: 'direct',
+      automation: 'other_turn',
+      delegation: false,
+    };
 
     beforeAll(() => {
       db.setRegisteredGroup(GROUP, {
@@ -945,6 +951,8 @@ describe('a session on the real queue', () => {
     async function authorizedLane() {
       const lane = await realLane();
       lane.send(WS, OWNER, lane.coldId);
+      /** Whether the host took each tool request for the owner's. */
+      const forOwner: boolean[] = [];
       const { runnerInstanceId, signingSecret } =
         memoryCapability.issueWorkspaceMemoryWriteCapability(
           SCOPE,
@@ -980,6 +988,30 @@ describe('a session on the real queue', () => {
           _id: string,
           payload: Record<string, unknown>,
         ) => results.push(payload),
+        // Each tool's own service is not under test: who it is told is asking.
+        isAutomationIpcType: (type: string) => type.startsWith('automation_'),
+        handleAutomationIpc: async (
+          _request: unknown,
+          actor: () => AutomationActor,
+        ) => {
+          forOwner.push(actor().kind === 'owner_turn');
+          return {};
+        },
+        handleWorkIpc: async (
+          caller: { ownerTurn: (id: string) => unknown },
+          request: { inputTurnId: string },
+        ) => {
+          forOwner.push(!!caller.ownerTurn(request.inputTurnId));
+          return {};
+        },
+        handleSessionInspectIpc: (
+          _deps: unknown,
+          caller: { ownerTurn: (id: string) => boolean },
+          request: { inputTurnId: string },
+        ) => {
+          forOwner.push(caller.ownerTurn(request.inputTurnId));
+          return {};
+        },
       });
       const harness = createRuntimeSourceHarness(lane.globals);
       for (const name of [
@@ -992,6 +1024,27 @@ describe('a session on the real queue', () => {
       ]) {
         harness.install(name);
       }
+      const send = (request: Record<string, unknown>) =>
+        lane.call<Promise<void>>(
+          'processTaskIpc',
+          { requestId: crypto.randomUUID(), ...request },
+          'steer',
+          false,
+          false,
+          entry,
+          root,
+          SESSION_ID,
+        );
+      /**
+       * An unsigned request naming the turn of `inputId`, which any process
+       * that can write to the IPC directory can make: is it the owner's?
+       */
+      const passesAsOwner = async (type: string, inputId: string) => {
+        await send({ type, inputTurnId: lane.turnOf(inputId).inputTurnId });
+        await settle();
+        expect(forOwner).toHaveLength(1);
+        return forOwner.pop();
+      };
       /** A signed memory write, as the runner sends it from this turn. */
       const remember = async (inputTurnId: string) => {
         const request: Record<string, unknown> = {
@@ -1009,16 +1062,7 @@ describe('a session on the real queue', () => {
           SCOPE,
           request,
         );
-        await lane.call(
-          'processTaskIpc',
-          request,
-          'steer',
-          false,
-          false,
-          entry,
-          root,
-          SESSION_ID,
-        );
+        await send(request);
         const result = results.at(-1)!;
         if (!result.success) return result.code as string;
         return result.item.status === 'proposed' ? 'proposal' : 'direct';
@@ -1089,7 +1133,61 @@ describe('a session on the real queue', () => {
         await lane.acknowledgeInterrupt(running);
         return waiting ?? next();
       };
-      return { ...lane, interrupt, mayInstallSkill, run, verdicts };
+      /**
+       * A cold turn that took in an input piped while its runner booted: the
+       * input was being prepared for the warm runner when that one exited.
+       * Returns the piped input, under whose delivery the merged turn runs.
+       */
+      const mergedAtBoot = async (cold: Author, piped: Author) => {
+        await lane.finish(lane.coldId);
+        const prepare = lane.globals.prepareFollowUp as (
+          messages: unknown[],
+        ) => Promise<unknown>;
+        let release = () => {};
+        const held = new Promise<void>((resolve) => (release = resolve));
+        lane.globals.prepareFollowUp = (messages: unknown[]) =>
+          held.then(() => prepare(messages));
+        const pipedId = queued(piped);
+        await lane.dispatch();
+        exits.shift()!();
+        await settle();
+
+        const coldId = lane.send(cold[1], cold[0]);
+        lane.queue.enqueueTask(
+          LANE,
+          'next runner',
+          () => new Promise<void>((resolve) => exits.push(resolve)),
+        );
+        lane.queue.registerProcess(LANE, { kill: vi.fn() } as never, {
+          containerName: null,
+          groupFolder: 'steer',
+          agentId: SESSION_ID,
+        });
+        lane.globals.lastProcessed = { id: coldId, timestamp: 't' };
+        (
+          lane.globals.activeAgentBuilderTurns as AgentBuilderTurnRegistry
+        ).startBatch(agentBuilderTurnScope('steer', SESSION_ID), [
+          {
+            chatJid: LANE,
+            messageId: coldId,
+            runtimeTurnId: coldId,
+            automationRunId: null,
+          },
+        ]);
+        release();
+        await settle();
+        expect(lane.turnOf(pipedId).ipcReceipts).toHaveLength(1);
+        return pipedId;
+      };
+      return {
+        ...lane,
+        interrupt,
+        mayInstallSkill,
+        mergedAtBoot,
+        passesAsOwner,
+        run,
+        verdicts,
+      };
     }
 
     type Lane = Awaited<ReturnType<typeof authorizedLane>>;
@@ -1119,21 +1217,20 @@ describe('a session on the real queue', () => {
 
     describe.each(HOW)('%s', (how) => {
       test.each([
-        ["the owner's cold turn", async (lane: Lane) => lane.coldId, true],
-        ["the owner's warm turn", startWarm(OWNER_WEB), true],
-        ["a member's turn", startWarm(MEMBER), false],
-        ['an automation run', startWarm('automation'), false],
+        ["the owner's cold turn", async (lane: Lane) => lane.coldId, OWNERS],
+        ["the owner's warm turn", startWarm(OWNER_WEB), OWNERS],
+        ["a member's turn", startWarm(MEMBER), SIGNED_ONLY],
+        ['an automation run', startWarm('automation'), SIGNED_ONLY],
       ])(
-        "after %s, the owner's turn is the owner's",
-        async (_label, start, mayInstall) => {
+        'what the owner may ask for in the turn after %s',
+        async (_label, start, expected) => {
           const lane = await authorizedLane();
           const running = await start(lane);
           const next = await lane.interrupt(how, running, () =>
             lane.run(OWNER_WEB),
           );
-          expect(await lane.verdicts(next)).toEqual(OWNERS);
-          // A request that names no turn may still be the stopped one's.
-          expect(lane.mayInstallSkill()).toBe(mayInstall);
+          expect(await lane.verdicts(next)).toEqual(expected);
+          expect(lane.mayInstallSkill()).toBe(expected === OWNERS);
 
           await lane.finish(next);
           const later = await lane.run(OWNER_WEB);
@@ -1141,6 +1238,53 @@ describe('a session on the real queue', () => {
           expect(lane.mayInstallSkill()).toBe(true);
         },
       );
+
+      // A process the stopped turn left behind can read the next turn's id.
+      describe.each([
+        ["a member's turn", startWarm(MEMBER)],
+        ['an automation run', startWarm('automation')],
+      ])('after %s', (_label, start) => {
+        test.each(['automation_create', 'work_delegate', 'session_get'])(
+          "an unsigned %s naming the owner's turn is not the owner's",
+          async (type) => {
+            const lane = await authorizedLane();
+            const next = await lane.interrupt(how, await start(lane), () =>
+              lane.run(OWNER_WEB),
+            );
+            expect(await lane.passesAsOwner(type, next)).toBe(false);
+          },
+        );
+      });
+
+      test.each([
+        ["the owner's", OWNER_WEB, OWNERS],
+        ["a member's", MEMBER, SIGNED_ONLY],
+      ])(
+        '%s cold turn merged with a piped input ends as one',
+        async (_label, cold, expected) => {
+          const lane = await authorizedLane();
+          const merged = await lane.mergedAtBoot(cold, OWNER_WEB);
+          const next = await lane.interrupt(how, merged, () =>
+            lane.run(OWNER_WEB),
+          );
+          expect(await lane.verdicts(next)).toEqual(expected);
+        },
+      );
+
+      test('an input piped behind the merged turn is not dropped with it', async () => {
+        const lane = await authorizedLane();
+        const merged = await lane.mergedAtBoot(OWNER_WEB, OWNER_WEB);
+        const behind = lane.send(GROUP, MEMBER[0]);
+        lane.pipe(behind);
+        lane.queue.interruptQuery(LANE, undefined, how);
+        await lane.acknowledgeInterrupt(merged);
+        // It runs now, and is still nobody but the member's.
+        expect(await lane.verdicts(behind)).toEqual({
+          memory: 'proposal',
+          automation: 'other_turn',
+          delegation: false,
+        });
+      });
 
       test('twice in a row, neither the next turn nor the one after is mistaken', async () => {
         const lane = await authorizedLane();
@@ -1156,12 +1300,12 @@ describe('a session on the real queue', () => {
         expect(await lane.verdicts(fourth)).toEqual(OWNERS);
       });
 
-      test("a late request of the owner's stopped turn is refused", async () => {
+      test("a late request of the owner's stopped turn borrows nothing", async () => {
         const lane = await authorizedLane();
         await lane.interrupt(how, lane.coldId, () => lane.run(MEMBER));
         expect(await lane.verdicts(lane.coldId)).toEqual({
           memory: 'workspace_memory_no_active_turn',
-          automation: 'stale',
+          automation: 'other_turn',
           delegation: false,
         });
       });

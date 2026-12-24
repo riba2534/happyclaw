@@ -9373,20 +9373,17 @@ function settleDelegatedWorkerTurn(
 
 /**
  * Why the turn a runner holds is not the workspace owner's own (the
- * install_skill rule), or null when it is. `inputTurnId` is the turn the
- * request names, for the tools that name one.
+ * install_skill rule), or null when it is.
  */
 function ownerTurnRejection(
   sourceGroup: string,
   turnScope: string,
   ownerUserId: string,
-  inputTurnId?: string | null,
 ): string | null {
   return skillMutationTurnRejection({
     registry: activeAgentBuilderTurns,
     sourceFolder: sourceGroup,
     turnScope,
-    inputTurnId,
     ownerUserId,
     loadPersistedInput: getAgentBuilderInputMessage,
     getGroup: (jid) => registeredGroups[jid] ?? getRegisteredGroup(jid),
@@ -9577,8 +9574,7 @@ function resolveIpcAutomationActor(
     turns: deliveredTurns,
     loadInput: getAgentBuilderInputMessage,
     isOwnerTurn: () =>
-      !!ownerUserId &&
-      !ownerTurnRejection(sourceGroup, turnScope, ownerUserId, inputTurnId),
+      !!ownerUserId && !ownerTurnRejection(sourceGroup, turnScope, ownerUserId),
   });
 }
 
@@ -9600,9 +9596,7 @@ function ownerTurnOf(
   const ownerUserId = sourceGroupEntry?.created_by;
   if (!ownerUserId) return null;
   const turnScope = agentBuilderTurnScope(sourceGroup, ipcAgentId);
-  if (ownerTurnRejection(sourceGroup, turnScope, ownerUserId, inputTurnId)) {
-    return null;
-  }
+  if (ownerTurnRejection(sourceGroup, turnScope, ownerUserId)) return null;
   if (!inputTurnId) return { input: null };
   const answered = activeAgentBuilderTurns
     .deliveredTurnsThrough(turnScope, inputTurnId)
@@ -9689,17 +9683,23 @@ async function processTaskIpc(
   tasksDir: string, // The exact ipcRoot/tasks dir the request was read from (for result write-back)
   ipcAgentId: string,
 ): Promise<void> {
-  /** The turn this request comes from is an automation run's. */
-  const activeTurnIsAutomationRun = (): boolean =>
-    activeAgentBuilderTurns
-      .requestingTurns(
-        agentBuilderTurnScope(sourceGroup, ipcAgentId),
-        data.inputTurnId,
-      )
-      .some((turn) => {
-        const input = getAgentBuilderInputMessage(turn.chatJid, turn.messageId);
-        return !!input && isAutomationTurnInput(turn, input);
-      });
+  /**
+   * The batch executing in the calling runtime is an automation run's. A
+   * fresh_window request names no turn, so a run stopped before that batch
+   * may have sent it; an Owner Profile request is signed for its exact turn.
+   */
+  const activeTurnIsAutomationRun = (): boolean => {
+    const scope = agentBuilderTurnScope(sourceGroup, ipcAgentId);
+    return [
+      ...(data.type === 'fresh_window'
+        ? activeAgentBuilderTurns.stoppedTurns(scope)
+        : []),
+      ...activeAgentBuilderTurns.activeBatch(scope),
+    ].some((turn) => {
+      const input = getAgentBuilderInputMessage(turn.chatJid, turn.messageId);
+      return !!input && isAutomationTurnInput(turn, input);
+    });
+  };
 
   const requireAgentBuilderActor = (): AgentBuilderActor => {
     const ownerId = sourceGroupEntry?.created_by;
@@ -13570,14 +13570,13 @@ async function processAgentConversation(
           lastProcessed.id,
           steered ? 'steer' : 'stop',
         );
-        // Nor does a completion: the next delivered batch runs from here on,
-        // and is judged by who sent it, not by the turn stopped before it. A
-        // cold input has no receipt.
-        const stoppedInputIds = ipcReceiptMessageIds(output);
-        activeAgentBuilderTurns.stopBatch(
-          agentBuilderScope,
-          stoppedInputIds.length > 0 ? stoppedInputIds : [lastProcessed.id],
-        );
+        // Nor does a completion: the next delivered batch runs from here on.
+        // The cold batch has no receipt; still registered, it is part of this
+        // turn, alone or merged with inputs piped while the runner booted.
+        activeAgentBuilderTurns.stopBatch(agentBuilderScope, [
+          lastProcessed.id,
+          ...ipcReceiptMessageIds(output),
+        ]);
         if (!steered) {
           // Structured stop marker on the card (startup repair trusts only
           // this, never the visible "已停止" text).

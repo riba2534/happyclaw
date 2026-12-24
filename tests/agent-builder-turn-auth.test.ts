@@ -329,32 +329,29 @@ describe('a batch the runner dropped', () => {
 
   test('Agent Builder reads the confirmation of the running turn, not of the stopped one', () => {
     const registry = new AgentBuilderTurnRegistry();
+    const current = () =>
+      registry.requireOwnerHumanTurn('home', load, isOwner).content;
     registry.set('home', 'web:home', 'owner-stopped');
     registry.stopBatch('home', ['owner-stopped']);
-    // Nothing runs: a late request of the stopped turn has no turn to borrow.
-    expect(() => registry.requireOwnerHumanTurn('home', load, isOwner)).toThrow(
-      'active owner conversation turn',
-    );
+    expect(current()).toBe('owner-stopped');
     registry.enqueueBatch('home', [turn('owner-next', 'delivery-next')]);
-    expect(registry.requireOwnerHumanTurn('home', load, isOwner)).toMatchObject(
-      { messageId: 'owner-next', content: 'owner-next' },
-    );
+    expect(current()).toBe('owner-next');
   });
 
-  test("a member's stopped turn counts until the next completion, unless the request names its own", () => {
+  test("each member's stopped turn counts until a later turn completes", () => {
     const registry = new AgentBuilderTurnRegistry();
-    registry.set('home', 'web:home', 'member-stopped');
-    registry.stopBatch('home', ['member-stopped']);
-    registry.enqueueBatch('home', [turn('owner-next', 'delivery-next')]);
-    const ask = (runtimeTurnId?: string) => () =>
-      registry.requireOwnerHumanTurn('home', load, isOwner, runtimeTurnId);
-    expect(ask()).toThrow('Only the Agent owner');
-    expect(ask('member-stopped')).toThrow('Only the Agent owner');
-    expect(ask('no-such-turn')).toThrow('Only the Agent owner');
-    expect(ask('delivery-next')).not.toThrow();
-    registry.clearCompleted('home', [turn('owner-next')]);
-    registry.enqueueBatch('home', [turn('owner-later')]);
-    expect(ask()).not.toThrow();
+    const ask = () => registry.requireOwnerHumanTurn('home', load, isOwner);
+    registry.set('home', 'web:home', 'member-1');
+    registry.stopBatch('home', ['member-1']);
+    registry.enqueueBatch('home', [turn('member-2')]);
+    registry.stopBatch('home', ['member-2']);
+    for (const id of ['owner-1', 'owner-2']) {
+      registry.enqueueBatch('home', [turn(id)]);
+      expect(ask).toThrow('Only the Agent owner');
+      registry.clearCompleted('home', [turn(id)]);
+    }
+    registry.enqueueBatch('home', [turn('owner-3')]);
+    expect(ask).not.toThrow();
   });
 
   test('only the batch holding a dropped input goes; the others keep their order', () => {
@@ -363,29 +360,20 @@ describe('a batch the runner dropped', () => {
     registry.enqueueBatch('home', [turn('b')]);
     registry.enqueueBatch('home', [turn('c')]);
     registry.stopBatch('home', ['unknown']);
-    expect(ids(registry.deliveredTurnsThrough('home', 'c'))).toEqual([
-      'a1',
-      'a2',
-      'b',
-      'c',
-    ]);
+    expect(registry.stoppedTurns('home')).toEqual([]);
     // Not the running one: what runs is left in place, and judged as before.
     registry.stopBatch('home', ['b']);
     expect(ids(registry.activeBatch('home'))).toEqual(['a1', 'a2']);
-    expect(ids(registry.deliveredTurnsThrough('home', 'c'))).toEqual([
-      'a1',
-      'a2',
-      'c',
-    ]);
+    expect(ids(registry.stoppedTurns('home'))).toEqual(['b']);
     registry.stopBatch('home', ['a2']);
     expect(ids(registry.activeBatch('home'))).toEqual(['c']);
-    expect(ids(registry.requestingTurns('home'))).toEqual([
+    // Named by the runner alone: a later turn still answers for all of them.
+    expect(ids(registry.deliveredTurnsThrough('home', 'c'))).toEqual([
       'b',
       'a1',
       'a2',
       'c',
     ]);
-    expect(ids(registry.requestingTurns('home', 'c'))).toEqual(['c']);
   });
 
   test('a new runner starts without the batches of the one before', () => {
@@ -396,10 +384,10 @@ describe('a batch the runner dropped', () => {
     };
     stop();
     registry.set('home', 'web:home', 'owner-cold');
-    expect(ids(registry.requestingTurns('home'))).toEqual(['owner-cold']);
+    expect(registry.stoppedTurns('home')).toEqual([]);
     stop();
     registry.delete('home');
-    expect(registry.requestingTurns('home')).toEqual([]);
+    expect(registry.stoppedTurns('home')).toEqual([]);
   });
 });
 
