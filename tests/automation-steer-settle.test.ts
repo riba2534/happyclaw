@@ -17,6 +17,7 @@ import path from 'node:path';
 
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -45,15 +46,22 @@ const db = await import('../src/db.js');
 const store = await import('../src/automation-store.js');
 const ledger = await import('../src/automation-run-ledger.js');
 const { createAutomationCore } = await import('../src/automation-service.js');
+const { GroupQueue } = await import('../src/group-queue.js');
 const { getChannelType } = await import('../src/im-channel.js');
 const automations = await import('./automation-harness.js');
 
+import {
+  AgentBuilderTurnRegistry,
+  agentBuilderTurnScope,
+} from '../src/agent-builder-turn-auth.js';
 import type { AutomationActor } from '../src/automation-contract.js';
 import type { AutomationEngine } from '../src/automation-scheduler.js';
 import { resolveContainerOutputInputTurnId } from '../src/channel-output-correlation.js';
 import { resolveFollowUpMode } from '../src/follow-up-policy.js';
+import type { IpcDeliveryReceipt } from '../src/group-queue.js';
 import { InputUsageProjection } from '../src/input-usage-projection.js';
 import { ProactiveCommentaryRelay } from '../src/process-commentary.js';
+import { decideAssistantPrimaryProjection } from '../src/reply-delivery.js';
 import {
   buildSteeredReply,
   buildStoppedReply,
@@ -602,4 +610,283 @@ test('a runner that closes instead of acknowledging the steer ends the run too',
   turns.settleInterrupted({}, 'active', 'steer');
   // What still waits is left to the exit's own bookkeeping, once.
   expect(settled).toEqual([[runs[0], STEERED]]);
+});
+
+/**
+ * The session on the real queue and the real registry of delivered batches,
+ * its warm runner taking every input over IPC through the production dispatch.
+ * The test plays the runner: it reads the interrupts it is sent and answers.
+ */
+describe('an ended run whose batch becomes the active one', () => {
+  const exits: Array<() => void> = [];
+  const settle = async () => {
+    for (let i = 0; i < 5; i += 1) await new Promise(setImmediate);
+  };
+
+  afterEach(async () => {
+    for (const exit of exits.splice(0)) exit();
+    await settle();
+  });
+
+  async function realLane() {
+    const w = await world({ warm: true });
+    // Here the run's input goes through the queue like any other.
+    w.automationTurns.forget(w.turnId);
+    const coldId = (w.globals.lastProcessed as { id: string }).id;
+    const queue = new GroupQueue();
+    queue.setHostModeChecker(() => true);
+    queue.enqueueTask(
+      LANE,
+      'session',
+      () => new Promise<void>((resolve) => exits.push(resolve)),
+    );
+    queue.registerProcess(LANE, { kill: vi.fn() } as never, {
+      containerName: null,
+      groupFolder: 'steer',
+      agentId: SESSION_ID,
+    });
+    const batches = new AgentBuilderTurnRegistry();
+    const scope = agentBuilderTurnScope('steer', SESSION_ID);
+    batches.startBatch(scope, [
+      {
+        chatJid: LANE,
+        messageId: coldId,
+        runtimeTurnId: coldId,
+        automationRunId: null,
+      },
+    ]);
+    const runInput = w.runtime.injected.at(-1)!.inputMessageId;
+    const receipts = new Map<string, IpcDeliveryReceipt>();
+    /** The turn takes the run of the input it admits, as the session does. */
+    const admit = (receipt: IpcDeliveryReceipt) => {
+      const inputId = receipt.cursor.id;
+      receipts.set(inputId, receipt);
+      if (inputId === runInput) w.carry(receipt.deliveryId, w.run.id);
+    };
+    Object.assign(w.globals, {
+      queue,
+      activeAgentBuilderTurns: batches,
+      agentBuilderTurnScope,
+      agentBuilderScope: scope,
+      // Queue store
+      getQueuedFollowUpChatJids: db.getQueuedFollowUpChatJids,
+      claimNextQueuedFollowUpBatch: db.claimNextQueuedFollowUpBatch,
+      releaseQueuedFollowUpBatch: db.releaseQueuedFollowUpBatch,
+      listQueuedAutomationFollowUps: db.listQueuedAutomationFollowUps,
+      // The reply is out already: what is left of a turn is its end.
+      decideAssistantPrimaryProjection,
+      agentGenuineReplyDeliveredByInput: { get: () => true },
+      agentAnyReplyProjectedByInput: new Map(),
+      agentPhysicalDeliveryAckByInput: new Map(),
+      agentNonTerminalDeliveryAckByInput: new Map(),
+      hasUnfinishedProactiveOutput: () => false,
+      // Not under test: prompt, audience and indicator bookkeeping
+      prepareFollowUp: async (messages: unknown[]) => ({
+        messages,
+        replies: [],
+      }),
+      formatMessages: () => '<messages/>',
+      collectMessageImages: () => [],
+      collectPersistedReferencedMessageIds: () => new Set(),
+      resolveForwardBundleBatchAnchor: () => null,
+      resolveBatchChannelContext: () => undefined,
+      resolveFeishuCliBoundAccountId: () => null,
+      selectRuntimeInteractionBatch: (messages: unknown[]) => ({
+        messages,
+        interactionMode: undefined,
+        hasDeferredMessages: false,
+      }),
+      resolveFollowUpRuntime: () => ({
+        baseChatJid: WS,
+        agentId: SESSION_ID,
+        effectiveGroup: { folder: 'steer', executionMode: 'host' },
+      }),
+      getAgent: () => ({ kind: 'conversation', group_folder: 'steer' }),
+      withdrawQueuedInputsOutsideAudience: () => {},
+      selectBatchProcessingIndicatorOwners: () => [],
+      beginBatchAckReactions: async () => {},
+      clearUntrackedBatchAckReactions: async () => {},
+      grantWorkspaceMemoryTurnToCurrentRunner: () => {},
+      activeHeldCardFinalizers: new Map(),
+      broadcastFollowUpBatchUpdate: () => {},
+      advanceNextPullCursorOnly: () => {},
+      invokeActiveRouteAdmission: (
+        _folder: string,
+        _sourceJid: string,
+        receipt: IpcDeliveryReceipt,
+      ) => admit(receipt),
+    });
+    const harness = createRuntimeSourceHarness(w.globals);
+    for (const name of [
+      'createIpcDeliveryTarget',
+      'dispatchQueuedFollowUpFamily',
+      'dispatchNextQueuedFollowUp',
+      'injectPreparedFollowUp',
+      'cancelAutomationLaneInput',
+      'promoteNextDeliveredBatch',
+    ]) {
+      harness.install(name);
+    }
+    harness.install(
+      'completeAgentChannelRuntimesForOutput',
+      'processAgentConversation',
+    );
+    const dispatch = async () => {
+      w.call('dispatchQueuedFollowUpFamily', LANE);
+      await settle();
+    };
+    queue.setOnQueryIdle(() => void dispatch());
+
+    const interruptFile = path.join(
+      root,
+      'ipc/steer/agents',
+      SESSION_ID,
+      'input/_interrupt',
+    );
+    /** The query the runner is told to interrupt, consumed like it does. */
+    const takeInterrupt = () => {
+      if (!fs.existsSync(interruptFile)) return null;
+      const queryId = fs.readFileSync(interruptFile, 'utf8');
+      fs.rmSync(interruptFile);
+      return queryId;
+    };
+    takeInterrupt();
+    const activeQuery = () => queue.getActiveQueryId(LANE);
+    const turnOf = (inputId: string) => {
+      const receipt = receipts.get(inputId);
+      return receipt
+        ? { inputTurnId: receipt.deliveryId, ipcReceipts: [receipt] }
+        : { inputTurnId: inputId };
+    };
+    return {
+      ...w,
+      activeQuery,
+      coldId,
+      dispatch,
+      queue,
+      runInput,
+      takeInterrupt,
+      /** The run's input, waiting in the session's queue. */
+      queueRun: () =>
+        db.storeMessageDirect(
+          runInput,
+          LANE,
+          'automation',
+          '日报',
+          'prompt',
+          new Date().toISOString(),
+          false,
+          {
+            meta: {
+              sourceKind: 'automation_prompt',
+              automationRunId: w.run.id,
+              deliveryMode: 'queue',
+              deliveryStatus: 'queued',
+              deliveryRunId: 'ended',
+            },
+          },
+        ),
+      /** A message of the owner's; `steer` interrupts what runs. */
+      message: (requestedMode?: 'steer') => {
+        const messageId = w.send('telegram:1');
+        w.call('handleIncomingFollowUp', {
+          targetJid: LANE,
+          sourceJid: 'telegram:1',
+          messageId,
+          senderImId: 'sender',
+          requestedMode,
+        });
+        return messageId;
+      },
+      /** Append an input to the query in flight, behind its turn. */
+      pipe: (inputId: string, automationRunId: string | null = null) => {
+        const cursor = { id: inputId, timestamp: new Date().toISOString() };
+        const sent = queue.sendMessage(
+          LANE,
+          'x',
+          undefined,
+          (receipt) =>
+            batches.enqueueBatch(scope, [
+              {
+                chatJid: LANE,
+                messageId: inputId,
+                runtimeTurnId: receipt!.deliveryId,
+                automationRunId,
+              },
+            ]),
+          undefined,
+          { chatJid: LANE, cursor, coveredCursors: [cursor] },
+          undefined,
+          (receipt) => admit(receipt!),
+        );
+        expect(sent).toBe('sent');
+      },
+      /** The runner obeys the interrupt of the turn of `inputId`. */
+      acknowledgeInterrupt: async (inputId: string) => {
+        expect(takeInterrupt()).toBe(activeQuery());
+        await w.interrupted(turnOf(inputId));
+        await settle();
+      },
+      finish: async (inputId: string, queryIdle = true) => {
+        await w.final({ turnId: inputId, ...turnOf(inputId), queryIdle });
+        await settle();
+      },
+      finished: (inputId: string) =>
+        (w.globals.healthyAgentCompletedInputTurns as Set<string>).has(
+          turnOf(inputId).inputTurnId,
+        ),
+    };
+  }
+
+  test.each([
+    ['waits in the queue', false],
+    ['was piped into the same query', true],
+  ])(
+    'the next message is not stopped after a stop, a steered run and a finished turn, when it %s',
+    async (_label, piped) => {
+      const lane = await realLane();
+      // Stop: the runner drops the turn, its batch stays registered.
+      lane.queue.interruptQuery(LANE, undefined, 'stop');
+      await lane.acknowledgeInterrupt(lane.coldId);
+
+      lane.queueRun();
+      await lane.dispatch();
+      expect(lane.statusOf(lane.run.id).status).toBe('running');
+      const second = lane.message('steer');
+      await lane.acknowledgeInterrupt(lane.runInput);
+      expect(lane.statusOf(lane.run.id)).toEqual(STEERED);
+      expect(lane.queue.activeQueryExclusivelyCoversMessage(LANE, second)).toBe(
+        true,
+      );
+
+      const third = piped ? lane.send('telegram:1') : lane.message();
+      if (piped) lane.pipe(third);
+      const secondQuery = lane.activeQuery();
+      await lane.finish(second, !piped);
+      expect(lane.finished(second)).toBe(true);
+
+      // The third message has the lane now, and nothing interrupts it.
+      expect(lane.activeQuery()).not.toBeNull();
+      expect(lane.activeQuery() === secondQuery).toBe(piped);
+      expect(lane.takeInterrupt()).toBeNull();
+      await lane.finish(third);
+      expect(lane.finished(third)).toBe(true);
+      expect(lane.activeQuery()).toBeNull();
+    },
+  );
+
+  test("a run cancelled while piped behind a person's turn is stopped when its own turn comes", async () => {
+    const lane = await realLane();
+    lane.pipe(lane.runInput, lane.run.id);
+    await lane.engine.cancelRun(lane.run.id, '已停止', { interrupt: true });
+    await lane.call('cancelAutomationLaneInput', LANE, lane.runInput);
+    // The person's turn, which has the query, goes on.
+    expect(lane.takeInterrupt()).toBeNull();
+
+    const queryId = lane.activeQuery();
+    await lane.finish(lane.coldId, false);
+    expect(lane.finished(lane.coldId)).toBe(true);
+    expect(lane.activeQuery()).toBe(queryId);
+    expect(lane.takeInterrupt()).toBe(queryId);
+  });
 });
