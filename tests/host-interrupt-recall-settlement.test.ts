@@ -17,6 +17,7 @@ import {
   channelConversationJid,
   parseChannelAddress,
 } from '../src/channel-address.js';
+import { AgentBuilderTurnRegistry } from '../src/agent-builder-turn-auth.js';
 import { InputUsageProjection } from '../src/input-usage-projection.js';
 import {
   getChannelType,
@@ -195,6 +196,8 @@ function agentRun(name: string) {
     agentAdmissionKey: `admission-${name}`,
     activeChannelOutboxScopes: { unbind: vi.fn() },
     markAgentOutputSettled: vi.fn(),
+    agentBuilderScope: `scope-${name}`,
+    activeAgentBuilderTurns: new AgentBuilderTurnRegistry(),
     TRUNCATION_EXHAUSTED_STATUS: '__truncation_exhausted__',
     agentTurnOutputCoordinators: new Map(),
     bindAgentTurnOutputCoordinator: () => ({

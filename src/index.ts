@@ -9515,10 +9515,8 @@ async function cancelAutomationLaneInput(
  * runs. A piped automation input whose run ended while it waited is that
  * turn's own: steer it away now, never the turn before it.
  *
- * Only the query that input was piped into is interrupted. A batch whose turn
- * was stopped or steered stays registered until a later turn settles, so the
- * promoted one may be long over while the lane already runs, or reserves its
- * query for, the next message.
+ * Only the query that input was piped into is interrupted: the lane may
+ * already run, or reserve its query for, the next message.
  */
 function promoteNextDeliveredBatch(
   scope: string,
@@ -9685,14 +9683,23 @@ async function processTaskIpc(
   tasksDir: string, // The exact ipcRoot/tasks dir the request was read from (for result write-back)
   ipcAgentId: string,
 ): Promise<void> {
-  /** The batch executing in the calling runtime is an automation run's. */
-  const activeTurnIsAutomationRun = (): boolean =>
-    activeAgentBuilderTurns
-      .activeBatch(agentBuilderTurnScope(sourceGroup, ipcAgentId))
-      .some((turn) => {
-        const input = getAgentBuilderInputMessage(turn.chatJid, turn.messageId);
-        return !!input && isAutomationTurnInput(turn, input);
-      });
+  /**
+   * The batch executing in the calling runtime is an automation run's. A
+   * fresh_window request names no turn, so a run stopped before that batch
+   * may have sent it; an Owner Profile request is signed for its exact turn.
+   */
+  const activeTurnIsAutomationRun = (): boolean => {
+    const scope = agentBuilderTurnScope(sourceGroup, ipcAgentId);
+    return [
+      ...(data.type === 'fresh_window'
+        ? activeAgentBuilderTurns.stoppedTurns(scope)
+        : []),
+      ...activeAgentBuilderTurns.activeBatch(scope),
+    ].some((turn) => {
+      const input = getAgentBuilderInputMessage(turn.chatJid, turn.messageId);
+      return !!input && isAutomationTurnInput(turn, input);
+    });
+  };
 
   const requireAgentBuilderActor = (): AgentBuilderActor => {
     const ownerId = sourceGroupEntry?.created_by;
@@ -13563,6 +13570,13 @@ async function processAgentConversation(
           lastProcessed.id,
           steered ? 'steer' : 'stop',
         );
+        // Nor does a completion: the next delivered batch runs from here on.
+        // The cold batch has no receipt; still registered, it is part of this
+        // turn, alone or merged with inputs piped while the runner booted.
+        activeAgentBuilderTurns.stopBatch(agentBuilderScope, [
+          lastProcessed.id,
+          ...ipcReceiptMessageIds(output),
+        ]);
         if (!steered) {
           // Structured stop marker on the card (startup repair trusts only
           // this, never the visible "已停止" text).
