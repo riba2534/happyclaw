@@ -54,13 +54,25 @@ export function assessContextBudget(
     };
   }
 
-  const warningThreshold = Math.floor(Math.min(50_000, usage.maxTokens * 0.25));
-  const hardThreshold = Math.floor(Math.min(100_000, usage.maxTokens * 0.4));
-  const startupTokens = calculateStaticStartupTokens(usage);
+  return assessStartupBudget(
+    calculateStaticStartupTokens(usage),
+    usage.maxTokens,
+    usage.totalTokens,
+  );
+}
+
+export function assessStartupBudget(
+  startupTokens: number,
+  maxTokens: number,
+  totalTokens?: number,
+): ContextBudgetAssessment {
+  const warningThreshold = Math.floor(Math.min(50_000, maxTokens * 0.25));
+  const hardThreshold = Math.floor(Math.min(100_000, maxTokens * 0.4));
+
   const common = {
     startupTokens,
-    totalTokens: usage.totalTokens,
-    maxTokens: usage.maxTokens,
+    ...(totalTokens === undefined ? {} : { totalTokens }),
+    maxTokens: maxTokens,
     warningThreshold,
     hardThreshold,
   };
@@ -69,14 +81,14 @@ export function assessContextBudget(
     return {
       ...common,
       status: 'hard_exceeded',
-      error: `static startup context ${startupTokens} tokens exceeds hard limit ${hardThreshold} for a ${usage.maxTokens}-token window`,
+      error: `static startup context ${startupTokens} tokens exceeds hard limit ${hardThreshold} for a ${maxTokens}-token window`,
     };
   }
   if (startupTokens >= warningThreshold) {
     return {
       ...common,
       status: 'warning',
-      warning: `static startup context ${startupTokens} tokens exceeds warning limit ${warningThreshold} for a ${usage.maxTokens}-token window`,
+      warning: `static startup context ${startupTokens} tokens exceeds warning limit ${warningThreshold} for a ${maxTokens}-token window`,
     };
   }
   return { ...common, status: 'ok' };

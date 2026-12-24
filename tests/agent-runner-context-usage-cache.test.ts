@@ -1,13 +1,17 @@
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  mkdirSync,
+  readFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { SDKControlGetContextUsageResponse } from '@anthropic-ai/claude-agent-sdk';
 import {
   buildContextUsageFingerprint,
-  contextUsageCachePath,
-  readContextUsageCache,
-  writeContextUsageCache,
+  loadStartupAudit,
 } from '../container/agent-runner/src/context-usage-cache.js';
 import type { ClaudeContextAudit } from '../container/agent-runner/src/stream-event.types.js';
 
@@ -29,8 +33,16 @@ function sampleBaseAudit(dir: string): ClaudeContextAudit {
     executionMode: 'host',
     cwd: dir,
     claudeMd: { status: 'mounted', runtimePath: path.join(dir, 'CLAUDE.md') },
-    rules: { status: 'mounted', fileCount: 1, runtimePath: path.join(dir, 'rules') },
-    skills: { sources: [], manifestHash: 'skills-v1', selectedSkillIds: ['s1', 's2'] },
+    rules: {
+      status: 'mounted',
+      fileCount: 1,
+      runtimePath: path.join(dir, 'rules'),
+    },
+    skills: {
+      sources: [],
+      manifestHash: 'skills-v1',
+      selectedSkillIds: ['s1', 's2'],
+    },
     mcp: { manifestHash: 'mcp-v1', serverIds: ['email'] },
     happyclawPrompt: { totalBytes: 100, files: [] },
     warnings: [],
@@ -55,7 +67,7 @@ function sampleUsage(maxTokens = 1_000_000): SDKControlGetContextUsageResponse {
 }
 
 describe('context-usage-cache', () => {
-  it('reuses cached contextUsage when fingerprint matches and misses on change', () => {
+  it('reuses the startup budget when fingerprint matches and misses on change', async () => {
     const dir = makeDir('ctx-cache-');
     const transcriptDir = path.join(dir, 'transcripts');
     const rulesDir = path.join(dir, 'rules');
@@ -73,25 +85,39 @@ describe('context-usage-cache', () => {
       plugins: [{ name: 'statusline', path: '/p/statusline' }],
     };
     const fp1 = buildContextUsageFingerprint({
+      workspace: 'a',
       model: 'claude-opus-5-6[1m]',
       initMessage: init,
       contextAuditBase: base,
-      promptAudit: { totalBytes: 100, files: [{ id: 'base', bytes: 100, hash: 'h1' }] },
+      promptAudit: {
+        totalBytes: 100,
+        files: [{ id: 'base', bytes: 100, hash: 'h1' }],
+      },
       attachmentPassDisabled: false,
     });
 
     const usage = sampleUsage();
-    expect(readContextUsageCache(transcriptDir, 'sess_1', fp1)).toBeNull();
-
-    writeContextUsageCache(transcriptDir, 'sess_1', fp1, usage);
-    expect(readContextUsageCache(transcriptDir, 'sess_1', fp1)).toEqual(usage);
-
+    const probe = async () => usage;
+    expect((await loadStartupAudit(transcriptDir, fp1, probe)).live).toBe(
+      usage,
+    );
+    expect((await loadStartupAudit(transcriptDir, fp1, probe)).cached).toEqual({
+      startupTokens: 0,
+      maxTokens: usage.maxTokens,
+    });
     // Order-insensitive arrays keep the same fingerprint
     const fpReordered = buildContextUsageFingerprint({
+      workspace: 'a',
       model: 'claude-opus-5-6[1m]',
       initMessage: { ...init, tools: ['Read', 'Bash'] },
-      contextAuditBase: { ...base, skills: { ...base.skills, selectedSkillIds: ['s2', 's1'] } },
-      promptAudit: { totalBytes: 100, files: [{ id: 'base', bytes: 100, hash: 'h1' }] },
+      contextAuditBase: {
+        ...base,
+        skills: { ...base.skills, selectedSkillIds: ['s2', 's1'] },
+      },
+      promptAudit: {
+        totalBytes: 100,
+        files: [{ id: 'base', bytes: 100, hash: 'h1' }],
+      },
       attachmentPassDisabled: false,
     });
     expect(fpReordered).toBe(fp1);
@@ -99,34 +125,66 @@ describe('context-usage-cache', () => {
     // Editing CLAUDE.md invalidates the fingerprint
     writeFileSync(path.join(dir, 'CLAUDE.md'), '# hello world\n');
     const fpChangedMd = buildContextUsageFingerprint({
+      workspace: 'a',
       model: 'claude-opus-5-6[1m]',
       initMessage: init,
       contextAuditBase: base,
-      promptAudit: { totalBytes: 100, files: [{ id: 'base', bytes: 100, hash: 'h1' }] },
+      promptAudit: {
+        totalBytes: 100,
+        files: [{ id: 'base', bytes: 100, hash: 'h1' }],
+      },
       attachmentPassDisabled: false,
     });
     expect(fpChangedMd).not.toBe(fp1);
-    expect(readContextUsageCache(transcriptDir, 'sess_1', fpChangedMd)).toBeNull();
+    expect(
+      (await loadStartupAudit(transcriptDir, fpChangedMd, probe)).live,
+    ).toBe(usage);
   });
-
-  it('rejects unsafe session ids and invalid/corrupt cache files', () => {
-    const dir = makeDir('ctx-cache-bad-');
-    expect(contextUsageCachePath(dir, '../escape')).toBeUndefined();
-    expect(readContextUsageCache(dir, '../escape', 'fp')).toBeNull();
-
-    // Invalid maxTokens is not persisted
-    writeContextUsageCache(dir, 'sess_bad', 'fp', sampleUsage(0));
-    expect(readContextUsageCache(dir, 'sess_bad', 'fp')).toBeNull();
-
-    // Corrupt JSON returns null
-    const file = contextUsageCachePath(dir, 'sess_corrupt')!;
-    writeFileSync(file, '{not json');
-    expect(readContextUsageCache(dir, 'sess_corrupt', 'fp')).toBeNull();
-
-    // Verify written mode is valid JSON with schemaVersion 1
-    writeContextUsageCache(dir, 'sess_ok', 'fp', sampleUsage());
-    const stored = JSON.parse(readFileSync(contextUsageCachePath(dir, 'sess_ok')!, 'utf8'));
-    expect(stored.schemaVersion).toBe(1);
-    expect(stored.sessionId).toBe('sess_ok');
+  it('shares only a static budget across simultaneous starts, never between directories', async () => {
+    const dir = makeDir('audit-'),
+      fp = 'a'.repeat(64);
+    let calls = 0;
+    const probe = async () => {
+      calls++;
+      return sampleUsage();
+    };
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () => loadStartupAudit(dir, fp, probe)),
+    );
+    expect(calls).toBe(1);
+    expect(results.filter((x) => x.cached)).toHaveLength(4);
+    const file = path.join(dir, `.happyclaw-context-${fp}.json`);
+    const stored = JSON.parse(readFileSync(file, 'utf8'));
+    expect(Object.keys(stored).sort()).toEqual([
+      'cachedAt',
+      'fingerprint',
+      'maxTokens',
+      'schemaVersion',
+      'startupTokens',
+    ]);
+    await loadStartupAudit(makeDir('other-'), fp, probe);
+    expect(calls).toBe(2);
+    await loadStartupAudit(dir, fp, probe, true);
+    expect(calls).toBe(3);
+    writeFileSync(file, JSON.stringify({ ...stored, cachedAt: 0 }));
+    await loadStartupAudit(dir, fp, probe);
+    expect(calls).toBe(4);
+    writeFileSync(file, '{');
+    await loadStartupAudit(dir, fp, probe);
+    expect(calls).toBe(5);
+  });
+  it('does not seed from resumed sessions, failed or invalid probes', async () => {
+    const dir = makeDir('audit-'),
+      fp = 'b'.repeat(64);
+    await loadStartupAudit(dir, fp, async () => sampleUsage(), false, false);
+    await expect(
+      loadStartupAudit(dir, fp, async () => {
+        throw Error('offline');
+      }),
+    ).rejects.toThrow('offline');
+    await loadStartupAudit(dir, fp, async () => sampleUsage(0));
+    expect(
+      (await loadStartupAudit(dir, fp, async () => sampleUsage())).live,
+    ).toBeDefined();
   });
 });

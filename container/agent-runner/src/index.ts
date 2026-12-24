@@ -180,8 +180,8 @@ import {
 } from './usage-baseline-store.js';
 import {
   buildContextUsageFingerprint,
-  readContextUsageCache,
-  writeContextUsageCache,
+  loadStartupAudit,
+  type StartupSnapshot,
 } from './context-usage-cache.js';
 import {
   AssistantUsageCollector,
@@ -207,7 +207,7 @@ import {
   isProactiveFinalDeliveredSentinel,
   proactiveFinalWasDeliveredForInput,
 } from './proactive-turn-protocol.js';
-import { assessContextBudget } from './context-budget.js';
+import { assessContextBudget, assessStartupBudget } from './context-budget.js';
 import {
   findClaudeMdExcludeLeaks,
   resolveHostClaudeMdExcludes,
@@ -558,6 +558,7 @@ function enrichContextAudit(
   baseAudit: ClaudeContextAudit,
   promptAudit: ClaudeContextAudit['happyclawPrompt'],
   ctxUsage?: SDKControlGetContextUsageResponse,
+  cached = false,
 ): ClaudeContextAudit {
   const audit: ClaudeContextAudit = {
     ...baseAudit,
@@ -574,7 +575,7 @@ function enrichContextAudit(
   };
 
   if (!ctxUsage) {
-    audit.warnings.push('SDK context usage unavailable');
+    if (!cached) audit.warnings.push('SDK context usage unavailable');
     return audit;
   }
 
@@ -3357,63 +3358,30 @@ async function runQueryAttempt(
       initMessage: unknown,
     ): Promise<void> => {
       let contextUsage: SDKControlGetContextUsageResponse | undefined;
-      const cacheSessionId = newSessionId ?? sessionId;
-      const transcriptDir = resolveTranscriptDir();
-      const fingerprint = buildContextUsageFingerprint({
-        model: queryModelRuntime.model,
-        initMessage,
-        contextAuditBase,
-        promptAudit,
-        attachmentPassDisabled: isClaudeAttachmentPassDisabled(),
-      });
-      const forceRefresh = process.env.HAPPYCLAW_CONTEXT_AUDIT_FORCE === '1';
-      if (!forceRefresh && cacheSessionId) {
-        const cached = readContextUsageCache(
-          transcriptDir,
-          cacheSessionId,
+      let cached: StartupSnapshot | undefined;
+      try {
+        const fingerprint = buildContextUsageFingerprint({
+          workspace: containerInput.groupFolder,
+          model: queryModelRuntime.model,
+          initMessage,
+          contextAuditBase,
+          promptAudit,
+          attachmentPassDisabled: isClaudeAttachmentPassDisabled(),
+        });
+        ({ live: contextUsage, cached } = await loadStartupAudit(
+          resolveTranscriptDir(),
           fingerprint,
-        );
-        if (cached) {
-          contextUsage = cached;
-          log(
-            `[context-audit] reused cached contextUsage for ${cacheSessionId.slice(0, 8)} (fp=${fingerprint.slice(0, 8)})`,
-          );
-        }
-      }
-      if (!contextUsage) {
-        try {
-          contextUsage = await runSdkControlWithTimeout(
+          () => runSdkControlWithTimeout(
             'getContextUsage',
             () => q.getContextUsage(),
             SDK_CONTEXT_USAGE_TIMEOUT_MS,
-          );
-          if (cacheSessionId) {
-            try {
-              writeContextUsageCache(
-                transcriptDir,
-                cacheSessionId,
-                fingerprint,
-                contextUsage,
-              );
-            } catch (cacheErr) {
-              logWarn(
-                `[context-audit] failed to persist contextUsage cache: ${cacheErr instanceof Error ? cacheErr.message : String(cacheErr)}`,
-              );
-            }
-          }
-          if (contextUsage.skills) {
-            log(
-              `Skills: ${contextUsage.skills.includedSkills}/${contextUsage.skills.totalSkills} loaded, ${contextUsage.skills.tokens} tokens`,
-            );
-          }
-          log(
-            `Context: ${contextUsage.totalTokens}/${contextUsage.maxTokens} tokens (${contextUsage.percentage.toFixed(1)}%)`,
-          );
-        } catch (ctxErr) {
-          log(
-            `[debug] getContextUsage failed: ${ctxErr instanceof Error ? ctxErr.message : String(ctxErr)}`,
-          );
-        }
+          ),
+          process.env.HAPPYCLAW_CONTEXT_AUDIT_FORCE === '1',
+          !sessionId,
+        ));
+        if (cached) log('[context-audit] reused static startup budget');
+      } catch (ctxErr) {
+        log(`[debug] getContextUsage failed: ${ctxErr instanceof Error ? ctxErr.message : String(ctxErr)}`);
       }
       // The query may have ended while the control request was in flight;
       // its frames would then be correlated with a later query.
@@ -3422,13 +3390,17 @@ async function runQueryAttempt(
         contextAuditBase,
         promptAudit,
         contextUsage,
+        !!cached,
       );
       contextAudit.subagentContract = sdkCompat.audit;
       for (const warning of pluginWarnings) {
         contextAudit.warnings.push(warning);
         logWarn(warning);
       }
-      const contextBudget = assessContextBudget(contextUsage);
+      const contextBudget = cached
+        ? assessStartupBudget(cached.startupTokens, cached.maxTokens)
+        : assessContextBudget(contextUsage);
+      const maxTokens = contextBudget.maxTokens;
       contextAudit.contextBudget = contextBudget;
       if (contextBudget.warning) {
         contextAudit.warnings.push(contextBudget.warning);
@@ -3439,15 +3411,14 @@ async function runQueryAttempt(
       // emit 的 displayLevel 自动升为 'primary'，在前端醒目展示。
       if (
         isExtendedContextModel(queryModelRuntime.model) &&
-        contextUsage &&
-        contextUsage.maxTokens > 0 &&
-        contextUsage.maxTokens < 900_000
+        maxTokens &&
+        maxTokens < 900_000
       ) {
         contextAudit.warnings.push(
-          `上下文窗口仅 ${Math.round(contextUsage.maxTokens / 1000)}K tokens（预期约 1M），1M 上下文可能未生效`,
+          `上下文窗口仅 ${Math.round(maxTokens / 1000)}K tokens（预期约 1M），1M 上下文可能未生效`,
         );
         log(
-          `[WARN] 1M context not active: maxTokens=${contextUsage.maxTokens}`,
+          `[WARN] 1M context not active: maxTokens=${maxTokens}`,
         );
       }
       emit({
