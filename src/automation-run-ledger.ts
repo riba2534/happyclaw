@@ -268,7 +268,7 @@ export function cancelAutomationInputs(
  * quiet run holds aside, and the final text the run records.
  */
 export class AutomationTurnTracker {
-  /** `onSettled` runs after any of this runner's runs settles. */
+  /** `onSettled` runs after any of this runner's runs settles, but a steered one. */
   constructor(private readonly onSettled?: () => void) {}
 
   private readonly runOfTurn = new Map<string, string>();
@@ -341,12 +341,17 @@ export class AutomationTurnTracker {
   }
 
   settle(inputTurnId: string, outcome: AutomationRunOutcome): void {
+    if (this.end(inputTurnId, outcome)) this.onSettled?.();
+  }
+
+  /** Whether the turn still carried a run to end. */
+  private end(inputTurnId: string, outcome: AutomationRunOutcome): boolean {
     const runId = this.runOfTurn.get(inputTurnId);
-    if (!runId) return;
+    if (!runId) return false;
     this.forget(inputTurnId);
     this.settledTurns.add(inputTurnId);
     settleAutomationRun(runId, outcome);
-    this.onSettled?.();
+    return true;
   }
 
   /** The turn completed healthily: its run succeeds with the recorded text. */
@@ -355,6 +360,39 @@ export class AutomationTurnTracker {
       status: 'success',
       resultText: this.resultTexts.get(inputTurnId) ?? null,
     });
+  }
+
+  /**
+   * The runner dropped the turn of `output` for a steer or an explicit stop.
+   * That turn sends no terminal output, so its run ends now: left to the exit
+   * of the warm runner, it would cost the automation every fire until then.
+   * The receipts name the inputs dropped with it; an input still waiting is
+   * not among them and keeps its run. A steer does not release the runner:
+   * the message that took over is its next turn.
+   */
+  settleInterrupted(
+    output: {
+      inputTurnId?: string;
+      ipcReceipts?: ReadonlyArray<{ deliveryId: string }>;
+    },
+    coldStartInputTurnId: string,
+    by: 'steer' | 'stop',
+  ): void {
+    const inputTurnIds = new Set(
+      output.ipcReceipts?.map((receipt) => receipt.deliveryId),
+    );
+    if (output.inputTurnId) inputTurnIds.add(output.inputTurnId);
+    if (inputTurnIds.size === 0) inputTurnIds.add(coldStartInputTurnId);
+    for (const inputTurnId of inputTurnIds) {
+      if (by === 'stop') {
+        this.settle(inputTurnId, { status: 'cancelled', reason: 'break' });
+      } else {
+        this.end(inputTurnId, {
+          status: 'interrupted',
+          error: '运行被插话中断',
+        });
+      }
+    }
   }
 
   /**

@@ -9514,21 +9514,26 @@ async function cancelAutomationLaneInput(
  * The runner settled `completed`; its next delivered batch is now the one it
  * runs. A piped automation input whose run ended while it waited is that
  * turn's own: steer it away now, never the turn before it.
+ *
+ * Only the query that input was piped into is interrupted. A batch whose turn
+ * was stopped or steered stays registered until a later turn settles, so the
+ * promoted one may be long over while the lane already runs, or reserves its
+ * query for, the next message.
  */
 function promoteNextDeliveredBatch(
   scope: string,
   laneJid: string,
   completed: Array<{ chatJid: string; messageId: string }>,
 ): void {
-  const promoted = activeAgentBuilderTurns.clearCompleted(scope, completed);
-  if (
-    promoted.some(
+  const ended = activeAgentBuilderTurns
+    .clearCompleted(scope, completed)
+    .find(
       (turn) =>
         !!turn.automationRunId && !isAutomationRunLive(turn.automationRunId),
-    )
-  ) {
-    queue.interruptQuery(laneJid);
-  }
+    );
+  if (!ended) return;
+  const queryId = queue.getPublishedIpcQueryId(laneJid, ended.runtimeTurnId);
+  if (queryId) queue.interruptQuery(laneJid, queryId);
 }
 
 const STALE_AUTOMATION_TURN_ERROR = '这个请求来自已经结束的一轮，请重新发起';
@@ -13233,6 +13238,9 @@ async function processAgentConversation(
       );
     }
     if (suppressSupersededOutput && output.queryIdle !== true) {
+      if (output.inputTurnCompleted) {
+        automationTurns.settleInterrupted(output, lastProcessed.id, 'steer');
+      }
       logger.info(
         {
           chatJid,
@@ -13363,10 +13371,7 @@ async function processAgentConversation(
     }
 
     if (suppressSupersededOutput) {
-      automationTurns.settle(
-        resolveContainerOutputInputTurnId(output, lastProcessed.id),
-        { status: 'interrupted', error: '运行被插话中断' },
-      );
+      automationTurns.settleInterrupted(output, lastProcessed.id, 'steer');
       if (output.inputTurnCompleted) markAgentOutputSettled(output);
       commitCursor(output.inputTurnId ?? activeAgentInputTurnId);
       logger.info(
@@ -13552,6 +13557,12 @@ async function processAgentConversation(
         );
         agentStreamInterrupted = true;
         agentStreamSteered ||= steered;
+        // No terminal output follows this event: the turn's run ends here.
+        automationTurns.settleInterrupted(
+          output,
+          lastProcessed.id,
+          steered ? 'steer' : 'stop',
+        );
         if (!steered) {
           // Structured stop marker on the card (startup repair trusts only
           // this, never the visible "已停止" text).
@@ -14757,6 +14768,7 @@ async function processAgentConversation(
       agentClosed = false;
       agentStreamInterrupted = true;
       agentStreamSteered = true;
+      automationTurns.settleInterrupted({}, activeAgentInputTurnId, 'steer');
       commitCursor(activeAgentInputTurnId);
       retryUnfinishedTurn = false;
       queue.markRunnerQueryIdle(virtualJid);

@@ -875,8 +875,24 @@ export function createTelegramConnection(
   // LRU deduplication cache（共享 helper，避免 6 个 IM channel 各自写一份）
   const dedup = createDedupCache({ ttlMs: 30 * 60 * 1000, max: 1000 });
   const POLLING_RESTART_DELAY_MS = 5000;
+  const POLLING_RESTART_MAX_DELAY_MS = 5 * 60_000;
   const POLLING_STALL_THRESHOLD_MS = 120_000;
   const POLLING_WATCHDOG_INTERVAL_MS = 30_000;
+  /** Every Bot API request, getUpdates included, is aborted after this. */
+  const API_TIMEOUT_SECONDS = 30;
+  /**
+   * Must stay well below API_TIMEOUT_SECONDS: with both at 30 every idle
+   * long poll was aborted client-side just before Telegram's empty answer.
+   */
+  const LONG_POLL_TIMEOUT_SECONDS = 20;
+  /** How long a restart waits for the old polling loop to end. */
+  const POLLING_STOP_WAIT_MS = 15_000;
+  /**
+   * Without one successful long poll for this long, the channel is rebuilt
+   * whatever its state, then retried with backoff (capped here) forever.
+   */
+  const POLLING_FORCED_RECONNECT_MS = 5 * 60_000;
+  const POLLING_FORCED_RECONNECT_FIRST_RETRY_MS = 30_000;
 
   const processingLock = new ProcessingLock();
   let bot: Bot | null = null;
@@ -889,7 +905,15 @@ export function createTelegramConnection(
   let pollingWatchdogTimer: NodeJS.Timeout | null = null;
   let getUpdatesStartedAt: number | null = null;
   let getUpdatesFinishedAt = Date.now();
-  let watchdogRestarting = false;
+  let lastLongPollOkAt = Date.now();
+  let forcedReconnects = 0;
+  let nextForcedReconnectAt = 0;
+  let pollingCrashes = 0;
+  /** The restart in progress; bounded, so it can never block the watchdog. */
+  let pollingRestart: { startedAt: number } | null = null;
+  let knownBotInfo: Bot['botInfo'] | undefined;
+  /** The Bot the handlers were registered on; a replacement reuses them. */
+  let handlerBot: Bot | null = null;
   let stopping = false;
   let readyFired = false;
   let connected = false;
@@ -921,6 +945,87 @@ export function createTelegramConnection(
       clearInterval(pollingWatchdogTimer);
       pollingWatchdogTimer = null;
     }
+  }
+
+  /**
+   * bot.stop() confirms the update offset with one more getUpdates, which
+   * rejects when the network is down; never leave that unhandled.
+   */
+  function stopBotQuietly(target: Bot): Promise<void> {
+    return Promise.resolve()
+      .then(() => target.stop())
+      .catch((err) => {
+        logger.debug({ err }, 'Telegram bot.stop() failed; ignoring');
+      });
+  }
+
+  /** True when `promise` settles within `ms`, false when it is still pending. */
+  async function settlesWithin(
+    promise: Promise<unknown> | null,
+    ms: number,
+  ): Promise<boolean> {
+    if (!promise) return true;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise.then(
+          () => true,
+          () => true,
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), ms);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** A Bot with this connection's API settings; handlers are added apart. */
+  function createPollingBot(botInfo?: Bot['botInfo']): Bot {
+    const created = new Bot(config.botToken, {
+      ...(botInfo ? { botInfo } : {}),
+      client: {
+        timeoutSeconds: API_TIMEOUT_SECONDS,
+        baseFetchConfig: {
+          agent: telegramApiAgent,
+        },
+      },
+    });
+    // A send Telegram refused with 429 is retried after its retry_after.
+    created.api.config.use(
+      createTelegramRateLimitRetry({ isLive: () => !stopping }),
+    );
+    // Track the polling loop's own long polls (they carry `timeout`; the
+    // offset confirmation in bot.stop() does not), rather than inbound
+    // messages: a quiet chat is healthy as long as long polls keep
+    // completing. A replaced Bot no longer counts.
+    created.api.config.use(async (prev, method, payload, signal) => {
+      if (
+        method !== 'getUpdates' ||
+        created !== bot ||
+        (payload as { timeout?: number } | undefined)?.timeout === undefined
+      ) {
+        return prev(method, payload, signal);
+      }
+      getUpdatesStartedAt = Date.now();
+      try {
+        const result = await prev(method, payload, signal);
+        if (result.ok && created === bot) {
+          lastLongPollOkAt = Date.now();
+          forcedReconnects = 0;
+          nextForcedReconnectAt = 0;
+          pollingCrashes = 0;
+        }
+        return result;
+      } finally {
+        // A failed attempt still shows the loop is alive; grammY retries it
+        // after 3 seconds, and the forced reconnect covers a long outage.
+        getUpdatesStartedAt = null;
+        getUpdatesFinishedAt = Date.now();
+      }
+    });
+    return created;
   }
 
   /**
@@ -1444,39 +1549,17 @@ export function createTelegramConnection(
         return false;
       }
 
-      bot = new Bot(config.botToken, {
-        client: {
-          timeoutSeconds: 30,
-          baseFetchConfig: {
-            agent: telegramApiAgent,
-          },
-        },
-      });
-      // A send Telegram refused with 429 is retried after its retry_after.
-      bot.api.config.use(
-        createTelegramRateLimitRetry({ isLive: () => !stopping }),
-      );
-      // Track completed Bot API long polls, rather than inbound messages: a
-      // quiet chat is healthy as long as getUpdates keeps completing.
-      bot.api.config.use(async (prev, method, payload, signal) => {
-        if (method !== 'getUpdates') {
-          return prev(method, payload, signal);
-        }
-        getUpdatesStartedAt = Date.now();
-        try {
-          const result = await prev(method, payload, signal);
-          getUpdatesFinishedAt = Date.now();
-          return result;
-        } finally {
-          getUpdatesStartedAt = null;
-        }
-      });
+      bot = createPollingBot();
       stopping = false;
       readyFired = false;
       connected = false;
       getUpdatesStartedAt = null;
       getUpdatesFinishedAt = Date.now();
-      watchdogRestarting = false;
+      lastLongPollOkAt = Date.now();
+      forcedReconnects = 0;
+      nextForcedReconnectAt = 0;
+      pollingCrashes = 0;
+      pollingRestart = null;
       clearPollingWatchdog();
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
@@ -2411,6 +2494,8 @@ export function createTelegramConnection(
       const me = await bot.api.getMe();
       botUsername = me.username;
       botUserId = me.id;
+      knownBotInfo = me;
+      handlerBot = bot;
 
       let settleInitialReady: ((ready: boolean) => void) | null = null;
       const initialReady = new Promise<boolean>((resolve) => {
@@ -2418,11 +2503,20 @@ export function createTelegramConnection(
       });
       const startPolling = (): void => {
         if (!bot || stopping) return;
-        pollingPromise = bot
+        const pollingBot = bot;
+        pollingPromise = pollingBot
           .start({
             allowed_updates: ['message', 'edited_message', 'my_chat_member'],
+            timeout: LONG_POLL_TIMEOUT_SECONDS,
             onStart: () => {
+              if (pollingBot !== bot) return;
               connected = true;
+              // Give the fresh loop time for its first long poll before the
+              // forced reconnect may replace it again.
+              nextForcedReconnectAt = Math.max(
+                nextForcedReconnectAt,
+                Date.now() + 2 * LONG_POLL_TIMEOUT_SECONDS * 1000,
+              );
               logger.info('Telegram bot started');
               if (!readyFired) {
                 readyFired = true;
@@ -2433,34 +2527,131 @@ export function createTelegramConnection(
             },
           })
           .catch((err) => {
+            // A replaced Bot, or one a restart is stopping, is not ours to
+            // restart: the restart in progress starts the next loop.
+            if (pollingBot !== bot || pollingRestart) return;
             connected = false;
             settleInitialReady?.(false);
             settleInitialReady = null;
             // bot.stop() during hot-reload will abort long polling; this is expected.
             if (stopping && isExpectedStopError(err)) return;
-            if (watchdogRestarting && isExpectedStopError(err)) return;
 
-            logger.error({ err }, 'Telegram bot polling crashed');
+            pollingCrashes += 1;
+            const delayMs = Math.min(
+              POLLING_RESTART_MAX_DELAY_MS,
+              POLLING_RESTART_DELAY_MS * 2 ** (pollingCrashes - 1),
+            );
+            const conflict =
+              (err as { error_code?: number } | null)?.error_code === 409;
+            logger.error(
+              { err, attempt: pollingCrashes, retryInMs: delayMs, conflict },
+              conflict
+                ? 'Telegram polling conflict (another getUpdates is running); retrying'
+                : 'Telegram bot polling crashed',
+            );
             if (stopping || !bot) return;
 
+            if (reconnectTimer) clearTimeout(reconnectTimer);
             reconnectTimer = setTimeout(() => {
               reconnectTimer = null;
-              if (!stopping && bot) {
-                logger.info('Restarting Telegram bot polling');
+              if (!stopping && bot === pollingBot && !pollingRestart) {
+                logger.info(
+                  { attempt: pollingCrashes },
+                  'Restarting Telegram bot polling',
+                );
                 startPolling();
               }
-            }, POLLING_RESTART_DELAY_MS);
+            }, delayMs);
           });
+      };
+
+      /**
+       * Stop the current loop and start a new one. Waits a bounded time for
+       * the old loop: one still running then (a handler that never returns)
+       * would resume polling on the same Bot next to the new loop, so it is
+       * abandoned and the new loop runs on a new Bot with the same handlers.
+       */
+      const restartPolling = async (replaceBot: boolean): Promise<void> => {
+        const staleBot = bot;
+        if (!staleBot || stopping) return;
+        const restart = { startedAt: Date.now() };
+        pollingRestart = restart;
+        connected = false;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        try {
+          const stalePolling = pollingPromise;
+          // The offset confirmation must not race the next long poll (409).
+          const ended = await settlesWithin(
+            Promise.all([stopBotQuietly(staleBot), stalePolling]),
+            POLLING_STOP_WAIT_MS,
+          );
+          if (stopping || bot !== staleBot || pollingRestart !== restart) {
+            return;
+          }
+          if (!ended || replaceBot) {
+            const fresh = createPollingBot(knownBotInfo);
+            if (handlerBot) fresh.use(handlerBot.middleware());
+            bot = fresh;
+            logger.warn(
+              { oldLoopEnded: ended },
+              'Replacing the Telegram bot instance for a fresh long poll',
+            );
+          }
+          getUpdatesStartedAt = null;
+          getUpdatesFinishedAt = Date.now();
+          pollingRestart = null;
+          startPolling();
+        } finally {
+          if (pollingRestart === restart) pollingRestart = null;
+        }
       };
 
       startPolling();
       pollingWatchdogTimer = setInterval(() => {
-        if (stopping || !bot || !connected || watchdogRestarting) return;
-        const lastActivity = getUpdatesStartedAt ?? getUpdatesFinishedAt;
-        if (Date.now() - lastActivity <= POLLING_STALL_THRESHOLD_MS) return;
+        if (stopping || !bot) return;
+        const now = Date.now();
+        // A restart is bounded by POLLING_STOP_WAIT_MS; never let one that
+        // somehow did not finish block every later check.
+        if (
+          pollingRestart &&
+          now - pollingRestart.startedAt < POLLING_STOP_WAIT_MS * 4
+        ) {
+          return;
+        }
 
-        watchdogRestarting = true;
-        connected = false;
+        // Backstop independent of every other state: no successful long
+        // poll for too long rebuilds the channel, then retries with backoff.
+        const sinceLastOkMs = now - lastLongPollOkAt;
+        if (
+          sinceLastOkMs > POLLING_FORCED_RECONNECT_MS &&
+          now >= nextForcedReconnectAt
+        ) {
+          forcedReconnects += 1;
+          const retryInMs = Math.min(
+            POLLING_FORCED_RECONNECT_MS,
+            POLLING_FORCED_RECONNECT_FIRST_RETRY_MS *
+              2 ** (forcedReconnects - 1),
+          );
+          nextForcedReconnectAt = now + retryInMs;
+          logger.warn(
+            {
+              attempt: forcedReconnects,
+              sinceLastOkMs,
+              connected,
+              retryInMs,
+            },
+            'No successful Telegram long poll for too long; reconnecting',
+          );
+          void restartPolling(true);
+          return;
+        }
+
+        if (!connected) return;
+        const lastActivity = getUpdatesStartedAt ?? getUpdatesFinishedAt;
+        if (now - lastActivity <= POLLING_STALL_THRESHOLD_MS) return;
         logger.warn(
           {
             getUpdatesStartedAt,
@@ -2469,20 +2660,7 @@ export function createTelegramConnection(
           },
           'Telegram polling stalled; restarting long poll',
         );
-        const stalledPolling = pollingPromise;
-        try {
-          bot.stop();
-        } catch (err) {
-          logger.debug({ err }, 'Failed to stop stalled Telegram polling');
-        }
-        void Promise.resolve(stalledPolling)
-          .catch(() => undefined)
-          .then(() => {
-            watchdogRestarting = false;
-            getUpdatesStartedAt = null;
-            getUpdatesFinishedAt = Date.now();
-            if (!stopping && bot) startPolling();
-          });
+        void restartPolling(false);
       }, POLLING_WATCHDOG_INTERVAL_MS);
       const timeout = setTimeout(() => {
         settleInitialReady?.(false);
@@ -2499,7 +2677,7 @@ export function createTelegramConnection(
     async disconnect(): Promise<void> {
       stopping = true;
       connected = false;
-      watchdogRestarting = false;
+      pollingRestart = null;
       clearPollingWatchdog();
       await ackReactions.clearAll();
       if (reconnectTimer) {
@@ -2508,23 +2686,21 @@ export function createTelegramConnection(
       }
       if (bot) {
         try {
-          bot.stop();
+          const stopped = stopBotQuietly(bot);
           logger.info('Telegram bot stopped');
-        } catch (err) {
-          logger.error({ err }, 'Error stopping Telegram bot');
-        } finally {
-          try {
-            await pollingPromise;
-          } catch (err) {
-            if (!isExpectedStopError(err)) {
-              logger.debug(
-                { err },
-                'Telegram polling promise rejected on disconnect',
-              );
-            }
+          // Bounded: a handler that never returns must not hang shutdown.
+          if (
+            !(await settlesWithin(
+              Promise.all([stopped, pollingPromise]),
+              POLLING_STOP_WAIT_MS,
+            ))
+          ) {
+            logger.warn('Telegram polling did not end in time on disconnect');
           }
+        } finally {
           pollingPromise = null;
           bot = null;
+          handlerBot = null;
           telegramApiAgent.destroy();
         }
       }

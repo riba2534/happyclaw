@@ -365,6 +365,8 @@ describe('cancelling and checking an automation input', () => {
       interruptQuery: vi.fn(() => true),
       closeStdin: vi.fn(),
       activeQueryExclusivelyCoversMessage: vi.fn(() => false),
+      getPublishedIpcQueryId: (_lane: string, deliveryId: string) =>
+        `query of ${deliveryId}`,
     };
     const globals: Record<string, unknown> = {
       getQueuedFollowUp: db.getQueuedFollowUp,
@@ -470,7 +472,10 @@ describe('cancelling and checking an automation input', () => {
     // The user's turn settles; the run's batch becomes the active one.
     lane.promote(SCOPE, LANE, [{ chatJid: LANE, messageId: 'user-turn' }]);
     expect(lane.queue.interruptQuery).toHaveBeenCalledTimes(1);
-    expect(lane.queue.interruptQuery).toHaveBeenCalledWith(LANE);
+    expect(lane.queue.interruptQuery).toHaveBeenCalledWith(
+      LANE,
+      'query of delivery-2',
+    );
     expect(lane.registry.activeBatch(SCOPE).map((t) => t.messageId)).toEqual([
       input.id,
     ]);
