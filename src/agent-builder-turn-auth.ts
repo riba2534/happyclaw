@@ -275,6 +275,8 @@ function batchNamedBy(
 export class AgentBuilderTurnRegistry {
   private readonly active = new Map<string, AgentBuilderTurnContext[]>();
   private readonly queued = new Map<string, AgentBuilderTurnContext[][]>();
+  /** Batches the runner dropped, until a later turn completes (stopBatch). */
+  private readonly stopped = new Map<string, AgentBuilderTurnContext[][]>();
 
   set(
     folder: string,
@@ -302,6 +304,7 @@ export class AgentBuilderTurnRegistry {
       batch.map((turn) => ({ ...turn })),
     );
     this.queued.delete(folder);
+    this.stopped.delete(folder);
   }
 
   enqueueBatch(folder: string, batch: AgentBuilderTurnContext[]): void {
@@ -335,6 +338,7 @@ export class AgentBuilderTurnRegistry {
       );
     if (!recognized) return [];
 
+    this.stopped.delete(folder);
     this.active.delete(folder);
     const remaining = queued
       .map((batch) => batch.filter((turn) => !completedKeys.has(key(turn))))
@@ -346,9 +350,34 @@ export class AgentBuilderTurnRegistry {
     return (next ?? []).map((turn) => ({ ...turn }));
   }
 
+  /**
+   * The runner dropped the turn of these inputs (a stop or a steer) and will
+   * report no completion for it: what it runs now is the next delivered
+   * batch. Only a batch holding one of these inputs is dropped, never one
+   * before or behind it.
+   *
+   * A request the dropped turn wrote may still be waiting to be read. One
+   * that names its turn is judged by that name; one that names none could be
+   * taken for the next turn's, so the dropped batch keeps counting there.
+   */
+  stopBatch(folder: string, messageIds: readonly string[]): void {
+    const isStopped = (batch: AgentBuilderTurnContext[]) =>
+      batch.some((turn) => messageIds.includes(turn.messageId));
+    const batches = this.deliveredBatches(folder);
+    const dropped = batches.filter(isStopped);
+    if (dropped.length === 0) return;
+    this.stopped.set(folder, [...(this.stopped.get(folder) ?? []), ...dropped]);
+    const [next, ...queued] = batches.filter((batch) => !isStopped(batch));
+    if (next) this.active.set(folder, next);
+    else this.active.delete(folder);
+    if (queued.length > 0) this.queued.set(folder, queued);
+    else this.queued.delete(folder);
+  }
+
   delete(folder: string): void {
     this.active.delete(folder);
     this.queued.delete(folder);
+    this.stopped.delete(folder);
   }
 
   /**
@@ -382,6 +411,24 @@ export class AgentBuilderTurnRegistry {
   /** The batch executing right now in this runtime scope (a copy). */
   activeBatch(folder: string): AgentBuilderTurnContext[] {
     return (this.active.get(folder) ?? []).map((turn) => ({ ...turn }));
+  }
+
+  /**
+   * The turns a request read now may come from (copies): the active batch,
+   * after the ones dropped by a stop unless the request names a batch the
+   * runner still holds.
+   */
+  requestingTurns(
+    folder: string,
+    runtimeTurnId?: string | null,
+  ): AgentBuilderTurnContext[] {
+    const named =
+      !!runtimeTurnId &&
+      this.deliveredBatches(folder).some(batchNamedBy(runtimeTurnId));
+    return [
+      ...(named ? [] : (this.stopped.get(folder) ?? []).flat()),
+      ...(this.active.get(folder) ?? []),
+    ].map((turn) => ({ ...turn }));
   }
 
   /**
@@ -419,6 +466,7 @@ export class AgentBuilderTurnRegistry {
     return 'interactive';
   }
 
+  /** `runtimeTurnId`: the turn the request names, when it names one. */
   requireOwnerHumanTurn(
     folder: string,
     loadPersistedInput: (
@@ -426,15 +474,16 @@ export class AgentBuilderTurnRegistry {
       messageId: string,
     ) => AgentBuilderPersistedInput | null,
     isOwnerInput: (input: AgentBuilderPersistedInput) => boolean,
+    runtimeTurnId?: string | null,
   ): AgentBuilderTurnContext & { content: string } {
-    const active = this.active.get(folder);
-    if (!active?.length) {
+    if (!this.active.get(folder)?.length) {
       throw new Error(
         'Agent Builder requires an active owner conversation turn',
       );
     }
+    const requesting = this.requestingTurns(folder, runtimeTurnId);
     const allObservedTurns = [
-      ...active,
+      ...requesting,
       ...(this.queued.get(folder) ?? []).flat(),
     ];
     const inputs = allObservedTurns.map((turn) => ({
@@ -455,7 +504,7 @@ export class AgentBuilderTurnRegistry {
         throw new Error('Only the Agent owner may use Agent Builder');
       }
     }
-    const current = inputs[active.length - 1];
+    const current = inputs[requesting.length - 1];
     if (!current?.input) {
       throw new Error(
         'Agent Builder requires an active owner conversation turn',

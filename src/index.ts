@@ -9373,17 +9373,20 @@ function settleDelegatedWorkerTurn(
 
 /**
  * Why the turn a runner holds is not the workspace owner's own (the
- * install_skill rule), or null when it is.
+ * install_skill rule), or null when it is. `inputTurnId` is the turn the
+ * request names, for the tools that name one.
  */
 function ownerTurnRejection(
   sourceGroup: string,
   turnScope: string,
   ownerUserId: string,
+  inputTurnId?: string | null,
 ): string | null {
   return skillMutationTurnRejection({
     registry: activeAgentBuilderTurns,
     sourceFolder: sourceGroup,
     turnScope,
+    inputTurnId,
     ownerUserId,
     loadPersistedInput: getAgentBuilderInputMessage,
     getGroup: (jid) => registeredGroups[jid] ?? getRegisteredGroup(jid),
@@ -9515,10 +9518,8 @@ async function cancelAutomationLaneInput(
  * runs. A piped automation input whose run ended while it waited is that
  * turn's own: steer it away now, never the turn before it.
  *
- * Only the query that input was piped into is interrupted. A batch whose turn
- * was stopped or steered stays registered until a later turn settles, so the
- * promoted one may be long over while the lane already runs, or reserves its
- * query for, the next message.
+ * Only the query that input was piped into is interrupted: the lane may
+ * already run, or reserve its query for, the next message.
  */
 function promoteNextDeliveredBatch(
   scope: string,
@@ -9576,7 +9577,8 @@ function resolveIpcAutomationActor(
     turns: deliveredTurns,
     loadInput: getAgentBuilderInputMessage,
     isOwnerTurn: () =>
-      !!ownerUserId && !ownerTurnRejection(sourceGroup, turnScope, ownerUserId),
+      !!ownerUserId &&
+      !ownerTurnRejection(sourceGroup, turnScope, ownerUserId, inputTurnId),
   });
 }
 
@@ -9598,7 +9600,9 @@ function ownerTurnOf(
   const ownerUserId = sourceGroupEntry?.created_by;
   if (!ownerUserId) return null;
   const turnScope = agentBuilderTurnScope(sourceGroup, ipcAgentId);
-  if (ownerTurnRejection(sourceGroup, turnScope, ownerUserId)) return null;
+  if (ownerTurnRejection(sourceGroup, turnScope, ownerUserId, inputTurnId)) {
+    return null;
+  }
   if (!inputTurnId) return { input: null };
   const answered = activeAgentBuilderTurns
     .deliveredTurnsThrough(turnScope, inputTurnId)
@@ -9685,10 +9689,13 @@ async function processTaskIpc(
   tasksDir: string, // The exact ipcRoot/tasks dir the request was read from (for result write-back)
   ipcAgentId: string,
 ): Promise<void> {
-  /** The batch executing in the calling runtime is an automation run's. */
+  /** The turn this request comes from is an automation run's. */
   const activeTurnIsAutomationRun = (): boolean =>
     activeAgentBuilderTurns
-      .activeBatch(agentBuilderTurnScope(sourceGroup, ipcAgentId))
+      .requestingTurns(
+        agentBuilderTurnScope(sourceGroup, ipcAgentId),
+        data.inputTurnId,
+      )
       .some((turn) => {
         const input = getAgentBuilderInputMessage(turn.chatJid, turn.messageId);
         return !!input && isAutomationTurnInput(turn, input);
@@ -13562,6 +13569,14 @@ async function processAgentConversation(
           output,
           lastProcessed.id,
           steered ? 'steer' : 'stop',
+        );
+        // Nor does a completion: the next delivered batch runs from here on,
+        // and is judged by who sent it, not by the turn stopped before it. A
+        // cold input has no receipt.
+        const stoppedInputIds = ipcReceiptMessageIds(output);
+        activeAgentBuilderTurns.stopBatch(
+          agentBuilderScope,
+          stoppedInputIds.length > 0 ? stoppedInputIds : [lastProcessed.id],
         );
         if (!steered) {
           // Structured stop marker on the card (startup repair trusts only

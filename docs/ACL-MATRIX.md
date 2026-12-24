@@ -242,6 +242,11 @@ provider、跨主人的各个渠道账号进行：sender 由平台给出、不�
 `work_item_input` 等宿主合成的输入永远不算主人亲自发起。`install_skill`、自动化的 owner 轮次、
 `work_delegate` 与 `session_list` 的主人轮次、HappyClaw Owner Profile 用同一判定。
 
+被停止或插话打断的一轮不再是当前轮次，之后的一轮只按自己的输入判定；仍指明被打断那一轮的
+请求一律拒绝。请求里没有 `inputTurnId` 的工具（`install_skill`、`uninstall_skill`、
+`agent_profile_*`、`fresh_window`）分不出请求来自哪一轮，在其后某一轮完成之前，仍把被打断的
+那一轮算在内。
+
 写入一律要求 Runner 的 HMAC 写能力；proposed 只有 owner 在 Web 确认后才生效。
 Sub-Agent 的只读限制由 PreToolUse hook 与主进程
 IPC broker 共同执行，不能由模型参数扩大权限。

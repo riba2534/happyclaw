@@ -310,6 +310,99 @@ describe('Agent Builder host turn authorization', () => {
   });
 });
 
+describe('a batch the runner dropped', () => {
+  const turn = (messageId: string, runtimeTurnId = messageId) => ({
+    chatJid: 'web:home',
+    messageId,
+    runtimeTurnId,
+    automationRunId: null,
+  });
+  const load = (_chatJid: string, messageId: string) => ({
+    ...ownerInput,
+    content: messageId,
+    sender: messageId.startsWith('member') ? 'member' : 'owner-1',
+  });
+  const isOwner = (input: { sender: string | null }) =>
+    input.sender === 'owner-1';
+  const ids = (turns: Array<{ messageId: string }>) =>
+    turns.map(({ messageId }) => messageId);
+
+  test('Agent Builder reads the confirmation of the running turn, not of the stopped one', () => {
+    const registry = new AgentBuilderTurnRegistry();
+    registry.set('home', 'web:home', 'owner-stopped');
+    registry.stopBatch('home', ['owner-stopped']);
+    // Nothing runs: a late request of the stopped turn has no turn to borrow.
+    expect(() => registry.requireOwnerHumanTurn('home', load, isOwner)).toThrow(
+      'active owner conversation turn',
+    );
+    registry.enqueueBatch('home', [turn('owner-next', 'delivery-next')]);
+    expect(registry.requireOwnerHumanTurn('home', load, isOwner)).toMatchObject(
+      { messageId: 'owner-next', content: 'owner-next' },
+    );
+  });
+
+  test("a member's stopped turn counts until the next completion, unless the request names its own", () => {
+    const registry = new AgentBuilderTurnRegistry();
+    registry.set('home', 'web:home', 'member-stopped');
+    registry.stopBatch('home', ['member-stopped']);
+    registry.enqueueBatch('home', [turn('owner-next', 'delivery-next')]);
+    const ask = (runtimeTurnId?: string) => () =>
+      registry.requireOwnerHumanTurn('home', load, isOwner, runtimeTurnId);
+    expect(ask()).toThrow('Only the Agent owner');
+    expect(ask('member-stopped')).toThrow('Only the Agent owner');
+    expect(ask('no-such-turn')).toThrow('Only the Agent owner');
+    expect(ask('delivery-next')).not.toThrow();
+    registry.clearCompleted('home', [turn('owner-next')]);
+    registry.enqueueBatch('home', [turn('owner-later')]);
+    expect(ask()).not.toThrow();
+  });
+
+  test('only the batch holding a dropped input goes; the others keep their order', () => {
+    const registry = new AgentBuilderTurnRegistry();
+    registry.startBatch('home', [turn('a1', 'a2'), turn('a2')]);
+    registry.enqueueBatch('home', [turn('b')]);
+    registry.enqueueBatch('home', [turn('c')]);
+    registry.stopBatch('home', ['unknown']);
+    expect(ids(registry.deliveredTurnsThrough('home', 'c'))).toEqual([
+      'a1',
+      'a2',
+      'b',
+      'c',
+    ]);
+    // Not the running one: what runs is left in place, and judged as before.
+    registry.stopBatch('home', ['b']);
+    expect(ids(registry.activeBatch('home'))).toEqual(['a1', 'a2']);
+    expect(ids(registry.deliveredTurnsThrough('home', 'c'))).toEqual([
+      'a1',
+      'a2',
+      'c',
+    ]);
+    registry.stopBatch('home', ['a2']);
+    expect(ids(registry.activeBatch('home'))).toEqual(['c']);
+    expect(ids(registry.requestingTurns('home'))).toEqual([
+      'b',
+      'a1',
+      'a2',
+      'c',
+    ]);
+    expect(ids(registry.requestingTurns('home', 'c'))).toEqual(['c']);
+  });
+
+  test('a new runner starts without the batches of the one before', () => {
+    const registry = new AgentBuilderTurnRegistry();
+    const stop = () => {
+      registry.set('home', 'web:home', 'member-stopped');
+      registry.stopBatch('home', ['member-stopped']);
+    };
+    stop();
+    registry.set('home', 'web:home', 'owner-cold');
+    expect(ids(registry.requestingTurns('home'))).toEqual(['owner-cold']);
+    stop();
+    registry.delete('home');
+    expect(registry.requestingTurns('home')).toEqual([]);
+  });
+});
+
 describe('Agent Builder runtime eligibility', () => {
   const base = {
     runtimeAgentKind: 'conversation',

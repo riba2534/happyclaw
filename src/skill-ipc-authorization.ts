@@ -24,6 +24,8 @@ export function skillMutationTurnRejection(input: {
   sourceFolder: string;
   /** Turn-registry scope of the requesting runtime (agentBuilderTurnScope). */
   turnScope: string;
+  /** The turn the request names; absent for tools that name none. */
+  inputTurnId?: string | null;
   ownerUserId: string;
   loadPersistedInput: (
     chatJid: string,
@@ -47,6 +49,7 @@ export function skillMutationTurnRejection(input: {
         input.turnScope,
         input.loadPersistedInput,
         isOwnerInput,
+        input.inputTurnId,
       ),
   });
   return ownerTurn ? null : SKILL_MUTATION_NON_OWNER_REJECTION;

@@ -45,15 +45,19 @@ vi.mock('../src/logger.js', () => ({
 const db = await import('../src/db.js');
 const store = await import('../src/automation-store.js');
 const ledger = await import('../src/automation-run-ledger.js');
+const { deriveAutomationActor } = await import('../src/automation-runtime.js');
 const { createAutomationCore } = await import('../src/automation-service.js');
 const { GroupQueue } = await import('../src/group-queue.js');
 const { getChannelType } = await import('../src/im-channel.js');
+const memory = await import('../src/memory-service.js');
 const automations = await import('./automation-harness.js');
 
+import { signWorkspaceMemoryMutation } from '../container/agent-runner/src/workspace-memory-auth.js';
 import {
   AgentBuilderTurnRegistry,
   agentBuilderTurnScope,
 } from '../src/agent-builder-turn-auth.js';
+import { AutomationError } from '../src/automation-contract.js';
 import type { AutomationActor } from '../src/automation-contract.js';
 import type { AutomationEngine } from '../src/automation-scheduler.js';
 import { resolveContainerOutputInputTurnId } from '../src/channel-output-correlation.js';
@@ -66,7 +70,10 @@ import {
   buildSteeredReply,
   buildStoppedReply,
 } from '../src/reply-finalization.js';
+import { skillMutationTurnRejection } from '../src/skill-ipc-authorization.js';
 import { SteeringTransitionRegistry } from '../src/steering-transition.js';
+import * as memoryCapability from '../src/workspace-memory-capability.js';
+import * as memoryIpc from '../src/workspace-memory-ipc.js';
 import * as interactionRuntime from '../src/workspace-interaction-runtime.js';
 import { createRuntimeSourceHarness } from './helpers/runtime-source.js';
 
@@ -202,6 +209,7 @@ async function world(options: WorldOptions = {}) {
     currentAgentSessionId: 'sdk-session',
     activeAgentInputTurnId: turnId,
     agentBuilderScope: 'scope',
+    activeAgentBuilderTurns: new AgentBuilderTurnRegistry(),
     promoteNextDeliveredBatch: vi.fn(),
     healthyAgentCompletedInputTurns: new Set<string>(),
     cursorCommittedInputTurns: new Set<string>(),
@@ -300,11 +308,14 @@ async function world(options: WorldOptions = {}) {
       result: null,
       ...output,
     });
-  /** Store a message of the owner's, waiting behind the run. */
-  const send = (sourceJid: string) => {
-    const id = `msg-${crypto.randomUUID()}`;
+  /** Store a message, the owner's by default, waiting behind the run. */
+  const send = (
+    sourceJid: string,
+    sender = OWNER,
+    id = `msg-${crypto.randomUUID()}`,
+  ) => {
     db.ensureChatExists(LANE);
-    db.storeMessageDirect(id, LANE, OWNER, 'Owner', 'x', clock.iso(), false, {
+    db.storeMessageDirect(id, LANE, sender, 'Sender', 'x', clock.iso(), false, {
       sourceJid,
     });
     return id;
@@ -490,7 +501,9 @@ describe('only the interrupted run ends, once', () => {
     steer(w);
     await w.interrupted({
       inputTurnId: 'delivery-of-a-person',
-      ipcReceipts: [{ deliveryId: 'delivery-of-a-person' }],
+      ipcReceipts: [
+        { deliveryId: 'delivery-of-a-person', cursor: { id: 'a-message' } },
+      ],
     });
     expect(w.statusOf(w.run.id).status).toBe('running');
   });
@@ -498,7 +511,9 @@ describe('only the interrupted run ends, once', () => {
   test('a run piped to a warm runner ends under its delivery id', async () => {
     const w = await world({ warm: true });
     steer(w);
-    await w.interrupted({ ipcReceipts: [{ deliveryId: w.turnId }] });
+    await w.interrupted({
+      ipcReceipts: [{ deliveryId: w.turnId, cursor: { id: 'run-input' } }],
+    });
     expect(w.statusOf(w.run.id)).toEqual(STEERED);
   });
 
@@ -617,7 +632,7 @@ test('a runner that closes instead of acknowledging the steer ends the run too',
  * its warm runner taking every input over IPC through the production dispatch.
  * The test plays the runner: it reads the interrupts it is sent and answers.
  */
-describe('an ended run whose batch becomes the active one', () => {
+describe('a session on the real queue', () => {
   const exits: Array<() => void> = [];
   const settle = async () => {
     for (let i = 0; i < 5; i += 1) await new Promise(setImmediate);
@@ -766,6 +781,7 @@ describe('an ended run whose batch becomes the active one', () => {
       queue,
       runInput,
       takeInterrupt,
+      turnOf,
       /** The run's input, waiting in the session's queue. */
       queueRun: () =>
         db.storeMessageDirect(
@@ -805,7 +821,7 @@ describe('an ended run whose batch becomes the active one', () => {
           LANE,
           'x',
           undefined,
-          (receipt) =>
+          (receipt) => {
             batches.enqueueBatch(scope, [
               {
                 chatJid: LANE,
@@ -813,7 +829,13 @@ describe('an ended run whose batch becomes the active one', () => {
                 runtimeTurnId: receipt!.deliveryId,
                 automationRunId,
               },
-            ]),
+            ]);
+            w.call(
+              'grantWorkspaceMemoryTurnToCurrentRunner',
+              { groupFolder: 'steer', agentId: SESSION_ID },
+              receipt!.deliveryId,
+            );
+          },
           undefined,
           { chatJid: LANE, cursor, coveredCursors: [cursor] },
           undefined,
@@ -845,7 +867,7 @@ describe('an ended run whose batch becomes the active one', () => {
     'the next message is not stopped after a stop, a steered run and a finished turn, when it %s',
     async (_label, piped) => {
       const lane = await realLane();
-      // Stop: the runner drops the turn, its batch stays registered.
+      // Stop: the runner drops the turn and reports no completion for it.
       lane.queue.interruptQuery(LANE, undefined, 'stop');
       await lane.acknowledgeInterrupt(lane.coldId);
 
@@ -888,5 +910,304 @@ describe('an ended run whose batch becomes the active one', () => {
     expect(lane.finished(lane.coldId)).toBe(true);
     expect(lane.activeQuery()).toBe(queryId);
     expect(lane.takeInterrupt()).toBe(queryId);
+  });
+
+  /**
+   * Whose turn the host takes it for once the turn before it was stopped or
+   * steered: a stop reports no completion, so nothing else moves the registry
+   * of delivered batches on.
+   */
+  describe('the turn after a stopped one', () => {
+    const GROUP = 'telegram:-100';
+    type Author = [sender: string, sourceJid: string];
+    const OWNER_WEB: Author = [OWNER, WS];
+    const OWNER_IN_GROUP: Author = ['tg:111', GROUP];
+    const MEMBER: Author = ['tg:222', GROUP];
+    const SCOPE = { groupFolder: 'steer', agentId: SESSION_ID };
+    const OWNERS = {
+      memory: 'direct',
+      automation: 'owner_turn',
+      delegation: true,
+    };
+
+    beforeAll(() => {
+      db.setRegisteredGroup(GROUP, {
+        name: 'Group',
+        folder: 'steer',
+        added_at: new Date().toISOString(),
+        created_by: OWNER,
+        owner_im_id: '111',
+        owner_claim_source: 'configured',
+      } as never);
+    });
+
+    /** realLane, its cold turn the owner's, asked for what only owners may. */
+    async function authorizedLane() {
+      const lane = await realLane();
+      lane.send(WS, OWNER, lane.coldId);
+      const { runnerInstanceId, signingSecret } =
+        memoryCapability.issueWorkspaceMemoryWriteCapability(
+          SCOPE,
+          lane.coldId,
+        );
+      const results: Array<Record<string, any>> = [];
+      const entry = db.getRegisteredGroup(WS);
+      Object.assign(lane.globals, {
+        ...memoryCapability,
+        ...memoryIpc,
+        ...memory,
+        AutomationError,
+        STALE_AUTOMATION_TURN_ERROR: 'stale',
+        SAFE_REQUEST_ID_RE: /^[A-Za-z0-9_-]+$/,
+        deriveAutomationActor,
+        skillMutationTurnRejection,
+        registeredGroups: {},
+        getRegisteredGroup: db.getRegisteredGroup,
+        getGroupsByOwner: db.getGroupsByOwner,
+        getUserHomeGroup: db.getUserHomeGroup,
+        getJidsByFolder: db.getJidsByFolder,
+        getUserById: (id: string) => ({ id, role: 'admin', status: 'active' }),
+        getAgentBuilderInputMessage: db.getAgentBuilderInputMessage,
+        getAgent: (id: string) => ({
+          id,
+          kind: 'conversation',
+          group_folder: 'steer',
+          chat_jid: WS,
+        }),
+        writeTaskResult: (
+          _dir: string,
+          _type: string,
+          _id: string,
+          payload: Record<string, unknown>,
+        ) => results.push(payload),
+      });
+      const harness = createRuntimeSourceHarness(lane.globals);
+      for (const name of [
+        'findWebJidForFolder',
+        'buildWorkspaceOwnerIdentityLookup',
+        'ownerTurnRejection',
+        'resolveIpcAutomationActor',
+        'ownerTurnOf',
+        'processTaskIpc',
+      ]) {
+        harness.install(name);
+      }
+      /** A signed memory write, as the runner sends it from this turn. */
+      const remember = async (inputTurnId: string) => {
+        const request: Record<string, unknown> = {
+          type: 'workspace_memory',
+          operation: 'create',
+          requestId: crypto.randomUUID(),
+          inputTurnId,
+          runnerInstanceId,
+          kind: 'fact',
+          title: crypto.randomUUID(),
+          content: crypto.randomUUID(),
+        };
+        request.mutationSignature = signWorkspaceMemoryMutation(
+          signingSecret,
+          SCOPE,
+          request,
+        );
+        await lane.call(
+          'processTaskIpc',
+          request,
+          'steer',
+          false,
+          false,
+          entry,
+          root,
+          SESSION_ID,
+        );
+        const result = results.at(-1)!;
+        if (!result.success) return result.code as string;
+        return result.item.status === 'proposed' ? 'proposal' : 'direct';
+      };
+      const automationActor = (inputTurnId: string) => {
+        try {
+          return lane.call<AutomationActor>(
+            'resolveIpcAutomationActor',
+            'steer',
+            entry,
+            SESSION_ID,
+            inputTurnId,
+          ).kind;
+        } catch (error) {
+          return (error as Error).message;
+        }
+      };
+      /** What the host makes of requests naming the turn of `inputId`. */
+      const verdicts = async (inputId: string) => {
+        const { inputTurnId } = lane.turnOf(inputId);
+        return {
+          memory: await remember(inputTurnId),
+          automation: automationActor(inputTurnId),
+          delegation: !!lane.call(
+            'ownerTurnOf',
+            'steer',
+            entry,
+            SESSION_ID,
+            inputTurnId,
+          ),
+        };
+      };
+      /** install_skill: its request names no turn. */
+      const mayInstallSkill = () =>
+        lane.call(
+          'ownerTurnRejection',
+          'steer',
+          agentBuilderTurnScope('steer', SESSION_ID),
+          OWNER,
+        ) === null;
+      const queued = ([sender, sourceJid]: Author) => {
+        const id = lane.send(sourceJid, sender);
+        db.setMessageFollowUp(LANE, id, {
+          mode: 'queue',
+          status: 'queued',
+          runId: 'waiting',
+        });
+        return id;
+      };
+      /** Run a turn of these messages, or of the automation. */
+      const run = async (...authors: Author[] | ['automation']) => {
+        const ids =
+          authors[0] === 'automation'
+            ? (lane.queueRun(), [lane.runInput])
+            : (authors as Author[]).map(queued);
+        await lane.dispatch();
+        return ids.at(-1)!;
+      };
+      /** End the running turn; the next one waits for it, or comes after. */
+      const interrupt = async (
+        how: 'stop' | 'steer',
+        running: string,
+        next: () => Promise<string>,
+      ) => {
+        const waiting = how === 'steer' ? next() : null;
+        await waiting;
+        lane.queue.interruptQuery(LANE, undefined, how);
+        await lane.acknowledgeInterrupt(running);
+        return waiting ?? next();
+      };
+      return { ...lane, interrupt, mayInstallSkill, run, verdicts };
+    }
+
+    type Lane = Awaited<ReturnType<typeof authorizedLane>>;
+    const startWarm =
+      (...authors: Author[] | ['automation']) =>
+      async (lane: Lane) => {
+        await lane.finish(lane.coldId);
+        return lane.run(...authors);
+      };
+    const HOW = ['stop', 'steer'] as const;
+
+    test('without a stop, each turn is judged by its own sender', async () => {
+      const lane = await authorizedLane();
+      expect(await lane.verdicts(lane.coldId)).toEqual(OWNERS);
+      await lane.finish(lane.coldId);
+      const member = await lane.run(MEMBER);
+      expect(await lane.verdicts(member)).toEqual({
+        memory: 'proposal',
+        automation: 'other_turn',
+        delegation: false,
+      });
+      await lane.finish(member);
+      const next = await lane.run(OWNER_IN_GROUP);
+      expect(await lane.verdicts(next)).toEqual(OWNERS);
+      expect(lane.mayInstallSkill()).toBe(true);
+    });
+
+    describe.each(HOW)('%s', (how) => {
+      test.each([
+        ["the owner's cold turn", async (lane: Lane) => lane.coldId, true],
+        ["the owner's warm turn", startWarm(OWNER_WEB), true],
+        ["a member's turn", startWarm(MEMBER), false],
+        ['an automation run', startWarm('automation'), false],
+      ])(
+        "after %s, the owner's turn is the owner's",
+        async (_label, start, mayInstall) => {
+          const lane = await authorizedLane();
+          const running = await start(lane);
+          const next = await lane.interrupt(how, running, () =>
+            lane.run(OWNER_WEB),
+          );
+          expect(await lane.verdicts(next)).toEqual(OWNERS);
+          // A request that names no turn may still be the stopped one's.
+          expect(lane.mayInstallSkill()).toBe(mayInstall);
+
+          await lane.finish(next);
+          const later = await lane.run(OWNER_WEB);
+          expect(await lane.verdicts(later)).toEqual(OWNERS);
+          expect(lane.mayInstallSkill()).toBe(true);
+        },
+      );
+
+      test('twice in a row, neither the next turn nor the one after is mistaken', async () => {
+        const lane = await authorizedLane();
+        const second = await lane.interrupt(how, lane.coldId, () =>
+          lane.run(OWNER_WEB),
+        );
+        const third = await lane.interrupt(how, second, () =>
+          lane.run(OWNER_WEB),
+        );
+        expect(await lane.verdicts(third)).toEqual(OWNERS);
+        await lane.finish(third);
+        const fourth = await lane.run(OWNER_WEB);
+        expect(await lane.verdicts(fourth)).toEqual(OWNERS);
+      });
+
+      test("a late request of the owner's stopped turn is refused", async () => {
+        const lane = await authorizedLane();
+        await lane.interrupt(how, lane.coldId, () => lane.run(MEMBER));
+        expect(await lane.verdicts(lane.coldId)).toEqual({
+          memory: 'workspace_memory_no_active_turn',
+          automation: 'stale',
+          delegation: false,
+        });
+      });
+
+      // What must hold with or without the stopped batch in the way.
+      test.each([
+        ["a member's message", (lane: Lane) => lane.run(MEMBER)],
+        [
+          'a batch of a member and the owner',
+          (lane: Lane) => lane.run(MEMBER, OWNER_IN_GROUP),
+        ],
+        [
+          'a batch of the owner and a member',
+          (lane: Lane) => lane.run(OWNER_IN_GROUP, MEMBER),
+        ],
+        ['an automation run', (lane: Lane) => lane.run('automation')],
+      ])(
+        "after the owner's turn, %s is never the owner's",
+        async (_label, start) => {
+          const lane = await authorizedLane();
+          const next = await lane.interrupt(how, lane.coldId, () =>
+            start(lane),
+          );
+          const verdicts = await lane.verdicts(next);
+          expect(verdicts.memory).not.toBe('direct');
+          expect(verdicts.automation).not.toBe('owner_turn');
+          expect(verdicts.delegation).toBe(false);
+          expect(lane.mayInstallSkill()).toBe(false);
+        },
+      );
+
+      test("the owner's message piped behind a member's is not the owner's alone", async () => {
+        const lane = await authorizedLane();
+        const member = await lane.interrupt(how, lane.coldId, () =>
+          lane.run(MEMBER),
+        );
+        const behind = lane.send(WS);
+        lane.pipe(behind);
+        for (const id of [member, behind]) {
+          const verdicts = await lane.verdicts(id);
+          expect(verdicts.memory).not.toBe('direct');
+          expect(verdicts.automation).not.toBe('owner_turn');
+          expect(verdicts.delegation).toBe(false);
+        }
+        expect(lane.mayInstallSkill()).toBe(false);
+      });
+    });
   });
 });
