@@ -210,6 +210,7 @@ import {
   getWorkspaceInteractionMode,
   getWorkspaceProcessVisibility,
   getLastAgentMessageIdForTurn,
+  pruneOrphanMessageIngestSequences,
   pruneOrphanTurnTraces,
   getSessionInteractionMode,
   setSessionInteractionMode,
@@ -18979,6 +18980,21 @@ async function main(): Promise<void> {
     }
   } catch (err) {
     logger.warn({ err }, 'Failed to prune orphan turn traces at startup');
+  }
+
+  try {
+    const pruned = pruneOrphanMessageIngestSequences();
+    if (pruned > 0) {
+      logger.info(
+        { pruned },
+        'Pruned orphan message ingest sequences at startup',
+      );
+    }
+  } catch (err) {
+    logger.warn(
+      { err },
+      'Failed to prune orphan message ingest sequences at startup',
+    );
   }
 
   // A session whose worktree vanished while HappyClaw was down must fail

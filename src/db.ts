@@ -5765,6 +5765,34 @@ export function deleteTurnTracesForChatTree(chatJid: string): number {
 }
 
 /**
+ * Drop ingest-sequence rows whose message no longer exists (deleted chats,
+ * sessions, workspaces, or single messages from before cleanup was wired in).
+ * Safe to run at any time; does not touch live messages or reset AUTOINCREMENT.
+ */
+export function pruneOrphanMessageIngestSequences(): number {
+  if (!isDatabaseInitialized()) return 0;
+  return prepareCached(`DELETE FROM message_ingest_sequences
+     WHERE NOT EXISTS (
+       SELECT 1 FROM messages m
+       WHERE m.chat_jid = message_ingest_sequences.chat_jid
+         AND m.id = message_ingest_sequences.message_id
+     )`).run().changes;
+}
+
+/** Delete ingest-sequence rows for `chatJid` and its `#agent:` Runtime Sessions. */
+function deleteMessageIngestSequencesForChatTree(chatJid: string): number {
+  if (!isDatabaseInitialized()) return 0;
+  return (
+    prepareCached(
+      'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
+    ).run(chatJid).changes +
+    prepareCached(
+      'DELETE FROM message_ingest_sequences WHERE chat_jid >= @from AND chat_jid < @to',
+    ).run(keyPrefixRange(`${chatJid}#agent:`)).changes
+  );
+}
+
+/**
  * The newest agent-authored message of one turn (system and billing notices
  * excluded). The Web hangs a turn's trace on this message.
  */
@@ -9754,6 +9782,9 @@ export function ensureUserHomeGroup(
 export function deleteChatHistory(chatJid: string): void {
   const tx = db.transaction((jid: string) => {
     prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(jid);
+    prepareCached(
+      'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
+    ).run(jid);
     prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(jid);
     prepareCached('DELETE FROM chats WHERE jid = ?').run(jid);
   });
@@ -9871,6 +9902,9 @@ export function rebuildWorkspacePersistentState(input: {
         prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(
           siblingJid,
         );
+        prepareCached(
+          'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
+        ).run(siblingJid);
         prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(
           siblingJid,
         );
@@ -9881,6 +9915,9 @@ export function rebuildWorkspacePersistentState(input: {
         prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(
           virtualJid,
         );
+        prepareCached(
+          'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
+        ).run(virtualJid);
         prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(
           virtualJid,
         );
@@ -9956,6 +9993,9 @@ export function deleteImGroupRecord(jid: string): void {
     );
     prepareCached('DELETE FROM registered_groups WHERE jid = ?').run(jid);
     prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(jid);
+    prepareCached(
+      'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
+    ).run(jid);
     prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(jid);
     prepareCached('DELETE FROM chats WHERE jid = ?').run(jid);
     prepareCached('DELETE FROM user_pinned_groups WHERE jid = ?').run(jid);
@@ -10080,6 +10120,7 @@ export function deleteGroupData(
     prepareCached(
       'DELETE FROM messages WHERE chat_jid >= @from AND chat_jid < @to',
     ).run(sessionChats);
+    deleteMessageIngestSequencesForChatTree(jid);
     deleteTurnTracesForChatTree(jid);
     prepareCached('DELETE FROM chats WHERE jid = ?').run(jid);
     prepareCached('DELETE FROM chats WHERE jid >= @from AND jid < @to').run(
@@ -12164,6 +12205,9 @@ export function listConversationAgentsByJids(
 
 export function deleteMessagesForChatJid(chatJid: string): void {
   prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(chatJid);
+  prepareCached('DELETE FROM message_ingest_sequences WHERE chat_jid = ?').run(
+    chatJid,
+  );
   prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(chatJid);
   prepareCached('DELETE FROM chats WHERE jid = ?').run(chatJid);
 }
@@ -12312,6 +12356,11 @@ export function deleteMessage(chatJid: string, messageId: string): boolean {
   const result = prepareCached(
     'DELETE FROM messages WHERE id = ? AND chat_jid = ?',
   ).run(messageId, chatJid);
+  if (result.changes > 0) {
+    prepareCached(
+      'DELETE FROM message_ingest_sequences WHERE chat_jid = ? AND message_id = ?',
+    ).run(chatJid, messageId);
+  }
   // The turn's trace outlives a single message, not the turn itself.
   if (result.changes > 0 && turnId) deleteTurnTraceIfOrphan(chatJid, turnId);
   return result.changes > 0;
