@@ -221,6 +221,7 @@ function agentRun(name: string) {
   for (const fn of [
     'isCursorCommitted',
     'commitCursor',
+    'settleInterruptedAgentInput',
     'settleAgentRecalledInput',
     'handleAgentOutput',
   ]) {

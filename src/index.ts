@@ -12123,6 +12123,8 @@ async function processAgentConversation(
     });
   }
   let agentStreamingAccText = '';
+  /** The input whose answer that text is. */
+  let agentStreamingAccInputId: string | null = null;
   // Process visibility is read live (PATCH /api/groups/:jid changes it
   // without a restart) and every turn's thinking summary and trace is stored
   // when the turn settles.
@@ -12448,6 +12450,7 @@ async function processAgentConversation(
       },
       onFinalCandidate: (text) => {
         agentStreamingAccText = text;
+        agentStreamingAccInputId = inputTurnId;
         const projection = agentStreamingSessionsByInput.get(inputTurnId);
         if (projection?.session.isActive()) {
           projection.session.append(heldAgentBaseText() + text);
@@ -13131,6 +13134,29 @@ async function processAgentConversation(
     return true;
   };
 
+  /**
+   * A deliberate stop/steer owns the superseded input: it must not be
+   * rediscovered from DB history after the warm runner settles, and its Turn
+   * closes now, not when that runner eventually exits.
+   */
+  const settleInterruptedAgentInput = async (
+    inputTurnId: string,
+    steered: boolean,
+  ): Promise<void> => {
+    commitCursor(inputTurnId);
+    if (
+      settleInterruptedChannelTurn(
+        agentChannelTurnRuntimes,
+        inputTurnId,
+        steered
+          ? 'Input superseded by explicit steer'
+          : 'Input interrupted by explicit stop',
+      )
+    ) {
+      await clearAgentProcessingIndicatorForInput(inputTurnId);
+    }
+  };
+
   // Recall stop: suppress the interrupted query's trailing stream output.
   let agentRecallSuppression = false;
   // Inputs settled as recalled: their late terminal outputs are bookkeeping
@@ -13486,6 +13512,7 @@ async function processAgentConversation(
         : null;
       if (agentAnswerProjection?.visibleAnswerChanged) {
         agentStreamingAccText = agentAnswerProjection.visibleAnswerText;
+        agentStreamingAccInputId = agentStreamInputTurnId;
       }
       const outputInputTurnId = resolveContainerOutputInputTurnId(
         output,
@@ -13695,24 +13722,10 @@ async function processAgentConversation(
             agentInterruptFinalized = true;
             clearStreamingSnapshot(virtualChatJid);
             agentStreamingAccText = '';
-            // A deliberate stop/steer owns the superseded input: it must not
-            // be rediscovered from DB history after the warm runner settles.
-            const interruptedInputId =
-              output.inputTurnId ?? activeAgentInputTurnId;
-            commitCursor(interruptedInputId);
-            // The consumed input's Turn closes now, not when the warm runner
-            // eventually exits.
-            if (
-              settleInterruptedChannelTurn(
-                agentChannelTurnRuntimes,
-                interruptedInputId,
-                steered
-                  ? 'Input superseded by explicit steer'
-                  : 'Input interrupted by explicit stop',
-              )
-            ) {
-              await clearAgentProcessingIndicatorForInput(interruptedInputId);
-            }
+            await settleInterruptedAgentInput(
+              output.inputTurnId ?? activeAgentInputTurnId,
+              steered,
+            );
           } catch (err) {
             logger.warn(
               { err, chatJid, agentId },
@@ -13725,6 +13738,24 @@ async function processAgentConversation(
             resolveContainerOutputInputTurnId(output, lastProcessed.id),
             steered ? 'steered' : 'stopped',
           );
+          const interruptedInputId =
+            output.inputTurnId ?? activeAgentInputTurnId;
+          // A turn of this run that failed waits for its retry, and one
+          // stopped behind it runs again with it: the cursor must not pass.
+          if (interruptedInputId === lastProcessed.id || !retryUnfinishedTurn) {
+            // Inputs already waiting when the runner booted share its first
+            // turn with the cold batch, and the turn is named after them.
+            for (const inputId of new Set([
+              lastProcessed.id,
+              interruptedInputId,
+            ])) {
+              if (isCursorCommitted(inputId)) continue;
+              // What it already sent stands; the user ended the turn, so the
+              // runner's exit is no failure to report.
+              proactiveAgentTailNoticesDelivered.add(inputId);
+              await settleInterruptedAgentInput(inputId, steered);
+            }
+          }
         }
       }
 
@@ -14577,6 +14608,15 @@ async function processAgentConversation(
       lastError = err instanceof Error ? err.message : String(err);
       retryUnfinishedTurn = true;
       throw err;
+    }
+    // A completed turn's text is settled. The warm runner's next turn starts
+    // without any: one that ends before writing text of its own must not save
+    // the previous answer again as its partial.
+    if (
+      output.inputTurnCompleted === true &&
+      agentStreamingAccInputId === (output.inputTurnId ?? lastProcessed.id)
+    ) {
+      agentStreamingAccText = '';
     }
     // Match the main-runtime contract: IPC consumption becomes durable only
     // after every Host-side persistence/projection callback above has
