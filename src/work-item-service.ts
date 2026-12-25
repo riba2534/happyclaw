@@ -110,6 +110,7 @@ import {
   DELEGATE_FILES_LIMIT,
   DELEGATE_FOLLOWUP_CHAR_LIMIT,
   DELEGATE_TASK_CHAR_LIMIT,
+  DELEGATED_MAX_CHAIN_DEPTH,
   DELEGATED_OPEN_PER_SESSION,
   DELEGATED_OPEN_PER_WORKSPACE,
   DELEGATED_REPORT_STATES,
@@ -992,6 +993,13 @@ export interface WorkIpcCaller {
    * `input` is that batch's last input (null when no batch is named).
    */
   ownerTurn?: (inputTurnId: string | null) => OwnerTurn | null;
+  /**
+   * Verified `<work_report>` work-item IDs in the calling turn batch when every
+   * input across all delivered batches is either a host-composed
+   * `work_item_input` or a verified workspace-owner human input (never a
+   * non-owner group member or automation run), else null.
+   */
+  reportTurnWorkItemIds?: (inputTurnId: string | null) => string[] | null;
 }
 
 /** The workspace owner's own turn, as the host judged it. */
@@ -2195,7 +2203,26 @@ const DELEGATION_ERRORS = {
     '只有工作区主人亲自发起的对话可以停止或跟进后台任务；请把用户的意思转告主人。',
   worktree: '独立 worktree 会话暂不支持派出后台任务；请在当前会话里完成。',
   stoppedBeforeStart: '这个后台任务在 Worker 启动前已被停止，没有开始执行。',
+  chainDepthLimit: (maxDepth: number) =>
+    `后台任务链式派发已达上限（最多连续延续 ${maxDepth} 轮）；请先把当前阶段结果汇报给用户，由用户确认后再继续派出新任务。`,
 };
+
+const MAX_CONFIGURABLE_CHAIN_DEPTH = 20;
+
+function delegatedMaxChainDepth(): number {
+  const raw = process.env.DELEGATED_MAX_CHAIN_DEPTH?.trim();
+  if (!raw) return DELEGATED_MAX_CHAIN_DEPTH;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return DELEGATED_MAX_CHAIN_DEPTH;
+  return Math.min(parsed, MAX_CONFIGURABLE_CHAIN_DEPTH);
+}
+
+function mandateDelegationDepth(item: WorkItem): number {
+  const depth = item.mandate.delegationDepth;
+  return typeof depth === 'number' && Number.isFinite(depth) && depth >= 0
+    ? Math.trunc(depth)
+    : 0;
+}
 
 /** Why a delegated item stopped: its event text, and what its session reads. */
 type DelegatedStopCause =
@@ -2482,13 +2509,51 @@ async function handleWorkDelegate(
   // the input it answers, which the item's reports go back to.
   return delegationLocks.withLocks([workspaceJid], () => {
     const lane = requireDelegatingLane(caller, 'delegate');
-    const origin = caller.ownerTurn?.(
-      stringField(payload.inputTurnId) || null,
-    )?.input;
-    if (!origin || origin.chatJid !== lane.laneJid) {
-      fail(DELEGATION_ERRORS.notOwner);
+    const inputTurnId = stringField(payload.inputTurnId) || null;
+    const directOrigin = caller.ownerTurn?.(inputTurnId)?.input;
+    if (directOrigin && directOrigin.chatJid === lane.laneJid) {
+      return delegate(lane, request, directOrigin, { delegationDepth: 0 });
     }
-    return delegate(lane, request, origin);
+    const reportIds = caller.reportTurnWorkItemIds?.(inputTurnId) ?? null;
+    if (reportIds && reportIds.length > 0) {
+      const validParents = reportIds
+        .map((id) => getWorkItem(id))
+        .filter(
+          (item): item is WorkItem =>
+            !!item &&
+            item.workspaceJid === lane.workspaceJid &&
+            item.origin === 'delegated' &&
+            item.originAgentId === lane.agentId &&
+            item.mandate.requesterIsOwner === true &&
+            Boolean(item.originInputId),
+        );
+      if (validParents.length > 0) {
+        const maxDepth = delegatedMaxChainDepth();
+        if (maxDepth <= 0) {
+          fail(DELEGATION_ERRORS.notOwner);
+        }
+        // Fail closed when multiple reports share a batch: advance from the
+        // deepest parent so a shallower report cannot reset the chain cap.
+        const maxParentDepth = Math.max(
+          ...validParents.map(mandateDelegationDepth),
+        );
+        const nextDepth = maxParentDepth + 1;
+        if (nextDepth > maxDepth) {
+          fail(DELEGATION_ERRORS.chainDepthLimit(maxDepth));
+        }
+        const parent = validParents[validParents.length - 1];
+        return delegate(
+          lane,
+          request,
+          { chatJid: lane.laneJid, messageId: parent.originInputId! },
+          {
+            delegationDepth: nextDepth,
+            fallbackSourceRouteJid: parent.sourceRouteJid,
+          },
+        );
+      }
+    }
+    fail(DELEGATION_ERRORS.notOwner);
   });
 }
 
@@ -2496,6 +2561,7 @@ async function delegate(
   lane: DelegatingLane,
   request: ReturnType<typeof parseDelegateRequest>,
   origin: DelegationOriginInput,
+  options?: { delegationDepth?: number; fallbackSourceRouteJid?: string },
 ): Promise<WorkDelegateResult> {
   if (
     countOpenDelegatedWorkItems({ originAgentId: lane.agentId }) >=
@@ -2517,6 +2583,7 @@ async function delegate(
     fail(DELEGATION_ERRORS.billing);
   }
   const originRow = getAgentBuilderInputMessage(lane.laneJid, origin.messageId);
+  const delegationDepth = options?.delegationDepth ?? 0;
   // The item before its session: a crash in between leaves an item without
   // a worker, which startup fails, never a session no item names.
   const agentId = crypto.randomUUID();
@@ -2528,7 +2595,8 @@ async function delegate(
     agentId,
     title: request.title,
     sourceMessageId: `delegate:${crypto.randomUUID()}`,
-    sourceRouteJid: originRow?.source_jid || lane.laneJid,
+    sourceRouteJid:
+      originRow?.source_jid || options?.fallbackSourceRouteJid || lane.laneJid,
     mandate: {
       strength: 'explicit',
       requesterImId: null,
@@ -2538,6 +2606,7 @@ async function delegate(
       matchedRules: [],
       settingsVersion: 0,
       writable: true,
+      ...(delegationDepth > 0 ? { delegationDepth } : {}),
     },
     now: now(),
     delegatedBy: { agentId: lane.agentId, inputId: origin.messageId },

@@ -9607,6 +9607,42 @@ function ownerTurnOf(
     : null;
 }
 
+/**
+ * Verified `<work_report>` work-item IDs in the calling turn batch when every
+ * delivered input is either a host-composed `work_item_input` or a verified
+ * workspace-owner human input (never a non-owner group member or automation).
+ */
+function reportTurnWorkItemIdsOf(
+  sourceGroup: string,
+  sourceGroupEntry: RegisteredGroup | undefined,
+  ipcAgentId: string,
+  inputTurnId: string | null,
+): string[] | null {
+  const ownerUserId = sourceGroupEntry?.created_by;
+  if (!ownerUserId || !inputTurnId) return null;
+  const turnScope = agentBuilderTurnScope(sourceGroup, ipcAgentId);
+  const ownerIdentity = {
+    ownerUserId,
+    workspaceFolder: sourceGroup,
+    homeFolder: getUserHomeGroup(ownerUserId)?.folder,
+    registration: (jid: string) =>
+      registeredGroups[jid] ?? getRegisteredGroup(jid),
+    ownerRegistrations: () => getGroupsByOwner(ownerUserId),
+  };
+  return activeAgentBuilderTurns.verifiedWorkReportItemIds(
+    turnScope,
+    inputTurnId,
+    getAgentBuilderInputMessage,
+    (persisted) => isWorkspaceOwnerInput(persisted, ownerIdentity),
+    (persisted) => {
+      const header = readTeamInput(persisted.attachments);
+      return header?.tag === 'work_report' && header.facts?.workItemId
+        ? header.facts.workItemId
+        : null;
+    },
+  );
+}
+
 async function processTaskIpc(
   data: {
     type: string;
@@ -9856,6 +9892,13 @@ async function processTaskIpc(
         agentId: ipcAgentId,
         ownerTurn: (inputTurnId) =>
           ownerTurnOf(sourceGroup, sourceGroupEntry, ipcAgentId, inputTurnId),
+        reportTurnWorkItemIds: (inputTurnId) =>
+          reportTurnWorkItemIdsOf(
+            sourceGroup,
+            sourceGroupEntry,
+            ipcAgentId,
+            inputTurnId,
+          ),
       },
       data as unknown as { type: string } & Record<string, unknown>,
     ).then((result) =>
