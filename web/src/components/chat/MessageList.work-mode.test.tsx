@@ -103,4 +103,15 @@ describe('the transcript and the work mode', () => {
     ).toBeNull();
     expect(cards).not.toHaveBeenCalled();
   });
+
+  test('end-room padding lives inside overflow-y-clip so trailing card rings are not clipped', async () => {
+    await render('multi');
+    const clip = document.querySelector('.overflow-y-clip');
+    expect(clip).not.toBeNull();
+    const scroller = clip?.parentElement;
+    expect(scroller?.className).not.toContain('--list-end-room');
+    const content = clip?.firstElementChild;
+    expect(content?.className).toContain('--list-end-room');
+    expect(content?.className).toContain('--composer-dock-height');
+  });
 });
