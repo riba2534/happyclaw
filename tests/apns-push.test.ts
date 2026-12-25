@@ -254,4 +254,77 @@ describe('APNs push store, routes, JWT, and delivery', () => {
       listApnsPushSubscriptions('u-carol-apns').map((r) => r.device_token),
     ).toEqual([liveToken]);
   });
+
+  test('replaceUserSessions keeps current device APNs subscription and revokes other devices', () => {
+    const userId = 'u-dave-apns-rot';
+    const { sessionId: phoneSession } = makeUserAndCookie('dave_apns', userId);
+    const now = new Date().toISOString();
+    const ipadSession = generateSessionToken();
+    db.createUserSession({
+      id: ipadSession,
+      user_id: userId,
+      ip_address: '127.0.0.1',
+      user_agent: 'HappyClaw-iPad/0.3',
+      created_at: now,
+      expires_at: sessionExpiresAt(),
+      last_active_at: now,
+    });
+
+    const phoneToken = 'a'.repeat(64);
+    const ipadToken = 'b'.repeat(64);
+    upsertApnsPushSubscription({
+      deviceToken: phoneToken,
+      userId,
+      sessionId: phoneSession,
+      bundleId: 'io.happyclaw.ios',
+      environment: 'production',
+    });
+    upsertApnsPushSubscription({
+      deviceToken: ipadToken,
+      userId,
+      sessionId: ipadSession,
+      bundleId: 'io.happyclaw.ios',
+      environment: 'production',
+    });
+
+    const nextSessionId = generateSessionToken();
+    db.replaceUserSessions(userId, phoneSession, {
+      id: nextSessionId,
+      user_id: userId,
+      ip_address: '127.0.0.1',
+      user_agent: 'HappyClaw-iOS/0.3',
+      created_at: now,
+      expires_at: sessionExpiresAt(),
+      last_active_at: now,
+    });
+
+    const remaining = listApnsPushSubscriptions(userId);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]).toMatchObject({
+      device_token: phoneToken,
+      session_id: nextSessionId,
+    });
+
+    // Ending the rotated session still removes its moved APNs subscription.
+    db.deleteUserSession(nextSessionId);
+    expect(listApnsPushSubscriptions(userId)).toEqual([]);
+  });
+
+  test('buildApnsJwt re-mints when system clock steps backward', () => {
+    const { privateKey } = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+    });
+    const keyPem = privateKey.export({
+      type: 'pkcs8',
+      format: 'pem',
+    }) as string;
+    const cfg = { keyPem, keyId: 'KEY1234567', teamId: 'TEAM123456' };
+
+    const first = buildApnsJwt(cfg, 1_700_000_000);
+    const cached = buildApnsJwt(cfg, 1_700_000_100);
+    expect(cached).toBe(first);
+
+    const afterStepBack = buildApnsJwt(cfg, 1_699_999_900);
+    expect(afterStepBack).not.toBe(first);
+  });
 });

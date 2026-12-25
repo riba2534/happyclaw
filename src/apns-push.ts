@@ -93,6 +93,7 @@ export function buildApnsJwt(
   if (
     cachedJwt &&
     cachedJwt.cacheKey === cacheKey &&
+    nowSeconds >= cachedJwt.issuedAt &&
     nowSeconds - cachedJwt.issuedAt < APNS_JWT_TTL_SECONDS
   ) {
     return cachedJwt.token;

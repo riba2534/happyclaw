@@ -190,3 +190,19 @@ export function markApnsPushSuccess(deviceToken: string): void {
     'UPDATE apns_push_subscriptions SET last_success_at = ?, updated_at = ? WHERE device_token = ?',
   ).run(now, now, deviceToken);
 }
+
+/**
+ * Move a session's APNs subscriptions to the session replacing it, so the
+ * device that changed the password keeps its push while other sessions end.
+ */
+export function moveApnsPushSubscriptionsToSession(
+  userId: string,
+  fromSessionId: string,
+  toSessionId: string,
+): number {
+  if (!database) return 0;
+  return stmt(
+    `UPDATE apns_push_subscriptions SET session_id = ?
+     WHERE user_id = ? AND session_id = ?`,
+  ).run(toSessionId, userId, fromSessionId).changes;
+}
