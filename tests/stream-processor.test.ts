@@ -1196,4 +1196,356 @@ describe('TaskCreate and TaskUpdate plan card projection (#1035)', () => {
     });
     expect(todoEvents().at(-1)).toEqual([]);
   });
+
+  test('rolls back optimistic TaskUpdate mutations when tool_result returns is_error', () => {
+    const { processor, outputs } = makeProcessor();
+    const todoEvents = () =>
+      outputs
+        .filter((o) => o.streamEvent?.eventType === 'todo_update')
+        .map((o) => o.streamEvent?.todos);
+
+    // Seed two tasks (#1 and #2)
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_c1',
+            name: 'TaskCreate',
+            input: { subject: '任务一' },
+          },
+          {
+            type: 'tool_use',
+            id: 'toolu_c2',
+            name: 'TaskCreate',
+            input: { subject: '任务二' },
+          },
+        ],
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          { type: 'tool_result', tool_use_id: 'toolu_c1', content: 'Task #1 created' },
+          { type: 'tool_result', tool_use_id: 'toolu_c2', content: 'Task #2 created' },
+        ],
+      },
+    });
+
+    // 1) Failed status/subject update on #1 rolls back to previous state without touching #2
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_u1',
+            name: 'TaskUpdate',
+            input: { taskId: '1', status: 'completed', subject: '错误标题' },
+          },
+          {
+            type: 'tool_use',
+            id: 'toolu_u2',
+            name: 'TaskUpdate',
+            input: { taskId: '2', status: 'in_progress' },
+          },
+        ],
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_u1',
+            content: 'Task locked',
+            is_error: true,
+          },
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_u2',
+            content: 'Updated task #2',
+            is_error: false,
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '任务一', status: 'pending' },
+      { id: '2', content: '任务二', status: 'in_progress' },
+    ]);
+
+    // 2) Failed deletion restores the task at its original slot order
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_del1',
+            name: 'TaskUpdate',
+            input: { taskId: '1', status: 'deleted' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '2', content: '任务二', status: 'in_progress' },
+    ]);
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_del1',
+            content: 'Cannot delete task with dependents',
+            is_error: true,
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '任务一', status: 'pending' },
+      { id: '2', content: '任务二', status: 'in_progress' },
+    ]);
+
+    // 3) Failed update for unknown taskId removes optimistic placeholder
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_missing',
+            name: 'TaskUpdate',
+            input: { taskId: '99', status: 'completed' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)?.map((t) => t.id)).toEqual(['1', '2', '99']);
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_missing',
+            content: 'Task #99 not found',
+            is_error: true,
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '任务一', status: 'pending' },
+      { id: '2', content: '任务二', status: 'in_progress' },
+    ]);
+  });
+
+  test('hydrates plan card from top-level TaskList and TaskGet tool_results (and ignores nested subagent calls)', () => {
+    const { processor, outputs } = makeProcessor();
+    const todoEvents = () =>
+      outputs
+        .filter((o) => o.streamEvent?.eventType === 'todo_update')
+        .map((o) => o.streamEvent?.todos);
+
+    // 1) Cold-start TaskList plain text format hydrates all items
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_tl1', name: 'TaskList' },
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_tl1',
+            content:
+              '#1 [completed] 调研现状\n#2 [in_progress] 修复缺陷 (blocked by #1)\n#3 [pending] 补充回归测试',
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '调研现状', status: 'completed' },
+      { id: '2', content: '修复缺陷', status: 'in_progress' },
+      { id: '3', content: '补充回归测试', status: 'pending' },
+    ]);
+
+    // 2) Top-level TaskGet plain text updates an existing item
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 1,
+        content_block: { type: 'tool_use', id: 'toolu_tg1', name: 'TaskGet' },
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_tg1',
+            content: 'Task #2: 修复缺陷\nStatus: completed\nDescription: done',
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '调研现状', status: 'completed' },
+      { id: '2', content: '修复缺陷', status: 'completed' },
+      { id: '3', content: '补充回归测试', status: 'pending' },
+    ]);
+
+    // 3) Nested subagent TaskList must NOT overwrite main agent plan
+    const countBeforeSub = todoEvents().length;
+    processor.processStreamEvent({
+      type: 'stream_event',
+      parent_tool_use_id: 'toolu_sub_agent',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: {
+          type: 'tool_use',
+          id: 'toolu_sub_tl',
+          name: 'TaskList',
+        },
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_sub_tl',
+            content: '#99 [pending] 子代理任务',
+          },
+        ],
+      },
+    });
+    expect(todoEvents()).toHaveLength(countBeforeSub);
+
+    // 4) Structured TaskList replaces list and filters deleted entries
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 2,
+        content_block: { type: 'tool_use', id: 'toolu_tl2', name: 'TaskList' },
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      tool_use_result: {
+        tasks: [
+          { id: '1', subject: '调研现状', status: 'completed' },
+          { id: '4', subject: '已删任务', status: 'deleted' },
+        ],
+      },
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_tl2',
+            content: 'ok',
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '调研现状', status: 'completed' },
+    ]);
+  });
+
+  test('summarizes TaskCreate/TaskUpdate/TaskGet inputs via subject and taskId', () => {
+    const { processor, outputs } = makeProcessor();
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: {
+          type: 'tool_use',
+          id: 'toolu_sum1',
+          name: 'TaskCreate',
+        },
+      },
+    });
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: {
+          type: 'input_json_delta',
+          partial_json: JSON.stringify({
+            subject: '优化发布速度',
+            description: '缩短等待时间',
+          }),
+        },
+      },
+    });
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: { type: 'content_block_stop', index: 0 },
+    });
+    const summaryEvent = outputs.find(
+      (o) =>
+        o.streamEvent?.toolUseId === 'toolu_sum1' &&
+        o.streamEvent.toolInputSummary,
+    );
+    expect(summaryEvent?.streamEvent?.toolInputSummary).toBe(
+      'subject: 优化发布速度',
+    );
+
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 1,
+        content_block: {
+          type: 'tool_use',
+          id: 'toolu_sum2',
+          name: 'TaskUpdate',
+        },
+      },
+    });
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        index: 1,
+        delta: {
+          type: 'input_json_delta',
+          partial_json: JSON.stringify({
+            taskId: '3',
+            status: 'completed',
+          }),
+        },
+      },
+    });
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: { type: 'content_block_stop', index: 1 },
+    });
+    const updateSummaryEvent = outputs.find(
+      (o) =>
+        o.streamEvent?.toolUseId === 'toolu_sum2' &&
+        o.streamEvent.toolInputSummary,
+    );
+    expect(updateSummaryEvent?.streamEvent?.toolInputSummary).toBe('taskId: 3');
+  });
 });
