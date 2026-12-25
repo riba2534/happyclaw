@@ -405,11 +405,17 @@ import {
   registerStreamingSession,
   unregisterStreamingSession,
   hasActiveStreamingSession,
+  hasActiveStreamingSessions,
   abortAllStreamingSessions,
   registerMessageIdMapping,
   getStreamingSession,
   StreamingCardController,
 } from './feishu-streaming-card.js';
+import {
+  getRolloutRole,
+  isStandbyStartup,
+  registerRolloutHooks,
+} from './rollout.js';
 import {
   findSessionsBySpec,
   findWorkspaceBySpec,
@@ -8055,6 +8061,20 @@ function resolveIpcOutputWorkspaceJid(chatJid: string): string | null {
   });
 }
 
+let rolloutPeerDrainingSessions = new Set<string>();
+let rolloutOwnedDrainingSessions: Set<string> | null = null;
+const rolloutDeferredPeerLanes = new Map<string, string>();
+
+function isIpcAgentOwnedByThisSlot(agentId: string): boolean {
+  if (rolloutOwnedDrainingSessions !== null) {
+    return rolloutOwnedDrainingSessions.has(agentId);
+  }
+  if (rolloutPeerDrainingSessions.has(agentId)) {
+    return false;
+  }
+  return true;
+}
+
 function startIpcWatcher(): void {
   if (ipcWatcherRunning) {
     logger.debug('IPC watcher already running, skipping duplicate start');
@@ -8114,6 +8134,7 @@ function startIpcWatcher(): void {
     }
 
     for (const { path: ipcRoot, agentId: ipcAgentId } of ipcRoots) {
+      if (!isIpcAgentOwnedByThisSlot(ipcAgentId)) continue;
       // Team-mode sessions never message a chat themselves. Looked up only
       // once this root has a message to judge.
       let ipcTeamSessionMemo: boolean | undefined;
@@ -15695,7 +15716,10 @@ async function recoverStuckPendingGroups(): Promise<void> {
  * After restart, running conversation agents have dead processes.
  * Reset their status and re-trigger processing if they have pending messages.
  */
-function recoverConversationAgents(): void {
+function recoverConversationAgents(options?: {
+  skipAgentIds?: ReadonlySet<string>;
+  skipRunning?: boolean;
+}): void {
   // Archive long-inactive sessions first so restart recovery only walks the
   // genuinely live set; production grew this monotonically (51 → 73 in three
   // days) because conversation agents had no inactivity terminal state.
@@ -15719,6 +15743,20 @@ function recoverConversationAgents(): void {
   );
 
   for (const agent of agents) {
+    if (options?.skipAgentIds?.has(agent.id)) {
+      logger.info(
+        { agentId: agent.id },
+        'Recovery: skipping conversation agent still draining on peer slot',
+      );
+      continue;
+    }
+    if (options?.skipRunning && agent.status === 'running') {
+      logger.info(
+        { agentId: agent.id },
+        'Recovery: skipping running conversation agent during blue-green handover',
+      );
+      continue;
+    }
     try {
       const chatJid = agent.chat_jid;
       const agentId = agent.id;
@@ -15822,7 +15860,9 @@ function recoverStartupTypedIpcDeliveries(): void {
   }
 }
 
-async function ensureDockerRunning(): Promise<void> {
+async function ensureDockerRunning(options?: {
+  skipOrphanCleanup?: boolean;
+}): Promise<void> {
   // Single-user host mode never uses Docker: no probe, no cleanup, whatever
   // execution mode a leftover row still has.
   if (isSingleUserHost()) {
@@ -15843,6 +15883,13 @@ async function ensureDockerRunning(): Promise<void> {
     return;
   }
   logger.debug('Docker daemon is running');
+
+  if (options?.skipOrphanCleanup) {
+    logger.info(
+      'Skipping orphan runner/container cleanup during blue-green handover',
+    );
+    return;
+  }
 
   // Kill orphaned host agent-runner processes from previous runs
   const killOrphanedHostRunners = async () => {
@@ -16856,10 +16903,17 @@ function enqueueSessionLane(laneJid: string, taskPrefix: string): boolean {
   const agentId = agentIdOfJid(laneJid);
   const workspaceJid = agentId ? getAgent(agentId)?.chat_jid : undefined;
   if (!agentId || !workspaceJid) return false;
-  return queue.enqueueTask(
-    `${workspaceJid}#agent:${agentId}`,
-    `${taskPrefix}:${agentId}`,
-    () => processAgentConversation(workspaceJid, agentId),
+  const fullLaneJid = `${workspaceJid}#agent:${agentId}`;
+  if (rolloutPeerDrainingSessions.has(agentId)) {
+    rolloutDeferredPeerLanes.set(agentId, fullLaneJid);
+    logger.info(
+      { agentId, taskPrefix },
+      'Rollout: deferring session lane while peer slot drains it',
+    );
+    return false;
+  }
+  return queue.enqueueTask(fullLaneJid, `${taskPrefix}:${agentId}`, () =>
+    processAgentConversation(workspaceJid, agentId),
   );
 }
 
@@ -18918,116 +18972,116 @@ async function main(): Promise<void> {
   initDatabase();
   logger.info('Database initialized');
   installSystemMainModelConfigResolver();
-  try {
-    backfillSystemMainModelBinding();
-  } catch (err) {
-    logger.warn({ err }, 'Failed to move the default model onto HappyClaw');
-  }
+  const standbyStart = isStandbyStartup();
 
-  const migratedAutoCompactProfiles = migrateAgentProfileAutoCompactWindow(
-    getLegacySystemAutoCompactWindow(),
-  );
-  if (migratedAutoCompactProfiles > 0) {
-    logger.info(
-      { migrated: migratedAutoCompactProfiles },
-      'Migrated system auto compact threshold to Agent profiles',
-    );
-  }
-
-  // Clean up stale completed agents (task + spawn, older than 1 hour) to prevent DB bloat
-  try {
-    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
-    const cleaned = deleteCompletedAgents(oneHourAgo);
-    if (cleaned > 0) {
-      logger.info({ cleaned }, 'Cleaned up stale completed agents');
-    }
-  } catch (err) {
-    logger.warn({ err }, 'Failed to clean up stale task agents');
-  }
-
-  // After process restart there cannot be truly running SDK tasks.
-  // Mark all persisted running tasks as error to avoid stale "running" tabs.
-  try {
-    const marked = markAllRunningTaskAgentsAsError();
-    if (marked > 0) {
-      logger.warn(
-        { marked },
-        'Marked stale running task agents as error at startup',
-      );
-    }
-  } catch (err) {
-    logger.warn({ err }, 'Failed to mark stale running tasks at startup');
-  }
-
-  // Spawn agents (from /sw) lose their in-memory task callbacks on restart.
-  // Mark idle/running spawn agents as error so they don't render as "正在思考...".
-  try {
-    const marked = markStaleSpawnAgentsAsError();
-    if (marked > 0) {
-      logger.warn({ marked }, 'Marked stale spawn agents as error at startup');
-    }
-  } catch (err) {
-    logger.warn({ err }, 'Failed to mark stale spawn agents at startup');
-  }
-
-  // A turn's stored thinking/trace outlives the messages that carried it only
-  // by accident (history cleared, rows removed outside the app).
-  try {
-    const pruned = pruneOrphanTurnTraces();
-    if (pruned > 0) {
-      logger.info({ pruned }, 'Pruned orphan turn traces at startup');
-    }
-  } catch (err) {
-    logger.warn({ err }, 'Failed to prune orphan turn traces at startup');
-  }
-
-  // A session whose worktree vanished while HappyClaw was down must fail
-  // clearly on its next run instead of running in the main checkout.
-  try {
-    reconcileSessionWorktrees();
-  } catch (err) {
-    logger.warn({ err }, 'Failed to reconcile session worktrees at startup');
-  }
-
-  // Migrate system-level IM config → admin's per-user config (one-time)
-  migrateSystemIMToPerUser();
-
-  loadState();
-  // Before follow-up recovery or any Runner can claim a Turn: withdrawn
-  // inputs must be settled, never fenced, replayed or re-run.
-  const withdrawnTurnCardCleanups = repairWithdrawnChannelTurnsOnStartup();
-
-  // Plugin catalog scan: one shot 5s after startup + every 1h thereafter.
-  // Disabled when SystemSettings.pluginAutoScan = false; admin can still
-  // trigger via POST /api/plugins/catalog/scan. scanHostMarketplaces has
-  // an in-flight Promise mutex, so UI button / startup / periodic timer
-  // can overlap safely.
-  // NOTE: this runs once at startup; runtime toggle requires restart.
   let startupPluginScanTimer: ReturnType<typeof setTimeout> | null = null;
   let periodicPluginScanInterval: ReturnType<typeof setInterval> | null = null;
   let channelReliabilityRecoveryLoop: ReturnType<
     typeof startChannelReliabilityRecoveryLoop
   > | null = null;
   let unsubscribeChannelReadyRecovery: (() => void) | null = null;
-  if (getSystemSettings().pluginAutoScan) {
-    startupPluginScanTimer = setTimeout(() => {
-      scanHostMarketplaces().catch((err) =>
-        logger.warn({ err }, 'startup plugin catalog scan failed'),
-      );
-    }, 5000);
+  const activeMaintenanceTimers: Array<ReturnType<typeof setInterval>> = [];
+  let imDisconnectedByDrain = standbyStart;
 
-    periodicPluginScanInterval = setInterval(
-      () => {
+  const runStartupMaintenance = (
+    handover: boolean,
+  ): WithdrawnTurnCardCleanup[] => {
+    try {
+      backfillSystemMainModelBinding();
+    } catch (err) {
+      logger.warn({ err }, 'Failed to move the default model onto HappyClaw');
+    }
+
+    const migratedAutoCompactProfiles = migrateAgentProfileAutoCompactWindow(
+      getLegacySystemAutoCompactWindow(),
+    );
+    if (migratedAutoCompactProfiles > 0) {
+      logger.info(
+        { migrated: migratedAutoCompactProfiles },
+        'Migrated system auto compact threshold to Agent profiles',
+      );
+    }
+
+    try {
+      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+      const cleaned = deleteCompletedAgents(oneHourAgo);
+      if (cleaned > 0) {
+        logger.info({ cleaned }, 'Cleaned up stale completed agents');
+      }
+    } catch (err) {
+      logger.warn({ err }, 'Failed to clean up stale task agents');
+    }
+
+    if (!handover) {
+      try {
+        const marked = markAllRunningTaskAgentsAsError();
+        if (marked > 0) {
+          logger.warn(
+            { marked },
+            'Marked stale running task agents as error at startup',
+          );
+        }
+      } catch (err) {
+        logger.warn({ err }, 'Failed to mark stale running tasks at startup');
+      }
+
+      try {
+        const marked = markStaleSpawnAgentsAsError();
+        if (marked > 0) {
+          logger.warn(
+            { marked },
+            'Marked stale spawn agents as error at startup',
+          );
+        }
+      } catch (err) {
+        logger.warn({ err }, 'Failed to mark stale spawn agents at startup');
+      }
+    }
+
+    try {
+      const pruned = pruneOrphanTurnTraces();
+      if (pruned > 0) {
+        logger.info({ pruned }, 'Pruned orphan turn traces at startup');
+      }
+    } catch (err) {
+      logger.warn({ err }, 'Failed to prune orphan turn traces at startup');
+    }
+
+    try {
+      reconcileSessionWorktrees();
+    } catch (err) {
+      logger.warn({ err }, 'Failed to reconcile session worktrees at startup');
+    }
+
+    migrateSystemIMToPerUser();
+    loadState();
+
+    if (getSystemSettings().pluginAutoScan) {
+      startupPluginScanTimer = setTimeout(() => {
         scanHostMarketplaces().catch((err) =>
-          logger.warn({ err }, 'periodic plugin catalog scan failed'),
+          logger.warn({ err }, 'startup plugin catalog scan failed'),
         );
-      },
-      60 * 60 * 1000,
-    );
-  } else {
-    logger.info(
-      'Plugin catalog auto-scan disabled by SystemSettings.pluginAutoScan',
-    );
+      }, 5000);
+
+      periodicPluginScanInterval = setInterval(
+        () => {
+          scanHostMarketplaces().catch((err) =>
+            logger.warn({ err }, 'periodic plugin catalog scan failed'),
+          );
+        },
+        60 * 60 * 1000,
+      );
+    } else {
+      logger.info(
+        'Plugin catalog auto-scan disabled by SystemSettings.pluginAutoScan',
+      );
+    }
+
+    return handover ? [] : repairWithdrawnChannelTurnsOnStartup();
+  };
+
+  if (standbyStart) {
+    loadState();
   }
 
   // --- Channel reload helpers (hot-reload on config save) ---
@@ -19432,176 +19486,223 @@ async function main(): Promise<void> {
   });
   startWebServer(webRuntimeDeps);
 
-  // Clean expired sessions every hour
-  setInterval(
-    () => {
-      try {
-        const expiredIds = getExpiredSessionIds();
-        for (const id of expiredIds) invalidateSessionCache(id);
-        const deleted = deleteExpiredSessions();
-        if (deleted > 0) {
-          logger.info({ deleted }, 'Cleaned expired user sessions');
-        }
-      } catch (err) {
-        logger.error({ err }, 'Failed to clean expired sessions');
-      }
-    },
-    60 * 60 * 1000,
-  );
+  const trackTimer = <T extends ReturnType<typeof setTimeout>>(t: T): T => {
+    activeMaintenanceTimers.push(
+      t as unknown as ReturnType<typeof setInterval>,
+    );
+    return t;
+  };
+  const clearActiveMaintenanceTimers = (): void => {
+    for (const t of activeMaintenanceTimers.splice(0)) {
+      clearInterval(t);
+      clearTimeout(t);
+    }
+    if (feishuSyncInterval) {
+      clearInterval(feishuSyncInterval);
+      feishuSyncInterval = null;
+    }
+    if (startupPluginScanTimer) {
+      clearTimeout(startupPluginScanTimer);
+      startupPluginScanTimer = null;
+    }
+    if (periodicPluginScanInterval) {
+      clearInterval(periodicPluginScanInterval);
+      periodicPluginScanInterval = null;
+    }
+    channelReliabilityRecoveryLoop?.stop();
+    channelReliabilityRecoveryLoop = null;
+    unsubscribeChannelReadyRecovery?.();
+    unsubscribeChannelReadyRecovery = null;
+  };
 
-  // Periodically clean completed agents (task + spawn, every 10 minutes)
-  setInterval(
-    () => {
-      try {
-        const tenMinutesAgo = new Date(
-          Date.now() - 10 * 60 * 1000,
-        ).toISOString();
-        const archived = archiveInactiveConversationAgents(
-          new Date(
-            Date.now() - CONVERSATION_AGENT_ARCHIVE_DAYS * 24 * 60 * 60 * 1000,
-          ).toISOString(),
-        );
-        const cleaned = deleteCompletedAgents(tenMinutesAgo);
-        pruneSubagentCheckpoints(
-          new Date(Date.now() - SUBAGENT_CHECKPOINT_RETENTION_MS).toISOString(),
-        );
-        void pruneRetiredIpcNamespaces();
-        const prunedCursors = pruneCursorState();
-        if (cleaned > 0 || archived > 0 || prunedCursors > 0) {
-          logger.info(
-            { cleaned, archived, prunedCursors },
-            'Periodic cleanup: removed completed agents',
-          );
-        }
-      } catch (err) {
-        logger.warn({ err }, 'Failed periodic task agent cleanup');
-      }
-    },
-    10 * 60 * 1000,
-  );
-
-  // Billing: check expired subscriptions every hour (not in single-user
-  // host mode).
-  setInterval(
-    () => {
-      runScheduledSubscriptionExpiry();
-    },
-    60 * 60 * 1000,
-  );
-
-  // Billing: reconcile monthly usage every 6 hours
-  setInterval(
-    () => {
-      if (!isBillingEnabled()) return;
-      try {
-        // monthly_usage/daily_usage are keyed by local calendar units. A UTC
-        // month here would reconcile the previous month, and skip the current
-        // one, during the first hours of a local month.
-        const month = toLocalMonthString();
-        // Reconcile all non-admin users with pagination
-        let page = 1;
-        const pageSize = 200;
-        // eslint-disable-next-line no-constant-condition
-        while (true) {
-          const batch = listUsers({ status: 'active', pageSize, page });
-          for (const u of batch.users) {
-            // Admins are unmetered; guests cannot run anything to meter.
-            if (u.role === 'admin' || u.role === 'guest') continue;
-            reconcileMonthlyUsage(u.id, month);
+  const startPeriodicMaintenanceTimers = (): void => {
+    // Clean expired sessions every hour
+    trackTimer(
+      setInterval(
+        () => {
+          try {
+            const expiredIds = getExpiredSessionIds();
+            for (const id of expiredIds) invalidateSessionCache(id);
+            const deleted = deleteExpiredSessions();
+            if (deleted > 0) {
+              logger.info({ deleted }, 'Cleaned expired user sessions');
+            }
+          } catch (err) {
+            logger.error({ err }, 'Failed to clean expired sessions');
           }
-          if (batch.users.length < pageSize) break;
-          page++;
+        },
+        60 * 60 * 1000,
+      ),
+    );
+
+    // Periodically clean completed agents (task + spawn, every 10 minutes)
+    trackTimer(
+      setInterval(
+        () => {
+          try {
+            const tenMinutesAgo = new Date(
+              Date.now() - 10 * 60 * 1000,
+            ).toISOString();
+            const archived = archiveInactiveConversationAgents(
+              new Date(
+                Date.now() -
+                  CONVERSATION_AGENT_ARCHIVE_DAYS * 24 * 60 * 60 * 1000,
+              ).toISOString(),
+            );
+            const cleaned = deleteCompletedAgents(tenMinutesAgo);
+            pruneSubagentCheckpoints(
+              new Date(
+                Date.now() - SUBAGENT_CHECKPOINT_RETENTION_MS,
+              ).toISOString(),
+            );
+            void pruneRetiredIpcNamespaces();
+            const prunedCursors = pruneCursorState();
+            if (cleaned > 0 || archived > 0 || prunedCursors > 0) {
+              logger.info(
+                { cleaned, archived, prunedCursors },
+                'Periodic cleanup: removed completed agents',
+              );
+            }
+          } catch (err) {
+            logger.warn({ err }, 'Failed periodic task agent cleanup');
+          }
+        },
+        10 * 60 * 1000,
+      ),
+    );
+
+    // Billing: check expired subscriptions every hour (not in single-user
+    // host mode).
+    trackTimer(
+      setInterval(
+        () => {
+          runScheduledSubscriptionExpiry();
+        },
+        60 * 60 * 1000,
+      ),
+    );
+
+    // Billing: reconcile monthly usage every 6 hours
+    trackTimer(
+      setInterval(
+        () => {
+          if (!isBillingEnabled()) return;
+          try {
+            // monthly_usage/daily_usage are keyed by local calendar units. A UTC
+            // month here would reconcile the previous month, and skip the current
+            // one, during the first hours of a local month.
+            const month = toLocalMonthString();
+            // Reconcile all non-admin users with pagination
+            let page = 1;
+            const pageSize = 200;
+            // eslint-disable-next-line no-constant-condition
+            while (true) {
+              const batch = listUsers({ status: 'active', pageSize, page });
+              for (const u of batch.users) {
+                // Admins are unmetered; guests cannot run anything to meter.
+                if (u.role === 'admin' || u.role === 'guest') continue;
+                reconcileMonthlyUsage(u.id, month);
+              }
+              if (batch.users.length < pageSize) break;
+              page++;
+            }
+          } catch (err) {
+            logger.error({ err }, 'Failed to run monthly usage reconciliation');
+          }
+        },
+        6 * 60 * 60 * 1000,
+      ),
+    );
+
+    // Billing: cleanup old daily_usage and billing_audit_log every 24 hours
+    trackTimer(
+      setInterval(
+        () => {
+          try {
+            const deletedDaily = cleanupOldDailyUsage();
+            const deletedAudit = cleanupOldBillingAuditLog();
+            if (deletedDaily > 0 || deletedAudit > 0) {
+              logger.info(
+                { deletedDaily, deletedAudit },
+                'Cleaned up old billing data',
+              );
+            }
+          } catch (err) {
+            logger.error({ err }, 'Failed to cleanup old billing data');
+          }
+        },
+        24 * 60 * 60 * 1000,
+      ),
+    );
+
+    // Channel reliability retention. Every Feishu message writes 8-12 rows
+    // (inbox/turn/outbox/card) that carry full payload and snapshot JSON; the
+    // store ships a two-stage cleanup (dehydrate payloads, then delete terminal
+    // rows) that was never wired to a timer. Payloads clear after 7 days,
+    // terminal rows after 30 (matching task_runs retention; both exceed every
+    // provider replay window). The first pass runs shortly after startup so
+    // frequently-restarted deployments are not exempt from retention.
+    const runChannelReliabilityCleanup = (): void => {
+      try {
+        const result = cleanupChannelReliability({
+          payloadsBefore: new Date(
+            Date.now() - 7 * 24 * 60 * 60 * 1000,
+          ).toISOString(),
+          recordsBefore: new Date(
+            Date.now() - 30 * 24 * 60 * 60 * 1000,
+          ).toISOString(),
+        });
+        const total = Object.values(result).reduce((sum, n) => sum + n, 0);
+        if (total > 0) {
+          logger.info(result, 'Channel reliability retention pass completed');
         }
       } catch (err) {
-        logger.error({ err }, 'Failed to run monthly usage reconciliation');
+        logger.error({ err }, 'Failed channel reliability retention pass');
       }
-    },
-    6 * 60 * 60 * 1000,
-  );
+    };
+    trackTimer(setTimeout(runChannelReliabilityCleanup, 5 * 60 * 1000));
+    trackTimer(setInterval(runChannelReliabilityCleanup, 24 * 60 * 60 * 1000));
 
-  // Billing: cleanup old daily_usage and billing_audit_log every 24 hours
-  setInterval(
-    () => {
+    // A Turn in `retry_wait` is only reclaimed when the same input runs again
+    // (GroupQueue retries finish within minutes). Rows older than the bound
+    // belong to inputs that were consumed, withdrawn or lost across a restart;
+    // close them so they stop blocking retention and monitoring.
+    const runStaleRetryWaitTurnSweep = (): void => {
       try {
-        const deletedDaily = cleanupOldDailyUsage();
-        const deletedAudit = cleanupOldBillingAuditLog();
-        if (deletedDaily > 0 || deletedAudit > 0) {
+        const cancelled = cancelStaleRetryWaitChannelTurns({
+          updatedBefore: new Date(
+            Date.now() - CHANNEL_RETRY_WAIT_TURN_MAX_AGE_MS,
+          ).toISOString(),
+          reason: 'retry_wait expired: no execution reclaimed this turn',
+          // A usage-limit wait can outlast the bound; its input runs again.
+          keepCorrelationIds: [
+            ...new Set(
+              listPendingUsageLimitWaits().flatMap((wait) => [
+                wait.inputKey,
+                ...listQueuedFollowUps(wait.scopeKey).map((item) => item.id),
+                ...getMessagesSince(
+                  wait.scopeKey,
+                  lastCommittedCursor[wait.scopeKey] || EMPTY_CURSOR,
+                ).map((message) => message.id),
+              ]),
+            ),
+          ],
+        });
+        if (cancelled > 0) {
           logger.info(
-            { deletedDaily, deletedAudit },
-            'Cleaned up old billing data',
+            { cancelled },
+            'Cancelled stale retry_wait channel turns',
           );
         }
       } catch (err) {
-        logger.error({ err }, 'Failed to cleanup old billing data');
+        logger.error({ err }, 'Failed stale retry_wait channel turn sweep');
       }
-    },
-    24 * 60 * 60 * 1000,
-  );
-
-  // Channel reliability retention. Every Feishu message writes 8-12 rows
-  // (inbox/turn/outbox/card) that carry full payload and snapshot JSON; the
-  // store ships a two-stage cleanup (dehydrate payloads, then delete terminal
-  // rows) that was never wired to a timer. Payloads clear after 7 days,
-  // terminal rows after 30 (matching task_runs retention; both exceed every
-  // provider replay window). The first pass runs shortly after startup so
-  // frequently-restarted deployments are not exempt from retention.
-  const runChannelReliabilityCleanup = (): void => {
-    try {
-      const result = cleanupChannelReliability({
-        payloadsBefore: new Date(
-          Date.now() - 7 * 24 * 60 * 60 * 1000,
-        ).toISOString(),
-        recordsBefore: new Date(
-          Date.now() - 30 * 24 * 60 * 60 * 1000,
-        ).toISOString(),
-      });
-      const total = Object.values(result).reduce((sum, n) => sum + n, 0);
-      if (total > 0) {
-        logger.info(result, 'Channel reliability retention pass completed');
-      }
-    } catch (err) {
-      logger.error({ err }, 'Failed channel reliability retention pass');
-    }
+    };
+    trackTimer(setTimeout(runStaleRetryWaitTurnSweep, 5 * 60 * 1000)).unref?.();
+    trackTimer(
+      setInterval(runStaleRetryWaitTurnSweep, 60 * 60 * 1000),
+    ).unref?.();
   };
-  setTimeout(runChannelReliabilityCleanup, 5 * 60 * 1000);
-  setInterval(runChannelReliabilityCleanup, 24 * 60 * 60 * 1000);
-
-  // A Turn in `retry_wait` is only reclaimed when the same input runs again
-  // (GroupQueue retries finish within minutes). Rows older than the bound
-  // belong to inputs that were consumed, withdrawn or lost across a restart;
-  // close them so they stop blocking retention and monitoring.
-  const runStaleRetryWaitTurnSweep = (): void => {
-    try {
-      const cancelled = cancelStaleRetryWaitChannelTurns({
-        updatedBefore: new Date(
-          Date.now() - CHANNEL_RETRY_WAIT_TURN_MAX_AGE_MS,
-        ).toISOString(),
-        reason: 'retry_wait expired: no execution reclaimed this turn',
-        // A usage-limit wait can outlast the bound; its input runs again.
-        keepCorrelationIds: [
-          ...new Set(
-            listPendingUsageLimitWaits().flatMap((wait) => [
-              wait.inputKey,
-              ...listQueuedFollowUps(wait.scopeKey).map((item) => item.id),
-              ...getMessagesSince(
-                wait.scopeKey,
-                lastCommittedCursor[wait.scopeKey] || EMPTY_CURSOR,
-              ).map((message) => message.id),
-            ]),
-          ),
-        ],
-      });
-      if (cancelled > 0) {
-        logger.info({ cancelled }, 'Cancelled stale retry_wait channel turns');
-      }
-    } catch (err) {
-      logger.error({ err }, 'Failed stale retry_wait channel turn sweep');
-    }
-  };
-  setTimeout(runStaleRetryWaitTurnSweep, 5 * 60 * 1000).unref?.();
-  setInterval(runStaleRetryWaitTurnSweep, 60 * 60 * 1000).unref?.();
-
-  await ensureDockerRunning();
 
   // A lane the queue tore down (stuck-runner restart) or whose runner left
   // unread IPC input behind (issue #240) reads its pending input again.
@@ -19824,326 +19925,520 @@ async function main(): Promise<void> {
     broadcastWorkItemEvent,
   });
 
-  // --- IM Connection Pool: connect per-user IM channels ---
-  // Load global IM config (backward compat: used for admin if no per-user config exists)
-  const globalFeishuConfig = getFeishuProviderConfigWithSource();
-  const globalTelegramConfig = getTelegramProviderConfigWithSource();
+  const activateRuntime = async (options: {
+    handover: boolean;
+    peerActiveSessionIds: string[];
+  }): Promise<void> => {
+    const { handover, peerActiveSessionIds } = options;
+    rolloutPeerDrainingSessions = new Set(peerActiveSessionIds);
+    imDisconnectedByDrain = false;
 
-  // Paginate through all active users (listUsers caps at 200 per page)
-  let allActiveUsers: typeof listUsers extends (...args: any) => {
-    users: infer U;
-  }
-    ? U
-    : never = [];
-  {
-    let page = 1;
-    while (true) {
-      const result = listUsers({ status: 'active', page, pageSize: 200 });
-      allActiveUsers = allActiveUsers.concat(result.users);
-      if (allActiveUsers.length >= result.total) break;
-      page++;
+    const withdrawnTurnCardCleanups = runStartupMaintenance(handover);
+    startPeriodicMaintenanceTimers();
+    await ensureDockerRunning({ skipOrphanCleanup: handover });
+
+    // --- IM Connection Pool: connect per-user IM channels ---
+    // Load global IM config (backward compat: used for admin if no per-user config exists)
+    const globalFeishuConfig = getFeishuProviderConfigWithSource();
+    const globalTelegramConfig = getTelegramProviderConfigWithSource();
+
+    // Paginate through all active users (listUsers caps at 200 per page)
+    let allActiveUsers: typeof listUsers extends (...args: any) => {
+      users: infer U;
     }
-  }
-
-  // Register admin users for fallback IM routing
-  for (const user of allActiveUsers) {
-    if (user.role === 'admin') imManager.registerAdminUser(user.id);
-  }
-
-  let anyFeishuConnected = false;
-
-  // Project each user's legacy singleton configs concurrently. Connections are
-  // opened exactly once by the first-class account pass below.
-  await Promise.allSettled(
-    allActiveUsers.map(async (user) => {
-      const homeGroup = getUserHomeGroup(user.id);
-      if (!homeGroup) return;
-
-      // Per-user IM config takes precedence; fall back to global config for admin
-      const userFeishu = getUserFeishuConfig(user.id);
-      const userTelegram = getUserTelegramConfig(user.id);
-      const userQQ = getUserQQConfig(user.id);
-      const userWeChat = getUserWeChatConfig(user.id);
-      const userDingTalk = getUserDingTalkConfig(user.id);
-      const userDiscord = getUserDiscordConfig(user.id);
-      const userWhatsApp = getUserWhatsAppConfig(user.id);
-
-      // Determine effective Feishu config: per-user > global (admin only)
-      let effectiveFeishu: FeishuConnectConfig | null = null;
-      if (userFeishu && userFeishu.appId && userFeishu.appSecret) {
-        effectiveFeishu = {
-          appId: userFeishu.appId,
-          appSecret: userFeishu.appSecret,
-          enabled: userFeishu.enabled,
-        };
-      } else if (
-        user.role === 'admin' &&
-        globalFeishuConfig.source !== 'none'
-      ) {
-        const gc = globalFeishuConfig.config;
-        effectiveFeishu = {
-          appId: gc.appId,
-          appSecret: gc.appSecret,
-          enabled: gc.enabled,
-        };
+      ? U
+      : never = [];
+    {
+      let page = 1;
+      while (true) {
+        const result = listUsers({ status: 'active', page, pageSize: 200 });
+        allActiveUsers = allActiveUsers.concat(result.users);
+        if (allActiveUsers.length >= result.total) break;
+        page++;
       }
+    }
 
-      // Determine effective Telegram config: per-user > global (admin only)
-      let effectiveTelegram: TelegramConnectConfig | null = null;
-      if (userTelegram && userTelegram.botToken) {
-        effectiveTelegram = {
-          botToken: userTelegram.botToken,
-          proxyUrl:
-            userTelegram.proxyUrl || globalTelegramConfig.config.proxyUrl,
-          enabled: userTelegram.enabled,
-        };
-      } else if (
-        user.role === 'admin' &&
-        globalTelegramConfig.source !== 'none'
-      ) {
-        const gc = globalTelegramConfig.config;
-        effectiveTelegram = {
-          botToken: gc.botToken,
-          proxyUrl: gc.proxyUrl,
-          enabled: gc.enabled,
-        };
-      }
+    // Register admin users for fallback IM routing
+    for (const user of allActiveUsers) {
+      if (user.role === 'admin') imManager.registerAdminUser(user.id);
+    }
 
-      // Determine effective QQ config: per-user only (no global fallback)
-      let effectiveQQ: QQConnectConfig | null = null;
-      if (userQQ && userQQ.appId && userQQ.appSecret) {
-        effectiveQQ = {
-          appId: userQQ.appId,
-          appSecret: userQQ.appSecret,
-          enabled: userQQ.enabled,
-        };
-      }
+    let anyFeishuConnected = false;
 
-      // Determine effective WeChat config: per-user only (no global fallback)
-      let effectiveWeChat: WeChatConnectConfig | null = null;
-      if (userWeChat && userWeChat.botToken && userWeChat.ilinkBotId) {
-        effectiveWeChat = {
-          botToken: userWeChat.botToken,
-          ilinkBotId: userWeChat.ilinkBotId,
-          baseUrl: userWeChat.baseUrl,
-          cdnBaseUrl: userWeChat.cdnBaseUrl,
-          getUpdatesBuf: userWeChat.getUpdatesBuf,
-          bypassProxy: userWeChat.bypassProxy,
-          enabled: userWeChat.enabled,
-        };
-      }
+    // Project each user's legacy singleton configs concurrently. Connections are
+    // opened exactly once by the first-class account pass below.
+    await Promise.allSettled(
+      allActiveUsers.map(async (user) => {
+        const homeGroup = getUserHomeGroup(user.id);
+        if (!homeGroup) return;
 
-      // Determine effective DingTalk config: per-user only (no global fallback)
-      let effectiveDingTalk: DingTalkConnectConfig | null = null;
-      if (userDingTalk && userDingTalk.clientId && userDingTalk.clientSecret) {
-        effectiveDingTalk = {
-          clientId: userDingTalk.clientId,
-          clientSecret: userDingTalk.clientSecret,
-          enabled: userDingTalk.enabled,
-        };
-      }
+        // Per-user IM config takes precedence; fall back to global config for admin
+        const userFeishu = getUserFeishuConfig(user.id);
+        const userTelegram = getUserTelegramConfig(user.id);
+        const userQQ = getUserQQConfig(user.id);
+        const userWeChat = getUserWeChatConfig(user.id);
+        const userDingTalk = getUserDingTalkConfig(user.id);
+        const userDiscord = getUserDiscordConfig(user.id);
+        const userWhatsApp = getUserWhatsAppConfig(user.id);
 
-      // Determine effective Discord config: per-user only (no global fallback)
-      let effectiveDiscord: DiscordConnectConfig | null = null;
-      if (userDiscord && userDiscord.botToken) {
-        effectiveDiscord = {
-          botToken: userDiscord.botToken,
-          enabled: userDiscord.enabled,
-          streamingMode: userDiscord.streamingMode,
-        };
-      }
-
-      // Determine effective WhatsApp config: per-user only, skeleton always disabled by default
-      let effectiveWhatsApp: WhatsAppConnectConfig | null = null;
-      if (userWhatsApp && userWhatsApp.enabled) {
-        effectiveWhatsApp = {
-          accountId: userWhatsApp.accountId,
-          phoneNumber: userWhatsApp.phoneNumber,
-          enabled: userWhatsApp.enabled,
-        };
-      }
-
-      try {
-        if (effectiveFeishu) {
-          ensureLegacyDefaultChannelAccount({
-            ownerUserId: user.id,
-            provider: 'feishu',
-            name: '默认飞书',
-            enabled: effectiveFeishu.enabled !== false,
-            secret: {
-              appId: effectiveFeishu.appId,
-              appSecret: effectiveFeishu.appSecret,
-              ownerOpenId: userFeishu?.ownerOpenId,
-            },
-          });
+        // Determine effective Feishu config: per-user > global (admin only)
+        let effectiveFeishu: FeishuConnectConfig | null = null;
+        if (userFeishu && userFeishu.appId && userFeishu.appSecret) {
+          effectiveFeishu = {
+            appId: userFeishu.appId,
+            appSecret: userFeishu.appSecret,
+            enabled: userFeishu.enabled,
+          };
+        } else if (
+          user.role === 'admin' &&
+          globalFeishuConfig.source !== 'none'
+        ) {
+          const gc = globalFeishuConfig.config;
+          effectiveFeishu = {
+            appId: gc.appId,
+            appSecret: gc.appSecret,
+            enabled: gc.enabled,
+          };
         }
-        if (effectiveTelegram) {
-          ensureLegacyDefaultChannelAccount({
-            ownerUserId: user.id,
-            provider: 'telegram',
-            name: '默认 Telegram',
-            enabled: effectiveTelegram.enabled !== false,
-            secret: {
-              botToken: effectiveTelegram.botToken,
-              proxyUrl: effectiveTelegram.proxyUrl,
-            },
-          });
-        }
-        if (effectiveQQ) {
-          ensureLegacyDefaultChannelAccount({
-            ownerUserId: user.id,
-            provider: 'qq',
-            name: '默认 QQ',
-            enabled: effectiveQQ.enabled !== false,
-            secret: {
-              appId: effectiveQQ.appId,
-              appSecret: effectiveQQ.appSecret,
-            },
-          });
-        }
-        if (effectiveWeChat) {
-          ensureLegacyDefaultChannelAccount({
-            ownerUserId: user.id,
-            provider: 'wechat',
-            name: '默认微信',
-            enabled: effectiveWeChat.enabled !== false,
-            secret: {
-              botToken: effectiveWeChat.botToken,
-              ilinkBotId: effectiveWeChat.ilinkBotId,
-              baseUrl: effectiveWeChat.baseUrl,
-              cdnBaseUrl: effectiveWeChat.cdnBaseUrl,
-              getUpdatesBuf: effectiveWeChat.getUpdatesBuf,
-              bypassProxy: String(userWeChat?.bypassProxy ?? true),
-            },
-          });
-        }
-        if (effectiveDingTalk) {
-          ensureLegacyDefaultChannelAccount({
-            ownerUserId: user.id,
-            provider: 'dingtalk',
-            name: '默认钉钉',
-            enabled: effectiveDingTalk.enabled !== false,
-            secret: {
-              clientId: effectiveDingTalk.clientId,
-              clientSecret: effectiveDingTalk.clientSecret,
-            },
-          });
-        }
-        if (effectiveDiscord) {
-          ensureLegacyDefaultChannelAccount({
-            ownerUserId: user.id,
-            provider: 'discord',
-            name: '默认 Discord',
-            enabled: effectiveDiscord.enabled !== false,
-            secret: {
-              botToken: effectiveDiscord.botToken,
-              streamingMode: effectiveDiscord.streamingMode,
-            },
-          });
-        }
-        if (effectiveWhatsApp) {
-          ensureLegacyDefaultChannelAccount({
-            ownerUserId: user.id,
-            provider: 'whatsapp',
-            name: '默认 WhatsApp',
-            enabled: effectiveWhatsApp.enabled !== false,
-            secret: {
-              accountId: effectiveWhatsApp.accountId,
-              phoneNumber: effectiveWhatsApp.phoneNumber,
-            },
-          });
-        }
-      } catch (err) {
-        logger.error(
-          { userId: user.id, err },
-          'Failed to migrate legacy IM config into channel accounts',
-        );
-      }
-    }),
-  );
 
-  // Single startup path: after legacy singleton configs are projected, only
-  // first-class accounts connect. This prevents the same credentials from
-  // running once as `provider` and again as `provider\0accountId`.
-  // Feishu records its durable Inbox before invoking these callbacks. Keep
-  // execution paused while transports connect and old provider cards are
-  // reconciled; messages arriving in this window remain queued for retry.
-  imManager.deferInbound();
-  await Promise.allSettled(
-    listEnabledChannelAccounts().map((account) =>
-      reloadChannelAccountById(account.id),
-    ),
-  );
-  anyFeishuConnected = imManager.isAnyFeishuConnected();
+        // Determine effective Telegram config: per-user > global (admin only)
+        let effectiveTelegram: TelegramConnectConfig | null = null;
+        if (userTelegram && userTelegram.botToken) {
+          effectiveTelegram = {
+            botToken: userTelegram.botToken,
+            proxyUrl:
+              userTelegram.proxyUrl || globalTelegramConfig.config.proxyUrl,
+            enabled: userTelegram.enabled,
+          };
+        } else if (
+          user.role === 'admin' &&
+          globalTelegramConfig.source !== 'none'
+        ) {
+          const gc = globalTelegramConfig.config;
+          effectiveTelegram = {
+            botToken: gc.botToken,
+            proxyUrl: gc.proxyUrl,
+            enabled: gc.enabled,
+          };
+        }
 
-  // Recovery order is intentional and forms a correctness boundary:
-  // exact Bot account ready -> close cards left live by the old process ->
-  // invalidate expired execution fences -> only then resume Agent work.
-  // Starting the message loop earlier can create a second active card for the
-  // same logical turn while the provider still shows the old one as running.
-  await discardWithdrawnTurnCardsAfterConnect(withdrawnTurnCardCleanups);
-  await reconcileChannelReliabilityOnStartup(imManager);
-  const outboxRecovery = reconcileChannelOutboxDeliveries();
-  if (outboxRecovery.uncertain > 0) {
-    logger.warn(
-      outboxRecovery,
-      'Channel outbox contains uncertain sends; automatic replay is blocked',
+        // Determine effective QQ config: per-user only (no global fallback)
+        let effectiveQQ: QQConnectConfig | null = null;
+        if (userQQ && userQQ.appId && userQQ.appSecret) {
+          effectiveQQ = {
+            appId: userQQ.appId,
+            appSecret: userQQ.appSecret,
+            enabled: userQQ.enabled,
+          };
+        }
+
+        // Determine effective WeChat config: per-user only (no global fallback)
+        let effectiveWeChat: WeChatConnectConfig | null = null;
+        if (userWeChat && userWeChat.botToken && userWeChat.ilinkBotId) {
+          effectiveWeChat = {
+            botToken: userWeChat.botToken,
+            ilinkBotId: userWeChat.ilinkBotId,
+            baseUrl: userWeChat.baseUrl,
+            cdnBaseUrl: userWeChat.cdnBaseUrl,
+            getUpdatesBuf: userWeChat.getUpdatesBuf,
+            bypassProxy: userWeChat.bypassProxy,
+            enabled: userWeChat.enabled,
+          };
+        }
+
+        // Determine effective DingTalk config: per-user only (no global fallback)
+        let effectiveDingTalk: DingTalkConnectConfig | null = null;
+        if (
+          userDingTalk &&
+          userDingTalk.clientId &&
+          userDingTalk.clientSecret
+        ) {
+          effectiveDingTalk = {
+            clientId: userDingTalk.clientId,
+            clientSecret: userDingTalk.clientSecret,
+            enabled: userDingTalk.enabled,
+          };
+        }
+
+        // Determine effective Discord config: per-user only (no global fallback)
+        let effectiveDiscord: DiscordConnectConfig | null = null;
+        if (userDiscord && userDiscord.botToken) {
+          effectiveDiscord = {
+            botToken: userDiscord.botToken,
+            enabled: userDiscord.enabled,
+            streamingMode: userDiscord.streamingMode,
+          };
+        }
+
+        // Determine effective WhatsApp config: per-user only, skeleton always disabled by default
+        let effectiveWhatsApp: WhatsAppConnectConfig | null = null;
+        if (userWhatsApp && userWhatsApp.enabled) {
+          effectiveWhatsApp = {
+            accountId: userWhatsApp.accountId,
+            phoneNumber: userWhatsApp.phoneNumber,
+            enabled: userWhatsApp.enabled,
+          };
+        }
+
+        try {
+          if (effectiveFeishu) {
+            ensureLegacyDefaultChannelAccount({
+              ownerUserId: user.id,
+              provider: 'feishu',
+              name: '默认飞书',
+              enabled: effectiveFeishu.enabled !== false,
+              secret: {
+                appId: effectiveFeishu.appId,
+                appSecret: effectiveFeishu.appSecret,
+                ownerOpenId: userFeishu?.ownerOpenId,
+              },
+            });
+          }
+          if (effectiveTelegram) {
+            ensureLegacyDefaultChannelAccount({
+              ownerUserId: user.id,
+              provider: 'telegram',
+              name: '默认 Telegram',
+              enabled: effectiveTelegram.enabled !== false,
+              secret: {
+                botToken: effectiveTelegram.botToken,
+                proxyUrl: effectiveTelegram.proxyUrl,
+              },
+            });
+          }
+          if (effectiveQQ) {
+            ensureLegacyDefaultChannelAccount({
+              ownerUserId: user.id,
+              provider: 'qq',
+              name: '默认 QQ',
+              enabled: effectiveQQ.enabled !== false,
+              secret: {
+                appId: effectiveQQ.appId,
+                appSecret: effectiveQQ.appSecret,
+              },
+            });
+          }
+          if (effectiveWeChat) {
+            ensureLegacyDefaultChannelAccount({
+              ownerUserId: user.id,
+              provider: 'wechat',
+              name: '默认微信',
+              enabled: effectiveWeChat.enabled !== false,
+              secret: {
+                botToken: effectiveWeChat.botToken,
+                ilinkBotId: effectiveWeChat.ilinkBotId,
+                baseUrl: effectiveWeChat.baseUrl,
+                cdnBaseUrl: effectiveWeChat.cdnBaseUrl,
+                getUpdatesBuf: effectiveWeChat.getUpdatesBuf,
+                bypassProxy: String(userWeChat?.bypassProxy ?? true),
+              },
+            });
+          }
+          if (effectiveDingTalk) {
+            ensureLegacyDefaultChannelAccount({
+              ownerUserId: user.id,
+              provider: 'dingtalk',
+              name: '默认钉钉',
+              enabled: effectiveDingTalk.enabled !== false,
+              secret: {
+                clientId: effectiveDingTalk.clientId,
+                clientSecret: effectiveDingTalk.clientSecret,
+              },
+            });
+          }
+          if (effectiveDiscord) {
+            ensureLegacyDefaultChannelAccount({
+              ownerUserId: user.id,
+              provider: 'discord',
+              name: '默认 Discord',
+              enabled: effectiveDiscord.enabled !== false,
+              secret: {
+                botToken: effectiveDiscord.botToken,
+                streamingMode: effectiveDiscord.streamingMode,
+              },
+            });
+          }
+          if (effectiveWhatsApp) {
+            ensureLegacyDefaultChannelAccount({
+              ownerUserId: user.id,
+              provider: 'whatsapp',
+              name: '默认 WhatsApp',
+              enabled: effectiveWhatsApp.enabled !== false,
+              secret: {
+                accountId: effectiveWhatsApp.accountId,
+                phoneNumber: effectiveWhatsApp.phoneNumber,
+              },
+            });
+          }
+        } catch (err) {
+          logger.error(
+            { userId: user.id, err },
+            'Failed to migrate legacy IM config into channel accounts',
+          );
+        }
+      }),
     );
-  } else if (outboxRecovery.retryable > 0) {
-    logger.info(
-      outboxRecovery,
-      'Channel outbox recovered retryable pre-send work',
-    );
-  }
-  channelReliabilityRecoveryLoop =
-    startChannelReliabilityRecoveryLoop(imManager);
-  unsubscribeChannelReadyRecovery = imManager.onChannelReady(() => {
-    void channelReliabilityRecoveryLoop?.trigger();
-  });
-  imManager.resumeDeferredInbound();
-  streamingBuffer.recover();
-  // The watcher must exist before any recovery or automation path can spawn
-  // a session Runner. Otherwise the first nested Memory or Profile
-  // request is invisible until fallback polling and can lose the race with
-  // the Runner-side deadline.
-  startIpcWatcher();
-  recoverStartupTypedIpcDeliveries();
-  recoverConversationAgents();
-  // Fire automations only after every persisted IPC receipt has been
-  // rewound/discarded and conversation recovery has normalized its cursors.
-  // Otherwise an overdue run can race startup recovery with a fresh Runner.
-  automationScheduler?.start();
-  // Team mode: replies owed to groups before the restart are sent now (a
-  // channel not connected yet is retried with backoff).
-  resumePendingTeamReplies();
-  // Groups rebound while the service was down stop their work items now;
-  // after this, binding changes reconcile their own group.
-  reconcileAllTeamGroups();
-  // Multi-task mode: delegated items whose worker or delegating session went
-  // away while the service was down end now; after this, session deletion
-  // settles them.
-  reconcileDelegatedWorkItems();
-  streamingBuffer.start();
-  startRunnerSupervisor();
 
-  // Start Feishu group sync if any connection is active
-  if (anyFeishuConnected) {
-    ensureFeishuSyncScheduler();
-  } else if (
-    globalFeishuConfig.config.enabled !== false &&
-    globalFeishuConfig.source !== 'none'
-  ) {
-    logger.warn(
-      'Feishu is not connected. Configure credentials in Settings to enable Feishu sync.',
+    // Single startup path: after legacy singleton configs are projected, only
+    // first-class accounts connect. This prevents the same credentials from
+    // running once as `provider` and again as `provider\0accountId`.
+    // Feishu records its durable Inbox before invoking these callbacks. Keep
+    // execution paused while transports connect and old provider cards are
+    // reconciled; messages arriving in this window remain queued for retry.
+    imManager.deferInbound();
+    await Promise.allSettled(
+      listEnabledChannelAccounts().map((account) =>
+        reloadChannelAccountById(account.id),
+      ),
     );
-  }
+    anyFeishuConnected = imManager.isAnyFeishuConnected();
 
-  // Run health check once on startup to clean up orphaned bindings, then periodically
-  void checkImBindingsHealth();
-  const IM_BINDING_HEALTH_CHECK_INTERVAL = 30 * 60 * 1000; // 30 min
-  setInterval(() => {
+    // Recovery order is intentional and forms a correctness boundary:
+    // exact Bot account ready -> close cards left live by the old process ->
+    // invalidate expired execution fences -> only then resume Agent work.
+    // Starting the message loop earlier can create a second active card for the
+    // same logical turn while the provider still shows the old one as running.
+    if (!handover) {
+      await discardWithdrawnTurnCardsAfterConnect(withdrawnTurnCardCleanups);
+      await reconcileChannelReliabilityOnStartup(imManager);
+    }
+    const outboxRecovery = reconcileChannelOutboxDeliveries();
+    if (outboxRecovery.uncertain > 0) {
+      logger.warn(
+        outboxRecovery,
+        'Channel outbox contains uncertain sends; automatic replay is blocked',
+      );
+    } else if (outboxRecovery.retryable > 0) {
+      logger.info(
+        outboxRecovery,
+        'Channel outbox recovered retryable pre-send work',
+      );
+    }
+    channelReliabilityRecoveryLoop =
+      startChannelReliabilityRecoveryLoop(imManager);
+    unsubscribeChannelReadyRecovery = imManager.onChannelReady(() => {
+      void channelReliabilityRecoveryLoop?.trigger();
+    });
+    imManager.resumeDeferredInbound();
+    if (!handover) {
+      streamingBuffer.recover();
+    }
+    // The watcher must exist before any recovery or automation path can spawn
+    // a session Runner. Otherwise the first nested Memory or Profile
+    // request is invisible until fallback polling and can lose the race with
+    // the Runner-side deadline.
+    startIpcWatcher();
+    if (!handover) {
+      recoverStartupTypedIpcDeliveries();
+    }
+    recoverConversationAgents(
+      handover
+        ? {
+            skipAgentIds: new Set(peerActiveSessionIds),
+            skipRunning: true,
+          }
+        : undefined,
+    );
+    // Fire automations only after every persisted IPC receipt has been
+    // rewound/discarded and conversation recovery has normalized its cursors.
+    // Otherwise an overdue run can race startup recovery with a fresh Runner.
+    automationScheduler?.start();
+    // Team mode: replies owed to groups before the restart are sent now (a
+    // channel not connected yet is retried with backoff).
+    resumePendingTeamReplies();
+    // Groups rebound while the service was down stop their work items now;
+    // after this, binding changes reconcile their own group.
+    reconcileAllTeamGroups();
+    // Multi-task mode: delegated items whose worker or delegating session went
+    // away while the service was down end now; after this, session deletion
+    // settles them.
+    reconcileDelegatedWorkItems();
+    streamingBuffer.start();
+    startRunnerSupervisor();
+
+    // Start Feishu group sync if any connection is active
+    if (anyFeishuConnected) {
+      ensureFeishuSyncScheduler();
+    } else if (
+      globalFeishuConfig.config.enabled !== false &&
+      globalFeishuConfig.source !== 'none'
+    ) {
+      logger.warn(
+        'Feishu is not connected. Configure credentials in Settings to enable Feishu sync.',
+      );
+    }
+
+    // Run health check once on startup to clean up orphaned bindings, then periodically
     void checkImBindingsHealth();
-  }, IM_BINDING_HEALTH_CHECK_INTERVAL);
+    const IM_BINDING_HEALTH_CHECK_INTERVAL = 30 * 60 * 1000; // 30 min
+    trackTimer(
+      setInterval(() => {
+        void checkImBindingsHealth();
+      }, IM_BINDING_HEALTH_CHECK_INTERVAL),
+    );
+  };
+
+  const beginRolloutDrain = async (options: {
+    maxDrainMs: number;
+    exitWhenIdle: boolean;
+  }): Promise<{ activeSessions: string[]; imDisconnected: boolean }> => {
+    logger.info(
+      { maxDrainMs: options.maxDrainMs, exitWhenIdle: options.exitWhenIdle },
+      'Rollout: entering drain mode',
+    );
+    imManager.pauseInbound();
+    clearActiveMaintenanceTimers();
+    await automationScheduler
+      ?.stop()
+      .catch((err: unknown) =>
+        logger.warn(
+          { err },
+          'Error stopping automation scheduler during drain',
+        ),
+      );
+
+    const drained = queue.beginRolloutDrain();
+    rolloutOwnedDrainingSessions = new Set(drained.activeSessionIds);
+
+    const tryDisconnectImIfIdle = async (): Promise<boolean> => {
+      if (imDisconnectedByDrain) return true;
+      if (hasActiveStreamingSessions()) return false;
+      await imManager
+        .disconnectAll()
+        .catch((err) =>
+          logger.warn({ err }, 'Error disconnecting IM during rollout drain'),
+        );
+      imDisconnectedByDrain = true;
+      return true;
+    };
+
+    await tryDisconnectImIfIdle();
+
+    let drainComplete = false;
+    const finishDrain = async (reason: string) => {
+      if (drainComplete) return;
+      drainComplete = true;
+      clearInterval(pollTimer);
+      clearTimeout(deadlineTimer);
+      logger.info({ reason }, 'Rollout drain finishing');
+      try {
+        ipcWatcherManager?.closeAll();
+      } catch (err) {
+        logger.warn({ err }, 'Error closing IPC watchers after drain');
+      }
+      streamingBuffer.stop();
+      if (!imDisconnectedByDrain) {
+        await imManager
+          .disconnectAll()
+          .catch((err) =>
+            logger.warn({ err }, 'Error disconnecting IM at end of drain'),
+          );
+        imDisconnectedByDrain = true;
+      }
+      await shutdownWebServer().catch((err) =>
+        logger.warn({ err }, 'Error shutting down web server after drain'),
+      );
+      try {
+        closeDatabase();
+      } catch (err) {
+        logger.warn({ err }, 'Error closing database after drain');
+      }
+      logger.info({ reason }, 'Rollout drain complete; exiting cleanly');
+      if (options.exitWhenIdle) {
+        process.exit(0);
+      }
+    };
+
+    const pollTimer = setInterval(() => {
+      const activeIds = queue.getActiveLaneSessionIds();
+      rolloutOwnedDrainingSessions = new Set(activeIds);
+      void tryDisconnectImIfIdle();
+      const qs = queue.getStatus();
+      if (qs.activeCount === 0 && !hasActiveStreamingSessions()) {
+        void finishDrain('idle');
+      }
+    }, 2000);
+    pollTimer.unref?.();
+
+    const deadlineTimer = setTimeout(() => {
+      if (drainComplete) return;
+      clearInterval(pollTimer);
+      logger.warn(
+        { activeCount: queue.getStatus().activeCount },
+        'Rollout drain reached maxDrainMs; falling back to graceful shutdown',
+      );
+      void shutdown('ROLLOUT_DRAIN_TIMEOUT');
+    }, options.maxDrainMs);
+    deadlineTimer.unref?.();
+
+    // If already completely idle (0 active runners and 0 IM cards), schedule
+    // clean exit shortly after HTTP response flushes.
+    if (
+      options.exitWhenIdle &&
+      queue.getStatus().activeCount === 0 &&
+      !hasActiveStreamingSessions()
+    ) {
+      setTimeout(() => {
+        if (
+          queue.getStatus().activeCount === 0 &&
+          !hasActiveStreamingSessions()
+        ) {
+          void finishDrain('already_idle');
+        }
+      }, 1500).unref?.();
+    }
+
+    return {
+      activeSessions: drained.activeSessionIds,
+      imDisconnected: imDisconnectedByDrain,
+    };
+  };
+
+  registerRolloutHooks({
+    getActivity: () => {
+      const qs = queue.getStatus();
+      const activeSessions = queue.getActiveLaneSessionIds();
+      return {
+        activeSessions,
+        activeQueryCount: queue.getActiveQuerySessionIds().length,
+        activeRunnerCount: qs.activeCount,
+        imDisconnected: imDisconnectedByDrain,
+      };
+    },
+    activateFromStandby: activateRuntime,
+    beginDrain: beginRolloutDrain,
+    setPeerDrainingSessions: (ids) => {
+      const next = new Set(ids);
+      const released: Array<[string, string]> = [];
+      for (const [agentId, laneJid] of rolloutDeferredPeerLanes) {
+        if (!next.has(agentId)) {
+          released.push([agentId, laneJid]);
+        }
+      }
+      rolloutPeerDrainingSessions = next;
+      logger.info(
+        {
+          peerActiveCount: rolloutPeerDrainingSessions.size,
+          resumingDeferred: released.length,
+        },
+        'Rollout: updated peer draining session exclusions',
+      );
+      for (const [agentId, laneJid] of released) {
+        rolloutDeferredPeerLanes.delete(agentId);
+        enqueueSessionLane(laneJid, 'rollout-handover-resume');
+      }
+    },
+  });
+
+  if (standbyStart) {
+    logger.info(
+      { role: getRolloutRole() },
+      'HappyClaw standby slot ready; awaiting rollout promote',
+    );
+    return;
+  }
+
+  await activateRuntime({ handover: false, peerActiveSessionIds: [] });
 }
 
 async function checkImBindingsHealth(): Promise<void> {

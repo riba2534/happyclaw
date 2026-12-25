@@ -36,6 +36,7 @@ import {
 } from '../deployment-mode.js';
 import { getSystemSettings, getProviders } from '../runtime-config.js';
 import { logger } from '../logger.js';
+import { getRolloutRole, getRolloutSlot } from '../rollout.js';
 import { singleUserHostRefusal } from '../single-user-host-guard.js';
 import { stripVirtualJidSuffix } from '../utils.js';
 import { createBuildInfoReader } from '../build-info.js';
@@ -268,8 +269,13 @@ monitorRoutes.get('/health', async (c) => {
 
   const status = healthy ? 'healthy' : 'unhealthy';
   const statusCode = healthy ? 200 : 503;
+  const slot = getRolloutSlot();
+  const role = getRolloutRole();
 
-  return c.json({ status, checks }, statusCode);
+  return c.json(
+    slot ? { status, slot, role, checks } : { status, checks },
+    statusCode,
+  );
 });
 
 async function checkDockerImageExists(): Promise<boolean> {

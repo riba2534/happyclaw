@@ -21,7 +21,9 @@ const PROJECT_ROOT = process.cwd();
 export const MOUNT_ALLOWLIST_PATH = process.env.MOUNT_ALLOWLIST_PATH?.trim()
   ? path.resolve(process.env.MOUNT_ALLOWLIST_PATH.trim())
   : path.resolve(PROJECT_ROOT, 'config', 'mount-allowlist.json');
-export const DATA_DIR = path.resolve(PROJECT_ROOT, 'data');
+export const DATA_DIR = process.env.HAPPYCLAW_DATA_DIR?.trim()
+  ? path.resolve(process.env.HAPPYCLAW_DATA_DIR.trim())
+  : path.resolve(PROJECT_ROOT, 'data');
 export const STORE_DIR = path.join(DATA_DIR, 'db');
 export const GROUPS_DIR = path.join(DATA_DIR, 'groups');
 export const MAIN_GROUP_FOLDER = 'main';

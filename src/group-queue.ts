@@ -367,6 +367,7 @@ export class GroupQueue {
     | ((groupJid: string, reason: LaneStartReason) => void)
     | null = null;
   private shuttingDown = false;
+  private rolloutDraining = false;
   private hostModeChecker: ((groupJid: string) => boolean) | null = null;
   private serializationKeyResolver: ((groupJid: string) => string) | null =
     null;
@@ -2110,7 +2111,7 @@ export class GroupQueue {
   }
 
   private admitTask(groupJid: string, task: QueuedTask): boolean {
-    if (this.shuttingDown) return false;
+    if (this.shuttingDown || this.rolloutDraining) return false;
 
     const taskId = task.id;
     const state = this.getGroup(groupJid);
@@ -2278,6 +2279,7 @@ export class GroupQueue {
   ): SendMessageResult {
     const state = this.resolveInputRunner(groupJid);
     if (!state) return 'no_active';
+    if (this.rolloutDraining && !state.queryInFlight) return 'no_active';
 
     // Container credentials are immutable process environment. Never inject a
     // turn from Bot B into a warm runner that started with Bot A (or with no
@@ -3282,7 +3284,12 @@ export class GroupQueue {
   }
 
   private canScheduleRetry(state: GroupState): boolean {
-    return !this.shuttingDown && !state.stopRequested && !state.restarting;
+    return (
+      !this.shuttingDown &&
+      !this.rolloutDraining &&
+      !state.stopRequested &&
+      !state.restarting
+    );
   }
 
   private async scheduleRetry(
@@ -3368,7 +3375,7 @@ export class GroupQueue {
   }
 
   private drainGroup(groupJid: string): void {
-    if (this.shuttingDown) return;
+    if (this.shuttingDown || this.rolloutDraining) return;
 
     const state = this.getGroup(groupJid);
     if (this.isMutationPaused(groupJid)) {
@@ -3477,6 +3484,83 @@ export class GroupQueue {
       waitingGroupJids: Array.from(this.waitingGroups),
       groups,
     };
+  }
+
+  /** Agent session IDs currently running a query in flight (excludes idle warm runners). */
+  getActiveQuerySessionIds(): string[] {
+    const ids: string[] = [];
+    for (const [jid, state] of this.groups) {
+      if (!state.active || !state.queryInFlight) continue;
+      const idx = jid.indexOf('#agent:');
+      if (idx !== -1) ids.push(jid.slice(idx + '#agent:'.length));
+    }
+    return ids;
+  }
+
+  /** Every agent session ID with an active runner (in-flight, background-held, or closing). */
+  getActiveLaneSessionIds(): string[] {
+    const ids: string[] = [];
+    for (const [jid, state] of this.groups) {
+      if (!state.active) continue;
+      const idx = jid.indexOf('#agent:');
+      if (idx !== -1) ids.push(jid.slice(idx + '#agent:'.length));
+    }
+    return ids;
+  }
+
+  /**
+   * Enter blue-green rollout drain mode: refuse new cold-start tasks, retire
+   * warm-idle runners immediately (`_close`), and write `_drain` to in-flight
+   * query runners so they finish their current turn cleanly without taking
+   * another turn or being killed.
+   */
+  beginRolloutDrain(): {
+    activeSessionIds: string[];
+    activeQueryCount: number;
+    closedIdleCount: number;
+  } {
+    this.rolloutDraining = true;
+    const activeSessionIds: string[] = [];
+    let activeQueryCount = 0;
+    let closedIdleCount = 0;
+
+    for (const [jid, state] of this.groups) {
+      this.clearRetryTimer(state);
+      this.discardPendingTasks(state, jid);
+    }
+    this.waitingGroups.clear();
+
+    for (const [jid, state] of this.groups) {
+      if (!state.active) continue;
+      const idx = jid.indexOf('#agent:');
+      if (idx !== -1) {
+        activeSessionIds.push(jid.slice(idx + '#agent:'.length));
+      }
+      if (state.queryInFlight) {
+        activeQueryCount += 1;
+        if (hasRunnerIpc(state) && !state.drainSentinelWritten) {
+          if (this.writeDrainSentinel(state)) {
+            state.drainSentinelWritten = true;
+          }
+        }
+      } else if (hasRunnerIpc(state)) {
+        state.closing = 'after_query';
+        if (this.writeInputSentinel(state, '_close')) {
+          closedIdleCount += 1;
+        }
+      }
+    }
+
+    logger.info(
+      {
+        activeCount: this.activeCount,
+        activeQueryCount,
+        activeSessionIds,
+        closedIdleCount,
+      },
+      'GroupQueue entered rollout drain mode',
+    );
+    return { activeSessionIds, activeQueryCount, closedIdleCount };
   }
 
   async shutdown(gracePeriodMs: number): Promise<void> {

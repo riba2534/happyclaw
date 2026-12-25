@@ -5392,6 +5392,13 @@ export function hasActiveStreamingSession(chatJid: string): boolean {
   return session?.isActive() ?? false;
 }
 
+export function hasActiveStreamingSessions(): boolean {
+  for (const session of activeSessions.values()) {
+    if (session.isActive()) return true;
+  }
+  return false;
+}
+
 /**
  * Abort all active streaming sessions.
  * Called during graceful shutdown.
