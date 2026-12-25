@@ -8,6 +8,8 @@ export const WS_HANDSHAKE_TIMEOUT_MS = 15_000;
 export const WS_PROBE_TIMEOUT_MS = 4_000;
 /** Back after this long hidden (or on `online`), an open socket is probed. */
 export const WS_PROBE_AFTER_HIDDEN_MS = 30_000;
+/** Fast reconnect base delay on RFC 6455 1001 Going Away (blue-green handover). */
+export const WS_ROLLOUT_RECONNECT_BASE_MS = 100;
 
 class WsManager {
   private ws: WebSocket | null = null;
@@ -24,6 +26,7 @@ class WsManager {
   /** Anything received on the current socket bumps this. */
   private received = 0;
   private probeTimer: ReturnType<typeof setTimeout> | null = null;
+  private silentDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private hiddenAt: number | null = null;
 
   connect() {
@@ -52,6 +55,7 @@ class WsManager {
     ws.onopen = () => {
       if (this.ws !== ws) return;
       this.clearHandshakeTimer();
+      this.clearSilentDisconnectTimer();
       this.reconnectDelay = 1000;
       // Listeners reconcile state missed while the socket was down; the
       // page's first open follows the initial HTTP loads, so it says so.
@@ -79,14 +83,28 @@ class WsManager {
       this.clearHandshakeTimer();
       this.clearProbeTimer();
       if (!this.openedBefore) this.failedBeforeOpen = true;
-      this.emit('disconnected', {});
       // 1008 = Policy Violation (backend auth failure), 4001 = custom auth error
       if (event.code === 1008 || event.code === 4001) {
+        this.emit('disconnected', {});
         this.ws = null;
         this.wanted = false;
         replaceInApp('/login');
         return;
       }
+      if (event.code === 1001 && this.openedBefore) {
+        // Blue-green graceful handover: reconnect immediately and suppress the
+        // disconnect banner unless reconnection takes longer than 1.5s.
+        this.clearSilentDisconnectTimer();
+        this.silentDisconnectTimer = setTimeout(() => {
+          this.silentDisconnectTimer = null;
+          if (!this.isConnected()) {
+            this.emit('disconnected', {});
+          }
+        }, 1500);
+        this.scheduleFastReconnect();
+        return;
+      }
+      this.emit('disconnected', {});
       this.scheduleReconnect();
     };
 
@@ -101,6 +119,7 @@ class WsManager {
     this.clearReconnectTimer();
     this.clearHandshakeTimer();
     this.clearProbeTimer();
+    this.clearSilentDisconnectTimer();
     const ws = this.ws;
     // Detach first so its close is not taken for an outage to recover from.
     this.ws = null;
@@ -146,9 +165,24 @@ class WsManager {
     this.probeTimer = null;
   }
 
+  private clearSilentDisconnectTimer() {
+    if (this.silentDisconnectTimer) clearTimeout(this.silentDisconnectTimer);
+    this.silentDisconnectTimer = null;
+  }
+
   private clearHandshakeTimer() {
     if (this.handshakeTimer) clearTimeout(this.handshakeTimer);
     this.handshakeTimer = null;
+  }
+
+  private scheduleFastReconnect() {
+    if (this.reconnectTimer) return;
+    this.reconnectDelay = 1000;
+    const jitter = Math.round(Math.random() * 150);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, WS_ROLLOUT_RECONNECT_BASE_MS + jitter);
   }
 
   private scheduleReconnect() {

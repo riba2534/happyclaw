@@ -207,6 +207,52 @@ describe('rollout control routes', () => {
     );
     expect(badPeer.status).toBe(400);
   });
+  test('POST /disconnect-ws gracefully disconnects clients with 1001 and rejects malformed JSON', async () => {
+    const reasons: Array<string | undefined> = [];
+    registerRolloutHooks({
+      getActivity: () => ({
+        activeSessions: [],
+        activeQueryCount: 0,
+        activeRunnerCount: 0,
+        imDisconnected: false,
+      }),
+      activateFromStandby: async () => {},
+      beginDrain: async () => ({ activeSessions: [], imDisconnected: true }),
+      disconnectWebSockets: (reason) => {
+        reasons.push(reason);
+        return 3;
+      },
+    });
+
+    const bad = await rolloutRoutes.request('/disconnect-ws', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${TEST_TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: '{"reason":"oops"}}',
+    });
+    expect(bad.status).toBe(400);
+
+    const ok = await rolloutRoutes.request('/disconnect-ws', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${TEST_TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ reason: 'blue_to_green' }),
+    });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ ok: true, closedCount: 3 });
+    expect(reasons).toEqual(['blue_to_green']);
+
+    const statusRes = await rolloutRoutes.request('/status', {
+      headers: { authorization: `Bearer ${TEST_TOKEN}` },
+    });
+    const statusBody = await statusRes.json();
+    expect(statusBody.capabilities).toContain('event-bus');
+    expect(statusBody.capabilities).toContain('ws-handover');
+  });
 });
 
 describe('GroupQueue.beginRolloutDrain', () => {

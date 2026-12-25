@@ -58,9 +58,16 @@ export interface RolloutHooks {
   activateFromStandby: (options: RolloutPromoteOptions) => Promise<void>;
   beginDrain: (options: RolloutDrainOptions) => Promise<RolloutDrainResult>;
   setPeerDrainingSessions?: (sessionIds: string[]) => void;
+  disconnectWebSockets?: (reason?: string) => number;
 }
 
-const CAPABILITIES = Object.freeze(['standby', 'drain', 'handover']);
+const CAPABILITIES = Object.freeze([
+  'standby',
+  'drain',
+  'handover',
+  'event-bus',
+  'ws-handover',
+]);
 const DEFAULT_MAX_DRAIN_MS = 3_600_000; // 1 hour
 
 function normalizeSlot(raw: string | undefined): string | null {
@@ -374,4 +381,20 @@ rolloutRoutes.post('/drain', async (c) => {
       500,
     );
   }
+});
+
+rolloutRoutes.post('/disconnect-ws', async (c) => {
+  const parsed = await parseOptionalJsonObject(c);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const body = parsed.body as { reason?: unknown };
+  const reason =
+    typeof body.reason === 'string' && body.reason.trim().length > 0
+      ? body.reason.trim().slice(0, 80)
+      : 'rollout_handover';
+  const closedCount = hooks?.disconnectWebSockets?.(reason) ?? 0;
+  logger.info(
+    { slot: currentSlot, role: currentRole, reason, closedCount },
+    'Rollout: gracefully disconnected WebSocket clients (1001)',
+  );
+  return c.json({ ok: true, closedCount });
 });

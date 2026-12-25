@@ -413,6 +413,7 @@ import {
 } from './feishu-streaming-card.js';
 import {
   getRolloutRole,
+  getRolloutSlot,
   isStandbyStartup,
   registerRolloutHooks,
 } from './rollout.js';
@@ -652,6 +653,10 @@ import {
   broadcastMessageTrace,
   broadcastUsageLimitWait,
   getSessionLiveActivity,
+  closeWebSocketsForRollout,
+  seedRolloutEventBusOnDrain,
+  startRolloutEventBusSubscriber,
+  stopRolloutEventBusSubscriber,
 } from './web.js';
 import {
   handleSessionInspectIpc,
@@ -8076,6 +8081,7 @@ function resolveIpcOutputWorkspaceJid(chatJid: string): string | null {
 }
 
 let rolloutPeerDrainingSessions = new Set<string>();
+let rolloutBusStopTimer: ReturnType<typeof setTimeout> | null = null;
 let rolloutOwnedDrainingSessions: Set<string> | null = null;
 const rolloutDeferredPeerLanes = new Map<string, string>();
 let rolloutRuntimeActivated = false;
@@ -19972,6 +19978,9 @@ async function main(): Promise<void> {
   }): Promise<void> => {
     const { handover, peerActiveSessionIds } = options;
     rolloutPeerDrainingSessions = new Set(peerActiveSessionIds);
+    if (handover && getRolloutSlot()) {
+      startRolloutEventBusSubscriber(Date.now() - 15_000);
+    }
     imDisconnectedByDrain = false;
 
     const withdrawnTurnCardCleanups = runStartupMaintenance(handover);
@@ -20354,6 +20363,7 @@ async function main(): Promise<void> {
       );
 
     const drained = queue.beginRolloutDrain();
+    seedRolloutEventBusOnDrain();
     rolloutOwnedDrainingSessions = new Set(drained.activeSessionIds);
 
     const tryDisconnectImIfIdle = async (): Promise<boolean> => {
@@ -20382,6 +20392,7 @@ async function main(): Promise<void> {
       } catch (err) {
         logger.warn({ err }, 'Error closing IPC watchers after drain');
       }
+      stopRolloutEventBusSubscriber();
       streamingBuffer.stop();
       if (!imDisconnectedByDrain) {
         await imManager
@@ -20463,8 +20474,25 @@ async function main(): Promise<void> {
     },
     activateFromStandby: activateRuntime,
     beginDrain: beginRolloutDrain,
+    disconnectWebSockets: (reason) => closeWebSocketsForRollout(reason),
     setPeerDrainingSessions: (ids) => {
       const next = new Set(ids);
+      if (next.size > 0) {
+        if (rolloutBusStopTimer) {
+          clearTimeout(rolloutBusStopTimer);
+          rolloutBusStopTimer = null;
+        }
+        startRolloutEventBusSubscriber();
+      } else if (getRolloutSlot()) {
+        if (rolloutBusStopTimer) clearTimeout(rolloutBusStopTimer);
+        rolloutBusStopTimer = setTimeout(() => {
+          rolloutBusStopTimer = null;
+          if (rolloutPeerDrainingSessions.size === 0) {
+            stopRolloutEventBusSubscriber({ compact: true });
+          }
+        }, 2_000);
+        rolloutBusStopTimer.unref?.();
+      }
       const released: Array<[string, string]> = [];
       for (const [agentId, laneJid] of rolloutDeferredPeerLanes) {
         if (!next.has(agentId)) {
