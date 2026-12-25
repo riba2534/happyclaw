@@ -207,6 +207,28 @@ export class StreamEventProcessor {
       isNested: boolean;
     }
   >();
+  // Accumulate Claude Code TaskCreate/TaskUpdate inputs and project them onto
+  // the same `todo_update` event so Web/App plan cards stay live.
+  private readonly pendingTaskPlanInput = new Map<
+    number,
+    {
+      toolUseId: string;
+      toolName: 'TaskCreate' | 'TaskUpdate';
+      inputJson: string;
+      resolved: boolean;
+    }
+  >();
+  private readonly appliedTaskPlanToolUseIds = new Set<string>();
+  private readonly taskPlanItems = new Map<
+    string,
+    {
+      id: string;
+      content: string;
+      status: 'pending' | 'in_progress' | 'completed';
+    }
+  >();
+  private readonly pendingTaskCreateIds = new Map<string, string>();
+  private nextProvisionalTaskId = 1;
   // Accumulate generic tool input_json_delta to extract toolInputSummary
   private readonly pendingGenericInput = new Map<
     number,
@@ -1058,6 +1080,22 @@ export class StreamEventProcessor {
       }
     }
 
+    // Track top-level TaskCreate / TaskUpdate tools for live plan card updates
+    if (
+      (block.name === 'TaskCreate' || block.name === 'TaskUpdate') &&
+      block.id &&
+      parentToolUseId === null &&
+      !isNested &&
+      typeof blockIndex === 'number'
+    ) {
+      this.pendingTaskPlanInput.set(blockIndex, {
+        toolUseId: block.id,
+        toolName: block.name,
+        inputJson: '',
+        resolved: false,
+      });
+    }
+
     // Track generic tools for input_json_delta → toolInputSummary
     if (
       block.name &&
@@ -1236,6 +1274,7 @@ export class StreamEventProcessor {
           if (Array.isArray(parsed.todos)) {
             pendingTodo.resolved = true;
             this.pendingTodoInput.delete(blockIndex);
+            this.syncTaskPlanFromTodos(parsed.todos);
             this.emit({
               status: 'stream',
               result: null,
@@ -1248,6 +1287,26 @@ export class StreamEventProcessor {
         } catch {
           // JSON not complete yet, continue accumulating
         }
+      }
+    }
+
+    // Accumulate TaskCreate / TaskUpdate input JSON
+    const pendingTaskPlan = this.pendingTaskPlanInput.get(blockIndex);
+    if (pendingTaskPlan && !pendingTaskPlan.resolved) {
+      pendingTaskPlan.inputJson += partialJson;
+      try {
+        const parsed = JSON.parse(pendingTaskPlan.inputJson);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          pendingTaskPlan.resolved = true;
+          this.pendingTaskPlanInput.delete(blockIndex);
+          this.applyTaskPlanTool(
+            pendingTaskPlan.toolUseId,
+            pendingTaskPlan.toolName,
+            parsed as Record<string, unknown>,
+          );
+        }
+      } catch {
+        // JSON not complete yet, continue accumulating
       }
     }
 
@@ -2190,6 +2249,12 @@ export class StreamEventProcessor {
           },
         });
       }
+      this.reconcileTaskCreateResult(
+        block.tool_use_id,
+        block.content,
+        structured,
+        isError,
+      );
       this.toolCalls.delete(block.tool_use_id);
       this.endTopLevelToolOnResult(block.tool_use_id);
     }
@@ -2433,7 +2498,7 @@ export class StreamEventProcessor {
       }
     }
 
-    // Fallback: extract TodoWrite todos from complete assistant message
+    // Fallback: extract TodoWrite / TaskCreate / TaskUpdate from complete assistant message
     for (const block of content) {
       if (
         block.type === 'tool_use' &&
@@ -2444,6 +2509,7 @@ export class StreamEventProcessor {
         if (!this.isPendingResolved(this.pendingTodoInput, block.id)) {
           const todoInput = block.input as Record<string, unknown>;
           if (Array.isArray(todoInput.todos)) {
+            this.syncTaskPlanFromTodos(todoInput.todos);
             this.emit({
               status: 'stream',
               result: null,
@@ -2458,6 +2524,18 @@ export class StreamEventProcessor {
             });
           }
         }
+      } else if (
+        block.type === 'tool_use' &&
+        (block.name === 'TaskCreate' || block.name === 'TaskUpdate') &&
+        block.id &&
+        block.input &&
+        (message.parent_tool_use_id ?? null) === null
+      ) {
+        this.applyTaskPlanTool(
+          block.id,
+          block.name,
+          block.input as Record<string, unknown>,
+        );
       }
     }
 
@@ -2466,7 +2544,145 @@ export class StreamEventProcessor {
     this.pendingTaskInput.clear();
     this.pendingAskUserInput.clear();
     this.pendingTodoInput.clear();
+    this.pendingTaskPlanInput.clear();
     this.pendingGenericInput.clear();
+  }
+
+  private emitTaskPlanUpdate(): void {
+    this.emit({
+      status: 'stream',
+      result: null,
+      streamEvent: {
+        eventType: 'todo_update',
+        todos: Array.from(this.taskPlanItems.values()).map((item) => ({
+          ...item,
+        })),
+      },
+    });
+  }
+
+  private syncTaskPlanFromTodos(todos: unknown[]): void {
+    this.taskPlanItems.clear();
+    this.pendingTaskCreateIds.clear();
+    let maxNumericId = 0;
+    for (let index = 0; index < todos.length; index += 1) {
+      const raw = todos[index] as Record<string, unknown> | null;
+      if (!raw || typeof raw !== 'object') continue;
+      const content = typeof raw.content === 'string' ? raw.content.trim() : '';
+      if (!content) continue;
+      const id =
+        typeof raw.id === 'string' && raw.id.trim()
+          ? raw.id.trim()
+          : String(index + 1);
+      const status =
+        raw.status === 'in_progress' || raw.status === 'completed'
+          ? raw.status
+          : 'pending';
+      this.taskPlanItems.set(id, { id, content, status });
+      const n = Number.parseInt(id, 10);
+      if (Number.isFinite(n) && n > maxNumericId) maxNumericId = n;
+    }
+    this.nextProvisionalTaskId = Math.max(
+      this.nextProvisionalTaskId,
+      maxNumericId + 1,
+    );
+  }
+
+  private applyTaskPlanTool(
+    toolUseId: string,
+    toolName: 'TaskCreate' | 'TaskUpdate',
+    input: Record<string, unknown>,
+  ): void {
+    if (this.appliedTaskPlanToolUseIds.has(toolUseId)) return;
+    if (toolName === 'TaskCreate') {
+      const subject =
+        typeof input.subject === 'string' ? input.subject.trim() : '';
+      if (!subject) return;
+      this.appliedTaskPlanToolUseIds.add(toolUseId);
+      let provisionalId = String(this.nextProvisionalTaskId++);
+      while (this.taskPlanItems.has(provisionalId)) {
+        provisionalId = String(this.nextProvisionalTaskId++);
+      }
+      this.taskPlanItems.set(provisionalId, {
+        id: provisionalId,
+        content: subject,
+        status: 'pending',
+      });
+      this.pendingTaskCreateIds.set(toolUseId, provisionalId);
+      this.emitTaskPlanUpdate();
+      return;
+    }
+
+    const rawTaskId =
+      typeof input.taskId === 'string' || typeof input.taskId === 'number'
+        ? String(input.taskId).trim()
+        : '';
+    if (!rawTaskId) return;
+    this.appliedTaskPlanToolUseIds.add(toolUseId);
+
+    if (input.status === 'deleted') {
+      if (this.taskPlanItems.delete(rawTaskId)) {
+        this.emitTaskPlanUpdate();
+      }
+      return;
+    }
+
+    const existing = this.taskPlanItems.get(rawTaskId);
+    const subject =
+      typeof input.subject === 'string' && input.subject.trim()
+        ? input.subject.trim()
+        : existing?.content || `Task #${rawTaskId}`;
+    const nextStatus: 'pending' | 'in_progress' | 'completed' =
+      input.status === 'in_progress' ||
+      input.status === 'completed' ||
+      input.status === 'pending'
+        ? input.status
+        : (existing?.status ?? 'pending');
+    this.taskPlanItems.set(rawTaskId, {
+      id: rawTaskId,
+      content: subject,
+      status: nextStatus,
+    });
+    this.emitTaskPlanUpdate();
+  }
+
+  private reconcileTaskCreateResult(
+    toolUseId: string,
+    content: unknown,
+    structured: unknown,
+    isError: boolean,
+  ): void {
+    const provisionalId = this.pendingTaskCreateIds.get(toolUseId);
+    if (!provisionalId) return;
+    this.pendingTaskCreateIds.delete(toolUseId);
+
+    if (isError) {
+      if (this.taskPlanItems.delete(provisionalId)) {
+        this.emitTaskPlanUpdate();
+      }
+      return;
+    }
+
+    const realId = extractCreatedTaskId(content, structured);
+    if (!realId || realId === provisionalId) return;
+    const entry = this.taskPlanItems.get(provisionalId);
+    if (!entry) return;
+
+    // Preserve insertion order while replacing the provisional key with the CLI's real ID.
+    const rebuilt = Array.from(this.taskPlanItems.entries()).map(([k, v]) =>
+      k === provisionalId
+        ? ([realId, { ...v, id: realId }] as const)
+        : ([k, v] as const),
+    );
+    this.taskPlanItems.clear();
+    for (const [k, v] of rebuilt) {
+      this.taskPlanItems.set(k, v);
+    }
+    const n = Number.parseInt(realId, 10);
+    if (Number.isFinite(n) && n >= this.nextProvisionalTaskId) {
+      this.nextProvisionalTaskId = n + 1;
+    }
+    this.emitTaskPlanUpdate();
   }
 
   /**
@@ -2927,6 +3143,9 @@ export class StreamEventProcessor {
     this.taskSummariesByToolUseId.clear();
     this.sdkTaskIdToToolUseId.clear();
     this.toolCalls.clear();
+    this.pendingTaskPlanInput.clear();
+    this.appliedTaskPlanToolUseIds.clear();
+    this.pendingTaskCreateIds.clear();
     this.lastThinkingTokenStatusAt = null;
   }
 
@@ -2934,4 +3153,44 @@ export class StreamEventProcessor {
   getFullText(): string {
     return this.fullTextAccumulator;
   }
+}
+
+function extractCreatedTaskId(
+  content: unknown,
+  structured: unknown,
+): string | null {
+  if (structured && typeof structured === 'object') {
+    const rec = structured as Record<string, unknown>;
+    const nested =
+      rec.task && typeof rec.task === 'object'
+        ? (rec.task as Record<string, unknown>).id
+        : undefined;
+    const candidate = nested ?? rec.id ?? rec.taskId;
+    if (
+      (typeof candidate === 'string' && candidate.trim()) ||
+      typeof candidate === 'number'
+    ) {
+      return String(candidate).trim();
+    }
+  }
+  const text =
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content)
+        ? content
+            .map((part) =>
+              part &&
+              typeof part === 'object' &&
+              typeof (part as { text?: unknown }).text === 'string'
+                ? (part as { text: string }).text
+                : '',
+            )
+            .join('\n')
+        : '';
+  if (!text) return null;
+  const hashMatch = /\bTask\s+#([A-Za-z0-9_-]+)/i.exec(text);
+  if (hashMatch) return hashMatch[1];
+  const jsonMatch = /"(?:taskId|id)"\s*:\s*"([A-Za-z0-9_-]+)"/.exec(text);
+  if (jsonMatch) return jsonMatch[1];
+  return null;
 }

@@ -1016,3 +1016,184 @@ describe('StreamEventProcessor main tool results', () => {
     expect(new Set(sent)).toEqual(new Set(['Explore']));
   });
 });
+
+describe('TaskCreate and TaskUpdate plan card projection (#1035)', () => {
+  test('projects TaskCreate, tool_result ID reconciliation, TaskUpdate transitions and deletion to todo_update', () => {
+    const { processor, outputs } = makeProcessor();
+    const todoEvents = () =>
+      outputs
+        .filter((o) => o.streamEvent?.eventType === 'todo_update')
+        .map((o) => o.streamEvent?.todos);
+
+    // 1) TaskCreate streamed via content_block_start + input_json_delta
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: {
+          type: 'tool_use',
+          id: 'toolu_tc1',
+          name: 'TaskCreate',
+        },
+      },
+    });
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: {
+          type: 'input_json_delta',
+          partial_json: '{"subject":"实现存储层","description":"details"}',
+        },
+      },
+    });
+    // Fallback complete assistant message for the same tool_use_id must not duplicate.
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_tc1',
+            name: 'TaskCreate',
+            input: { subject: '实现存储层' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents()).toHaveLength(1);
+    expect(todoEvents()[0]).toEqual([
+      { id: '1', content: '实现存储层', status: 'pending' },
+    ]);
+
+    // 2) CLI tool_result assigns real task ID #7 -> re-keyed cleanly
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_tc1',
+            content: 'Task #7 created successfully: 实现存储层',
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '7', content: '实现存储层', status: 'pending' },
+    ]);
+
+    // 3) TaskUpdate moves #7 -> in_progress -> completed, and renames subject
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_tu1',
+            name: 'TaskUpdate',
+            input: { taskId: '7', status: 'in_progress' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '7', content: '实现存储层', status: 'in_progress' },
+    ]);
+
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_tu2',
+            name: 'TaskUpdate',
+            input: {
+              taskId: '7',
+              status: 'completed',
+              subject: '存储层已完成',
+            },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '7', content: '存储层已完成', status: 'completed' },
+    ]);
+
+    // 4) Subagent TaskCreate does not clobber main plan
+    const countBeforeSub = todoEvents().length;
+    processor.processAssistantMessage({
+      type: 'assistant',
+      parent_tool_use_id: 'toolu_sub_agent',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_sub_tc',
+            name: 'TaskCreate',
+            input: { subject: '子代理内部任务' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents()).toHaveLength(countBeforeSub);
+
+    // 5) TaskUpdate status="deleted" removes the item
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_tu3',
+            name: 'TaskUpdate',
+            input: { taskId: '7', status: 'deleted' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([]);
+  });
+
+  test('removes provisional TaskCreate item if CLI tool_result returns is_error', () => {
+    const { processor, outputs } = makeProcessor();
+    const todoEvents = () =>
+      outputs
+        .filter((o) => o.streamEvent?.eventType === 'todo_update')
+        .map((o) => o.streamEvent?.todos);
+
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_tc_err',
+            name: 'TaskCreate',
+            input: { subject: '失败的任务' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toHaveLength(1);
+
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_tc_err',
+            content: 'Permission denied',
+            is_error: true,
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([]);
+  });
+});

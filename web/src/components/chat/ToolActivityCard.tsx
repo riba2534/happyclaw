@@ -95,6 +95,13 @@ export function describeToolName(
       return { verb: '读取网页', hint: 'WebFetch' };
     case 'TodoWrite':
       return { verb: '更新计划', hint: 'TodoWrite' };
+    case 'TaskCreate':
+      return { verb: '添加任务', hint: 'TaskCreate' };
+    case 'TaskUpdate':
+      return { verb: '更新计划', hint: 'TaskUpdate' };
+    case 'TaskList':
+    case 'TaskGet':
+      return { verb: '查看计划', hint: toolName };
     case 'Task':
     case 'Agent':
       return { verb: '子 Agent', hint: toolName };
@@ -143,7 +150,12 @@ export function describeToolActivity(toolName: string): string {
     case 'Skill':
       return '正在使用技能';
     case 'TodoWrite':
+    case 'TaskCreate':
+    case 'TaskUpdate':
       return '正在更新计划';
+    case 'TaskList':
+    case 'TaskGet':
+      return '正在查看计划';
     case 'AskUserQuestion':
       return '等待你的回答';
     default:
