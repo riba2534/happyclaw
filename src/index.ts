@@ -2525,6 +2525,9 @@ function releaseQueuedFollowUpsToColdReader(
   chatJid: string,
   options: { enqueue?: boolean } = {},
 ): boolean {
+  if (!rolloutRuntimeActivated && getRolloutRole() === 'standby') {
+    return false;
+  }
   withdrawQueuedInputsOutsideAudience(chatJid);
   withdrawQueuedInputsOfEndedRuns(chatJid);
   const recoveryRunId = `recovery:${crypto.randomUUID()}`;
@@ -19898,6 +19901,10 @@ async function main(): Promise<void> {
       );
     },
   );
+  queue.setRolloutTaskGate(
+    (laneJid: string, taskId: string) =>
+      !shouldDeferOrBlockRolloutLane(laneJid, taskId),
+  );
   // Automations: the core owns their tables and schedule; this runtime runs
   // each fire as a real turn in a real session. The scheduler starts after
   // startup recovery (below).
@@ -20253,72 +20260,78 @@ async function main(): Promise<void> {
     unsubscribeChannelReadyRecovery = imManager.onChannelReady(() => {
       void channelReliabilityRecoveryLoop?.trigger();
     });
-    imManager.resumeDeferredInbound();
     if (!handover) {
       streamingBuffer.recover();
     }
-    // The watcher must exist before any recovery or automation path can spawn
-    // a session Runner. Otherwise the first nested Memory or Profile
-    // request is invisible until fallback polling and can lose the race with
-    // the Runner-side deadline.
+    // The watcher must exist and rolloutRuntimeActivated must be armed before
+    // resuming deferred IM inbound or running any recovery/automation path that
+    // can spawn a session Runner. Otherwise buffered IM triggers would be
+    // rejected by the standby guard, or the first nested Memory/Profile IPC
+    // request could race the watcher startup.
     startIpcWatcher();
     rolloutRuntimeActivated = true;
-    if (!handover) {
-      recoverStartupTypedIpcDeliveries();
-    }
-    // A restart has no live query that can emit an idle transition. Release
-    // durable follow-ups into the normal cold-start path only once this slot
-    // is active (never while standby), skipping lanes still draining on the
-    // peer slot until handover releases them.
-    recoverDurableFollowUps(
-      new Set(rearmUsageLimitWaitsAfterRestart()),
-      handover ? new Set(peerActiveSessionIds) : undefined,
-    );
-    recoverConversationAgents(
-      handover
-        ? {
-            skipAgentIds: new Set(peerActiveSessionIds),
-            skipRunning: true,
-          }
-        : undefined,
-    );
-    // Fire automations only after every persisted IPC receipt has been
-    // rewound/discarded and conversation recovery has normalized its cursors.
-    // Otherwise an overdue run can race startup recovery with a fresh Runner.
-    automationScheduler?.start();
-    // Team mode: replies owed to groups before the restart are sent now (a
-    // channel not connected yet is retried with backoff).
-    resumePendingTeamReplies();
-    // Groups rebound while the service was down stop their work items now;
-    // after this, binding changes reconcile their own group.
-    reconcileAllTeamGroups();
-    // Multi-task mode: delegated items whose worker or delegating session went
-    // away while the service was down end now; after this, session deletion
-    // settles them.
-    reconcileDelegatedWorkItems();
-    streamingBuffer.start();
-    startRunnerSupervisor();
-
-    // Start Feishu group sync if any connection is active
-    if (anyFeishuConnected) {
-      ensureFeishuSyncScheduler();
-    } else if (
-      globalFeishuConfig.config.enabled !== false &&
-      globalFeishuConfig.source !== 'none'
-    ) {
-      logger.warn(
-        'Feishu is not connected. Configure credentials in Settings to enable Feishu sync.',
+    try {
+      imManager.resumeDeferredInbound();
+      if (!handover) {
+        recoverStartupTypedIpcDeliveries();
+      }
+      // A restart has no live query that can emit an idle transition. Release
+      // durable follow-ups into the normal cold-start path only once this slot
+      // is active (never while standby), skipping lanes still draining on the
+      // peer slot until handover releases them.
+      recoverDurableFollowUps(
+        new Set(rearmUsageLimitWaitsAfterRestart()),
+        handover ? new Set(peerActiveSessionIds) : undefined,
       );
-    }
+      recoverConversationAgents(
+        handover
+          ? {
+              skipAgentIds: new Set(peerActiveSessionIds),
+              skipRunning: true,
+            }
+          : undefined,
+      );
+      // Fire automations only after every persisted IPC receipt has been
+      // rewound/discarded and conversation recovery has normalized its cursors.
+      // Otherwise an overdue run can race startup recovery with a fresh Runner.
+      automationScheduler?.start();
+      // Team mode: replies owed to groups before the restart are sent now (a
+      // channel not connected yet is retried with backoff).
+      resumePendingTeamReplies();
+      // Groups rebound while the service was down stop their work items now;
+      // after this, binding changes reconcile their own group.
+      reconcileAllTeamGroups();
+      // Multi-task mode: delegated items whose worker or delegating session went
+      // away while the service was down end now; after this, session deletion
+      // settles them.
+      reconcileDelegatedWorkItems();
+      streamingBuffer.start();
+      startRunnerSupervisor();
 
-    // Run health check once on startup to clean up orphaned bindings, then periodically
-    void checkImBindingsHealth();
-    const IM_BINDING_HEALTH_CHECK_INTERVAL = 30 * 60 * 1000; // 30 min
-    trackTimer(
-      setInterval(() => {
-        void checkImBindingsHealth();
-      }, IM_BINDING_HEALTH_CHECK_INTERVAL),
-    );
+      // Start Feishu group sync if any connection is active
+      if (anyFeishuConnected) {
+        ensureFeishuSyncScheduler();
+      } else if (
+        globalFeishuConfig.config.enabled !== false &&
+        globalFeishuConfig.source !== 'none'
+      ) {
+        logger.warn(
+          'Feishu is not connected. Configure credentials in Settings to enable Feishu sync.',
+        );
+      }
+
+      // Run health check once on startup to clean up orphaned bindings, then periodically
+      void checkImBindingsHealth();
+      const IM_BINDING_HEALTH_CHECK_INTERVAL = 30 * 60 * 1000; // 30 min
+      trackTimer(
+        setInterval(() => {
+          void checkImBindingsHealth();
+        }, IM_BINDING_HEALTH_CHECK_INTERVAL),
+      );
+    } catch (err) {
+      rolloutRuntimeActivated = false;
+      throw err;
+    }
   };
 
   const beginRolloutDrain = async (options: {

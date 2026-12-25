@@ -368,6 +368,9 @@ export class GroupQueue {
     | null = null;
   private shuttingDown = false;
   private rolloutDraining = false;
+  private rolloutTaskGate:
+    | ((groupJid: string, taskId: string) => boolean)
+    | null = null;
   private hostModeChecker: ((groupJid: string) => boolean) | null = null;
   private serializationKeyResolver: ((groupJid: string) => string) | null =
     null;
@@ -2110,8 +2113,17 @@ export class GroupQueue {
     });
   }
 
+  setRolloutTaskGate(
+    gate: ((groupJid: string, taskId: string) => boolean) | null,
+  ): void {
+    this.rolloutTaskGate = gate;
+  }
+
   private admitTask(groupJid: string, task: QueuedTask): boolean {
     if (this.shuttingDown || this.rolloutDraining) return false;
+    if (this.rolloutTaskGate && !this.rolloutTaskGate(groupJid, task.id)) {
+      return false;
+    }
 
     const taskId = task.id;
     const state = this.getGroup(groupJid);

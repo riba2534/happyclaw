@@ -240,4 +240,28 @@ describe('GroupQueue.beginRolloutDrain', () => {
     await vi.waitFor(() => expect(queue.getStatus().activeCount).toBe(0));
     expect(queue.getActiveQuerySessionIds()).toEqual([]);
   });
+
+  test('setRolloutTaskGate blocks standby and peer-draining lanes centrally across all enqueueTask callers', async () => {
+    const queue = new GroupQueue();
+    const blocked: Array<[string, string]> = [];
+    queue.setRolloutTaskGate((laneJid, taskId) => {
+      if (laneJid.endsWith('#agent:peer-busy')) {
+        blocked.push([laneJid, taskId]);
+        return false;
+      }
+      return true;
+    });
+
+    const fn = vi.fn(async () => {});
+    expect(queue.enqueueTask('web:ws-1#agent:peer-busy', 'web-msg', fn)).toBe(
+      false,
+    );
+    expect(blocked).toEqual([['web:ws-1#agent:peer-busy', 'web-msg']]);
+    expect(fn).not.toHaveBeenCalled();
+
+    expect(queue.enqueueTask('web:ws-1#agent:free', 'web-msg-2', fn)).toBe(
+      true,
+    );
+    await vi.waitFor(() => expect(fn).toHaveBeenCalledTimes(1));
+  });
 });

@@ -15,6 +15,7 @@ import {
   type AutomationSessionDisposal,
 } from '../automation-contract.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { getRolloutRole } from '../rollout.js';
 import {
   AutomationCreateSchema,
   AutomationMarkReadSchema,
@@ -159,9 +160,12 @@ automationRoutes.delete(
 
 automationRoutes.post(
   '/:id/run',
-  handle(async (c, service) =>
-    c.json({ run: await service.runNow(actorOf(c), param(c, 'id')) }, 202),
-  ),
+  handle(async (c, service) => {
+    if (getRolloutRole() === 'standby') {
+      return c.json({ error: 'Slot is in standby mode' }, 503);
+    }
+    return c.json({ run: await service.runNow(actorOf(c), param(c, 'id')) }, 202);
+  }),
 );
 
 automationRoutes.get(
