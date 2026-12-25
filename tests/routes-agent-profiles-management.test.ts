@@ -1152,6 +1152,32 @@ describe('governance and capability preview', () => {
     });
   });
 
+  test('an optional MCP mark survives export and import, where the server may be missing', async () => {
+    const source = db.createAgentProfile({
+      ownerUserId: ADMIN,
+      name: 'Optional MCP',
+      runtimePolicy: {
+        mcp: { mode: 'custom', ids: ['phone'], optional_ids: ['phone'] },
+      },
+    });
+    const exported = await (
+      await call(`/${source.id}/export`, { user: ADMIN })
+    ).json();
+    const mcp = {
+      mode: 'custom',
+      ids: ['user:phone'],
+      optional_ids: ['user:phone'],
+    };
+    expect(exported.agent.runtime_policy.mcp).toEqual(mcp);
+    const imported = await call('/import', {
+      method: 'POST',
+      user: ADMIN,
+      body: { data: exported, name: 'Optional MCP 2' },
+    });
+    expect(imported.status).toBe(201);
+    expect((await imported.json()).profile.runtime_policy.mcp).toEqual(mcp);
+  });
+
   test('a scoped MCP reference with a 128-character id survives export and import', async () => {
     const longId = `m${'x'.repeat(127)}`;
     seedUserMcp(ADMIN, [longId]);

@@ -1,7 +1,7 @@
 import type { z } from 'zod';
 
 import { subagentPolicyWithoutModels } from './agent-subagents.js';
-import { parseManagedMcpReference } from './mcp-utils.js';
+import { canonicalMcpReference } from './mcp-utils.js';
 import { AgentProfileExportAgentSchema } from './schemas.js';
 import type { AgentProfile, AgentProfileRuntimePolicy } from './types.js';
 
@@ -21,10 +21,7 @@ export interface AgentProfileExportDocument {
 
 /** MCP references always carry their scope so they read the same anywhere. */
 function portableMcpReferences(ids: string[]): string[] {
-  return ids.map((reference) => {
-    const { scope, id } = parseManagedMcpReference(reference);
-    return `${scope}:${id}`;
-  });
+  return ids.map(canonicalMcpReference);
 }
 
 /**
@@ -101,6 +98,9 @@ export function buildAgentProfileExport(
         mcp: {
           mode: policy.mcp.mode,
           ids: portableMcpReferences(policy.mcp.ids),
+          ...(policy.mcp.optional_ids
+            ? { optional_ids: portableMcpReferences(policy.mcp.optional_ids) }
+            : {}),
         },
         ...portableSubagents(policy),
       },

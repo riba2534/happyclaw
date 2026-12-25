@@ -11,6 +11,7 @@ import path from 'path';
 import { STORE_DIR, TIMEZONE } from './config.js';
 import { normalizeAgentEffort } from './agent-effort.js';
 import { logger } from './logger.js';
+import { isOptionalMcpReference } from './mcp-utils.js';
 import { isValidWorkspaceFolderName } from './workspace-folder.js';
 import {
   AgentProfile,
@@ -5922,6 +5923,11 @@ export function normalizeAgentProfileRuntimePolicy(
   input?: RuntimePolicyInput | AgentProfileRuntimePolicy | null,
 ): AgentProfileRuntimePolicy {
   const raw = (input ?? {}) as RuntimePolicyInput | AgentProfileRuntimePolicy;
+  const mcpIds = normalizeIdList(raw.mcp?.ids);
+  const optionalMcp = { optional_ids: normalizeIdList(raw.mcp?.optional_ids) };
+  const optionalMcpIds = mcpIds.filter((id) =>
+    isOptionalMcpReference(optionalMcp, id),
+  );
   const normalized: AgentProfileRuntimePolicy = {
     reasoning: {
       effort: normalizeAgentEffort(raw.reasoning?.effort),
@@ -5981,7 +5987,8 @@ export function normalizeAgentProfileRuntimePolicy(
         ['inherit', 'custom', 'disabled'] as const,
         'inherit',
       ),
-      ids: normalizeIdList(raw.mcp?.ids),
+      ids: mcpIds,
+      ...(optionalMcpIds.length > 0 ? { optional_ids: optionalMcpIds } : {}),
     },
   };
   const subagents = normalizeSubagentPolicy(raw.subagents);
@@ -6007,7 +6014,14 @@ export function mergeAgentProfileRuntimePolicy(
       mode: value?.mode ?? current[key].mode,
       ids: value?.ids ?? current[key].ids,
     };
-    if (key !== 'skills') return merged;
+    if (key === 'mcp') {
+      // Normalization drops the marks of servers no longer selected.
+      const mcpValue = value as RuntimePolicyInput['mcp'];
+      return {
+        ...merged,
+        optional_ids: mcpValue?.optional_ids ?? current.mcp.optional_ids,
+      };
+    }
     const skillsValue = value as RuntimePolicyInput['skills'];
     if (skillsValue?.host === null) return merged;
     const currentHost = current.skills.host;

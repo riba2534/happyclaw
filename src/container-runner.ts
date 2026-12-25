@@ -1302,6 +1302,12 @@ function resolveAgentProfileMcpPolicy(
       `agent_profile_unavailable: AgentProfile ${agentProfile?.id ?? 'unknown'} requires unavailable MCP server(s): ${resolved.missing.join(', ')}`,
     );
   }
+  if (resolved.skipped.length > 0) {
+    logger.warn(
+      { agentProfileId: agentProfile?.id, skippedMcp: resolved.skipped },
+      'Optional MCP servers are disabled or missing; running without them',
+    );
+  }
   return {
     servers: resolved.servers,
     replaceMcpServers: policy?.mode !== 'inherit',
