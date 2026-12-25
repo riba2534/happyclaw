@@ -57,6 +57,31 @@ export function hasUncoveredCursorMessageThrough(
   });
 }
 
+/** True when a Runner output settles the IPC inputs named by its receipts, so
+ * they must not be replayed from DB history when the Runner exits.
+ *
+ * Two outputs do: one that completed its input turn, and the `interrupted`
+ * status, whose receipts name the turn an explicit stop or steer cancelled.
+ * The latter never reports a completion. Leaving it unacknowledged also blocks
+ * every later receipt, since deliveries commit as a contiguous prefix. */
+export function settlesIpcReceipts(output: {
+  status: string;
+  inputTurnCompleted?: boolean;
+  providerFailure?: unknown;
+  providerFailureTerminal?: boolean;
+  streamEvent?: { eventType: string; statusText?: string };
+}): boolean {
+  if (output.providerFailure && output.providerFailureTerminal !== true) {
+    return false;
+  }
+  return (
+    output.inputTurnCompleted === true ||
+    (output.status === 'stream' &&
+      output.streamEvent?.eventType === 'status' &&
+      output.streamEvent.statusText === 'interrupted')
+  );
+}
+
 export class DeferredOutOfBandCursorLedger {
   private readonly entries = new Map<string, MessageCursor[]>();
 

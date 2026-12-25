@@ -23,6 +23,7 @@ vi.mock('../src/runtime-config.js', () => ({
 vi.mock('../src/db.js', () => ({}));
 
 const { GroupQueue } = await import('../src/group-queue.js');
+const { settlesIpcReceipts } = await import('../src/delivery-cursor.js');
 type Receipt = import('../src/group-queue.js').IpcDeliveryReceipt;
 
 const AGENT_ID = 'session';
@@ -934,6 +935,69 @@ describe('GroupQueue IPC delivery receipts', () => {
     const later = Date.now() + 3 * 60 * 1000 + 1000;
     vi.spyOn(Date, 'now').mockReturnValue(later);
     expect(queue.getStuckPendingGroups(3 * 60 * 1000)).toEqual([]);
+  });
+
+  test('an interrupted warm turn is settled and later turns are not replayed on idle exit', async () => {
+    const committed: string[] = [];
+    const replayed = vi.fn();
+    queue.setOnUnacknowledgedIpcDeliveries(replayed);
+    await startRunner();
+    // The Host's rule for each Runner output, as in wrappedOnOutput.
+    const onOutput = (
+      output: Parameters<typeof settlesIpcReceipts>[0] & {
+        ipcReceipts: Receipt[];
+      },
+    ) => {
+      if (!settlesIpcReceipts(output)) return;
+      queue.acknowledgeIpcDeliveries(JID, output.ipcReceipts, (receipts) =>
+        committed.push(...receipts.map((receipt) => receipt.cursor.id)),
+      );
+    };
+
+    const stopped = inject('m1-stopped');
+    onOutput({
+      status: 'stream',
+      streamEvent: { eventType: 'status', statusText: 'interrupted' },
+      ipcReceipts: [stopped],
+    });
+    const answered = inject('m2-answered');
+    onOutput({
+      status: 'success',
+      inputTurnCompleted: true,
+      ipcReceipts: [answered],
+    });
+    expect(committed).toEqual(['m1-stopped', 'm2-answered']);
+
+    releaseRun?.();
+    await tick();
+    await tick();
+    expect(replayed).not.toHaveBeenCalled();
+  });
+
+  test('only a completed or interrupted turn settles its receipts', () => {
+    const status = (statusText: string) => ({
+      status: 'stream',
+      streamEvent: { eventType: 'status', statusText },
+    });
+    expect(settlesIpcReceipts(status('interrupted'))).toBe(true);
+    expect(
+      settlesIpcReceipts({ status: 'success', inputTurnCompleted: true }),
+    ).toBe(true);
+
+    expect(settlesIpcReceipts(status('compacting'))).toBe(false);
+    expect(settlesIpcReceipts({ status: 'success' })).toBe(false);
+    expect(settlesIpcReceipts({ status: 'closed' })).toBe(false);
+    expect(settlesIpcReceipts({ status: 'error' })).toBe(false);
+    // A failed provider attempt is retried unless the failure is terminal.
+    const failed = {
+      status: 'error',
+      inputTurnCompleted: true,
+      providerFailure: { kind: 'account' },
+    };
+    expect(settlesIpcReceipts(failed)).toBe(false);
+    expect(
+      settlesIpcReceipts({ ...failed, providerFailureTerminal: true }),
+    ).toBe(true);
   });
 
   test('explicit stop abandons instead of replaying accepted deliveries', async () => {

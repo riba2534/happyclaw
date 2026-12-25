@@ -117,6 +117,7 @@ import {
   DeferredOutOfBandCursorLedger,
   hasEarlierCursorMessage,
   hasUncoveredCursorMessageThrough,
+  settlesIpcReceipts,
 } from './delivery-cursor.js';
 import {
   backfillSystemMainModelBinding,
@@ -14580,11 +14581,7 @@ async function processAgentConversation(
     // Match the main-runtime contract: IPC consumption becomes durable only
     // after every Host-side persistence/projection callback above has
     // completed. A thrown callback leaves these receipts replayable.
-    if (
-      output.inputTurnCompleted === true &&
-      output.ipcReceipts?.length &&
-      (!output.providerFailure || output.providerFailureTerminal === true)
-    ) {
+    if (output.ipcReceipts?.length && settlesIpcReceipts(output)) {
       queue.acknowledgeIpcDeliveries(
         virtualJid,
         output.ipcReceipts,

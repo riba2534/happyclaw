@@ -4,6 +4,7 @@ import path from 'path';
 
 import { GroupQueue, type IpcDeliveryReceipt } from '../src/group-queue.js';
 import { DATA_DIR } from '../src/config.js';
+import { settlesIpcReceipts } from '../src/delivery-cursor.js';
 import type { StreamEvent } from '../src/stream-event.types.js';
 import {
   decideStuckRunnerRecovery,
@@ -955,6 +956,7 @@ describe('#618: IPC-injected follow-ups are visible to stuck recovery', () => {
           handleAgentOutput: async () =>
             q.markRunnerQueryIdle(jid, { preserveIpcDebt: true }),
           commitIpcDeliveryReceipts: commit,
+          settlesIpcReceipts,
           hadError: false,
           lastError: undefined,
           retryUnfinishedTurn: false,
@@ -1025,6 +1027,28 @@ describe('#618: IPC-injected follow-ups are visible to stuck recovery', () => {
         await run.emit(continueResult([receipt]));
         expect(run.commit).toHaveBeenCalledWith([receipt]);
         expect(q.getActiveQueryId(jid)).toBe(queryId);
+      });
+
+      test('a stopped input commits, so the next answer is not held behind it', async () => {
+        const q = warmRunner('container');
+        q.setIpcDeliveryCommitEligibilityChecker(() => true);
+        const run = host(q);
+        const stopped = injectWithReceipt(q, 'stopped');
+        // The Runner's interrupt acknowledgement: receipts, no completion.
+        await run.emit({
+          status: 'stream',
+          result: null,
+          streamEvent: { eventType: 'status', statusText: 'interrupted' },
+          queryIdle: true,
+          ipcReceipts: [stopped],
+        });
+        expect(run.commit).toHaveBeenCalledWith([stopped]);
+
+        clock += MINUTE;
+        const answered = injectWithReceipt(q, 'answered');
+        await run.emit(continueResult([answered]));
+        expect(run.commit).toHaveBeenLastCalledWith([answered]);
+        expect(getState(q, jid).pendingIpcDeliveries.size).toBe(0);
       });
     });
 
