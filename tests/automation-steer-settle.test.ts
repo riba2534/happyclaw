@@ -218,6 +218,7 @@ async function world(options: WorldOptions = {}) {
     agentInputUsageProjection: new InputUsageProjection(coldInput),
     agentRecallSuppression: false,
     agentRecalledInputIds: new Set<string>(),
+    proactiveAgentTailNoticesDelivered: new Set<string>(),
     agentStreamInterrupted: false,
     agentStreamSteered: false,
     agentInterruptFinalized: false,
@@ -286,6 +287,7 @@ async function world(options: WorldOptions = {}) {
     'markAgentOutputSettled',
     'isCursorCommitted',
     'commitCursor',
+    'settleInterruptedAgentInput',
     'handleAgentOutput',
   ]) {
     harness.install(name, 'processAgentConversation');

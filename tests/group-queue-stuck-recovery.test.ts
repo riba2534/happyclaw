@@ -957,6 +957,8 @@ describe('#618: IPC-injected follow-ups are visible to stuck recovery', () => {
             q.markRunnerQueryIdle(jid, { preserveIpcDebt: true }),
           commitIpcDeliveryReceipts: commit,
           settlesIpcReceipts,
+          agentStreamingAccInputId: null,
+          lastProcessed: { id: 'cold-input' },
           hadError: false,
           lastError: undefined,
           retryUnfinishedTurn: false,
