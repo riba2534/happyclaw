@@ -165,4 +165,33 @@ describe('session text projection', () => {
       /agentAnswerProjection\?\.visibleAnswerChanged &&\s*agentStreamingSession\.isActive\(\)/,
     );
   });
+
+  test('held-card rotation settles idle sessions and drops unreachable card creation', () => {
+    const start = main.indexOf('activeHeldCardFinalizers.set(virtualChatJid');
+    const end = main.indexOf('const activateAgentProjectionForInput');
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const block = main.slice(start, end);
+    expect(block).toContain('!isStreamingSessionSettled(previousAgentSession)');
+    expect(block).not.toContain('previousAgentSession?.isActive()');
+    expect(block).not.toContain('createReplyStreamingSession(');
+  });
+
+  test('aborting an idle Feishu card emits terminal lifecycle so reservations do not leak', async () => {
+    const statuses: string[] = [];
+    const controller = new StreamingCardController({
+      client: {} as any,
+      chatId: 'oc_idle_abort',
+      lifecycle: {
+        onEvent: (event) => statuses.push(event.status),
+      },
+    });
+    expect(controller.currentState).toBe('idle');
+    expect(isStreamingSessionSettled(controller)).toBe(false);
+    await controller.abort('新消息已开始');
+    expect(controller.currentState).toBe('aborted');
+    expect(isStreamingSessionSettled(controller)).toBe(true);
+    expect(statuses).toContain('aborted');
+    controller.dispose();
+  });
 });
