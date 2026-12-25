@@ -2541,9 +2541,14 @@ async function delegate(
       owner,
     );
     if (!resolved.ok) {
+      const MAX_LISTED_MODELS = 30;
+      const preview =
+        resolved.models.length > MAX_LISTED_MODELS
+          ? `${resolved.models.slice(0, MAX_LISTED_MODELS).join('、')} 等共 ${resolved.models.length} 个`
+          : resolved.models.join('、');
       fail(
         resolved.models.length > 0
-          ? `${resolved.error}\n可选模型：${resolved.models.join('、')}`
+          ? `${resolved.error}\n可选模型：${preview}`
           : resolved.error,
       );
     }
@@ -2660,23 +2665,34 @@ async function delegate(
     'Work delegated',
   );
   broadcast(item);
-  return { workItemId: item.id, seq: item.seq };
+  return {
+    workItemId: item.id,
+    seq: item.seq,
+    ...(modelChoice
+      ? { model: modelChoice.model, effort: modelChoice.effort }
+      : {}),
+  };
 }
 
 function handleWorkDelegations(caller: WorkIpcCaller): DelegatedWorkSummary[] {
   const lane = requireDelegatingLane(caller, 'manage');
-  return listOpenDelegatedWorkItems(lane.agentId).map((item) => ({
-    workItemId: item.id,
-    seq: item.seq,
-    title: item.title,
-    stage: deriveWorkStage(item),
-    lastReport: item.lastReport,
-    lastSummary: item.lastSummary,
-    createdAt: item.createdAt,
-    model:
-      getSessionModelSelectionDetail(lane.workspace.folder, item.agentId)
-        ?.model ?? null,
-  }));
+  return listOpenDelegatedWorkItems(lane.agentId).map((item) => {
+    const sel = getSessionModelSelectionDetail(
+      lane.workspace.folder,
+      item.agentId,
+    );
+    return {
+      workItemId: item.id,
+      seq: item.seq,
+      title: item.title,
+      stage: deriveWorkStage(item),
+      lastReport: item.lastReport,
+      lastSummary: item.lastSummary,
+      createdAt: item.createdAt,
+      model: sel?.model ?? null,
+      effort: sel?.effort ?? null,
+    };
+  });
 }
 
 function handleWorkStop(

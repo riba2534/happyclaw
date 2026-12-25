@@ -50,7 +50,12 @@ function describeDelegation(item: DelegatedWorkSummary): string {
     `最近回报: ${item.lastReport ?? '无'}`,
     `派出于 ${item.createdAt}`,
   ];
-  if (item.model) parts.push(`模型: ${item.model}`);
+  if (item.model || item.effort) {
+    const spec = [item.model, item.effort ? `effort=${item.effort}` : null]
+      .filter(Boolean)
+      .join(' / ');
+    parts.push(`模型: ${spec}`);
+  }
   if (item.lastSummary) parts.push(`摘要: ${item.lastSummary}`);
   return `- ${parts.join(' · ')}`;
 }
@@ -145,8 +150,22 @@ export function createDelegationTools(
             ...(effort ? { effort } : {}),
             inputTurnId: currentInputTurnId() || null,
           },
-          ({ seq, workItemId }) =>
-            `已派出 #${seq}「${title}」（id: ${workItemId}${model ? `，模型 ${model}` : ''}）。结果会作为 <work_report> 输入自动回到本会话，不要等待或轮询。简短告诉用户已交给后台，然后结束本轮。`,
+          ({
+            seq,
+            workItemId,
+            model: resolvedModel,
+            effort: resolvedEffort,
+          }) => {
+            const shownModel = resolvedModel ?? model;
+            const shownEffort = resolvedEffort ?? effort;
+            const modelNote = [
+              shownModel ? `模型 ${shownModel}` : null,
+              shownEffort ? `档位 ${shownEffort}` : null,
+            ]
+              .filter(Boolean)
+              .join('，');
+            return `已派出 #${seq}「${title}」（id: ${workItemId}${modelNote ? `，${modelNote}` : ''}）。结果会作为 <work_report> 输入自动回到本会话，不要等待或轮询。简短告诉用户已交给后台，然后结束本轮。`;
+          },
           DELEGATE_TIMEOUT_MS,
         ),
     ),

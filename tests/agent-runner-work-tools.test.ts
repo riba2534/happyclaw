@@ -778,7 +778,9 @@ describe('delegation tools over IPC', () => {
       effort: 'low',
       inputTurnId: 'turn-3',
     });
-    expect(textOf(result)).toContain('（id: item-9，模型 glm-5.3-air）');
+    expect(textOf(result)).toContain(
+      '（id: item-9，模型 glm-5.3-air，档位 low）',
+    );
   });
 
   test('work_delegate leaves out empty context and files, and names no turn when there is none', async () => {

@@ -507,14 +507,25 @@ export function resolveDelegatedModelChoice(
       models: [],
     };
   }
-  const models = listConnectionModels(provider).map((entry) => entry.id);
+  const canExceedCeiling = hasPermission(chooser, 'manage_system_config');
+  const models = provider.codexOAuthCredentials
+    ? buildCodexSelectionView(provider, { canExceedCeiling }).models.map(
+        (entry) => entry.value,
+      )
+    : listConnectionModels(provider).map((entry) => entry.id);
   const stored = getSessionModelSelectionDetail(group.folder, fromAgentId);
   const sameConnection = stored?.modelConfigId === provider.id;
+  // When only `effort` is requested, keep the model the session actually runs
+  // (explicit session pick, else the resolved binding model from agent/owner
+  // profile) instead of silently falling back to the connection default.
+  const inheritedModel = sameConnection
+    ? (stored.model ?? binding.model ?? null)
+    : (binding.model ?? null);
   const checked = checkSessionModelChoice(
     group,
     {
       modelConfigId: provider.id,
-      model: requested.model ?? (sameConnection ? stored.model : null),
+      model: requested.model ?? inheritedModel,
       // A new model takes its own default effort, not the session's.
       effort:
         requested.effort ??

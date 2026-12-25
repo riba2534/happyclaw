@@ -434,7 +434,7 @@ describe('work_delegate', () => {
     expect(
       db.getSessionModelSelectionDetail(FOLDER, effortOnly.agentId),
     ).toMatchObject({ modelConfigId: 'glm', model: 'glm-5.3', effort: 'low' });
-    // work_delegations shows it.
+    // work_delegations shows both model and effort.
     const listed = await service.handleWorkIpc(
       callerOf(MAIN, ownerInput(MAIN)),
       {
@@ -442,13 +442,64 @@ describe('work_delegate', () => {
       },
     );
     expect(
-      (listed as { data: Array<{ seq: number; model: string | null }> }).data,
+      (
+        listed as {
+          data: Array<{
+            seq: number;
+            model: string | null;
+            effort: string | null;
+          }>;
+        }
+      ).data,
     ).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ seq: item.seq, model: 'glm-5.3-air' }),
+        expect.objectContaining({
+          seq: item.seq,
+          model: 'glm-5.3-air',
+          effort: null,
+        }),
+        expect.objectContaining({
+          seq: effortOnly.seq,
+          model: 'glm-5.3',
+          effort: 'low',
+        }),
       ]),
     );
     db.setSessionModelSelection(FOLDER, MAIN, null);
+  });
+
+  test('effort-only delegation preserves workspace agent-profile binding.model when session has no explicit pick', async () => {
+    const profile = db.getOrCreateDefaultAgentProfile(OWNER);
+    db.assignWorkspaceAgentProfile(FOLDER, profile.id);
+    db.setWorkspaceWorkMode(FOLDER, 'multi');
+    db.updateAgentProfile(profile.id, OWNER, {
+      modelConfigId: 'glm',
+      model: 'glm-5.3-air',
+    });
+    db.setSessionModelSelection(FOLDER, MAIN, null);
+    try {
+      const res = await delegate(callerOf(MAIN, ownerInput(MAIN)), {
+        effort: 'low',
+      });
+      expect(res).toEqual({
+        ok: true,
+        data: expect.objectContaining({ model: 'glm-5.3-air', effort: 'low' }),
+      });
+      const id = (res as { ok: true; data: { workItemId: string } }).data
+        .workItemId;
+      const item = store.getWorkItem(id)!;
+      expect(db.getSessionModelSelectionDetail(FOLDER, item.agentId)).toEqual({
+        modelConfigId: 'glm',
+        model: 'glm-5.3-air',
+        effort: 'low',
+        updatedBy: OWNER,
+      });
+    } finally {
+      db.updateAgentProfile(profile.id, OWNER, {
+        modelConfigId: null,
+        model: null,
+      });
+    }
   });
 
   test('a model outside the connection, or an effort it does not take, is refused before anything is made', async () => {
@@ -653,6 +704,7 @@ describe('work_delegations', () => {
           lastSummary: null,
           createdAt: newer.createdAt,
           model: null,
+          effort: null,
         },
         {
           workItemId: older.id,
@@ -663,6 +715,7 @@ describe('work_delegations', () => {
           lastSummary: '需要你确认预算',
           createdAt: older.createdAt,
           model: null,
+          effort: null,
         },
       ],
     });

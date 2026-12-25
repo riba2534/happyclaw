@@ -547,6 +547,10 @@ export interface WorkDelegateRequest {
 export interface WorkDelegateResult {
   workItemId: string;
   seq: number;
+  /** Resolved model when the delegation explicitly specified model or effort. */
+  model?: string | null;
+  /** Resolved effort when the delegation explicitly specified model or effort. */
+  effort?: string | null;
 }
 
 /**
@@ -574,6 +578,8 @@ export interface DelegatedWorkSummary {
   createdAt: string;
   /** The model the worker's session picked; null runs the default. */
   model?: string | null;
+  /** The effort the worker's session picked; null runs the model default. */
+  effort?: string | null;
 }
 
 // ── Web ────────────────────────────────────────────────────────────────
