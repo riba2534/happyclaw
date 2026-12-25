@@ -228,6 +228,7 @@ export class StreamEventProcessor {
     }
   >();
   private readonly pendingTaskCreateIds = new Map<string, string>();
+  private readonly topLevelTaskQueryToolUseIds = new Set<string>();
   private readonly pendingTaskUpdateRollbacks = new Map<
     string,
     {
@@ -1097,20 +1098,28 @@ export class StreamEventProcessor {
       }
     }
 
-    // Track top-level TaskCreate / TaskUpdate tools for live plan card updates
+    // Track top-level TaskCreate / TaskUpdate / TaskList / TaskGet tools for
+    // live plan card updates. Uses raw parentToolUseId/isNested (before Skill
+    // remapping) so tools invoked inside an active Skill stay eligible while
+    // subagent calls are excluded.
     if (
-      (block.name === 'TaskCreate' || block.name === 'TaskUpdate') &&
       block.id &&
       parentToolUseId === null &&
-      !isNested &&
-      typeof blockIndex === 'number'
+      !isNested
     ) {
-      this.pendingTaskPlanInput.set(blockIndex, {
-        toolUseId: block.id,
-        toolName: block.name,
-        inputJson: '',
-        resolved: false,
-      });
+      if (
+        (block.name === 'TaskCreate' || block.name === 'TaskUpdate') &&
+        typeof blockIndex === 'number'
+      ) {
+        this.pendingTaskPlanInput.set(blockIndex, {
+          toolUseId: block.id,
+          toolName: block.name,
+          inputJson: '',
+          resolved: false,
+        });
+      } else if (block.name === 'TaskList' || block.name === 'TaskGet') {
+        this.topLevelTaskQueryToolUseIds.add(block.id);
+      }
     }
 
     // Track generic tools for input_json_delta → toolInputSummary
@@ -1291,7 +1300,9 @@ export class StreamEventProcessor {
           if (Array.isArray(parsed.todos)) {
             pendingTodo.resolved = true;
             this.pendingTodoInput.delete(blockIndex);
-            this.syncTaskPlanFromTodos(parsed.todos);
+            if (pendingTodo.parentToolUseId === null && !pendingTodo.isNested) {
+              this.syncTaskPlanFromTodos(parsed.todos);
+            }
             this.emit({
               status: 'stream',
               result: null,
@@ -2528,7 +2539,9 @@ export class StreamEventProcessor {
         if (!this.isPendingResolved(this.pendingTodoInput, block.id)) {
           const todoInput = block.input as Record<string, unknown>;
           if (Array.isArray(todoInput.todos)) {
-            this.syncTaskPlanFromTodos(todoInput.todos);
+            if ((message.parent_tool_use_id ?? null) === null) {
+              this.syncTaskPlanFromTodos(todoInput.todos);
+            }
             this.emit({
               status: 'stream',
               result: null,
@@ -2555,6 +2568,13 @@ export class StreamEventProcessor {
           block.name,
           block.input as Record<string, unknown>,
         );
+      } else if (
+        block.type === 'tool_use' &&
+        (block.name === 'TaskList' || block.name === 'TaskGet') &&
+        block.id &&
+        (message.parent_tool_use_id ?? null) === null
+      ) {
+        this.topLevelTaskQueryToolUseIds.add(block.id);
       }
     }
 
@@ -2619,9 +2639,12 @@ export class StreamEventProcessor {
         typeof input.subject === 'string' ? input.subject.trim() : '';
       if (!subject) return;
       this.appliedTaskPlanToolUseIds.add(toolUseId);
-      let provisionalId = String(this.nextProvisionalTaskId++);
+      // Use a distinct non-numeric provisional namespace so in-flight creates
+      // can never collide with real numeric CLI IDs ("1", "2", ...) during
+      // parallel TaskCreate / TaskUpdate / TaskList turns.
+      let provisionalId = `provisional:${this.nextProvisionalTaskId++}`;
       while (this.taskPlanItems.has(provisionalId)) {
-        provisionalId = String(this.nextProvisionalTaskId++);
+        provisionalId = `provisional:${this.nextProvisionalTaskId++}`;
       }
       this.taskPlanItems.set(provisionalId, {
         id: provisionalId,
@@ -2691,6 +2714,7 @@ export class StreamEventProcessor {
     structured: unknown,
     isError: boolean,
   ): void {
+    const isTopLevelQuery = this.topLevelTaskQueryToolUseIds.delete(toolUseId);
     if (this.pendingTaskCreateIds.has(toolUseId)) {
       this.reconcileTaskCreateResult(toolUseId, content, structured, isError);
       return;
@@ -2699,12 +2723,7 @@ export class StreamEventProcessor {
       this.reconcileTaskUpdateResult(toolUseId, isError);
       return;
     }
-    if (
-      isError ||
-      !record ||
-      record.isNested ||
-      record.parentToolUseId !== null
-    ) {
+    if (isError || !isTopLevelQuery || !record) {
       return;
     }
     if (record.name === 'TaskList') {
@@ -2737,14 +2756,20 @@ export class StreamEventProcessor {
     if (!entry) return;
 
     // Preserve insertion order while replacing the provisional key with the CLI's real ID.
-    const rebuilt = Array.from(this.taskPlanItems.entries()).map(([k, v]) =>
-      k === provisionalId
-        ? ([realId, { ...v, id: realId }] as const)
-        : ([k, v] as const),
-    );
-    this.taskPlanItems.clear();
-    for (const [k, v] of rebuilt) {
-      this.taskPlanItems.set(k, v);
+    // If realId already exists (e.g. hydrated by a concurrent TaskList), keep that entry
+    // and drop the duplicate provisional placeholder.
+    if (this.taskPlanItems.has(realId)) {
+      this.taskPlanItems.delete(provisionalId);
+    } else {
+      const rebuilt = Array.from(this.taskPlanItems.entries()).map(([k, v]) =>
+        k === provisionalId
+          ? ([realId, { ...v, id: realId }] as const)
+          : ([k, v] as const),
+      );
+      this.taskPlanItems.clear();
+      for (const [k, v] of rebuilt) {
+        this.taskPlanItems.set(k, v);
+      }
     }
     const n = Number.parseInt(realId, 10);
     if (Number.isFinite(n) && n >= this.nextProvisionalTaskId) {
@@ -2759,16 +2784,32 @@ export class StreamEventProcessor {
     this.pendingTaskUpdateRollbacks.delete(toolUseId);
     if (!isError) return;
 
+    const sameItem = (
+      a: { id: string; content: string; status: string } | null,
+      b: { id: string; content: string; status: string } | null,
+    ): boolean => {
+      if (a === null || b === null) return a === b;
+      return a.id === b.id && a.content === b.content && a.status === b.status;
+    };
+
     const current = this.taskPlanItems.get(rollback.taskId) ?? null;
-    // Only roll back if no newer TaskUpdate has already overwritten this task.
-    const stillMatchesApplied =
-      rollback.applied === null
-        ? current === null
-        : current !== null &&
-          current.id === rollback.applied.id &&
-          current.content === rollback.applied.content &&
-          current.status === rollback.applied.status;
-    if (!stillMatchesApplied) return;
+    if (!sameItem(current, rollback.applied)) {
+      // A newer TaskUpdate for the same task is already applied; splice our
+      // `previous` into the earliest chained rollback whose `previous` was our
+      // failed `applied` state so if that newer update also fails, it restores
+      // the pre-chain state instead of our failed intermediate state.
+      for (const later of this.pendingTaskUpdateRollbacks.values()) {
+        if (
+          later.taskId === rollback.taskId &&
+          sameItem(later.previous, rollback.applied)
+        ) {
+          later.previous = rollback.previous ? { ...rollback.previous } : null;
+          later.previousIndex = rollback.previousIndex;
+          break;
+        }
+      }
+      return;
+    }
 
     if (rollback.previous === null) {
       if (this.taskPlanItems.delete(rollback.taskId)) {
@@ -2800,18 +2841,26 @@ export class StreamEventProcessor {
   ): void {
     const parsed = parseTaskListResult(content, structured);
     if (parsed === null) return;
+    // Preserve any still-in-flight TaskCreate provisional items so a concurrent
+    // TaskList cannot wipe them before their TaskCreate tool_results arrive.
+    const preservedProvisionals: ParsedTaskPlanItem[] = [];
+    for (const provisionalId of this.pendingTaskCreateIds.values()) {
+      const pending = this.taskPlanItems.get(provisionalId);
+      if (pending) preservedProvisionals.push({ ...pending });
+    }
+    const nextItems = [...parsed, ...preservedProvisionals];
     const prev = Array.from(this.taskPlanItems.values());
     const unchanged =
-      prev.length === parsed.length &&
+      prev.length === nextItems.length &&
       prev.every(
         (item, idx) =>
-          item.id === parsed[idx].id &&
-          item.content === parsed[idx].content &&
-          item.status === parsed[idx].status,
+          item.id === nextItems[idx].id &&
+          item.content === nextItems[idx].content &&
+          item.status === nextItems[idx].status,
       );
     this.taskPlanItems.clear();
     let maxNumericId = 0;
-    for (const item of parsed) {
+    for (const item of nextItems) {
       this.taskPlanItems.set(item.id, { ...item });
       const n = Number.parseInt(item.id, 10);
       if (Number.isFinite(n) && n > maxNumericId) maxNumericId = n;
@@ -3317,6 +3366,7 @@ export class StreamEventProcessor {
     this.pendingTaskPlanInput.clear();
     this.appliedTaskPlanToolUseIds.clear();
     this.pendingTaskCreateIds.clear();
+    this.topLevelTaskQueryToolUseIds.clear();
     this.pendingTaskUpdateRollbacks.clear();
     this.lastThinkingTokenStatusAt = null;
   }
@@ -3444,9 +3494,12 @@ function parseTaskListResult(
       | 'pending'
       | 'in_progress'
       | 'completed';
-    const subject = match[3]
-      .replace(/\s+\((?:blocked by|blocks|owner:)[^)]*\)\s*$/i, '')
-      .trim();
+    let subject = match[3].trim();
+    while (/\s+\((?:blocked by|blocks|owner:)[^)]*\)\s*$/i.test(subject)) {
+      subject = subject
+        .replace(/\s+\((?:blocked by|blocks|owner:)[^)]*\)\s*$/i, '')
+        .trim();
+    }
     if (!subject) continue;
     items.push({ id, content: subject, status });
   }
@@ -3526,7 +3579,7 @@ function extractCreatedTaskId(
   if (!text) return null;
   const hashMatch = /\bTask\s+#([A-Za-z0-9_-]+)/i.exec(text);
   if (hashMatch) return hashMatch[1];
-  const jsonMatch = /"(?:taskId|id)"\s*:\s*"([A-Za-z0-9_-]+)"/.exec(text);
+  const jsonMatch = /"(?:taskId|id)"\s*:\s*"?([A-Za-z0-9_-]+)"?/.exec(text);
   if (jsonMatch) return jsonMatch[1];
   return null;
 }
