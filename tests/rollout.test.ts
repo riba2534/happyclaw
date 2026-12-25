@@ -164,6 +164,49 @@ describe('rollout control routes', () => {
     );
     expect(promoteDraining.status).toBe(409);
   });
+
+  test('fails closed with 400 on malformed JSON instead of silently dropping peerActiveSessionIds', async () => {
+    const activateFromStandby = vi.fn().mockResolvedValue(undefined);
+    registerRolloutHooks({
+      getActivity: () => ({
+        activeSessions: [],
+        activeQueryCount: 0,
+        activeRunnerCount: 0,
+        imDisconnected: true,
+      }),
+      activateFromStandby,
+      beginDrain: vi.fn().mockResolvedValue({
+        activeSessions: [],
+        imDisconnected: true,
+      }),
+    });
+
+    const badPromote = await rolloutRoutes.request('http://127.0.0.1/promote', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${TEST_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      // Trailing extra brace (the classic shell parameter-expansion bug).
+      body: '{"handover":true,"peerActiveSessionIds":["s1"]}}',
+    });
+    expect(badPromote.status).toBe(400);
+    expect(activateFromStandby).not.toHaveBeenCalled();
+    expect(getRolloutRole()).toBe('standby');
+
+    const badPeer = await rolloutRoutes.request(
+      'http://127.0.0.1/peer-sessions',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${TEST_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: '["not-an-object"]',
+      },
+    );
+    expect(badPeer.status).toBe(400);
+  });
 });
 
 describe('GroupQueue.beginRolloutDrain', () => {

@@ -206,14 +206,35 @@ rolloutRoutes.use('*', async (c, next) => {
   await next();
 });
 
+async function parseOptionalJsonObject(
+  c: any,
+): Promise<
+  { ok: true; body: Record<string, unknown> } | { ok: false; error: string }
+> {
+  const raw = await c.req.text();
+  if (!raw.trim()) return { ok: true, body: {} };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'Request body must be a JSON object' };
+    }
+    return { ok: true, body: parsed as Record<string, unknown> };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Invalid JSON body: ${err instanceof Error ? err.message : 'parse error'}`,
+    };
+  }
+}
+
 rolloutRoutes.get('/status', (c) => {
   return c.json(getRolloutStatus());
 });
 
 rolloutRoutes.post('/peer-sessions', async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as {
-    activeSessionIds?: unknown;
-  };
+  const parsed = await parseOptionalJsonObject(c);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const body = parsed.body as { activeSessionIds?: unknown };
   const ids = Array.isArray(body.activeSessionIds)
     ? body.activeSessionIds.filter(
         (id): id is string => typeof id === 'string' && id.trim().length > 0,
@@ -241,7 +262,9 @@ rolloutRoutes.post('/promote', async (c) => {
     return c.json({ error: 'Rollout hooks not initialized' }, 503);
   }
 
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const parsed = await parseOptionalJsonObject(c);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const body = parsed.body as {
     handover?: unknown;
     peerActiveSessionIds?: unknown;
   };
@@ -298,7 +321,9 @@ rolloutRoutes.post('/drain', async (c) => {
     return c.json({ error: 'Rollout hooks not initialized' }, 503);
   }
 
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const parsed = await parseOptionalJsonObject(c);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const body = parsed.body as {
     maxDrainMs?: unknown;
     exitWhenIdle?: unknown;
   };
