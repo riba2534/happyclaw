@@ -17,12 +17,10 @@ export const CONVERSATION_AGENT_ARCHIVE_DAYS = 30;
 // Absolute paths needed for container mounts
 const PROJECT_ROOT = process.cwd();
 
-// Mount security: allowlist in project config/ directory
-export const MOUNT_ALLOWLIST_PATH = path.resolve(
-  PROJECT_ROOT,
-  'config',
-  'mount-allowlist.json',
-);
+// Mount security: allowlist path (env override keeps host-specific config out of git)
+export const MOUNT_ALLOWLIST_PATH = process.env.MOUNT_ALLOWLIST_PATH?.trim()
+  ? path.resolve(process.env.MOUNT_ALLOWLIST_PATH.trim())
+  : path.resolve(PROJECT_ROOT, 'config', 'mount-allowlist.json');
 export const DATA_DIR = path.resolve(PROJECT_ROOT, 'data');
 export const STORE_DIR = path.join(DATA_DIR, 'db');
 export const GROUPS_DIR = path.join(DATA_DIR, 'groups');
