@@ -1791,6 +1791,7 @@ async function completeFollowUpReply(
 function enqueueReleasedFollowUp(item: QueuedFollowUp): void {
   const runtime = resolveFollowUpRuntime(item.chat_jid);
   if (!runtime) return;
+  if (shouldDeferOrBlockRolloutLane(item.chat_jid, 'follow-up')) return;
   queue.enqueueTask(item.chat_jid, `follow-up:${item.id}`, async () => {
     return processAgentConversation(runtime.baseChatJid, runtime.agentId);
   });
@@ -2550,9 +2551,19 @@ function releaseQueuedFollowUpsToColdReader(
 /** `waitingLanes` resume on their own usage-limit timers instead. */
 function recoverDurableFollowUps(
   waitingLanes: ReadonlySet<string> = new Set(),
+  skipAgentIds?: ReadonlySet<string>,
 ): void {
   for (const chatJid of getQueuedFollowUpChatJids()) {
     if (waitingLanes.has(chatJid)) continue;
+    const agentId = agentIdOfJid(chatJid);
+    if (agentId && skipAgentIds?.has(agentId)) {
+      rolloutDeferredPeerLanes.set(agentId, chatJid);
+      logger.info(
+        { agentId, chatJid },
+        'Rollout: deferring queued follow-up recovery while peer slot drains session',
+      );
+      continue;
+    }
     releaseQueuedFollowUpsToColdReader(chatJid);
   }
 }
@@ -8064,6 +8075,7 @@ function resolveIpcOutputWorkspaceJid(chatJid: string): string | null {
 let rolloutPeerDrainingSessions = new Set<string>();
 let rolloutOwnedDrainingSessions: Set<string> | null = null;
 const rolloutDeferredPeerLanes = new Map<string, string>();
+let rolloutRuntimeActivated = false;
 
 function isIpcAgentOwnedByThisSlot(agentId: string): boolean {
   if (rolloutOwnedDrainingSessions !== null) {
@@ -16898,18 +16910,42 @@ function runtimeJidOfSession(agentId: string): string | null {
   return workspaceJid ? `${workspaceJid}#agent:${agentId}` : null;
 }
 
+/**
+ * Guard session lane execution during blue-green rollout:
+ * - While in `standby`, never start any runner.
+ * - While the peer slot is still draining `agentId`, record the lane for
+ *   automatic handover resume once the peer slot reports it finished.
+ */
+function shouldDeferOrBlockRolloutLane(
+  fullLaneJid: string,
+  taskPrefix: string,
+): boolean {
+  const agentId = agentIdOfJid(fullLaneJid);
+  if (!rolloutRuntimeActivated && getRolloutRole() === 'standby') {
+    logger.warn(
+      { agentId, fullLaneJid, taskPrefix },
+      'Rollout: refusing session lane enqueue while in standby',
+    );
+    return true;
+  }
+  if (agentId && rolloutPeerDrainingSessions.has(agentId)) {
+    rolloutDeferredPeerLanes.set(agentId, fullLaneJid);
+    logger.info(
+      { agentId, taskPrefix },
+      'Rollout: deferring session lane while peer slot drains it',
+    );
+    return true;
+  }
+  return false;
+}
+
 /** Queue a cold run of a session lane's pending input, by its runtime JID. */
 function enqueueSessionLane(laneJid: string, taskPrefix: string): boolean {
   const agentId = agentIdOfJid(laneJid);
   const workspaceJid = agentId ? getAgent(agentId)?.chat_jid : undefined;
   if (!agentId || !workspaceJid) return false;
   const fullLaneJid = `${workspaceJid}#agent:${agentId}`;
-  if (rolloutPeerDrainingSessions.has(agentId)) {
-    rolloutDeferredPeerLanes.set(agentId, fullLaneJid);
-    logger.info(
-      { agentId, taskPrefix },
-      'Rollout: deferring session lane while peer slot drains it',
-    );
+  if (shouldDeferOrBlockRolloutLane(fullLaneJid, taskPrefix)) {
     return false;
   }
   return queue.enqueueTask(fullLaneJid, `${taskPrefix}:${agentId}`, () =>
@@ -17057,6 +17093,9 @@ function buildOnAgentMessage(): (baseChatJid: string, agentId: string) => void {
       missedMessages.length === 0 ||
       !queue.hasActiveRunnerForMessage(virtualChatJid)
     ) {
+      if (shouldDeferOrBlockRolloutLane(virtualChatJid, 'agent-conv')) {
+        return;
+      }
       queue.enqueueTask(
         virtualChatJid,
         `agent-conv:${agentId}:${Date.now()}`,
@@ -19859,11 +19898,6 @@ async function main(): Promise<void> {
       );
     },
   );
-  // A restart has no live query that can emit an idle transition. Release one
-  // durable item per chat into the normal cold-start path; the remaining items
-  // stay queued and are promoted one-by-one after each completed query.
-  // Lanes still waiting for a usage-limit reset get their timers back first.
-  recoverDurableFollowUps(new Set(rearmUsageLimitWaitsAfterRestart()));
   // Automations: the core owns their tables and schedule; this runtime runs
   // each fire as a real turn in a real session. The scheduler starts after
   // startup recovery (below).
@@ -20228,9 +20262,18 @@ async function main(): Promise<void> {
     // request is invisible until fallback polling and can lose the race with
     // the Runner-side deadline.
     startIpcWatcher();
+    rolloutRuntimeActivated = true;
     if (!handover) {
       recoverStartupTypedIpcDeliveries();
     }
+    // A restart has no live query that can emit an idle transition. Release
+    // durable follow-ups into the normal cold-start path only once this slot
+    // is active (never while standby), skipping lanes still draining on the
+    // peer slot until handover releases them.
+    recoverDurableFollowUps(
+      new Set(rearmUsageLimitWaitsAfterRestart()),
+      handover ? new Set(peerActiveSessionIds) : undefined,
+    );
     recoverConversationAgents(
       handover
         ? {
@@ -20425,6 +20468,8 @@ async function main(): Promise<void> {
       );
       for (const [agentId, laneJid] of released) {
         rolloutDeferredPeerLanes.delete(agentId);
+        if (getUsageLimitWait(laneJid)?.state === 'waiting') continue;
+        releaseQueuedFollowUpsToColdReader(laneJid, { enqueue: false });
         enqueueSessionLane(laneJid, 'rollout-handover-resume');
       }
     },
