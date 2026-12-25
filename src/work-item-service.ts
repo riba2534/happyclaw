@@ -2816,6 +2816,8 @@ function reportToOrigin(
     );
     return;
   }
+  const maxChainDepth = delegatedMaxChainDepth();
+  const chainDepth = mandateDelegationDepth(item);
   injectTeamInput({
     workspaceJid: item.workspaceJid,
     agentId: origin.id,
@@ -2834,6 +2836,9 @@ function reportToOrigin(
         ['id', item.id],
         ['title', item.title],
         ['state', report.state],
+        ...(maxChainDepth > 0 && item.mandate.requesterIsOwner
+          ? [['chain', `${chainDepth}/${maxChainDepth}`] as [string, string]]
+          : []),
       ],
       facts: { workItemId: item.id },
     },

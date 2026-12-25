@@ -633,6 +633,7 @@ describe('a delegated worker reports to its session', () => {
       ['id', item.id],
       ['title', '调研竞品'],
       ['state', 'ready'],
+      ['chain', '0/4'],
     ]);
     // The worker's own transcript shows the report.
     expect(laneMessages).toContainEqual({
@@ -1064,6 +1065,10 @@ describe('chained work_delegate from verified <work_report> turns (#1029)', () =
     expect(stage0.originInputId).toBe(origin.messageId);
     expect(stage0.sourceRouteJid).toBe(TOPIC_JID);
     await report(stage0, 'ready', '阶段 0 完成');
+    const [stage0Report] = reportsIn(MAIN).filter(
+      (r) => attrsOf(r).id === stage0.id,
+    );
+    expect(attrsOf(stage0Report).chain).toBe('0/4');
 
     let parent = stage0;
     for (let depth = 1; depth <= 4; depth += 1) {
