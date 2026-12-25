@@ -261,4 +261,68 @@ describe('ws_resume_ack', () => {
     expect(after.ack.streamId).not.toBe(before.ack.streamId);
     expect(after.ack).toMatchObject({ latestSeq: 0, gap: true });
   });
+
+  test('an oversized frame skipped from retention reports a gap for cursors before it', () => {
+    const buf = new WsResumeBuffer({
+      maxFramesPerUser: 16,
+      maxFrameBytes: 4096,
+      frameTtlMs: 60_000,
+    });
+    const f1 = buf.record('user-a', frame('small-1'), 1000);
+    const { ack: handshake } = buf.resume(
+      'user-a',
+      { afterSeq: null, streamId: null },
+      1100,
+    );
+    expect(f1.seq).toBe(1);
+
+    // Oversized frame gets seq=2 but is not retained in RAM.
+    const f2 = buf.record('user-a', frame('x'.repeat(5000)), 1200);
+    expect(f2.seq).toBe(2);
+
+    // Cursor before the skipped frame sees a gap even when no later frame exists.
+    const atSkip = buf.resume(
+      'user-a',
+      { afterSeq: 1, streamId: handshake.streamId },
+      1300,
+    );
+    expect(atSkip.frames).toEqual([]);
+    expect(atSkip.ack).toMatchObject({
+      afterSeq: 1,
+      latestSeq: 2,
+      replayed: 0,
+      gap: true,
+    });
+
+    // After another small frame (seq=3), cursor=1 still sees gap=true while
+    // cursor=2 (already past the skipped frame) replays seq=3 cleanly with gap=false.
+    const f3 = buf.record('user-a', frame('small-3'), 1400);
+    expect(f3.seq).toBe(3);
+
+    const beforeSkip = buf.resume(
+      'user-a',
+      { afterSeq: 1, streamId: handshake.streamId },
+      1500,
+    );
+    expect(beforeSkip.frames.map((f) => f.seq)).toEqual([3]);
+    expect(beforeSkip.ack).toMatchObject({
+      afterSeq: 1,
+      latestSeq: 3,
+      replayed: 1,
+      gap: true,
+    });
+
+    const pastSkip = buf.resume(
+      'user-a',
+      { afterSeq: 2, streamId: handshake.streamId },
+      1600,
+    );
+    expect(pastSkip.frames.map((f) => f.seq)).toEqual([3]);
+    expect(pastSkip.ack).toMatchObject({
+      afterSeq: 2,
+      latestSeq: 3,
+      replayed: 1,
+      gap: false,
+    });
+  });
 });

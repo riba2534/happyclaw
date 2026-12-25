@@ -59,6 +59,7 @@ export interface WsResumeResult {
 interface UserStreamBuffer {
   streamId: string;
   nextSeq: number;
+  lastSkippedSeq: number;
   frames: BufferedWsFrame[];
   lastActivityMs: number;
 }
@@ -117,6 +118,8 @@ export class WsResumeBuffer {
       if (entry.frames.length > this.maxFramesPerUser) {
         entry.frames.splice(0, entry.frames.length - this.maxFramesPerUser);
       }
+    } else {
+      entry.lastSkippedSeq = seq;
     }
     this.pruneExpired(entry, nowMs);
     return { seq, json };
@@ -197,8 +200,10 @@ export class WsResumeBuffer {
     }
     const oldestRetained = entry.frames[0]!.seq;
     // If the requested cursor is older than the earliest retained frame minus 1,
-    // at least one frame fell out of the buffer window.
-    const gap = afterSeq + 1 < oldestRetained;
+    // or precedes an oversized frame skipped from retention, at least one frame
+    // in (afterSeq, latest] is missing from the buffer window.
+    const gap =
+      afterSeq + 1 < oldestRetained || afterSeq < entry.lastSkippedSeq;
     const frames = entry.frames.filter((frame) => frame.seq > afterSeq);
     return { frames, latestSeq: latest, gap };
   }
@@ -214,6 +219,7 @@ export class WsResumeBuffer {
       entry = {
         streamId: randomUUID(),
         nextSeq: 1,
+        lastSkippedSeq: 0,
         frames: [],
         lastActivityMs: nowMs,
       };
