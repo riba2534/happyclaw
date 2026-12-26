@@ -407,7 +407,15 @@ export const MessageInput = memo(function MessageInput({
   const setEditorText = (text: string, doc?: JSONContent | null) => {
     replacingRef.current = true;
     try {
-      restoreComposerDocument(editor, composerDocFor(text, doc));
+      const clearing = !text && !doc;
+      restoreComposerDocument(
+        editor,
+        clearing ? undefined : composerDocFor(text, doc),
+        clearing,
+      );
+      if (!editor.isDestroyed) {
+        latestTextRef.current = serializeEditorContent(editor).text;
+      }
     } finally {
       replacingRef.current = false;
     }
@@ -654,6 +662,11 @@ export const MessageInput = memo(function MessageInput({
 
     setSending(true);
     setSendError(null);
+    if (draftTimerRef.current) {
+      clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = undefined;
+    }
+    latestTextRef.current = sentText;
     if (target) {
       inFlightSendRef.current = { key: target, text: sentText };
       persistDraft(target, sentText);
@@ -679,30 +692,33 @@ export const MessageInput = memo(function MessageInput({
     const stillHere =
       attachments.isCurrentTarget(target) && !editor.isDestroyed;
     inFlightSendRef.current = null;
+    // Read live editor text when still mounted: IME commits or rapid edits
+    // right before Enter can leave latestTextRef stale, which previously caused
+    // composerTextAfterSend to miss the match and skip clearing the composer.
+    const currentText = stillHere
+      ? serializeEditorContent(editor).text
+      : latestTextRef.current;
+    latestTextRef.current = currentText;
     if (ok) {
       successTap();
       if (draftTimerRef.current) {
         clearTimeout(draftTimerRef.current);
         draftTimerRef.current = undefined;
       }
-      const remaining = composerTextAfterSend(latestTextRef.current, sentText);
+      const remaining = composerTextAfterSend(currentText, sentText);
       persistDraft(
         target,
         remaining,
-        stillHere && remaining === latestTextRef.current ? editor : undefined,
+        stillHere && remaining === currentText ? editor : undefined,
       );
-      if (stillHere && remaining !== latestTextRef.current) {
+      if (stillHere && remaining !== currentText) {
         setEditorText(remaining);
       }
       recallRef.current = null;
       attachments.releaseSent(sentFiles, sentImages, stillHere);
     } else {
       // 失败：保留输入、保留附件；同步保存草稿，切换会话后也能恢复。
-      persistDraft(
-        target,
-        latestTextRef.current,
-        stillHere ? editor : undefined,
-      );
+      persistDraft(target, currentText, stillHere ? editor : undefined);
       if (stillHere) showSendError('发送失败，输入已保留，请重试');
       else toast.error('发送失败，内容已放回该会话的输入框');
     }

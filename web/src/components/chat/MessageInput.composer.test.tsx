@@ -1735,4 +1735,31 @@ describe('queued follow-ups', () => {
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
+
+  test('clears the editor after send even when editor text was inserted without triggering onUpdate first', async () => {
+    const onSend = vi.fn(async () => true);
+    await render(<MessageInput groupJid="web:g1" onSend={onSend} />);
+    const ed = editor();
+    // Simulate IME commit / programmatic mutation updating ProseMirror doc
+    // before Tiptap onUpdate flushes latestTextRef.
+    await act(async () => {
+      ed.commands.setContent(
+        plainTextToComposerDocument(
+          '需要用我的会话隔离验证，然后隔离上下文校准',
+        ),
+        { emitUpdate: false },
+      );
+    });
+    expect(text()).toBe('需要用我的会话隔离验证，然后隔离上下文校准');
+
+    await keyDown('Enter');
+
+    expect(onSend).toHaveBeenCalledWith(
+      '需要用我的会话隔离验证，然后隔离上下文校准',
+      undefined,
+      undefined,
+    );
+    expect(text()).toBe('');
+    expect(useChatStore.getState().drafts['web:g1']).toBeUndefined();
+  });
 });
