@@ -117,6 +117,8 @@ Agent Profile（身份、四段 Prompt、能力策略）
 | `src/work-item-runtime.ts`         | 团队输入注入各 lane、团队回复经 Outbox 投递            |
 | `src/workspace-root.ts`            | 工作区根目录的解析、回退与候选校验                     |
 | `src/workspace-dir.ts`             | 工作区目录记录、`workspaceDirOf` 与删除前的安全检查    |
+| `src/attachment-store.ts`          | 消息图片的文件存储、引用格式与无引用文件的清理         |
+| `src/storage-retention.ts`         | 每天一次的保留期清理：轨迹、已结束会话目录、图片文件   |
 | `src/deployment-mode.ts`           | 部署方式（多人 / 单人宿主机）的解析与生效开关          |
 | `src/single-user-host-guard.ts`    | 单人宿主机模式只留一个启用账号的路由守卫               |
 | `src/web-push.ts`                  | Web Push：端点校验、推送判定与投递（VAPID、限时请求）  |
@@ -743,6 +745,7 @@ cancelled 结束且游标前进。批次含其他输入时不中断。回复锚�
 data/
 ├── db/messages.db
 ├── config/
+├── attachments/{前两位}/{sha256}
 ├── groups/{folder}/
 ├── logs/{folder}/
 ├── worktrees/{folder}/{sessionId}/
@@ -758,6 +761,23 @@ data/
 ├── env/
 └── extra/
 ```
+
+`data/attachments/` 存消息图片（`src/attachment-store.ts`）：`storeMessageDirect` 和
+`updateMessageAttachments` 写库时把内联图片写成按内容 sha256 命名的文件（权限 600），
+`messages.attachments` 里原来的 `data` 换成 `sha256` 和 `bytes`；写文件失败时照旧内联。db.ts 的
+读取函数返回的是引用，需要图片内容的地方用 `inlineStoredImage(s)`（给 Agent 的图片、Web 缩略图
+与排队列表），发给 Web 的数据不带引用。旧行的内联图片照常可读，不自动改写，手动脚本是
+`scripts/externalize-message-images.ts`。文件缺失只让那张图片不可用。没有消息引用、且超过 24 小时
+没有被写入引用的文件由每日清理删除，不要在别处删。
+
+每日清理（`src/storage-retention.ts`，启动 10 分钟后第一次）按系统设置删除过期数据：
+`turnTraceRetentionDays`（默认 90 天）删 `turn_traces`，消息保留、不再带 `has_trace`；
+`endedSessionRetentionDays`（默认 30 天）删已归档的自动化会话和已结束工作项的会话在
+`data/sessions/{folder}/agents/{id}` 与 `data/ipc/{folder}/agents/{id}` 的目录，会话行、消息、
+`automation_runs` 和 `work_items` 保留（消息上的 Workflow 运行明细读自该目录，随之消失），
+同时清掉它的 SDK 会话 id，下次运行因此开新的 SDK 会话并补注近期历史。有 Runner、未处理或排队的
+输入、用量等待、未结束的运行，或仍是某个自动化目标的会话不删；手动会话和话题会话从不删。
+两项填 0 都表示永久保留。
 
 `data/cache/office-preview/` 是 Office 预览的 PDF 缓存：按源文件内容的 sha256 命名、跨用户
 共享，总量受 `OFFICE_PREVIEW_CACHE_MAX_MB` 限制，可随时删除。
@@ -784,8 +804,9 @@ v88 把每个工作区的旧主会话迁成普通会话，映射记在 router_st
 - 渠道：`channel_accounts`、`channel_mounts`、`agent_channel_mounts`、
   `im_context_bindings`
 - 消息：`chats`、`messages`、`subagent_checkpoints`、`turn_traces`（回合的思考摘要、
-  执行轨迹与有序步骤，按 `(chat_jid, turn_id)` 存放，随消息一起清理）、
-  `usage_limit_waits`、`web_message_dedup`（Web 发送的幂等键，保留 24 小时）
+  执行轨迹与有序步骤，按 `(chat_jid, turn_id)` 存放，随消息一起清理，
+  超过保留天数也会删除）、`usage_limit_waits`、`web_message_dedup`（Web 发送的幂等键，保留
+  24 小时）
 - 自动化：`automations`、`automation_runs`、`automation_failure_streaks`
 - 团队模式：`team_mounts`、`work_items`、`work_item_subscriptions`、`work_item_events`、
   `work_decisions`
@@ -877,6 +898,8 @@ Web 持久设置 > 环境变量 > 代码默认值
 | `OFFICE_PREVIEW_STIRLING_URL`        | 未设置                            | Office 预览转换服务（Stirling-PDF 兼容），设置后优先使用              |
 | `OFFICE_PREVIEW_SOFFICE_BIN`         | 未设置                            | 本机 soffice 绝对路径；只有显式设置才启用，在宿主机以服务身份解析文档 |
 | `WEB_PUSH_SUBJECT`                   | 本项目 GitHub 地址                | Web Push 的 VAPID 联系地址（`mailto:` 或 `https://`）                 |
+| `TURN_TRACE_RETENTION_DAYS`          | `90`                              | 处理过程（`turn_traces`）保留天数，0 为永久；Web 设置优先             |
+| `ENDED_SESSION_RETENTION_DAYS`       | `30`                              | 已结束的自动化、工作项会话的运行目录保留天数，0 为永久；Web 设置优先  |
 
 其余 `OFFICE_PREVIEW_*`（密钥文件、大小、超时、缓存上限）见 `DEPLOYMENT.md`。
 
