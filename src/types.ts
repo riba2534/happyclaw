@@ -661,11 +661,25 @@ export type MessageFinalizationReason =
   | 'crash_recovery'
   | 'truncated';
 
-export interface MessageAttachment {
+export interface ImageMessageAttachment {
   type: 'image';
   data: string; // base64 编码的图片数据
   mimeType?: string; // 如 'image/png'、'image/jpeg'
 }
+
+export interface FileMessageAttachment {
+  type: 'file';
+  /** 工作区相对路径（POSIX 斜杠），供 /api/groups/:jid/files/download/:path 读取 */
+  path: string;
+  /** 展示与下载文件名 */
+  name: string;
+  /** 文件字节数 */
+  size?: number;
+  /** 文件位于独立 worktree 会话时记录会话 ID，供下载接口传 ?agentId= */
+  agentId?: string;
+}
+
+export type MessageAttachment = ImageMessageAttachment | FileMessageAttachment;
 
 export interface MessageCursor {
   timestamp: string;

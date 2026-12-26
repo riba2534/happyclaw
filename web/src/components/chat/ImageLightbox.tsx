@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { Dialog as DialogPrimitive } from 'radix-ui';
 import { ChevronLeft, ChevronRight, Download, X } from 'lucide-react';
 import { toast } from 'sonner';
+import { useBackDismiss } from '@/hooks/useBackDismiss';
 import { cn } from '@/lib/utils';
 import {
   CrossOriginImageError,
@@ -44,8 +45,8 @@ function reportSaveError(err: unknown) {
 }
 
 /**
- * Full-screen image viewer. A Radix dialog, so it traps focus, closes on Esc,
- * locks page scroll and returns focus to the thumbnail. ←/→ and the side
+ * Full-screen image viewer. A Radix dialog, so it traps focus, closes on Esc
+ * (and on a phone's system back), locks page scroll and returns focus to the thumbnail. ←/→ and the side
  * buttons switch images. On touch (ZoomPanSurface) two fingers zoom about
  * their midpoint and pan, one finger pans the zoomed image, a double tap
  * zooms in or out, and at 1× a swipe switches images and a pull down closes.
@@ -81,6 +82,7 @@ export function ImageLightbox({
     setIsOpen(false);
     setTimeout(() => onClose(), 300);
   }, [onClose]);
+  useBackDismiss(!isClosing, handleClose);
 
   const show = useCallback(
     (index: number) => {

@@ -305,6 +305,12 @@ test.describe('Markdown', () => {
   test('opens a workspace file inside the app, not in a new tab', async ({
     page,
   }) => {
+    await page.route('**/files/content/**', (route) =>
+      route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({ content: '# 季度总结\n\n报告正文', size: 24 }),
+      }),
+    );
     await page.route('**/files/preview/**', (route) =>
       route.fulfill({ contentType: 'text/plain', body: '报告正文' }),
     );
@@ -323,18 +329,14 @@ test.describe('Markdown', () => {
     await expect(link).not.toHaveAttribute('target', '_blank');
     const url = page.url();
     await link.tap();
-    const sheet = page.getByRole('dialog', { name: 'report.md' });
-    await expect(sheet).toBeVisible();
-    await expect(sheet.locator('iframe[data-hc-file-preview]')).toHaveAttribute(
-      'src',
-      /files\/preview\//,
-    );
-    await expect(sheet.frameLocator('iframe').locator('body')).toContainText(
+    const dialog = page.getByRole('dialog', { name: 'report.md' });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('[data-hc-markdown-preview]')).toContainText(
       '报告正文',
     );
     // A download that works in an installed app too (no `download` link).
     const download = page.waitForEvent('download');
-    await sheet.getByRole('button', { name: '下载' }).tap();
+    await dialog.getByRole('button', { name: '下载原文件' }).tap();
     expect((await download).suggestedFilename()).toBe('report.md');
     expect(page.url()).toBe(url);
     expect(page.context().pages()).toHaveLength(1);

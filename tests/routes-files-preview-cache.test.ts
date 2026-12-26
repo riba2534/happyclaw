@@ -49,6 +49,7 @@ vi.mock('../src/web-context.js', () => ({
 }));
 
 const routes = (await import('../src/routes/files.js')).default;
+const { TEXT_PREVIEW_EXTENSIONS } = await import('../web/src/lib/file-preview');
 
 const encoded = Buffer.from('pic.png').toString('base64url');
 const URL = `http://localhost/web%3Apreview/files/preview/${encoded}`;
@@ -178,5 +179,52 @@ describe('GET /:jid/files/preview/:path caching', () => {
     expect(disposition).toContain(
       "filename*=UTF-8''%E9%9C%80%E6%B1%82%E8%A1%A8%28%E7%BB%88%E7%89%88%29%27%2A.xlsx",
     );
+  });
+});
+
+describe('files the Web previews', () => {
+  const read = (route: 'content' | 'preview', name: string) =>
+    routes.request(
+      `http://localhost/web%3Apreview/files/${route}/${Buffer.from(name).toString('base64url')}`,
+    );
+
+  test('content serves every extension the Web shows as text', async () => {
+    const refused: string[] = [];
+    for (const ext of TEXT_PREVIEW_EXTENSIONS) {
+      fs.writeFileSync(path.join(workspaceDir, `sample.${ext}`), 'text');
+      const res = await read('content', `sample.${ext}`);
+      if (res.status !== 200) refused.push(ext);
+    }
+    expect(refused).toEqual([]);
+  });
+
+  test('HTML is never served inline by preview', async () => {
+    for (const ext of ['html', 'htm']) {
+      fs.writeFileSync(path.join(workspaceDir, `page.${ext}`), '<p>hi</p>');
+      const res = await read('preview', `page.${ext}`);
+      expect(res.headers.get('Content-Type')).toBe('application/octet-stream');
+      expect(res.headers.get('Content-Disposition')).toMatch(/^attachment/);
+    }
+  });
+
+  test('preview serves AVIF as an image', async () => {
+    fs.writeFileSync(path.join(workspaceDir, 'photo.avif'), 'avif');
+    const res = await read('preview', 'photo.avif');
+    expect(res.headers.get('Content-Type')).toBe('image/avif');
+  });
+
+  test('content tells a file that is too large from an unsupported type', async () => {
+    // Sparse, so nothing is actually written.
+    fs.writeFileSync(path.join(workspaceDir, 'export.csv'), '');
+    fs.truncateSync(
+      path.join(workspaceDir, 'export.csv'),
+      10 * 1024 * 1024 + 1,
+    );
+    const tooLarge = await read('content', 'export.csv');
+    expect(tooLarge.status).toBe(413);
+    expect(await tooLarge.json()).toMatchObject({ code: 'FILE_TOO_LARGE' });
+
+    fs.writeFileSync(path.join(workspaceDir, 'app.bin'), 'bin');
+    expect((await read('content', 'app.bin')).status).toBe(400);
   });
 });

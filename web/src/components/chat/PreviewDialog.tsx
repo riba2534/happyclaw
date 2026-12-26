@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Dialog as DialogPrimitive } from 'radix-ui';
 
+import { useBackDismiss } from '@/hooks/useBackDismiss';
 import { cn } from '@/lib/utils';
 
 interface PreviewDialogProps extends Omit<
@@ -18,7 +19,8 @@ interface PreviewDialogProps extends Omit<
  *
  * Keeping previews as nested Dialog roots lets Radix pause the parent focus
  * scope and place the body portal in the active modal layer. It also ensures
- * that Escape is handled by the top-most preview only.
+ * that Escape is handled by the top-most preview only. Like Dialog, it closes
+ * on a phone's system back first (useBackDismiss).
  */
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -49,6 +51,7 @@ export function PreviewDialog({
 }: PreviewDialogProps) {
   const layerClass = layer === 'nested' ? 'z-[70]' : 'z-[60]';
   const returnFocusRef = React.useRef<HTMLElement | null>(null);
+  useBackDismiss(true, onClose);
 
   React.useLayoutEffect(() => {
     returnFocusRef.current =

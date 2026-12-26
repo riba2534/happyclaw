@@ -542,7 +542,9 @@ Agent MCP 调用没有 Cookie，但必须携带由主进程创建的运行上下
   `*.keystore`、`id_rsa*`/`id_dsa*`/`id_ecdsa*`/`id_ed25519*`、`credentials.json`，
   以及 `logs`、`conversations`。名称比较不区分大小写；符号链接按真实路径判断，
   指向文件根之外的一律隐藏；文件根随 `?agentId=` 解析（独立 worktree 会话为其
-  worktree）。列表不返回绝对路径。owner 不受影响。
+  worktree）。列表不返回绝对路径。`send_file` 发出的文件路径或文件名命中这些名称时，
+  消息历史与 `new_message` 里不带它的文件名、路径和大小；工作区与会话列表的最新消息预览
+  一律不写所发文件的名字。owner 不受影响。
 - 自动化：访客在服务里是 `viewer` 调用者，只列出已授权工作区的自动化及其运行记录，
   前置检查命令、脚本命令和前置检查输出一律去掉（REST 与 WebSocket 相同）；所有写
   操作（包括标记已读）403。

@@ -366,6 +366,24 @@ Web 客户端每次发送带一个 `clientMessageId`（UUID）；超时或网关
 接收原分辨率图片。两个路由共用同一套工作区访问与 Host 执行权限检查，Runtime
 Session 消息使用 `{workspaceJid}#agent:{sessionId}` 作为 `:jid`。
 
+Agent 用 `send_file` 发的文件是消息上的 `file` 附件，只存引用，不存内容（消息正文为
+`[文件: <name>]`）；`POST /api/messages` 不接受这种附件：
+
+```json
+{
+  "type": "file",
+  "path": "output/report.pdf",
+  "name": "report.pdf",
+  "size": 18423,
+  "agentId": "<会话 id>"
+}
+```
+
+`path` 是相对文件根的路径，`size` 是发送时的字节数；`agentId` 只在文件位于会话的独立
+worktree 时出现。内容用下文的文件读取接口取，`agentId` 作为查询参数带上，取到的是文件
+当前的内容。文件对访客隐藏时，访客收到的附件是 `{ "type": "file", "hidden": true }`，
+正文为 `[文件: 已隐藏]`。
+
 `POST /api/groups` 和 `PATCH /api/groups/:jid` 接受 `interaction_mode`
 （`assistant` 或 `proactive`），两者的响应体都会回显当前值。该字段存放在
 Workspace↔AgentProfile 绑定行上，因此：仅 `web:` 前缀工作区可修改，否则 403；
@@ -689,7 +707,8 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
 
 读取接口（列表、`download`、`preview`、`office-preview`、`content`）对 owner 和持有有效
 授权的访客开放，访客看不到隐藏路径（返回 404），见 `docs/ACL-MATRIX.md`；写入接口只对
-owner 开放。`:path` 是工作区相对路径的 base64url。`preview` 带 `ETag` 与
+owner 开放。`:path` 是工作区相对路径的 base64url。`content` 只读文本类扩展名（其他 400），
+超过 10 MB 返回 413 `FILE_TOO_LARGE`。`preview` 带 `ETag` 与
 `Last-Modified`，`Cache-Control: private, no-cache`，`If-None-Match` 命中时回 304。
 
 `office-preview` 把 doc/docx/xls/xlsx/ppt/pptx/odt/ods/odp 转成 PDF 返回

@@ -50,7 +50,7 @@ import {
   GUEST_READ_ONLY_ERROR,
   canViewGroup,
   redactAutomationRunForGuest,
-  withoutUsageForGuest,
+  messageForGuest,
 } from './guest-access.js';
 import { getGuestAccountState } from './guest-accounts.js';
 
@@ -2616,7 +2616,7 @@ function deliverNewMessage(
     ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
     ...(source ? { source } : {}),
   };
-  const guestMessage = withoutUsageForGuest(message);
+  const guestMessage = messageForGuest(message);
   broadcastToGroupAudience(
     baseChatJid,
     wsMsg,
