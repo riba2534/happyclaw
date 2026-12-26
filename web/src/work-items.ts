@@ -186,6 +186,11 @@ export interface WorkMandate {
   matchedRules: { id: string; name: string; instruction: string }[];
   settingsVersion: number;
   writable: boolean;
+  /**
+   * Hop count from the original human owner turn (`0` or absent = direct human
+   * turn; `1+` = chained from a verified `<work_report>` turn).
+   */
+  delegationDepth?: number;
 }
 
 export type WorkReportState =
@@ -514,6 +519,11 @@ export const WORK_SUMMARY_CHAR_LIMIT = 4000;
 export const DELEGATED_OPEN_PER_SESSION = 3;
 /** Open delegated items one workspace may have at a time. */
 export const DELEGATED_OPEN_PER_WORKSPACE = 5;
+/**
+ * Maximum chained hops allowed when delegating from a verified `<work_report>`
+ * turn (0 = disabled, default 4; overridable via DELEGATED_MAX_CHAIN_DEPTH).
+ */
+export const DELEGATED_MAX_CHAIN_DEPTH = 4;
 /** `work_delegate.task`, in characters. */
 export const DELEGATE_TASK_CHAR_LIMIT = 8000;
 /** `work_delegate.context`, in characters. */

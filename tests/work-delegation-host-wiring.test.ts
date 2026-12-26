@@ -181,6 +181,106 @@ describe('the owner turn of a delegation tool (ownerTurnOf)', () => {
     registry.enqueueBatch(scope, batch(['b'], 'turn-2'));
     expect(ownerTurnOf('turn-1')).toBeNull();
   });
+
+  test('verifiedWorkReportItemIds allows pure report batches and rejects tainted, automation, or future-only batches', () => {
+    const reportAtt = (workItemId: string) =>
+      JSON.stringify([
+        {
+          type: 'team_input',
+          tag: 'work_report',
+          attrs: [],
+          facts: { workItemId },
+        },
+      ]);
+    const extractId = (input: Input) => {
+      const header = readTeamInput(input.attachments);
+      return header?.tag === 'work_report' && header.facts?.workItemId
+        ? header.facts.workItemId
+        : null;
+    };
+
+    // Pure report batch succeeds and returns the reported workItemId.
+    const pure = host({
+      r1: webInput('system', {
+        source_kind: 'work_item_input',
+        attachments: reportAtt('wi-1'),
+      }),
+    });
+    pure.registry.startBatch(pure.scope, pure.batch(['r1'], 'turn-r1'));
+    expect(
+      pure.registry.verifiedWorkReportItemIds(
+        pure.scope,
+        'turn-r1',
+        (c, id) =>
+          c === LANE
+            ? ((
+                {
+                  r1: webInput('system', {
+                    source_kind: 'work_item_input',
+                    attachments: reportAtt('wi-1'),
+                  }),
+                } as Record<string, Input>
+              )[id] ?? null)
+            : null,
+        (input) => input.sender === OWNER,
+        extractId,
+      ),
+    ).toEqual(['wi-1']);
+
+    // A non-owner human input queued behind the report taints the whole runner.
+    const taintedMsgs: Record<string, Input> = {
+      r1: webInput('system', {
+        source_kind: 'work_item_input',
+        attachments: reportAtt('wi-1'),
+      }),
+      member: webInput('group-member'),
+    };
+    const tainted = host(taintedMsgs);
+    tainted.registry.startBatch(tainted.scope, tainted.batch(['r1'], 'turn-1'));
+    tainted.registry.enqueueBatch(
+      tainted.scope,
+      tainted.batch(['member'], 'turn-2'),
+    );
+    expect(
+      tainted.registry.verifiedWorkReportItemIds(
+        tainted.scope,
+        'turn-1',
+        (c, id) => (c === LANE ? (taintedMsgs[id] ?? null) : null),
+        (input) => input.sender === OWNER,
+        extractId,
+      ),
+    ).toBeNull();
+
+    // A future queued report cannot grant authority to an earlier turn.
+    const futureMsgs: Record<string, Input> = {
+      owner: webInput(OWNER),
+      r1: webInput('system', {
+        source_kind: 'work_item_input',
+        attachments: reportAtt('wi-1'),
+      }),
+    };
+    const future = host(futureMsgs);
+    future.registry.startBatch(future.scope, future.batch(['owner'], 'turn-1'));
+    future.registry.enqueueBatch(future.scope, future.batch(['r1'], 'turn-2'));
+    expect(
+      future.registry.verifiedWorkReportItemIds(
+        future.scope,
+        'turn-1',
+        (c, id) => (c === LANE ? (futureMsgs[id] ?? null) : null),
+        (input) => input.sender === OWNER,
+        extractId,
+      ),
+    ).toBeNull();
+    expect(
+      future.registry.verifiedWorkReportItemIds(
+        future.scope,
+        'turn-2',
+        (c, id) => (c === LANE ? (futureMsgs[id] ?? null) : null),
+        (input) => input.sender === OWNER,
+        extractId,
+      ),
+    ).toEqual(['wi-1']);
+  });
 });
 
 describe("a delegated item's report waiting in a group session's queue", () => {
