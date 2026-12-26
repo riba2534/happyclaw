@@ -93,50 +93,60 @@ function createSession(id: string, lastActiveAt: string): void {
   db.ensureChatExists(`${WS}#agent:${id}`);
 }
 
+/** Each message is a second after the one before it. */
+let clock = Date.UTC(2026, 0, 2);
 let msgCounter = 0;
-function userMessage(chatJid: string, deliveryStatus?: string): void {
-  msgCounter += 1;
+const tick = () => new Date((clock += 1000)).toISOString();
+
+function storeMessage(
+  chatJid: string,
+  options: {
+    fromMe?: boolean;
+    sender?: string;
+    content?: string;
+    at?: string;
+    id?: string;
+    meta?: Record<string, unknown>;
+    resequenceReplacedReply?: boolean;
+  } = {},
+): string {
+  const { fromMe = false, meta, resequenceReplacedReply } = options;
+  const id = options.id ?? `m-${(msgCounter += 1)}`;
   db.storeMessageDirect(
-    `u-${msgCounter}`,
+    id,
     chatJid,
-    OWNER,
-    'Alice',
-    `hello ${msgCounter}`,
-    new Date(Date.UTC(2026, 0, 2, 0, 0, msgCounter)).toISOString(),
-    false,
-    deliveryStatus ? { meta: { deliveryStatus: deliveryStatus as any } } : {},
+    options.sender ?? (fromMe ? 'happyclaw-agent' : OWNER),
+    'name',
+    options.content ?? 'text',
+    options.at ?? tick(),
+    fromMe,
+    { meta: meta as any, resequenceReplacedReply },
   );
+  return id;
 }
 
-function botQuestion(chatJid: string, turnId: string, question: string): void {
-  msgCounter += 1;
-  db.storeMessageDirect(
-    `b-${msgCounter}`,
-    chatJid,
-    'happyclaw-agent',
-    'HappyClaw',
-    'Which one?',
-    new Date(Date.UTC(2026, 0, 2, 0, 0, msgCounter)).toISOString(),
-    true,
-    { meta: { turnId } },
-  );
+const userMessage = (chatJid: string, meta?: Record<string, unknown>) =>
+  storeMessage(chatJid, { meta });
+
+/** A reply whose turn asked `question` just before it. */
+function botQuestion(
+  chatJid: string,
+  turnId: string,
+  question: string,
+  meta: Record<string, unknown> = {},
+): string {
+  const at = Date.parse(tick());
   db.upsertTurnTrace({
     chatJid,
     turnId,
     thinking: '',
     traceJson: '[]',
     stepsJson: JSON.stringify([
-      {
-        id: 's1',
-        kind: 'tool',
-        at: 1767312000000,
-        status: 'done',
-        toolName: 'Read',
-      },
+      { id: 's1', kind: 'tool', at, status: 'done', toolName: 'Read' },
       {
         id: 's2',
         kind: 'tool',
-        at: 1767312005000,
+        at,
         status: 'done',
         toolName: 'AskUserQuestion',
         toolUseId: `tool-${turnId}`,
@@ -151,6 +161,7 @@ function botQuestion(chatJid: string, turnId: string, question: string): void {
       },
     ]),
   });
+  return storeMessage(chatJid, { fromMe: true, meta: { turnId, ...meta } });
 }
 
 beforeAll(() => {
@@ -192,35 +203,39 @@ beforeAll(() => {
 
 beforeEach(() => asUser(OWNER));
 
-describe('GET /api/inbox/pending-questions', () => {
-  test('lists the unanswered question and drops answered or hidden-only ones', async () => {
-    const s1 = `${WS}#agent:s1`;
-    const s3 = `${WS}#agent:s3`;
-    const s4 = `${WS}#agent:s4`;
-    // s1: user, then bot asks → pending.
-    userMessage(s1);
-    botQuestion(s1, 'turn-1', 'Pick s1?');
-    // s3: bot asks, user answered → not pending.
-    botQuestion(s3, 'turn-3', 'Pick s3?');
-    userMessage(s3);
-    // s4: bot asks, then a still-queued user input (hidden) → still pending.
-    botQuestion(s4, 'turn-4', 'Pick s4?');
-    userMessage(s4, 'queued');
+async function pending(): Promise<any[]> {
+  const res = await app.request('/api/inbox/pending-questions');
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { questions: any[] }).questions;
+}
 
-    const res = await app.request('/api/inbox/pending-questions');
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { questions: any[] };
-    const byChat = new Map(body.questions.map((q) => [q.chatJid, q]));
-    expect([...byChat.keys()].sort()).toEqual([s1, s4].sort());
-    expect(byChat.get(s1)).toEqual({
-      chatJid: s1,
+describe('GET /api/inbox/pending-questions', () => {
+  const S1 = `${WS}#agent:s1`;
+  const S2 = `${WS}#agent:s2`;
+  const open = async () => (await pending()).map((q) => q.turnId);
+
+  beforeEach(() => {
+    for (const { id } of db.listAgentsByJid(WS)) {
+      db.deleteMessagesForChatJid(`${WS}#agent:${id}`);
+      db.ensureChatExists(`${WS}#agent:${id}`);
+    }
+    userMessage(S1);
+    botQuestion(S1, 'turn-1', 'Pick one?');
+  });
+
+  test('lists the open question of each session, newest first', async () => {
+    botQuestion(S2, 'turn-2', 'And here?');
+    const [second, first] = await pending();
+    expect(second).toMatchObject({ chatJid: S2, turnId: 'turn-2' });
+    expect(first).toEqual({
+      chatJid: S1,
       workspaceJid: WS,
       sessionId: 's1',
       turnId: 'turn-1',
       toolUseId: 'tool-turn-1',
       questions: [
         {
-          question: 'Pick s1?',
+          question: 'Pick one?',
           multiSelect: false,
           options: [
             { label: 'A', description: 'first' },
@@ -228,33 +243,133 @@ describe('GET /api/inbox/pending-questions', () => {
           ],
         },
       ],
-      askedAt: new Date(1767312005000).toISOString(),
+      askedAt: expect.stringMatching(/^2026-01-02T/),
     });
   });
 
-  test('another member sees nothing; a granted guest sees the workspace', async () => {
+  test('the next message a person sends is the answer', async () => {
+    userMessage(S1);
+    expect(await open()).toEqual([]);
+    // A later turn may ask again.
+    botQuestion(S1, 'turn-3', 'Sure?');
+    expect(await open()).toEqual(['turn-3']);
+  });
+
+  test('what the host sends the session is not an answer', async () => {
+    for (const sourceKind of [
+      'work_item_input',
+      'automation_prompt',
+      'user_command',
+    ]) {
+      userMessage(S1, { sourceKind });
+      // The turn it starts goes by without a question.
+      storeMessage(S1, {
+        fromMe: true,
+        meta: { turnId: `after-${sourceKind}` },
+      });
+      expect(await open()).toEqual(['turn-1']);
+    }
+  });
+
+  test('an answer waiting in the queue counts, one sent before the question does not', async () => {
+    const queued = userMessage(S1, { deliveryStatus: 'queued' });
+    expect(await open()).toEqual([]);
+    // Taken back from the queue: the question is open again.
+    db.cancelQueuedFollowUp(S1, queued);
+    expect(await open()).toEqual(['turn-1']);
+
+    // Sent while the turn was running, which then asked.
+    userMessage(S2, { deliveryStatus: 'queued' });
+    botQuestion(S2, 'turn-2', 'Before that?');
+    expect(await open()).toEqual(['turn-2', 'turn-1']);
+  });
+
+  test('a recalled answer leaves the question open', async () => {
+    const answer = userMessage(S1);
+    expect(await open()).toEqual([]);
+    expect(db.cancelPendingInboundMessage(S1, answer)).toBe(true);
+    expect(await open()).toEqual(['turn-1']);
+  });
+
+  test.each([
+    ['/clear', ['context_reset']],
+    ['an automatic reset', ['context_reset:out of memory']],
+    ['/fresh with notes', ['context_fresh_window', 'handoff notes']],
+  ])('%s forgets the question', async (_name, contents) => {
+    contents.forEach((content, i) =>
+      storeMessage(S1, { sender: '__system__', content, fromMe: i === 0 }),
+    );
+    expect(await open()).toEqual([]);
+  });
+
+  test('stopping the turn that asked drops its question', async () => {
+    botQuestion(S2, 'turn-2', 'Stopped?', {
+      sourceKind: 'interrupt_partial',
+      finalizationReason: 'interrupted',
+    });
+    expect(await open()).toEqual(['turn-1']);
+    // A delivered reply whose background work ended early was not stopped.
+    botQuestion(S2, 'turn-4', 'Held?', {
+      sourceKind: 'sdk_final',
+      finalizationReason: 'interrupted',
+    });
+    expect(await open()).toEqual(['turn-4', 'turn-1']);
+  });
+
+  test('a held reply that moves behind the answer does not ask again', async () => {
+    const reply = botQuestion(S2, 'turn-2', 'Held?');
+    userMessage(S2);
+    storeMessage(S2, {
+      id: reply,
+      fromMe: true,
+      meta: { turnId: 'turn-2', sourceKind: 'sdk_final' },
+      resequenceReplacedReply: true,
+    });
+    expect(await open()).toEqual(['turn-1']);
+  });
+
+  test('a workspace that does not show its questions does not list them', async () => {
+    // Even at full visibility a proactive workspace strips them from steps.
+    db.assignWorkspaceAgentProfile(FOLDER, 'profile-a', 'proactive', 'full');
+    try {
+      expect(await open()).toEqual([]);
+    } finally {
+      db.setWorkspaceInteractionMode(FOLDER, 'assistant');
+    }
+    expect(await open()).toEqual(['turn-1']);
+  });
+
+  test('is limited to the workspaces the caller may view', async () => {
     asUser(OTHER);
-    let body = (await (
-      await app.request('/api/inbox/pending-questions')
-    ).json()) as { questions: any[] };
-    expect(body.questions).toEqual([]);
+    expect(await open()).toEqual([]);
 
     asUser(GUEST, 'guest');
-    body = (await (
-      await app.request('/api/inbox/pending-questions')
-    ).json()) as {
-      questions: any[];
-    };
-    expect(body.questions).toEqual([]);
-
+    expect(await open()).toEqual([]);
     db.replaceGuestWorkspaceGrants(GUEST, OWNER, [WS]);
-    body = (await (
-      await app.request('/api/inbox/pending-questions')
-    ).json()) as {
-      questions: any[];
-    };
-    expect(body.questions.map((q) => q.sessionId).sort()).toEqual(['s1', 's4']);
+    expect(await open()).toEqual(['turn-1']);
     db.replaceGuestWorkspaceGrants(GUEST, OWNER, []);
+    expect(await open()).toEqual([]);
+  });
+
+  test("a demoted admin's own Host home is not read", async () => {
+    const home = {
+      name: 'Home',
+      folder: FOLDER,
+      added_at: '2026-01-01T00:00:00.000Z',
+      executionMode: 'host',
+      created_by: OWNER,
+      is_home: true,
+    } as any;
+    const before = db.getRegisteredGroup(WS)!;
+    db.setRegisteredGroup(WS, home);
+    try {
+      asUser(OWNER, 'admin');
+      expect(await open()).toEqual(['turn-1']);
+      asUser(OWNER, 'member');
+      expect(await open()).toEqual([]);
+    } finally {
+      db.setRegisteredGroup(WS, before);
+    }
   });
 });
 

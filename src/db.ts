@@ -13738,62 +13738,45 @@ export function closeDatabase(): void {
   }
 }
 
-/** User-input delivery states the timeline hides (not yet run, or dropped). */
-const HIDDEN_USER_INPUT_STATES = [
-  'queued',
-  'promoting',
-  'cancelled',
-  'subsumed',
-] as const;
-
-export interface QuestionTurnCandidate {
-  chat_jid: string;
-  turn_id: string;
+/** One message as the search for a session's open question reads it. */
+export interface QuestionHistoryRow {
+  sender: string;
   timestamp: string;
-  steps_json: string;
+  is_from_me: number;
+  turn_id: string | null;
+  source_kind: string | null;
+  finalization_reason: string | null;
+  delivery_status: string | null;
+  delivery_updated_at: string | null;
+  /** 1 for the divider of `/clear`, `/fresh` or an automatic reset. */
+  is_reset: number;
+  /** Steps of an agent message's turn, only when they mention the tool. */
+  steps_json: string | null;
 }
 
 /**
- * Per chat, the agent turns after the newest visible user input whose stored
- * steps mention a question tool, newest first. One indexed read for all
- * chats: the newest visible user input comes from a correlated lookup on
- * idx_message_ingest_sequences_chat_sequence, the later agent rows from a
- * range scan of the same index, and the steps from the turn_traces primary
- * key. The caller still parses the steps to find the actual question.
+ * A chat's messages, newest first, at most `limit`. Read row by row: the
+ * caller stops at the message that settles the matter, usually the second or
+ * third, and neither older rows nor their steps are loaded.
  */
-export function listQuestionTurnCandidates(
-  chatJids: string[],
-): QuestionTurnCandidate[] {
-  if (chatJids.length === 0) return [];
-  const hidden = HIDDEN_USER_INPUT_STATES.map((s) => `'${s}'`).join(', ');
+export function iterateQuestionHistory(
+  chatJid: string,
+  limit: number,
+): IterableIterator<QuestionHistoryRow> {
   return prepareCached(
-    `WITH last_user AS (
-       SELECT j.value AS chat_jid,
-              COALESCE((
-                SELECT seq.sequence
-                FROM message_ingest_sequences seq
-                JOIN messages u
-                  ON u.chat_jid = seq.chat_jid AND u.id = seq.message_id
-                WHERE seq.chat_jid = j.value
-                  AND u.is_from_me = 0
-                  AND COALESCE(u.delivery_status, '') NOT IN (${hidden})
-                ORDER BY seq.sequence DESC
-                LIMIT 1
-              ), 0) AS user_seq
-       FROM json_each(?) j
-     )
-     SELECT m.chat_jid AS chat_jid,
-            m.turn_id AS turn_id,
-            m.timestamp AS timestamp,
-            t.steps_json AS steps_json
-     FROM last_user lu
-     JOIN message_ingest_sequences seq
-       ON seq.chat_jid = lu.chat_jid AND seq.sequence > lu.user_seq
+    `SELECT m.sender, m.timestamp, m.is_from_me, m.turn_id, m.source_kind,
+            m.finalization_reason, m.delivery_status, m.delivery_updated_at,
+            (m.sender = '__system__'
+             AND (m.content = 'context_fresh_window'
+                  OR m.content GLOB 'context_reset*')) AS is_reset,
+            (SELECT t.steps_json FROM turn_traces t
+             WHERE m.is_from_me = 1
+               AND t.chat_jid = m.chat_jid AND t.turn_id = m.turn_id
+               AND instr(t.steps_json, 'AskUserQuestion') > 0) AS steps_json
+     FROM message_ingest_sequences seq
      JOIN messages m ON m.chat_jid = seq.chat_jid AND m.id = seq.message_id
-     JOIN turn_traces t ON t.chat_jid = m.chat_jid AND t.turn_id = m.turn_id
-     WHERE m.is_from_me = 1
-       AND m.turn_id IS NOT NULL
-       AND instr(t.steps_json, 'AskUserQuestion') > 0
-     ORDER BY m.chat_jid, seq.sequence DESC`,
-  ).all(JSON.stringify(chatJids)) as QuestionTurnCandidate[];
+     WHERE seq.chat_jid = ?
+     ORDER BY seq.sequence DESC
+     LIMIT ?`,
+  ).iterate(chatJid, limit) as IterableIterator<QuestionHistoryRow>;
 }

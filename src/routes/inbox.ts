@@ -4,19 +4,37 @@
  */
 
 import { Hono } from 'hono';
-import type { Variables } from '../web-context.js';
+import { isHostExecutionGroup, type Variables } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
-import { canViewGroup } from '../guest-access.js';
+import { canViewHostGroup } from '../guest-access.js';
 import {
+  iterateQuestionHistory,
   listConversationAgentsByJids,
-  listQuestionTurnCandidates,
+  type QuestionHistoryRow,
 } from '../db.js';
-import { parseStoredSteps } from '../turn-steps.js';
 import { QUESTION_TOOL_NAME, type StepQuestion } from '../stream-steps.js';
+import {
+  resolveTurnTraceExposure,
+  type TurnTraceExposure,
+} from '../turn-trace.js';
+import { parseStoredSteps, viewSteps } from '../turn-steps.js';
 import type { AuthUser } from '../types.js';
 import { listVisibleGroupEntries } from './groups.js';
 
-const SESSION_JID_SEPARATOR = '#agent:';
+/**
+ * How far back a session is searched. Only a session that has gone on without
+ * a person for this long (an automation's) reaches it.
+ */
+const MAX_HISTORY_ROWS = 200;
+
+/** Inputs nobody typed as the session's next message. */
+const NOT_AN_ANSWER: ReadonlySet<string> = new Set([
+  'work_item_input',
+  'automation_prompt',
+  'scheduled_task_prompt',
+  // The echo of a /sw command, which runs beside the session.
+  'user_command',
+]);
 
 export interface PendingQuestionItem {
   chatJid: string;
@@ -45,49 +63,108 @@ function toPayloadQuestions(
   }));
 }
 
-/**
- * The unanswered AskUserQuestion of every session the user can see: per
- * session, the newest agent turn after the newest visible user input whose
- * steps carry a question (the last such step of that turn). A session whose
- * newest visible input is the user's own has nothing pending.
- */
-export function listPendingQuestions(user: AuthUser): PendingQuestionItem[] {
-  const workspaceJids = listVisibleGroupEntries(user)
-    .filter(
-      ([jid, group]) =>
-        jid.startsWith('web:') &&
-        canViewGroup({ id: user.id, role: user.role }, { ...group, jid }),
-    )
-    .map(([jid]) => jid);
-  const sessionJids = [
-    ...listConversationAgentsByJids(workspaceJids).entries(),
-  ].flatMap(([workspaceJid, sessions]) =>
-    sessions.map((s) => `${workspaceJid}${SESSION_JID_SEPARATOR}${s.id}`),
+/** An input a person sent, which is how a question gets its answer. */
+function isAnswer(row: QuestionHistoryRow): boolean {
+  return (
+    !row.is_from_me &&
+    row.sender !== '__system__' &&
+    !NOT_AN_ANSWER.has(row.source_kind ?? '') &&
+    // Recalled, or taken back from the queue: it was never answered.
+    row.delivery_status !== 'cancelled'
   );
+}
 
-  const found = new Map<string, PendingQuestionItem>();
-  for (const row of listQuestionTurnCandidates(sessionJids)) {
-    if (found.has(row.chat_jid)) continue; // rows are newest first per chat
-    const step = parseStoredSteps(row.steps_json)
-      .filter((s) => s.toolName === QUESTION_TOOL_NAME && !!s.questions?.length)
-      .pop();
+type OpenQuestion = Pick<
+  PendingQuestionItem,
+  'turnId' | 'toolUseId' | 'questions'
+> & { at: number };
+
+/**
+ * The question a session is waiting on, if any. AskUserQuestion has no answer
+ * channel: the next message a person sends is the answer, so a question is
+ * open until then. A reset forgets it, and stopping the turn that asked drops
+ * it. What the host sends the session itself (a worker's report, an
+ * automation's prompt) answers nothing.
+ */
+function findOpenQuestion(
+  chatJid: string,
+  exposure: TurnTraceExposure,
+): OpenQuestion | null {
+  const asked: OpenQuestion[] = [];
+  const doneTurns = new Set<string>();
+  // Rows come in ingest order, but a reply is stored when its turn ends and a
+  // held one moves to the end again: a message in front of it may have been
+  // sent after the question. So the two are compared by time.
+  let closedAt = -Infinity;
+  for (const row of iterateQuestionHistory(chatJid, MAX_HISTORY_ROWS)) {
+    if (row.is_reset || isAnswer(row)) {
+      const ranAt =
+        row.delivery_status === 'released' ? row.delivery_updated_at : null;
+      closedAt = Date.parse(ranAt ?? row.timestamp);
+      break;
+    }
+    if (!row.is_from_me || !row.turn_id || doneTurns.has(row.turn_id)) continue;
+    if (
+      row.source_kind === 'interrupt_partial' &&
+      row.finalization_reason === 'interrupted'
+    ) {
+      doneTurns.add(row.turn_id);
+      continue;
+    }
+    if (!row.steps_json) continue;
+    doneTurns.add(row.turn_id);
+    const step = viewSteps(parseStoredSteps(row.steps_json), exposure)
+      .filter((s) => s.toolName === QUESTION_TOOL_NAME && s.questions?.length)
+      .at(-1);
     if (!step?.questions) continue;
-    const cut = row.chat_jid.indexOf(SESSION_JID_SEPARATOR);
-    found.set(row.chat_jid, {
-      chatJid: row.chat_jid,
-      workspaceJid: row.chat_jid.slice(0, cut),
-      sessionId: row.chat_jid.slice(cut + SESSION_JID_SEPARATOR.length),
+    asked.push({
       turnId: row.turn_id,
       toolUseId: step.toolUseId ?? null,
       questions: toPayloadQuestions(step.questions),
-      askedAt: Number.isFinite(step.at)
-        ? new Date(step.at).toISOString()
-        : row.timestamp,
+      at: step.at,
     });
   }
-  return [...found.values()].sort((a, b) =>
-    a.askedAt < b.askedAt ? 1 : a.askedAt > b.askedAt ? -1 : 0,
+  return asked.find((question) => question.at > closedAt) ?? null;
+}
+
+/** The open question of every session the user can see, newest first. */
+export function listPendingQuestions(user: AuthUser): PendingQuestionItem[] {
+  // The rule of the turn-traces route, where the same steps can be read.
+  const workspaces = new Map(
+    listVisibleGroupEntries(user).filter(
+      ([jid, group]) =>
+        jid.startsWith('web:') &&
+        (!isHostExecutionGroup(group) ||
+          canViewHostGroup(user, { ...group, jid })),
+    ),
   );
+  const found: Array<{ at: number; item: PendingQuestionItem }> = [];
+  for (const [workspaceJid, sessions] of listConversationAgentsByJids([
+    ...workspaces.keys(),
+  ])) {
+    const exposure = resolveTurnTraceExposure(
+      workspaces.get(workspaceJid)!.folder,
+    );
+    for (const { id: sessionId } of sessions) {
+      const chatJid = `${workspaceJid}#agent:${sessionId}`;
+      const open = findOpenQuestion(chatJid, exposure);
+      if (!open) continue;
+      const { at, turnId, toolUseId, questions } = open;
+      found.push({
+        at,
+        item: {
+          chatJid,
+          workspaceJid,
+          sessionId,
+          turnId,
+          toolUseId,
+          questions,
+          askedAt: new Date(at).toISOString(),
+        },
+      });
+    }
+  }
+  return found.sort((a, b) => b.at - a.at).map(({ item }) => item);
 }
 
 const inboxRoutes = new Hono<{ Variables: Variables }>();

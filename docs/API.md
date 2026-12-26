@@ -943,12 +943,19 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 }
 ```
 
-「未回答」与客户端时间线的判定相同：取会话里最新一条可见的用户输入（排除
-`delivery_status` 为 `queued`、`promoting`、`cancelled`、`subsumed` 的输入），其后最新一条
-回合步骤里带问题的 Agent 回复，取该回合最后一个 AskUserQuestion 步骤。用户之后发过可见消息
-就不再列出。`toolUseId` 缺失时为 `null`；`askedAt` 取步骤开始时间。所有会话一次 SQL 读出
-（`message_ingest_sequences` 与 `turn_traces` 的索引），不按会话逐个查询。访客只看到已授权的
-工作区（`canViewGroup`）。
+AskUserQuestion 没有单独的作答通道，人发来的下一条消息就是回答，所以每个会话最多列一个问题：最近
+一个提问的回合里最后一次提问，且满足下面全部条件。
+
+- 提问之后没有人发过消息。还在队列里等待的消息也算已回答；被撤回或从队列里取消的不算，问题
+  重新列出。宿主写进会话的输入不是回答：派出任务的回报（`work_item_input`）、自动化的提示词
+  （`automation_prompt`）和 `/sw` 的回显（`user_command`）。
+- 提问之后会话没有重置过（`/clear`、`/fresh`、自动重置）。
+- 提问的那一轮没有在答复完成前被停止。
+- 工作区当前允许在过程里看到提问（与 `turn-traces` 相同）：主动模式的工作区不发送提问的内容，
+  不列出。
+
+问题在提问的那一轮结束、回复入库之后才会列出；每个会话只往回找最近 200 条消息。`toolUseId` 缺失时为
+`null`，`askedAt` 是提问的时间。访客只看到已授权的工作区，Host 工作区的规则同 `turn-traces`。
 
 ## Agent Profiles
 
