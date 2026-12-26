@@ -28,6 +28,7 @@ const { MessageBubble } = await import('./MessageBubble');
 let root: Root | null = null;
 
 afterEach(async () => {
+  storage.clear();
   if (root) await act(async () => root?.unmount());
   root = null;
   document.body.innerHTML = '';
@@ -142,11 +143,15 @@ describe('a picture sent with send_image', () => {
     expect(container.textContent).toContain('[图片: chart.png]');
   });
 
-  test('a received picture keeps the path it was saved under', async () => {
-    const container = await renderSent('[图片: downloads/a.png]', PICTURE, {
-      is_from_me: false,
-      sender: 'user-1',
-    });
-    expect(container.textContent).toContain('[图片: downloads/a.png]');
-  });
+  test.each(['chat', 'compact'] as const)(
+    'a received picture keeps the path it was saved under (%s)',
+    async (mode) => {
+      storage.set('happyclaw-display-mode:guest', mode);
+      const container = await renderSent('[图片: downloads/a.png]', PICTURE, {
+        is_from_me: false,
+        sender: 'user-1',
+      });
+      expect(container.textContent).toContain('[图片: downloads/a.png]');
+    },
+  );
 });
