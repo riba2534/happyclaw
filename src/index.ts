@@ -7277,7 +7277,7 @@ function registerGroup(jid: string, group: RegisteredGroup): void {
   }
 
   registeredGroups[jid] = group;
-  setRegisteredGroup(jid, group);
+  setRegisteredGroup(jid, group, { replaceContainerConfig: true });
 
   // A new Host workspace without a custom directory lives in the workspace
   // root; everything else (Container workspaces, IM chat rows sharing a

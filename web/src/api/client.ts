@@ -134,7 +134,11 @@ export const api = {
       body: body ? JSON.stringify(body) : undefined,
       ...(timeoutMs ? { timeoutMs } : {}),
     }),
-  delete: <T>(path: string) => apiFetch<T>(path, { method: 'DELETE' }),
+  delete: <T>(path: string, timeoutMs?: number) =>
+    apiFetch<T>(path, {
+      method: 'DELETE',
+      ...(timeoutMs ? { timeoutMs } : {}),
+    }),
   uploadFiles: async <T>(
     path: string,
     files: FileList,

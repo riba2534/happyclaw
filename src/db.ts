@@ -8874,7 +8874,18 @@ export function deleteChannelAccount(id: string, ownerUserId: string): boolean {
   })();
 }
 
-export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
+/**
+ * Insert a workspace or chat row, or overwrite every column of it except
+ * `container_config`. That one grants host directories, and most callers
+ * write back a row they read earlier (or the live cache's copy), which must
+ * not restore mounts an administrator has removed since. Whoever means to
+ * change it on an existing row passes `replaceContainerConfig`.
+ */
+export function setRegisteredGroup(
+  jid: string,
+  group: RegisteredGroup,
+  options: { replaceContainerConfig?: boolean } = {},
+): void {
   if (group.containerConfigError) {
     throw new Error(
       `Refusing to persist group with invalid container config: ${group.containerConfigError}`,
@@ -8896,7 +8907,8 @@ export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
          folder = excluded.folder,
          added_at = excluded.added_at,
          avatar_url = COALESCE(excluded.avatar_url, registered_groups.avatar_url),
-         container_config = excluded.container_config,
+         container_config = CASE WHEN ? THEN excluded.container_config
+           ELSE registered_groups.container_config END,
          execution_mode = excluded.execution_mode,
          custom_cwd = excluded.custom_cwd,
          init_source_path = excluded.init_source_path,
@@ -8957,6 +8969,7 @@ export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
       group.sender_allowlist != null
         ? JSON.stringify(group.sender_allowlist)
         : null,
+      options.replaceContainerConfig ? 1 : 0,
     );
     syncWorkspaceFromRegisteredGroup(jid, group);
     syncChannelMountFromRegisteredGroup(jid, group);

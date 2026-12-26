@@ -36,7 +36,11 @@ import {
 import { cn } from '@/lib/utils';
 import { confirmDialog } from '@/stores/confirm';
 import type { UserPublic } from '../../stores/auth';
-import { useUsersStore, type UserQuery } from '../../stores/users';
+import {
+  accountMayHaveChanged,
+  useUsersStore,
+  type UserQuery,
+} from '../../stores/users';
 import {
   CreateUserDialog,
   EditUserDialog,
@@ -182,6 +186,7 @@ export function UserListTab({
       await fetchUsers(query);
     } catch (err) {
       setError(errorMessageOr(err, '更新状态失败'));
+      if (accountMayHaveChanged(err)) await fetchUsers(query);
     }
   };
 
@@ -199,6 +204,7 @@ export function UserListTab({
       await fetchUsers(query);
     } catch (err) {
       setError(errorMessageOr(err, '删除失败'));
+      if (accountMayHaveChanged(err)) await fetchUsers(query);
     }
   };
 

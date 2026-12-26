@@ -26,7 +26,8 @@ const mocks = vi.hoisted(() => ({
   },
   confirmDialog: vi.fn(async () => true),
 }));
-vi.mock('../../stores/users', () => ({
+vi.mock('../../stores/users', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../stores/users')>()),
   useUsersStore: (select?: (store: typeof mocks.store) => unknown) =>
     select ? select(mocks.store) : mocks.store,
 }));
@@ -129,6 +130,31 @@ describe('UserListTab login factors', () => {
     expect(mocks.confirmDialog).toHaveBeenCalled();
     expect(mocks.store.revokeUserPasskeys).toHaveBeenCalledWith('bob');
     expect(setNotice).toHaveBeenCalledWith('已撤销 bob 的通行密钥');
+  });
+});
+
+describe('an account change that fails', () => {
+  test.each([
+    ['禁用', 503, true],
+    ['禁用', 408, true],
+    ['禁用', 400, false],
+    ['删除', 503, true],
+    ['删除', 403, false],
+  ])('%s answering %i reloads the list: %s', async (label, status, reloads) => {
+    const failure = { status, message: '账号已停用，但容器还没停下，可重试' };
+    mocks.store.updateUser.mockRejectedValueOnce(failure);
+    mocks.store.deleteUser.mockRejectedValueOnce(failure);
+    mocks.store.fetchUsers.mockClear();
+    setError.mockClear();
+    await openMenu('Bob 的操作');
+    const item = [
+      ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+    ].find((element) => element.textContent === label)!;
+    await act(async () => item.click());
+    expect(setError).toHaveBeenCalledWith(failure.message);
+    expect(mocks.store.fetchUsers).toHaveBeenCalledTimes(reloads ? 1 : 0);
+    mocks.store.updateUser.mockReset();
+    mocks.store.deleteUser.mockReset();
   });
 });
 
