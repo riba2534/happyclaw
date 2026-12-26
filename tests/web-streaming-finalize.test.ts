@@ -1491,6 +1491,28 @@ describe("a proactive turn's reply", () => {
     expect(steps.filter((step) => step.kind === 'tool')).toHaveLength(1);
   });
 
+  it('keeps the panel when the turn hands over a file along the way', () => {
+    proactive('activity');
+    useChatStore.getState().handleRunStarted(SESSION_JID, 'run-a');
+    reason();
+    tool('tool-1');
+    useChatStore.getState().handleWsNewMessage(
+      JID,
+      finalMessage('file-1', '[文件: report.pdf]', {
+        source_kind: 'sdk_send_message',
+        turn_id: 'input-1',
+        attachments: JSON.stringify([
+          { type: 'file', path: 'report.pdf', name: 'report.pdf', size: 1 },
+        ]),
+      }),
+      SESSION,
+    );
+    const state = useChatStore.getState();
+    expect(state.agentMessages[SESSION]?.map((m) => m.id)).toContain('file-1');
+    expect(state.activeRuns[SESSION_JID]?.answered).toBeUndefined();
+    expect(visibleWork()).toBe(true);
+  });
+
   it("leaves the panel of the next input alone when an older turn's reply lands", () => {
     proactive('activity');
     useChatStore.getState().handleRunStarted(SESSION_JID, 'run-a');

@@ -2788,7 +2788,6 @@ function inputCameFromIm(
 ): boolean {
   return (
     activeTurnOutputs.sourceOf(scopeKey, inputTurnId) === 'im' ||
-    !!activeTurnOutputs.heldImRouteOf(scopeKey, inputTurnId) ||
     !!resolveInputChannelReplySource(
       getAgentBuilderInputMessage(logicalChatJid, inputTurnId)?.source_jid,
     )
@@ -8414,6 +8413,19 @@ function startIpcWatcher(): void {
                 sourceGroupEntry,
                 targetGroup,
               );
+              // A quiet automation run speaks in the Web only, until it
+              // escalates: then it speaks on the route it held back, like any
+              // IM turn, but without an Outbox, having no channel Turn there.
+              const heldImRoute =
+                typeof data.inputTurnId === 'string' && data.inputTurnId
+                  ? activeTurnOutputs.heldImRouteOf(
+                      channelTurnScope(sourceGroup, ipcAgentId),
+                      data.inputTurnId,
+                    )
+                  : undefined;
+              const openHeldRoute = heldImRoute?.open
+                ? heldImRoute.routeJid
+                : null;
               const hostOutputRoute = routeHostIpcOutput(
                 {
                   sourceGroup,
@@ -8425,18 +8437,21 @@ function startIpcWatcher(): void {
                   interactionMode: ipcInteractionMode,
                   // The channel the input came from, recorded when its turn
                   // was bound, and whether its own reply route is still open.
-                  turnSource:
-                    typeof data.inputTurnId === 'string' && data.inputTurnId
+                  turnSource: openHeldRoute
+                    ? 'im'
+                    : typeof data.inputTurnId === 'string' && data.inputTurnId
                       ? activeTurnOutputs.sourceOf(
                           channelTurnScope(sourceGroup, ipcAgentId),
                           data.inputTurnId,
                         )
                       : undefined,
-                  imRouteAvailable: !!resolveImRoute({
-                    inputTurnId: data.inputTurnId,
-                    ipcAgentId,
-                    sourceGroup,
-                  }),
+                  imRouteAvailable:
+                    !!openHeldRoute ||
+                    !!resolveImRoute({
+                      inputTurnId: data.inputTurnId,
+                      ipcAgentId,
+                      sourceGroup,
+                    }),
                 },
                 activeTurnOutputs,
               );
@@ -8523,11 +8538,13 @@ function startIpcWatcher(): void {
                 // DB/Web stores markdown extracted from a Feishu card; the
                 // connector receives the original JSON/text payload.
                 {
-                  const ipcImRoute = resolveImRoute({
-                    inputTurnId: data.inputTurnId,
-                    ipcAgentId,
-                    sourceGroup,
-                  });
+                  const ipcImRoute =
+                    openHeldRoute ??
+                    resolveImRoute({
+                      inputTurnId: data.inputTurnId,
+                      ipcAgentId,
+                      sourceGroup,
+                    });
                   if (ipcImRoute) {
                     if (
                       typeof data.inputTurnId !== 'string' ||
@@ -8581,12 +8598,14 @@ function startIpcWatcher(): void {
                             sourceGroup,
                             ipcAgentId,
                           ),
-                          channelOutboxRefForInput(
-                            messageScopeKey,
-                            ipcImRoute,
-                            data.inputTurnId,
-                            `ipc-message:${messageRequestId ?? file}`,
-                          ),
+                          openHeldRoute
+                            ? undefined
+                            : channelOutboxRefForInput(
+                                messageScopeKey,
+                                ipcImRoute,
+                                data.inputTurnId,
+                                `ipc-message:${messageRequestId ?? file}`,
+                              ),
                           usesNativeMessagePresentation(ipcInteractionMode)
                             ? { presentation: 'native' }
                             : undefined,
@@ -8648,6 +8667,7 @@ function startIpcWatcher(): void {
                       }
                     }
                   } else if (
+                    !heldImRoute &&
                     inputCameFromIm(
                       channelTurnScope(sourceGroup, ipcAgentId),
                       effectiveChatJid,
@@ -8672,7 +8692,8 @@ function startIpcWatcher(): void {
                       'Suppressed IPC send_message: native-owned session has no resolvable route',
                     );
                   } else {
-                    // A genuinely Web-only logical session is delivered by
+                    // A genuinely Web-only logical session, or a quiet run
+                    // that has not escalated, is delivered by
                     // durable persistence/broadcast below; it has no native
                     // provider side effect to acknowledge first.
                     messageDelivered = true;
@@ -8859,7 +8880,9 @@ function startIpcWatcher(): void {
                     );
                   }
                 }
-                if (messageDelivered) {
+                // What a quiet run said in the Web only still has to reach its
+                // chat when a retry of the run escalates before repeating it.
+                if (messageDelivered && !(webOnlyInput && heldImRoute)) {
                   recordSuccessfulIpcSend(sourceGroup, data.chatJid, data.text);
                 }
                 logger.info(

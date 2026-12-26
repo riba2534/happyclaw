@@ -1790,6 +1790,8 @@ export function proactiveTurnQuiet(
  * the model once more to decide it is done); new work brings it back
  * (`hasVisibleWork`). Nothing of the process moves onto the reply here: the
  * server hangs the turn's process on its last reply, at the owner's level.
+ * A picture or file (send_image, send_file) is handed over along the way, not
+ * the reply: clearing the panel for it would drop the progress shown so far.
  */
 function proactiveReplyLanded(
   s: ChatState,
@@ -1798,8 +1800,9 @@ function proactiveReplyLanded(
   utterance: Message,
 ): boolean {
   if (
-    utterance.finalization_reason &&
-    utterance.finalization_reason !== 'completed'
+    utterance.attachments ||
+    (utterance.finalization_reason &&
+      utterance.finalization_reason !== 'completed')
   ) {
     return false;
   }
