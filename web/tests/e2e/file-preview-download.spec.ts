@@ -121,4 +121,19 @@ test.describe('file preview and direct download E2E', () => {
     );
     await expect(page.getByRole('dialog')).toHaveCount(0);
   });
+
+  test('system back closes the open preview and stays in the chat', async ({
+    page,
+  }) => {
+    await page.goto(HARNESS);
+    const url = page.url();
+    for (const name of ['2026-Q4-复盘.md', 'Q4-指标汇总表.xlsx']) {
+      await page.getByRole('link', { name }).click();
+      await expect(page.getByRole('dialog', { name })).toBeVisible();
+      await page.goBack();
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+      expect(page.url()).toBe(url);
+      await expect(page.locator('[data-hc-chat-view]')).toBeVisible();
+    }
+  });
 });

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { Message } from '../../stores/chat';
 import { findButton } from '../settings/test-helpers';
-import { emulatePointer } from '../ui/overlay-test-utils';
+import { emulatePointer, flushHistory } from '../ui/overlay-test-utils';
 import {
   PNG,
   captureDownloads,
@@ -102,6 +102,23 @@ afterEach(async () => {
   fetchMock.mockReset();
   toastError.mockReset();
   unstubShare();
+});
+
+describe('ImageLightbox and system back', () => {
+  test('back on a phone closes the viewer once and leaves no entry behind', async () => {
+    emulatePointer('phone');
+    window.history.replaceState({ key: 'chat' }, '', '/chat');
+    const onClose = vi.fn();
+    await render(
+      <ImageLightbox images={['/a.png']} initialIndex={0} onClose={onClose} />,
+    );
+    await act(async () => window.history.back());
+    // Past the 300ms close animation, during which it stays mounted.
+    await flushHistory(act);
+    await flushHistory(act);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(window.history.state).toEqual({ key: 'chat' });
+  });
 });
 
 describe('ImageLightbox save', () => {

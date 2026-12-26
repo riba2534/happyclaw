@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import {
   classifyFilePreview,
+  clipSource,
   formatJsonPretty,
   highlightLanguageForFile,
   parseDelimitedTable,
@@ -57,6 +58,28 @@ describe('parseDelimitedTable', () => {
     ]);
     expect(table.truncated).toBe(true);
     expect(table.totalRows).toBe(3);
+  });
+});
+
+describe('clipSource', () => {
+  test('leaves a text within the limits alone', () => {
+    const text = Array.from({ length: 5_000 }, (_, i) => `line ${i}`).join(
+      '\n',
+    );
+    expect(clipSource(text)).toEqual({ text });
+    expect(clipSource('')).toEqual({ text: '' });
+  });
+
+  test('shows the first lines of a long text and says how many there are', () => {
+    const clipped = clipSource('a,b\n'.repeat(260_000));
+    expect(clipped.text.split('\n')).toHaveLength(5_000);
+    expect(clipped.notice).toContain('前 5000 行（共 260001 行）');
+  });
+
+  test('cuts a text that is one huge line', () => {
+    const clipped = clipSource('x'.repeat(2_000_000));
+    expect(clipped.text).toHaveLength(500_000);
+    expect(clipped.notice).toContain('前 500000 个字符（共 2000000 个）');
   });
 });
 

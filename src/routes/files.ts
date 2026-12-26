@@ -97,6 +97,7 @@ const MIME_MAP: Record<string, string> = {
   svg: 'image/svg+xml',
   webp: 'image/webp',
   bmp: 'image/bmp',
+  avif: 'image/avif',
   ico: 'image/x-icon',
   // 文本和代码
   txt: 'text/plain',
@@ -160,7 +161,8 @@ const MIME_MAP: Record<string, string> = {
   '7z': 'application/x-7z-compressed',
 };
 
-// 文本文件扩展名（用于编辑端点判断）
+// 文本文件扩展名（读取和编辑端点判断）；前端按文本预览的扩展名
+// （web/src/lib/file-preview.ts）都要在这里
 const TEXT_EXTENSIONS = new Set([
   'txt',
   'md',
@@ -216,6 +218,14 @@ const TEXT_EXTENSIONS = new Set([
   'properties',
   'gradle',
   'tex',
+  'cc',
+  'cxx',
+  'hpp',
+  'cs',
+  'htm',
+  'markdown',
+  'dockerfile',
+  'makefile',
 ]);
 
 // 不安全的扩展名（HTML/SVG 有 XSS 风险，压缩包不可预览）
@@ -1117,7 +1127,13 @@ fileRoutes.get('/:jid/files/content/:path', authMiddleware, (c) => {
 
     // 限制文件大小（10MB）
     if (stats.size > 10 * 1024 * 1024) {
-      return c.json({ error: 'File too large to read (max 10MB)' }, 400);
+      return c.json(
+        {
+          error: 'File too large to read (max 10MB)',
+          code: 'FILE_TOO_LARGE',
+        },
+        413,
+      );
     }
 
     const content = fs.readFileSync(absolutePath, 'utf-8');

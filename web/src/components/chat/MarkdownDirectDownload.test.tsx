@@ -150,6 +150,58 @@ describe('MarkdownLink direct download button & enhanced preview', () => {
     expect(document.body.querySelector('[data-hc-csv-preview]')).toBeNull();
   });
 
+  const openLink = async (markdown: string): Promise<Element> => {
+    await renderMarkdown(markdown);
+    await act(async () => {
+      container!
+        .querySelector('a')!
+        .dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true }),
+        );
+    });
+    return document.body.querySelector('[role="dialog"]')!;
+  };
+
+  test.each(['exports/huge.csv', 'exports/huge.svg'])(
+    'a file over the size limit (%s) offers the download and is not read another way',
+    async (filePath) => {
+      fetchMock.mockResolvedValue({
+        ok: false,
+        status: 413,
+        json: async () => ({ code: 'FILE_TOO_LARGE' }),
+      });
+      const dialog = await openLink(`[导出](${filePath})`);
+      expect(dialog.textContent).toContain('文件超过 10 MB');
+      expect(dialog.textContent).toContain('下载原文件');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(String(fetchMock.mock.calls[0][0])).toContain('/files/content/');
+    },
+  );
+
+  test('a type the server does not read as text is not fetched from preview', async () => {
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({ error: 'File type not supported' }),
+    });
+    const dialog = await openLink('[笔记](notes/a.txt)');
+    expect(dialog.textContent).toContain('暂不支持在线文本预览');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test('a long log shows its start and says so', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ content: 'entry\n'.repeat(20_000) }),
+    });
+    const dialog = await openLink('[日志](run/server.log)');
+    expect(dialog.textContent).toContain('已显示前 5000 行（共 20001 行）');
+    expect(dialog.querySelector('pre')?.textContent?.split('\n')).toHaveLength(
+      5_000,
+    );
+  });
+
   test('clicking a workspace JSON link pretty-prints by default', async () => {
     fetchMock.mockResolvedValue({
       ok: true,

@@ -92,6 +92,15 @@ const CODE_EXT_TO_LANG: Record<string, string> = {
 
 const PLAIN_TEXT_EXTS = new Set(['txt', 'log']);
 
+/** Read as text for the preview; `/files/content/` must serve each of them. */
+export const TEXT_PREVIEW_EXTENSIONS: readonly string[] = [
+  ...MARKDOWN_EXTS,
+  ...CSV_EXTS,
+  ...Object.keys(CODE_EXT_TO_LANG),
+  ...PLAIN_TEXT_EXTS,
+  'svg',
+];
+
 function fileExtension(name: string): string {
   const dot = name.lastIndexOf('.');
   if (dot <= 0 || dot === name.length - 1) return '';
@@ -215,6 +224,39 @@ export function parseDelimitedTable(
     truncated,
     totalRows: allBody.length,
   };
+}
+
+const MAX_SOURCE_LINES = 5_000;
+const MAX_SOURCE_CHARS = 500_000;
+
+/**
+ * The start of a text the source view lays out, and what to say when that is
+ * not all of it. The character limit covers files that are one huge line.
+ */
+export function clipSource(content: string): { text: string; notice?: string } {
+  let totalLines = 1;
+  let end = content.length;
+  for (
+    let index = content.indexOf('\n');
+    index !== -1;
+    index = content.indexOf('\n', index + 1)
+  ) {
+    if (totalLines === MAX_SOURCE_LINES) end = index;
+    totalLines += 1;
+  }
+  if (end > MAX_SOURCE_CHARS) {
+    return {
+      text: content.slice(0, MAX_SOURCE_CHARS),
+      notice: `已显示前 ${MAX_SOURCE_CHARS} 个字符（共 ${content.length} 个），完整内容请下载原文件。`,
+    };
+  }
+  if (end < content.length) {
+    return {
+      text: content.slice(0, end),
+      notice: `已显示前 ${MAX_SOURCE_LINES} 行（共 ${totalLines} 行），完整内容请下载原文件。`,
+    };
+  }
+  return { text: content };
 }
 
 const MAX_PRETTY_JSON_CHARS = 512 * 1024;

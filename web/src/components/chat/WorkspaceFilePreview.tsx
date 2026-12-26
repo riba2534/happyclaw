@@ -25,6 +25,7 @@ import { useFileStore, type FileEntry } from '../../stores/files';
 import { workspaceJidOf } from '../../lib/session-jid';
 import {
   classifyFilePreview,
+  clipSource,
   fileFormatBadge,
   formatJsonPretty,
   highlightLanguageForFile,
@@ -98,57 +99,34 @@ function buildContentUrl(
   );
 }
 
+/** What the preview says, above its download button, when there is no text. */
+const TEXT_PREVIEW_ERRORS: Record<number, string> = {
+  403: '没有权限查看此文件',
+  404: '文件不存在或已被移除',
+  413: '文件超过 10 MB，无法在线预览，请下载后查看',
+};
+
 /**
- * Fetch text content for preview: prefers the structured `/files/content/`
- * JSON endpoint and falls back to `/files/preview/` plain text when a file has
- * an extension outside TEXT_EXTENSIONS or in lightweight preview mocks.
+ * A file's text from `/files/content/`, which caps the size. There is no
+ * falling back to `/files/preview/`: it streams a file of any size.
  */
 async function fetchTextForPreview(
   baseJid: string,
   filePath: string,
-  previewUrl: string,
   agentId: string | undefined,
   signal: AbortSignal,
 ): Promise<string> {
-  const contentUrl = buildContentUrl(baseJid, filePath, agentId);
-  const contentRes = await fetch(contentUrl, {
+  const res = await fetch(buildContentUrl(baseJid, filePath, agentId), {
     credentials: 'include',
     signal,
   });
-  if (contentRes.ok) {
-    const data = (await contentRes.json()) as { content?: unknown };
+  if (res.ok) {
+    const data = (await res.json()) as { content?: unknown };
     if (typeof data.content === 'string') return data.content;
   }
-
-  // Fallback to `/files/preview/` when `/files/content/` does not support the
-  // extension (400) or is not mocked (404).
-  if (contentRes.status === 400 || contentRes.status === 404) {
-    const previewRes = await fetch(previewUrl, {
-      credentials: 'include',
-      signal,
-    });
-    if (previewRes.ok) {
-      const ct = (previewRes.headers.get('content-type') || '').toLowerCase();
-      if (
-        !ct ||
-        ct.startsWith('text/') ||
-        ct.includes('json') ||
-        ct.includes('xml') ||
-        ct.includes('javascript') ||
-        ct.includes('yaml')
-      ) {
-        return await previewRes.text();
-      }
-    }
-  }
-
-  if (contentRes.status === 404) {
-    throw new Error('文件不存在或已被移除');
-  }
-  if (contentRes.status === 403) {
-    throw new Error('没有权限查看此文件');
-  }
-  throw new Error('此文件暂不支持在线文本预览');
+  throw new Error(
+    TEXT_PREVIEW_ERRORS[res.status] ?? '此文件暂不支持在线文本预览',
+  );
 }
 
 function CsvTablePreview({ raw, tsv }: { raw: string; tsv: boolean }) {
@@ -220,7 +198,6 @@ function RichTextFilePreview({
   filePath,
   fileName,
   kind,
-  previewUrl,
   agentId,
   onClose,
   onDownload,
@@ -229,7 +206,6 @@ function RichTextFilePreview({
   filePath: string;
   fileName: string;
   kind: Extract<FilePreviewKind, 'markdown' | 'csv' | 'json' | 'code' | 'text'>;
-  previewUrl: string;
   agentId?: string;
   onClose: () => void;
   onDownload: () => void;
@@ -251,13 +227,7 @@ function RichTextFilePreview({
     setContent(null);
     setViewMode('rich');
 
-    fetchTextForPreview(
-      baseJid,
-      filePath,
-      previewUrl,
-      agentId,
-      controller.signal,
-    )
+    fetchTextForPreview(baseJid, filePath, agentId, controller.signal)
       .then((text) => {
         if (!controller.signal.aborted) {
           setContent(text);
@@ -271,7 +241,7 @@ function RichTextFilePreview({
       });
 
     return () => controller.abort();
-  }, [baseJid, filePath, previewUrl, agentId]);
+  }, [baseJid, filePath, agentId]);
 
   const jsonResult = useMemo(
     () =>
@@ -295,6 +265,9 @@ function RichTextFilePreview({
     kind === 'json' && viewMode === 'rich' && jsonResult?.valid
       ? jsonResult.formatted
       : (content ?? '');
+  const showsSource =
+    viewMode === 'raw' || (kind !== 'markdown' && kind !== 'csv');
+  const source = useMemo(() => clipSource(displayedText), [displayedText]);
 
   const handleCopy = async () => {
     if (content === null) return;
@@ -401,6 +374,11 @@ function RichTextFilePreview({
             data-testid="workspace-file-preview-scroll"
             className="hc-scroll-pane h-full overflow-auto p-4 sm:p-5"
           >
+            {showsSource && source.notice && (
+              <p className="mb-3 text-caption text-muted-foreground">
+                {source.notice}
+              </p>
+            )}
             {loading ? (
               <div className="flex h-full items-center justify-center gap-2 text-body text-muted-foreground">
                 <Loader2 className="size-5 animate-spin" aria-hidden="true" />
@@ -436,19 +414,16 @@ function RichTextFilePreview({
               </div>
             ) : kind === 'csv' && viewMode === 'rich' ? (
               <CsvTablePreview raw={content ?? ''} tsv={isTsvFile(fileName)} />
-            ) : kind === 'code' ||
-              kind === 'json' ||
-              (kind === 'markdown' && viewMode === 'raw') ||
-              (kind === 'csv' && viewMode === 'raw') ? (
+            ) : kind !== 'text' ? (
               <Suspense
                 fallback={
-                  <pre className="font-mono text-[13px] leading-5 whitespace-pre text-foreground">
-                    {displayedText}
+                  <pre className="font-mono text-label whitespace-pre text-foreground">
+                    {source.text}
                   </pre>
                 }
               >
                 <HighlightedCodeBlock
-                  content={displayedText}
+                  content={source.text}
                   language={
                     kind === 'markdown'
                       ? 'markdown'
@@ -463,7 +438,7 @@ function RichTextFilePreview({
                 data-preview-select-root
                 className="font-mono text-body break-words whitespace-pre-wrap text-foreground"
               >
-                {content}
+                {source.text}
               </pre>
             )}
           </div>
@@ -483,7 +458,6 @@ function SvgFilePreview({
   baseJid,
   filePath,
   fileName,
-  previewUrl,
   agentId,
   onClose,
   onDownload,
@@ -491,23 +465,16 @@ function SvgFilePreview({
   baseJid: string;
   filePath: string;
   fileName: string;
-  previewUrl: string;
   agentId?: string;
   onClose: () => void;
   onDownload: () => void;
 }) {
   const [svgDataUrl, setSvgDataUrl] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
-    fetchTextForPreview(
-      baseJid,
-      filePath,
-      previewUrl,
-      agentId,
-      controller.signal,
-    )
+    fetchTextForPreview(baseJid, filePath, agentId, controller.signal)
       .then((text) => {
         if (!controller.signal.aborted) {
           setSvgDataUrl(
@@ -515,11 +482,12 @@ function SvgFilePreview({
           );
         }
       })
-      .catch(() => {
-        if (!controller.signal.aborted) setFailed(true);
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : 'SVG 预览加载失败');
       });
     return () => controller.abort();
-  }, [baseJid, filePath, previewUrl, agentId]);
+  }, [baseJid, filePath, agentId]);
 
   if (svgDataUrl) {
     return (
@@ -552,13 +520,13 @@ function SvgFilePreview({
         className="flex w-[min(90vw,22rem)] flex-col items-center gap-3 rounded-xl bg-surface-raised p-6 text-center"
         onClick={(e) => e.stopPropagation()}
       >
-        {failed ? (
+        {error ? (
           <>
             <AlertCircle
               className="size-8 text-faint-foreground"
               aria-hidden="true"
             />
-            <p className="text-body text-foreground">SVG 预览加载失败</p>
+            <p className="text-body text-foreground">{error}</p>
             <Button type="button" onClick={onDownload}>
               <Download className="size-4" aria-hidden="true" />
               下载原文件
@@ -635,7 +603,6 @@ export function WorkspaceFilePreview({
           baseJid={baseJid}
           filePath={filePath}
           fileName={fileName}
-          previewUrl={previewUrl}
           agentId={effectiveAgentId}
           onClose={onClose}
           onDownload={handleDownload}
@@ -773,7 +740,6 @@ export function WorkspaceFilePreview({
         filePath={filePath}
         fileName={fileName}
         kind={kind}
-        previewUrl={previewUrl}
         agentId={effectiveAgentId}
         onClose={onClose}
         onDownload={handleDownload}
