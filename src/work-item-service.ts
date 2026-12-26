@@ -108,6 +108,7 @@ import {
   laneJidOf,
   queueTeamReply,
 } from './work-item-runtime.js';
+import { getUsageLimitWait } from './runtime-state-store.js';
 import type { TeamMountView, WorkItemDetail } from './work-items.js';
 import {
   admitMessage,
@@ -140,6 +141,7 @@ import {
   type WorkDecision,
   type WorkDecisionKind,
   type WorkDelegateResult,
+  type WorkFollowupResult,
   type WorkItem,
   type WorkItemStatus,
   type WorkIpcType,
@@ -2222,7 +2224,7 @@ const WORKER_GONE_REPORT = 'Worker 会话已不存在，任务没有完成。';
 const WORKER_NO_RESULT_REPORT = 'Worker 结束了这一轮，但没有交回结果。';
 const WORKER_NUDGE_TEXT =
   '你这一轮结束了，但没有用 work_report 交回结果。请现在调用 work_report：做完了交 ready（附结果摘要和产物位置），做不下去交 failed（写明原因和已完成的部分），需要用户决定交 blocked。还有工作没做完就继续做，做完再交。';
-/** The longest excerpt of a worker's last words in its failure report. */
+/** The longest excerpt of a worker's last words in a turn without a report. */
 const WORKER_FINAL_EXCERPT_CHARS = 500;
 
 /** The id of an item's one reminder to hand back a result. */
@@ -2516,6 +2518,17 @@ async function handleWorkDelegate(
   });
 }
 
+/** The workspace's owner while the billing gate lets their sessions run. */
+function billableOwner(workspace: RegisteredGroup | undefined) {
+  const owner = workspace?.created_by
+    ? getUserById(workspace.created_by)
+    : undefined;
+  return owner?.status === 'active' &&
+    checkBillingAccessFresh(owner.id, owner.role).allowed
+    ? owner
+    : undefined;
+}
+
 async function delegate(
   lane: DelegatingLane,
   request: ReturnType<typeof parseDelegateRequest>,
@@ -2530,16 +2543,8 @@ async function delegate(
     fail(DELEGATION_ERRORS.limit);
   }
   // The billing gate every run of the owner passes.
-  const owner = lane.workspace.created_by
-    ? getUserById(lane.workspace.created_by)
-    : undefined;
-  if (
-    !owner ||
-    owner.status !== 'active' ||
-    !checkBillingAccessFresh(owner.id, owner.role).allowed
-  ) {
-    fail(DELEGATION_ERRORS.billing);
-  }
+  const owner = billableOwner(lane.workspace);
+  if (!owner) fail(DELEGATION_ERRORS.billing);
   // A model named for the Worker is checked before anything is made.
   let modelChoice: SessionModelChoice | null = null;
   if (request.model || request.effort) {
@@ -2717,7 +2722,7 @@ function handleWorkStop(
 function handleWorkFollowup(
   caller: WorkIpcCaller,
   payload: Record<string, unknown>,
-): Record<string, never> {
+): WorkFollowupResult {
   const item = requireOpenDelegatedItem(caller, payload);
   const message = requireText(
     payload.message,
@@ -2745,7 +2750,7 @@ function handleWorkFollowup(
             : {}),
         })
       : item;
-  injectTeamInput({
+  const admitted = injectTeamInput({
     workspaceJid: item.workspaceJid,
     agentId: item.agentId,
     messageId: `work-followup-${item.id}-${eventId}`,
@@ -2762,7 +2767,11 @@ function handleWorkFollowup(
     ...(steer ? { mode: 'steer' as const } : {}),
   });
   broadcast(updated);
-  return {};
+  // A worker waiting out a usage limit takes no input until the reset.
+  const waiting =
+    getUsageLimitWait(laneJidOf(item.workspaceJid, item.agentId))?.state ===
+    'waiting';
+  return { delivery: waiting ? 'waiting' : (admitted ?? 'queued') };
 }
 
 /**
@@ -2883,8 +2892,18 @@ function stopDelegatedItem(
   };
 }
 
-/** End a delegated item failed, and tell its delegating session why. */
-function failDelegatedItem(item: WorkItem, text: string): void {
+/**
+ * End a delegated item failed, and tell its delegating session why, with
+ * what its worker said when it was reminded to report: the result it never
+ * handed back is often there.
+ */
+function failDelegatedItem(item: WorkItem, reason: string): void {
+  const reminded = listWorkEvents(item.id, 1000).find(
+    (event) => event.kind === 'reminder',
+  )?.text;
+  const text = reminded
+    ? `${reason}\n\n提醒它交回结果之前，${reminded}`
+    : reason;
   const failed = endItem(item, 'failed', { attention: null });
   const eventId = recordWorkEvent({
     workItemId: item.id,
@@ -2900,10 +2919,12 @@ function failDelegatedItem(item: WorkItem, text: string): void {
 /**
  * A delegated worker's run ended without handing back a result.
  * `failure` null: its turn finished and nothing else waits for it, yet the
- * item is open and not waiting on a question (`blocked` is a result). A
- * string: the run failed for good (retries exhausted, a failure no replay
- * fixes, billing), and why. The item fails and its delegating session hears
- * so; a team worker, or an item already settled, is left alone.
+ * item is open and not waiting on a question (`blocked` is a result). The
+ * worker is reminded once; the next such turn fails the item. A string: the
+ * run failed for good (retries exhausted, a failure no replay fixes,
+ * billing), and why; the item fails at once. Its delegating session hears of
+ * a failure, with `finalText`, the turn's last words. A team worker, or an
+ * item already settled, is left alone.
  */
 export function failDelegatedWorkerRun(
   agentId: string,
@@ -2916,17 +2937,22 @@ export function failDelegatedWorkerRun(
   // A turn that ended without a report is usually a model that closed with
   // plain text: remind it once (the message id keeps it once, restarts too)
   // before the item fails.
-  if (failure === null && nudgeDelegatedWorker(item)) return;
+  const lastWords = lastWordsOf(options.finalText);
+  if (failure === null && nudgeDelegatedWorker(item, lastWords)) return;
   failDelegatedItem(
     item,
     failure === null
-      ? withFinalExcerpt(WORKER_NO_RESULT_REPORT, options.finalText)
+      ? `${WORKER_NO_RESULT_REPORT}${lastWords}`
       : `Worker 运行失败：${briefReason(failure)}`,
   );
 }
 
-/** Remind a worker to report; false when it was reminded already. */
-function nudgeDelegatedWorker(item: WorkItem): boolean {
+/**
+ * Remind a worker to report, keeping what it said instead. False when it was
+ * reminded already, or the billing gate would refuse the turn.
+ */
+function nudgeDelegatedWorker(item: WorkItem, lastWords: string): boolean {
+  if (!billableOwner(getRegisteredGroup(item.workspaceJid))) return false;
   const injected = injectTeamInput({
     workspaceJid: item.workspaceJid,
     agentId: item.agentId,
@@ -2942,27 +2968,22 @@ function nudgeDelegatedWorker(item: WorkItem): boolean {
       facts: { workItemId: item.id },
     },
   });
-  if (injected) {
-    recordWorkEvent({
-      workItemId: item.id,
-      kind: 'input',
-      text: WORKER_NUDGE_TEXT,
-      now: now(),
-    });
-  }
-  return injected;
+  if (!injected) return false;
+  recordWorkEvent({
+    workItemId: item.id,
+    kind: 'reminder',
+    text: lastWords,
+    now: now(),
+  });
+  return true;
 }
 
-/** The no-result report, with the worker's last words when it left some. */
-function withFinalExcerpt(report: string, finalText?: string | null): string {
-  const text = finalText?.trim();
-  if (!text) return report;
-  const chars = [...text];
-  const excerpt =
-    chars.length > WORKER_FINAL_EXCERPT_CHARS
-      ? `…${chars.slice(-WORKER_FINAL_EXCERPT_CHARS).join('')}`
-      : text;
-  return `${report}它最后说：\n${excerpt}`;
+/** A turn's final text as a report quotes it: its end; empty without any. */
+function lastWordsOf(finalText: string | null | undefined): string {
+  const chars = [...(finalText?.trim() ?? '')];
+  if (chars.length === 0) return '';
+  const excerpt = chars.slice(-WORKER_FINAL_EXCERPT_CHARS).join('');
+  return `它最后说：\n${chars.length > WORKER_FINAL_EXCERPT_CHARS ? '…' : ''}${excerpt}`;
 }
 
 /** The first line of an error, at most 200 characters. */

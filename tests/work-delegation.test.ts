@@ -76,6 +76,7 @@ const gate = await import('../src/team-gate.js');
 const replySource = await import('../src/channel-reply-source.js');
 const sessions = await import('../src/session-factory.js');
 const webContext = await import('../src/web-context.js');
+const stateStore = await import('../src/runtime-state-store.js');
 const containerRunner = await import('../src/container-runner.js');
 const worktreeStore = await import('../src/session-worktree-store.js');
 
@@ -100,6 +101,8 @@ const broadcasts: string[] = [];
 const laneMessages: { laneJid: string; text: string; id: string }[] = [];
 const wake = vi.fn();
 const admitModes: (string | undefined)[] = [];
+/** How the lane takes the next inputs. */
+let admission: 'started' | 'queued' | 'steered' = 'started';
 /** Every admission throws: a delegation fails half way. */
 let failAdmissions = false;
 /** Runs once, as the next session is created. */
@@ -110,7 +113,7 @@ function installHooks(): void {
     admitInput: (input) => {
       if (failAdmissions) throw new Error('queue unavailable');
       admitModes.push(input.mode);
-      return 'started';
+      return admission;
     },
     wake,
     broadcastNewMessage: vi.fn(),
@@ -311,6 +314,7 @@ beforeEach(() => {
   laneMessages.length = 0;
   billingAllowed = true;
   failAdmissions = false;
+  admission = 'started';
   db.setWorkspaceWorkMode(FOLDER, 'multi');
   createSessionWorktree.mockClear();
   wake.mockClear();
@@ -1128,7 +1132,7 @@ describe('work_stop and work_followup', () => {
         item: item.id,
         message: '一万以内',
       }),
-    ).toEqual({ ok: true, data: {} });
+    ).toEqual({ ok: true, data: { delivery: 'started' } });
     expect(store.getWorkItem(item.id)).toMatchObject({
       attention: null,
       lastReport: 'progress',
@@ -1160,6 +1164,7 @@ describe('work_stop and work_followup', () => {
       }),
     ).toEqual({ ok: false, error: 'message is limited to 4000 characters.' });
     admitModes.length = 0;
+    admission = 'steered';
     expect(
       await service.handleWorkIpc(callerOf(MAIN), {
         type: 'work_followup',
@@ -1167,8 +1172,27 @@ describe('work_stop and work_followup', () => {
         message: '改方向',
         steer: true,
       }),
-    ).toEqual({ ok: true, data: {} });
+    ).toEqual({ ok: true, data: { delivery: 'steered' } });
     expect(admitModes).toEqual(['steer']);
+    // A worker waiting for a usage-limit reset is not told to hurry.
+    admission = 'started';
+    const lane = laneOf(item.agentId);
+    stateStore.reserveUsageLimitWait({
+      scopeKey: lane,
+      inputKey: 'in-1',
+      resetAt: new Date().toISOString(),
+      resumeAt: new Date().toISOString(),
+      maxWaits: 3,
+    });
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN), {
+        type: 'work_followup',
+        item: item.id,
+        message: '改方向',
+        steer: true,
+      }),
+    ).toEqual({ ok: true, data: { delivery: 'waiting' } });
+    stateStore.clearUsageLimitWait(lane);
     expect(
       await service.handleWorkIpc(callerOf(MAIN), {
         type: 'work_followup',
@@ -1357,7 +1381,7 @@ describe('a workspace back in single-task mode (A)', () => {
         item: item.id,
         message: '继续',
       }),
-    ).toEqual({ ok: true, data: {} });
+    ).toEqual({ ok: true, data: { delivery: 'started' } });
     // Its last report reaches a runner that still reads reports.
     await report(item, 'ready', '做完了');
     const [input] = reportsIn(MAIN).filter((r) => attrsOf(r).id === item.id);
@@ -1508,11 +1532,13 @@ describe('a delegation judged inside the lock (E)', () => {
 });
 
 describe('a delegated worker that ends without a result (C)', () => {
-  test('a finished turn with nothing handed back fails the item and tells its session', async () => {
+  test('a finished turn with nothing handed back is reminded once, then fails the item and tells its session', async () => {
     const item = await delegateOk();
     await report(item, 'progress', '查到一半');
     // The first time it is reminded once, not failed.
-    service.failDelegatedWorkerRun(item.agentId, null);
+    service.failDelegatedWorkerRun(item.agentId, null, {
+      finalText: '结论：三家都按席位收费，明细在 pricing.md',
+    });
     expect(store.getWorkItem(item.id)?.status).toBe('open');
     const nudge = rows(laneOf(item.agentId)).at(-1)!;
     expect(nudge.id).toBe(service.workerNudgeMessageId(item.id));
@@ -1531,7 +1557,60 @@ describe('a delegated worker that ends without a result (C)', () => {
     const [input] = reportsIn(MAIN).filter((r) => attrsOf(r).id === item.id);
     expect(attrsOf(input).state).toBe('failed');
     expect(input.content).toBe(
-      `Worker 结束了这一轮，但没有交回结果。它最后说：\n…${'b'.repeat(500)}`,
+      `Worker 结束了这一轮，但没有交回结果。它最后说：\n…${'b'.repeat(500)}\n\n` +
+        // What it said before the reminder is often the result itself.
+        '提醒它交回结果之前，它最后说：\n结论：三家都按席位收费，明细在 pricing.md',
+    );
+    // The timeline shows a reminder, not a message somebody sent.
+    expect(
+      store
+        .listWorkEvents(item.id)
+        .filter((event) => event.kind === 'reminder' || event.kind === 'input')
+        .map((event) => event.kind),
+    ).toEqual(['input', 'reminder']);
+    // Ended: a later turn of the session is not reminded again.
+    service.failDelegatedWorkerRun(item.agentId, null);
+    expect(remindersOf(item)).toHaveLength(1);
+  });
+
+  /** The reminders in a worker's lane. */
+  function remindersOf(item: WorkItem): NewMessage[] {
+    return rows(laneOf(item.agentId)).filter(
+      (row) => row.id === service.workerNudgeMessageId(item.id),
+    );
+  }
+
+  test('a reminded worker whose run then fails still hands over what it said', async () => {
+    const item = await delegateOk();
+    service.failDelegatedWorkerRun(item.agentId, null, {
+      finalText: '三家都整理完了',
+    });
+    service.failDelegatedWorkerRun(item.agentId, '额度不足，无法运行');
+    const [input] = reportsIn(MAIN).filter((r) => attrsOf(r).id === item.id);
+    expect(input.content).toBe(
+      'Worker 运行失败：额度不足，无法运行\n\n提醒它交回结果之前，它最后说：\n三家都整理完了',
+    );
+  });
+
+  test('no reminder for a run that failed, a stopped item, or a turn billing would refuse', async () => {
+    const failed = await delegateOk();
+    service.failDelegatedWorkerRun(failed.agentId, '重试多次后仍然失败');
+    const stoppedItem = await delegateOk();
+    service.stopWorkItem(stoppedItem.id);
+    service.failDelegatedWorkerRun(stoppedItem.agentId, null);
+    const refused = await delegateOk();
+    billingAllowed = false;
+    service.failDelegatedWorkerRun(refused.agentId, null, {
+      finalText: '做完了',
+    });
+    for (const item of [failed, stoppedItem, refused]) {
+      expect(remindersOf(item)).toEqual([]);
+      expect(store.getWorkItem(item.id)?.status).toBe('ended');
+    }
+    expect(store.getWorkItem(stoppedItem.id)?.outcome).toBe('stopped');
+    const [input] = reportsIn(MAIN).filter((r) => attrsOf(r).id === refused.id);
+    expect(input.content).toBe(
+      'Worker 结束了这一轮，但没有交回结果。它最后说：\n做完了',
     );
   });
 
@@ -1547,6 +1626,7 @@ describe('a delegated worker that ends without a result (C)', () => {
     await report(item, 'blocked', '要哪三家？');
     service.failDelegatedWorkerRun(item.agentId, null);
     expect(store.getWorkItem(item.id)?.status).toBe('open');
+    expect(remindersOf(item)).toEqual([]);
     // A failed run fails it even then.
     service.failDelegatedWorkerRun(
       item.agentId,

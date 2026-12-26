@@ -26,6 +26,7 @@ import {
   WORK_TITLE_CHAR_LIMIT,
   type DelegatedWorkSummary,
   type WorkDelegateResult,
+  type WorkFollowupResult,
   type WorkStage,
 } from './work-items.js';
 
@@ -40,6 +41,14 @@ const STAGE_LABELS: Record<WorkStage, string> = {
   working: '进行中',
   idle: '空闲',
   ended: '已结束',
+};
+
+/** What becomes of a follow-up, by how it reached the worker. */
+const FOLLOWUP_DELIVERY: Record<WorkFollowupResult['delivery'], string> = {
+  steered: '会中断它当前这一轮，让它先处理这条',
+  started: '它现在就处理',
+  queued: '排在它当前这一轮之后',
+  waiting: '它在等模型用量上限重置，重置后处理',
 };
 
 function describeDelegation(item: DelegatedWorkSummary): string {
@@ -196,7 +205,7 @@ export function createDelegationTools(
 
     tool(
       'work_followup',
-      '把用户的回答、更正或补充要求转给一个进行中的后台任务，作为 Worker 的下一条输入。Worker 报告 blocked 等回答时，用它转达用户的回答。默认排在 Worker 当前这一轮之后；改了范围或方向、Worker 不应再按旧要求做下去时设 steer=true，中断它当前这一轮，让它立即读到。',
+      '把用户的回答、更正或补充要求转给一个进行中的后台任务，作为 Worker 的下一条输入。Worker 报告 blocked 等回答时，用它转达用户的回答。默认排在 Worker 当前这一轮之后；改了范围或方向、Worker 不应再按旧要求做下去时设 steer=true，中断它当前这一轮，让它先读到这条。',
       strict({
         item: itemSchema,
         message: z
@@ -211,17 +220,15 @@ export function createDelegationTools(
           .boolean()
           .optional()
           .describe(
-            '中断 Worker 当前这一轮、让它立即处理这条内容；默认 false，排在当前这一轮之后',
+            '中断 Worker 当前这一轮、让它先处理这条内容；默认 false，排在当前这一轮之后',
           ),
       }),
       async ({ item, message, steer }) =>
-        send(
+        send<WorkFollowupResult>(
           'work_followup',
           { item, message, ...(steer ? { steer: true } : {}) },
-          () =>
-            steer
-              ? `已转给 ${item} 的 Worker，并中断了它当前这一轮，它会立即处理。它的回报会作为 <work_report> 输入回到本会话。`
-              : `已转给 ${item} 的 Worker。它的回报会作为 <work_report> 输入回到本会话。`,
+          ({ delivery }) =>
+            `已转给 ${item} 的 Worker，${FOLLOWUP_DELIVERY[delivery]}。它的回报会作为 <work_report> 输入回到本会话。`,
         ),
     ),
   ];

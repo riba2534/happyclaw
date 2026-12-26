@@ -544,6 +544,15 @@ export interface WorkDelegateRequest {
   effort?: string;
 }
 
+/**
+ * How a `work_followup` reached the worker: it interrupts the worker's turn,
+ * starts one, waits behind the current one, or waits with the worker for a
+ * usage-limit reset.
+ */
+export interface WorkFollowupResult {
+  delivery: 'steered' | 'started' | 'queued' | 'waiting';
+}
+
 export interface WorkDelegateResult {
   workItemId: string;
   seq: number;
@@ -598,6 +607,7 @@ export type WorkEventKind =
   | 'reply'
   | 'handback'
   | 'input'
+  | 'reminder'
   | 'stop'
   | 'approve'
   | 'resume';

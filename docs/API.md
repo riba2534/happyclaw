@@ -1438,8 +1438,12 @@ Legacy 渠道 facade 位于 `/api/config/user-im/*`，涵盖飞书、Telegram、
 为 `null`。对派发型工作项调用 `POST /api/work-items/:id/stop` 时，工作项结束为
 `stopped`，Worker 停下，派出它的会话收到一条 `state="stopped"` 的 `work_report` 输入；
 `/approve` 不适用，派发型工作项一开始就可修改，调用返回 409。派出会话的 `/break` 或
-Web 停止不会取消队列里尚未处理的派发回报；Worker 一轮结束却没有交回结果（或运行彻底
-失败、计费被拒）时，工作项结束为 `failed`，派出会话收到 `state="failed"` 的回报。
+Web 停止不会取消队列里尚未处理的派发回报；Worker 一轮结束却没有交回结果时，宿主提醒它
+一次（时间线里的 `reminder` 事件，`text` 是它那一轮最后的文字），再次没有交回，或运行彻底
+失败、计费被拒时，工作项结束为 `failed`，派出会话收到 `state="failed"` 的回报，正文附
+Worker 最后的文字（含提醒之前那一轮的）。`work_followup` 默认排在 Worker 当前这一轮之后，
+`steer: true` 中断那一轮（Worker 还没开始作答时，等它开始后再中断），返回
+`{ delivery }`：`steered`、`started`、`queued`，或在等用量上限重置时为 `waiting`。
 
 ## Web Push
 

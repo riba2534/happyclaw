@@ -114,7 +114,8 @@ const TEAM_INPUT_SENDER_NAME = 'HappyClaw';
 /**
  * Store and admit an input the host composed for a team lane. The id is
  * fixed by the caller and an input already stored is left alone, so a replay
- * never moves it behind the lane's cursor to run a second time.
+ * never moves it behind the lane's cursor to run a second time. Returns how
+ * it was admitted, null when it was stored already.
  */
 export function injectTeamInput(input: {
   workspaceJid: string;
@@ -134,10 +135,10 @@ export function injectTeamInput(input: {
   channelContext?: ChannelTurnContext | null;
   /** `steer`: interrupt the lane's current turn so this input runs next. */
   mode?: 'queue' | 'steer';
-}): boolean {
+}): 'started' | 'queued' | 'steered' | null {
   const runtime = getWorkItemRuntimeHooks();
   const laneJid = laneJidOf(input.workspaceJid, input.agentId);
-  if (getMessage(laneJid, input.messageId)) return false;
+  if (getMessage(laneJid, input.messageId)) return null;
   const sourceJid = input.sourceJid ?? laneJid;
   const attachments = withTeamInputAttachment(null, {
     type: TEAM_INPUT_ATTACHMENT_TYPE,
@@ -180,7 +181,7 @@ export function injectTeamInput(input: {
   runtime.broadcastNewMessage(laneJid, { ...row, attachments: undefined });
   if (disposition === 'started')
     runtime.wake(input.workspaceJid, input.agentId);
-  return true;
+  return disposition;
 }
 
 // ── Replies in the group, one chat at a time ───────────────────────────

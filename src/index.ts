@@ -4477,9 +4477,27 @@ async function deliverTerminalFailureNotice(input: {
 }
 
 /**
+ * Steers waiting for the model to begin the turn they interrupt, by lane.
+ * An interrupt consumes the turn's input, and that input is in the SDK
+ * session only once the model has begun on it: steering a Worker that is
+ * still starting would lose its whole assignment. Memory is enough: a
+ * restart ends the turn, and its input runs again before the queued steer.
+ */
+const heldSteers = new Map<string, string>();
+
+/** The model has begun a lane's turn: the steer held for it interrupts it. */
+function releaseHeldSteer(laneJid: string): void {
+  const messageId = heldSteers.get(laneJid);
+  if (!messageId) return;
+  heldSteers.delete(laneJid);
+  // Refused when the input has run or was withdrawn meanwhile.
+  steerQueuedFollowUpBatch(laneJid, messageId);
+}
+
+/**
  * Admit an input the host composed (an automation run's, a team input) like
- * an inbound follow-up in `queue` mode: behind an active turn it becomes a
- * visible queued item.
+ * an inbound follow-up: behind an active turn it becomes a visible queued
+ * item, and `steer` interrupts that turn for it.
  */
 function admitComposedLaneInput(input: {
   laneJid: string;
@@ -4487,16 +4505,19 @@ function admitComposedLaneInput(input: {
   sourceJid: string;
   mode?: 'queue' | 'steer';
 }): 'started' | 'queued' | 'steered' {
+  const held =
+    input.mode === 'steer' && !queue.hasActiveQueryBegun(input.laneJid);
   const { disposition } = handleIncomingFollowUp({
     targetJid: input.laneJid,
     sourceJid: input.sourceJid,
     messageId: input.messageId,
     senderImId: '',
-    requestedMode: input.mode ?? 'queue',
+    requestedMode: held ? 'queue' : (input.mode ?? 'queue'),
   });
   if (disposition === 'started') return 'started';
+  if (held) heldSteers.set(input.laneJid, input.messageId);
   broadcastFollowUpUpdate(input.laneJid);
-  return disposition === 'steered' ? 'steered' : 'queued';
+  return held || disposition === 'steered' ? 'steered' : 'queued';
 }
 
 /**
@@ -13221,7 +13242,9 @@ async function processAgentConversation(
     // Model output stamped with the query's id shows the CLI at work on the
     // input that opened it over IPC: that input's debt stops aging toward
     // the stuck-recovery ceiling.
-    queue.markRunnerServingQuery(virtualJid, output.streamEvent);
+    if (queue.markRunnerServingQuery(virtualJid, output.streamEvent)) {
+      releaseHeldSteer(virtualJid);
+    }
     const isInterruptStatus =
       output.status === 'stream' &&
       output.streamEvent?.eventType === 'status' &&
