@@ -6,6 +6,8 @@
  *     again as its own partial, and a runner that died there sent it again.
  *  2. A proactive session neither committed a stopped cold batch nor closed
  *     its Turn, so a restart (or the next exit of the runner) ran it again.
+ *  3. The run remembered the stop itself: a later turn the runner died in lost
+ *     what it had written, or was taken for stopped too.
  *
  * The real output handler, its wrapper, the run's cleanup and the cursor code
  * of index.ts run against the real SQLite store, GroupQueue and Turn ledger;
@@ -236,6 +238,7 @@ async function warmRun(options: RunOptions = {}) {
     agentStreamInterrupted: false,
     agentStreamSteered: false,
     agentInterruptFinalized: false,
+    agentInterruptedInputId: null,
     agentClosed: false,
     runnerClosedBySteer: false,
     heldAgentParts: [],
@@ -347,6 +350,7 @@ async function warmRun(options: RunOptions = {}) {
     'commitCursor',
     'notifyProactiveAgentTailInterruption',
     'settleInterruptedAgentInput',
+    'settleAgentRecalledInput',
     'handleAgentOutput',
     'wrappedOnOutput',
   ]) {
@@ -406,7 +410,11 @@ async function warmRun(options: RunOptions = {}) {
   });
 
   const emit = (output: Record<string, unknown>): Promise<void> =>
-    g.wrappedOnOutput({ result: null, turnId: 'runner-turn', ...output });
+    g.wrappedOnOutput({
+      result: null,
+      turnId: `runner-${output.inputTurnId}`,
+      ...output,
+    });
   const event = (input: Input, streamEvent: Record<string, unknown>) =>
     emit({ status: 'stream', inputTurnId: input.id, streamEvent });
   const receiptsOf = (input: Input) =>
@@ -771,5 +779,122 @@ describe('a stopped proactive turn is consumed', () => {
     run.g.hadError = true;
     await run.exit();
     expect(run.g.deliverProactiveTailInterruptionNotice).toHaveBeenCalledOnce();
+  });
+});
+
+describe('a stopped turn says nothing about the turns after it', () => {
+  test.each([
+    ['a Web session', false, {}],
+    ['a Web session, steered', true, {}],
+    ['a channel', false, { im: 'telegram:1' }],
+    ['a channel with cards', false, { im: 'telegram:1', card: true }],
+  ] as const)(
+    '%s: a runner that dies keeps what a later turn wrote',
+    async (_label, steered, options) => {
+      const run = await warmRun(options);
+      await run.text(run.cold, 'Half of the first');
+      if (steered) run.g.markSteeringInterrupt(run.lane);
+      await run.interrupted(run.cold);
+      const next = run.send();
+      await run.text(next, 'Half of the second');
+      run.g.hadError = true;
+      run.g.retryUnfinishedTurn = true;
+      await run.exit();
+      expect(run.repliesOf(run.cold)).toEqual([
+        { content: 'Half of the first', kind: PARTIAL },
+      ]);
+      const [partial, ...others] = run.repliesOf(next);
+      expect(others).toEqual([]);
+      expect(partial.kind).toBe(PARTIAL);
+      expect(partial.content).toContain('Half of the second');
+      // It failed, nobody stopped it: it runs again.
+      expect(run.unprocessed()).toEqual([next.row.id]);
+      expect(run.replays).toEqual([[next.row.id]]);
+      if (next.runtime) expect(run.turnOf(next).status).toBe('retry_wait');
+    },
+  );
+
+  test('nor does a recalled one', async () => {
+    const run = await warmRun({ im: 'telegram:1' });
+    await run.text(run.cold, 'Half of the first');
+    await run.g.settleAgentRecalledInput(run.cold.id);
+    const next = run.send();
+    await run.text(next, 'Half of the second');
+    run.g.hadError = true;
+    await run.exit();
+    expect(run.repliesOf(run.cold)).toEqual([]);
+    expect(run.repliesOf(next)).toEqual([
+      expect.objectContaining({
+        content: expect.stringContaining('Half of the second'),
+        kind: PARTIAL,
+      }),
+    ]);
+  });
+
+  test('a later turn whose runner a steer closed keeps its partial', async () => {
+    const run = await warmRun();
+    await run.text(run.cold, 'Half of the first');
+    await run.interrupted(run.cold);
+    const next = run.send();
+    await run.text(next, 'Half of the second');
+    // What a runner close resolved as a clean steer sets.
+    run.g.runnerClosedBySteer = true;
+    run.g.agentStreamInterrupted = true;
+    run.g.agentStreamSteered = true;
+    run.g.commitCursor(next.id);
+    await run.exit();
+    expect(run.repliesOf(next)).toEqual([
+      { content: 'Half of the second', kind: PARTIAL },
+    ]);
+  });
+
+  test('a stop that came after the answer does not mark a later turn stopped', async () => {
+    const run = await warmRun({ im: 'telegram:1', card: true });
+    await answer(run, run.cold, 'The first answer.');
+    await run.interrupted(run.cold);
+    const next = run.send();
+    const markStopped = vi.spyOn(next.runtime!, 'markExplicitStopRequested');
+    await run.text(next, 'Half of the second');
+    // The runner is drained mid-turn; the input is retried.
+    run.g.agentClosed = true;
+    run.g.retryUnfinishedTurn = true;
+    await run.exit();
+    // Startup repair cancels a Turn whose card carries that mark.
+    expect(markStopped).not.toHaveBeenCalled();
+    expect(run.cards[1].abort).toHaveBeenCalledExactlyOnceWith(
+      '连接已切换，正在重试',
+    );
+    expect(run.turnOf(next).status).toBe('retry_wait');
+  });
+
+  test('a proactive turn that fails later is not recorded as stopped', async () => {
+    const run = await warmRun({ mode: 'proactive' });
+    await run.toolOnly(run.cold);
+    await run.interrupted(run.cold);
+    const next = run.send();
+    await run.toolOnly(next);
+    run.g.keepProactiveProgress.mockClear();
+    run.g.turnTraces.inputsWithProgress = () => [next.id];
+    run.g.hadError = true;
+    run.g.retryUnfinishedTurn = true;
+    await run.exit();
+    expect(run.g.keepProactiveProgress).toHaveBeenCalledExactlyOnceWith(
+      next.id,
+      'failed',
+    );
+  });
+
+  test('the stopped turn itself is still saved once when the runner exits', async () => {
+    const run = await warmRun({ im: 'telegram:1' });
+    await run.text(run.cold, 'Half of the first');
+    await run.interrupted(run.cold);
+    // Queued behind it, never started.
+    const next = run.send();
+    run.g.hadError = true;
+    await run.exit();
+    expect(run.repliesOf(run.cold)).toEqual([
+      { content: 'Half of the first', kind: PARTIAL },
+    ]);
+    expect(run.repliesOf(next)).toEqual([]);
   });
 });

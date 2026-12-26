@@ -127,6 +127,7 @@ function agentRun(name: string) {
     agentStreamInterrupted: false,
     agentStreamSteered: false,
     agentInterruptFinalized: false,
+    agentInterruptedInputId: null,
     agentClosed: false,
     heldAgentParts: [],
     interactionMode: 'assistant',

@@ -366,6 +366,7 @@ describe('a provider failure that waits parks the input', () => {
       takeRecallStop: () => undefined,
       agentRecallSuppression: false,
       agentRecalledInputIds: new Set(),
+      agentInterruptedInputId: null,
       activateAgentProjectionForInput: vi.fn(async () => {}),
       resolveContainerOutputInputTurnId,
       isProviderQuotaControlOutput: () => false,
