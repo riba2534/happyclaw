@@ -50,6 +50,7 @@ const db = await import('../src/db.js');
 const {
   buildVolumeMounts,
   clearSessionClaudeOAuthFiles,
+  runHostAgent,
   workspaceRuntimeCredentialOwnerId,
 } = await import('../src/container-runner.js');
 
@@ -59,7 +60,10 @@ const OTHER_ROOT = path.join(SHARED_TMP, 'other');
 const POLICY_PATH = path.join(SHARED_TMP, 'mount-allowlist.json');
 let policyRevision = 0;
 
-function writePolicy(allowedRoot = ALLOWED_ROOT): void {
+function writePolicy(
+  allowedRoot = ALLOWED_ROOT,
+  allowedUserIds?: string[],
+): void {
   fs.writeFileSync(
     POLICY_PATH,
     JSON.stringify({
@@ -68,6 +72,7 @@ function writePolicy(allowedRoot = ALLOWED_ROOT): void {
           path: allowedRoot,
           allowReadWrite: false,
           description: 'runner test root',
+          ...(allowedUserIds ? { allowedUserIds } : {}),
         },
       ],
       blockedPatterns: ['blocked'],
@@ -190,6 +195,72 @@ describe.sequential(
       ).toThrow();
     });
 
+    it('mounts the allowed root for a member it lists, and re-checks every launch', () => {
+      const hostPath = fs.realpathSync(ALLOWED_ROOT);
+      const launch = () =>
+        runtimeAdditionalMounts([
+          { hostPath, containerPath: 'member-listed', readonly: true },
+        ]);
+      db.updateUserFields(OWNER_ID, { role: 'member' });
+      writePolicy(ALLOWED_ROOT, [OWNER_ID]);
+
+      expect(launch()).toEqual([
+        {
+          hostPath,
+          containerPath: '/workspace/extra/member-listed',
+          readonly: true,
+        },
+      ]);
+
+      // Taken off the list: the next launch no longer mounts it.
+      writePolicy(ALLOWED_ROOT, ['someone-else']);
+      expect(launch).toThrow(/allowedUserIds/);
+
+      // Swapped for a link after an earlier launch accepted it.
+      writePolicy(ALLOWED_ROOT, [OWNER_ID]);
+      fs.rmSync(ALLOWED_ROOT, { recursive: true });
+      fs.symlinkSync(OTHER_ROOT, ALLOWED_ROOT, 'dir');
+      try {
+        expect(launch).toThrow(/real path/);
+      } finally {
+        fs.unlinkSync(ALLOWED_ROOT);
+      }
+    });
+
+    it('refuses a directory below the root once its administrator owner is a member', () => {
+      const hostPath = source('below-root');
+      const launch = () =>
+        runtimeAdditionalMounts([
+          { hostPath, containerPath: 'below-root', readonly: true },
+        ]);
+      writePolicy(ALLOWED_ROOT, [OWNER_ID]);
+      expect(launch).not.toThrow();
+      db.updateUserFields(OWNER_ID, { role: 'member' });
+      expect(launch).toThrow(/only an allowed root/);
+    });
+
+    it('rejects a member the allowed root does not list, or who is disabled', () => {
+      const hostPath = fs.realpathSync(ALLOWED_ROOT);
+      db.updateUserFields(OWNER_ID, { role: 'member' });
+      writePolicy(ALLOWED_ROOT, ['someone-else']);
+      expect(() =>
+        runtimeAdditionalMounts([
+          { hostPath, containerPath: 'member-unlisted', readonly: true },
+        ]),
+      ).toThrow(/allowedUserIds/);
+
+      writePolicy(ALLOWED_ROOT, [OWNER_ID]);
+      db.updateUserFields(OWNER_ID, {
+        status: 'disabled',
+        disable_reason: 'security test',
+      });
+      expect(() =>
+        runtimeAdditionalMounts([
+          { hostPath, containerPath: 'member-unlisted', readonly: true },
+        ]),
+      ).toThrow(/allowedUserIds/);
+    });
+
     it('rejects old persisted mounts immediately after the owner is disabled', () => {
       const hostPath = source('disabled');
       db.updateUserFields(OWNER_ID, {
@@ -294,6 +365,26 @@ describe.sequential(
           { hostPath, containerPath: 'hot-reload', readonly: true },
         ]),
       ).toThrow();
+    });
+
+    it('names the allowlist in effect when a host directory is outside it', async () => {
+      const result = await runHostAgent(
+        {
+          ...group([]),
+          folder: 'host-outside-allowlist',
+          executionMode: 'host',
+          customCwd: OTHER_ROOT,
+        } as any,
+        {
+          prompt: 'hello',
+          groupFolder: 'host-outside-allowlist',
+          chatJid: `web:host-outside-allowlist#agent:${SESSION}`,
+          agentId: SESSION,
+        } as any,
+        () => {},
+      );
+      expect(result.status).toBe('error');
+      expect(result.error).toContain(POLICY_PATH);
     });
 
     it('revalidates source existence before every container launch', () => {

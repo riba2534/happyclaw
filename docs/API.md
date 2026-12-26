@@ -549,12 +549,77 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
 
 `host_path` 是 HappyClaw/Docker 守护进程所在服务器上的绝对目录，不是浏览器
 所在设备的目录；`container_path` 是 `/workspace/extra/` 下的相对路径。来源目录
-必须通过 `config/mount-allowlist.json`，目标不能重复、嵌套、穿越或覆盖运行时
-保留目录。普通用户、停用管理员和 host 模式请求都会被拒绝。权限、allowlist、
+必须通过挂载白名单（allowlist，默认 `config/mount-allowlist.json`），目标不能重复、
+嵌套、穿越或覆盖运行时保留目录。普通用户、停用管理员和 host 模式请求都会被拒绝。权限、allowlist、
 真实路径与目录类型会在每次容器启动前重新校验，因此管理员被降权、目录被删除、
 符号链接被替换或策略收紧后，旧配置不会继续生效。管理界面使用
 `GET /api/browse/directories?purpose=mount` 浏览服务器目录；未配置有效 allowlist
 时该入口 fail-closed。
+
+环境变量 `MOUNT_ALLOWLIST_PATH` 把 allowlist 换到别的位置，例如仓库外的
+`/etc/happyclaw/mount-allowlist.json`，本机的授权就不会混进 Git 工作树。改动后重启服务生效。
+
+- 只接受绝对路径。相对路径会在启动时告警并忽略，仍用默认文件：相对哪个目录并不明确，
+  猜错就等于换了一份授权。
+- 指向的文件不存在或无法解析时，宿主机目录一律不能挂，不会退回默认文件。管理员的
+  `custom_cwd` 和 `init_source_path` 则相反：没有可用的 allowlist 就不限制根目录。
+- 文件不能放在任何成员可写的授权根里，否则成员可以给自己授权。
+- `make backup` 只备份 `data/`，不含默认位置的 `config/mount-allowlist.json`，也不含
+  `data/` 以外的自定义位置，需要单独备份；放在 `data/config/` 下则会一起备份。
+
+普通成员的工作区默认不能挂宿主机目录。allowlist 的根目录列出成员的用户 ID
+（`allowedUserIds`）后，该成员拥有的容器工作区可以挂这个根：
+
+```json
+{
+  "allowedRoots": [
+    {
+      "path": "/srv/nas/members/alice",
+      "allowReadWrite": true,
+      "allowedUserIds": ["<alice 的用户 ID>"]
+    }
+  ],
+  "blockedPatterns": [],
+  "nonMainReadOnly": false
+}
+```
+
+成员工作区比管理员工作区多这些限制，任何一项不满足，整次启动失败：
+
+- 只能挂根本身，不能挂根下的子目录。成员能在一个容器里把子目录换成符号链接，另一个容器
+  启动时 Docker 就会挂到链接指向的任意目录；要分开授权就给每个目录单独写一个根。
+- 根必须按真实路径填写：`path` 自身或上级是符号链接时，成员挂不上（管理员不受影响）。
+- 根的上级目录对成员不可写，这一条由管理员保证：成员经 SMB、SSH 等途径能改上级目录时，
+  可以在校验之后把根换掉。服务只能检查 allowlist 里的部分：根的上级是另一个可读写、且
+  列了成员的根时拒绝。
+- 挂载路径下还有别的根时，每个都要列出该成员；读写挂载还要求它们都是
+  `allowReadWrite: true`。同一目录写了多个条目时同样按最严的算。
+- `nonMainReadOnly: true` 时只能只读挂载，成员的 Home 也一样：只有所有者是管理员的
+  Home 才算主工作区。
+- 不能用存储源。
+
+成员工作区的挂载由管理员设置，成员自己不能设置。管理员用
+`PATCH /api/groups/:jid` 整体替换某个容器工作区的额外挂载，自己的和别人的工作区都可以，
+空数组表示清空：
+
+```bash
+curl -X PATCH "$BASE/api/groups/web%3A<工作区 id>" \
+  -H 'Content-Type: application/json' -b "$ADMIN_COOKIE" \
+  -d '{"additional_mounts":[{"host_path":"/srv/nas/members/alice","container_path":"nas","readonly":false}]}'
+```
+
+- 字段格式与创建时相同，并且必须是请求里唯一的字段。工作区 JID 是成员自己
+  `GET /api/groups` 返回的键，用户 ID 见 `GET /api/admin/users`。
+- 按工作区所有者的规则校验，不按发请求的管理员。写入前后各停一次该工作区的全部 Runner，
+  排队的消息保留，会话上下文不变。
+- 成员提交这个字段返回 403（`HOST_MOUNT_ADMIN_REQUIRED`），别人的工作区返回 404；host
+  模式或非 `web:` 工作区返回 400（`HOST_MOUNT_CONTAINER_ONLY`）；校验不通过返回 400
+  （`INVALID_ADDITIONAL_MOUNTS`）或 409（`HOST_MOUNT_TARGET_CONFLICT`）；Runner 停不下来
+  返回 503，`persisted` 表示是否已写入，可以重试同一请求。
+
+授权在每次容器启动时按当前的 allowlist 和所有者重新校验。停用或删除成员、管理员降为成员
+会停掉其全部运行中的容器，之后的启动按新身份判定。只改 allowlist 不会停掉运行中的容器，
+要立即收回，就再用上面的接口清空该工作区的挂载。
 
 位于宿主机 NFS 挂载之下的目录默认仍按普通绑定挂进容器。allowlist 的根目录设置
 `nfsDirectMount: true` 后，该根下位于 NFS 上的目录改由 Docker 直接挂同一个导出
@@ -658,7 +723,7 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
   `/api/config/storage-sources`），新建 Container 工作区时在挂载编辑器里选择。Web 添加的
   存储源存在 `data/config/storage-sources.json`，密码在 `data/config/secrets/`，都在
   `data/` 下，不进 Git 工作树、随 `make backup` 备份；服务从不改写
-  `config/mount-allowlist.json`。运行时把两份列表合并：allowlist 文件里的来源排在前面，
+  allowlist 文件。运行时把两份列表合并：allowlist 文件里的来源排在前面，
   同一个 `id` 以 allowlist 文件为准，Web 那份被忽略并记一条告警；下次经 Web 保存或
   删除任意存储源时，这份旧条目从 `storage-sources.json` 删除，连同它在
   `data/config/secrets/` 下的密码文件（allowlist 文件里的来源正用着这个文件时保留）。
@@ -1351,7 +1416,8 @@ minimalClientVersion?, availableInPlans?, serviceTiers }`（字段取自官方
 - `GET /api/config/storage-sources`、`POST|PUT|DELETE /api/config/storage-sources/:id`，
   仅 admin；列出合并后的全部存储源，写入只针对 `data/config/storage-sources.json`
   （POST 新建、PUT 替换），写入前用运行时同一个解析器校验合并后的整份列表，不通过时
-  文件不变。`config/mount-allowlist.json` 声明的来源 `origin` 为 `allowlist`，对它的
+  文件不变。allowlist 文件（默认 `config/mount-allowlist.json`，可用
+  `MOUNT_ALLOWLIST_PATH` 换位置）声明的来源 `origin` 为 `allowlist`，对它的
   POST/PUT/DELETE 返回 409（`code: STORAGE_SOURCE_READ_ONLY`），只能在服务器上改该文件；
   Web 添加的为 `web`。allowlist 文件无法解析时列表为空并带 `allowlistError`，写入返回
   409；`storage-sources.json` 无法解析时带 `managedError`。返回值还带 `hasPassword`、

@@ -1,11 +1,13 @@
 import { Hono, type Context } from 'hono';
-import type { Variables } from '../web-context.js';
+import type { z } from 'zod';
+import type { Variables, WebDeps } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
 import {
   hasBoundWorkspaceReference,
   resolveBoundWorkspaceJid,
 } from '../workspace-attribution.js';
 import {
+  type AdditionalMountCreateSchema,
   GroupAgentProfilePatchSchema,
   GroupCreateSchema,
   GroupPatchSchema,
@@ -13,6 +15,7 @@ import {
   SessionModelSelectionSchema,
 } from '../schemas.js';
 import type {
+  AdditionalMount,
   AuthUser,
   ConversationSource,
   RegisteredGroup,
@@ -23,7 +26,11 @@ import type {
 } from '../types.js';
 import { DEFAULT_WORK_MODE, type WorkMode } from '../work-items.js';
 import { checkGroupLimit } from '../billing.js';
-import { DATA_DIR, isDockerAvailable } from '../config.js';
+import {
+  DATA_DIR,
+  isDockerAvailable,
+  MOUNT_ALLOWLIST_PATH,
+} from '../config.js';
 import {
   isHostExecutionGroup,
   hasHostExecutionPermission,
@@ -127,6 +134,7 @@ import {
   findAllowedRoot,
   matchesBlockedPattern,
   validateAdditionalMountsStrict,
+  validateOwnerAdditionalMounts,
 } from '../mount-security.js';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -947,38 +955,13 @@ groupRoutes.post('/', authMiddleware, async (c) => {
   if (requestedAdditionalMounts.length > 0) {
     try {
       validatedAdditionalMounts = validateAdditionalMountsStrict(
-        requestedAdditionalMounts.map((mount) =>
-          'source' in mount
-            ? {
-                source: mount.source,
-                ...(mount.sub_path ? { subPath: mount.sub_path } : {}),
-                containerPath: mount.container_path,
-                readonly: mount.readonly,
-              }
-            : {
-                hostPath: mount.host_path,
-                containerPath: mount.container_path,
-                readonly: mount.readonly,
-              },
-        ),
+        toAdditionalMounts(requestedAdditionalMounts),
         name,
         false,
       );
     } catch (err) {
       if (err instanceof AdditionalMountValidationError) {
-        const conflict = err.conflict;
-        return c.json(
-          {
-            error: conflict
-              ? 'Additional mount targets conflict'
-              : 'Invalid additional mount configuration',
-            code: conflict ? 'HOST_MOUNT_TARGET_CONFLICT' : err.code,
-            field_errors: {
-              additional_mounts: err.issues.join('; '),
-            },
-          },
-          conflict ? 409 : 400,
-        );
+        return additionalMountsInvalid(c, err);
       }
       throw err;
     }
@@ -1057,7 +1040,7 @@ groupRoutes.post('/', authMiddleware, async (c) => {
             .join(', ');
           return c.json(
             {
-              error: `custom_cwd must be under an allowed root. Allowed roots: ${allowedPaths}. Check config/mount-allowlist.json`,
+              error: `custom_cwd must be under an allowed root. Allowed roots: ${allowedPaths}. Check ${MOUNT_ALLOWLIST_PATH}`,
             },
             403,
           );
@@ -1136,7 +1119,7 @@ groupRoutes.post('/', authMiddleware, async (c) => {
           .join(', ');
         return c.json(
           {
-            error: `init_source_path must be under an allowed root. Allowed roots: ${allowedPaths}. Check config/mount-allowlist.json`,
+            error: `init_source_path must be under an allowed root. Allowed roots: ${allowedPaths}. Check ${MOUNT_ALLOWLIST_PATH}`,
           },
           403,
         );
@@ -1439,6 +1422,158 @@ groupRoutes.post('/', authMiddleware, async (c) => {
   });
 });
 
+function toAdditionalMounts(
+  mounts: z.infer<typeof AdditionalMountCreateSchema>[],
+): AdditionalMount[] {
+  return mounts.map((mount) =>
+    'source' in mount
+      ? {
+          source: mount.source,
+          ...(mount.sub_path ? { subPath: mount.sub_path } : {}),
+          containerPath: mount.container_path,
+          readonly: mount.readonly,
+        }
+      : {
+          hostPath: mount.host_path,
+          containerPath: mount.container_path,
+          readonly: mount.readonly,
+        },
+  );
+}
+
+function additionalMountsInvalid(
+  c: Context,
+  err: AdditionalMountValidationError,
+) {
+  return c.json(
+    {
+      error: err.conflict
+        ? 'Additional mount targets conflict'
+        : 'Invalid additional mount configuration',
+      code: err.conflict ? 'HOST_MOUNT_TARGET_CONFLICT' : err.code,
+      field_errors: { additional_mounts: err.issues.join('; ') },
+    },
+    err.conflict ? 409 : 400,
+  );
+}
+
+/**
+ * PATCH `additional_mounts`: replaces a container workspace's additional
+ * mounts. The one workspace setting an administrator may change on someone
+ * else's workspace, because its owner may not: a member is only ever given
+ * mounts. It is sent alone, so no owner-only field rides along.
+ */
+async function patchAdditionalMounts(
+  c: Context<{ Variables: Variables }>,
+  deps: WebDeps,
+  jid: string,
+  existing: RegisteredGroup,
+  body: z.infer<typeof GroupPatchSchema>,
+) {
+  const authUser = c.get('user') as AuthUser;
+  if (authUser.role !== 'admin' || authUser.status !== 'active') {
+    // Someone else's workspace stays indistinguishable from a missing one.
+    if (!canAccessGroup(authUser, { ...existing, jid })) {
+      return c.json({ error: 'Group not found' }, 404);
+    }
+    return c.json(
+      {
+        error:
+          'Only an active administrator can change the additional mounts of a workspace',
+        code: 'HOST_MOUNT_ADMIN_REQUIRED',
+      },
+      403,
+    );
+  }
+  if (Object.values(body).filter((value) => value !== undefined).length > 1) {
+    return c.json(
+      { error: 'additional_mounts must be the only field in the request' },
+      400,
+    );
+  }
+  if (!jid.startsWith('web:') || isHostExecutionGroup(existing)) {
+    return c.json(
+      {
+        error: 'Additional mounts are only valid for container workspaces',
+        code: 'HOST_MOUNT_CONTAINER_ONLY',
+      },
+      400,
+    );
+  }
+
+  const requested = toAdditionalMounts(body.additional_mounts ?? []);
+  // The owner's rules apply, not the caller's: they are what every launch
+  // checks. Run before anything is stopped, and again on the row being written.
+  const validateFor = (group: RegisteredGroup) =>
+    requested.length > 0
+      ? validateOwnerAdditionalMounts(
+          requested,
+          group,
+          group.created_by ? getUserById(group.created_by) : undefined,
+        ).map((mount) => mount.persisted)
+      : [];
+  const reason = `Workspace ${jid} additional mounts changed`;
+  try {
+    validateFor(existing);
+    const { value: mounts, runtimeJids } =
+      await quiesceWorkspaceRunnersAroundCommit(
+        deps,
+        [{ folder: existing.folder, primaryJid: jid }],
+        {
+          reason,
+          onPostCommitFailure: (failedRuntimeJids) =>
+            deps.queue.blockGroupsForRuntimeSafety(
+              failedRuntimeJids,
+              `${reason}: post-commit runtime cleanup failed`,
+            ),
+        },
+        () => {
+          const fresh = getRegisteredGroup(jid);
+          if (!fresh || isHostExecutionGroup(fresh)) {
+            throw new AdditionalMountValidationError([
+              'The workspace was deleted or switched to host mode meanwhile',
+            ]);
+          }
+          const additionalMounts = validateFor(fresh);
+          const updated: RegisteredGroup = {
+            ...fresh,
+            containerConfig: {
+              ...fresh.containerConfig,
+              version: 1,
+              additionalMounts,
+            },
+            // Replacing the mounts also repairs an unreadable stored config.
+            containerConfigError: undefined,
+          };
+          setRegisteredGroup(jid, updated);
+          deps.getRegisteredGroups()[jid] = updated;
+          return additionalMounts;
+        },
+      );
+    deps.queue.unblockGroupsForRuntimeSafety(runtimeJids);
+    logger.info(
+      { jid, actor: authUser.id, owner: existing.created_by, mounts },
+      'Workspace additional mounts changed by an administrator',
+    );
+    return c.json({ success: true });
+  } catch (err) {
+    if (err instanceof AdditionalMountValidationError) {
+      return additionalMountsInvalid(c, err);
+    }
+    if (!(err instanceof WorkspaceRuntimeQuiesceError)) throw err;
+    return c.json(
+      {
+        error: err.persisted
+          ? 'Additional mounts changed, but runtime cleanup failed; retry the request'
+          : 'Failed to stop the active workspace; additional mounts were not changed',
+        persisted: err.persisted,
+        retryable: true,
+      },
+      503,
+    );
+  }
+}
+
 // PATCH /api/groups/:jid - 重命名群组
 groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   const deps = getWebDeps();
@@ -1454,6 +1589,10 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   const validation = GroupPatchSchema.safeParse(body);
   if (!validation.success) {
     return c.json({ error: 'Invalid request body' }, 400);
+  }
+
+  if (validation.data.additional_mounts !== undefined) {
+    return patchAdditionalMounts(c, deps, jid, existing, validation.data);
   }
 
   const {

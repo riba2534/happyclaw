@@ -852,6 +852,8 @@ export const GroupPatchSchema = z.object({
   interaction_mode: InteractionModeSchema.optional(),
   process_visibility: ProcessVisibilitySchema.optional(),
   work_mode: WorkModeSchema.optional(),
+  /** Administrators only, for any owner's container workspace; sent alone. */
+  additional_mounts: z.array(AdditionalMountCreateSchema).max(8).optional(),
 });
 
 export const LoginSchema = z.object({

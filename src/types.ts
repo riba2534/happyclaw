@@ -48,7 +48,8 @@ export type StorageSource = NfsStorageSource | CifsStorageSource;
 
 /**
  * Mount Allowlist - Security configuration for additional mounts
- * Stored at config/mount-allowlist.json in the project root.
+ * Stored at config/mount-allowlist.json in the project root, or at
+ * MOUNT_ALLOWLIST_PATH.
  */
 export interface MountAllowlist {
   // Directories that can be mounted into containers
@@ -71,6 +72,9 @@ export interface AllowedRoot {
   // Host directories under this root that sit on an NFS mount are mounted by
   // Docker straight from the export instead of bound (default false)
   nfsDirectMount?: boolean;
+  // Members (non-admin users) whose container workspaces may mount this root
+  // itself, not a directory below it. Administrators can mount any allowed root.
+  allowedUserIds?: string[];
 }
 
 export interface ContainerConfig {
