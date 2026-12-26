@@ -50,6 +50,8 @@ const OTHER = 'mgmt-other';
 const db = await import('../src/db.js');
 const runtimeConfig = await import('../src/runtime-config.js');
 const webContext = await import('../src/web-context.js');
+const { recordRunContextSnapshot } =
+  await import('../src/run-context-snapshot.js');
 const routes = (await import('../src/routes/agent-profiles.js')).default;
 
 function seedUser(id: string, role: 'admin' | 'member'): void {
@@ -1149,6 +1151,75 @@ describe('governance and capability preview', () => {
       model: null,
       effort: null,
       connection_missing: true,
+    });
+  });
+
+  test('an optional MCP mark survives export and import, where the server may be missing', async () => {
+    const source = db.createAgentProfile({
+      ownerUserId: ADMIN,
+      name: 'Optional MCP',
+      runtimePolicy: {
+        mcp: { mode: 'custom', ids: ['phone'], optional_ids: ['phone'] },
+      },
+    });
+    const exported = await (
+      await call(`/${source.id}/export`, { user: ADMIN })
+    ).json();
+    const mcp = {
+      mode: 'custom',
+      ids: ['user:phone'],
+      optional_ids: ['user:phone'],
+    };
+    expect(exported.agent.runtime_policy.mcp).toEqual(mcp);
+    const imported = await call('/import', {
+      method: 'POST',
+      user: ADMIN,
+      body: { data: exported, name: 'Optional MCP 2' },
+    });
+    expect(imported.status).toBe(201);
+    expect(await imported.json()).toMatchObject({
+      profile: { runtime_policy: { mcp } },
+      dropped: { mcp: [] },
+      skipped_optional_mcp: ['user:phone'],
+    });
+
+    // Nothing to report once the account has the server.
+    seedUserMcp(ADMIN, ['phone']);
+    const again = await call('/import', {
+      method: 'POST',
+      user: ADMIN,
+      body: { data: exported, name: 'Optional MCP 3' },
+    });
+    expect((await again.json()).skipped_optional_mcp).toEqual([]);
+  });
+
+  test('the preview shows the latest run of a session, with the optional MCP it skipped', async () => {
+    const profile = db.createAgentProfile({
+      ownerUserId: ADMIN,
+      name: 'Latest run',
+    });
+    registerWorkspace('latest-run', ADMIN, profile.id);
+    recordRunContextSnapshot({
+      chatJid: 'web:latest-run',
+      agentId: 'session-1',
+      audit: {
+        executionMode: 'host',
+        claudeMd: { status: 'missing' },
+        rules: { status: 'missing', fileCount: 0 },
+        skills: { sources: [] },
+        happyclawPrompt: { totalBytes: 0, files: [] },
+        warnings: ['skipped user:phone'],
+      },
+    });
+    const res = await call(`/${profile.id}/effective-capabilities`, {
+      method: 'POST',
+      user: ADMIN,
+      body: { workspace_jid: 'web:latest-run' },
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()).run_context).toMatchObject({
+      agentId: 'session-1',
+      warnings: ['skipped user:phone'],
     });
   });
 

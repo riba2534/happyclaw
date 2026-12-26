@@ -12,8 +12,16 @@
  *   a stable per-provider jitter), well before Claude Code's own 5-minute
  *   threshold, so a runner started from fresh credentials does not refresh
  *   them itself while another runner holds the same token.
- * - A rotation is persisted with the provider credential CAS, then fanned out
- *   to the session credential files bound to the provider.
+ * - A rotation is persisted with the provider credential CAS, then written to
+ *   the credential files of the provider's live host runners and bound
+ *   sessions, and to the live runners' Keychain items on macOS. A refresh
+ *   retires the previous access token at once, so a runner mid-query gets a
+ *   401; Claude Code then re-reads its own store and adopts the rotation
+ *   instead of spending the refresh token the host already rotated (see
+ *   claude-oauth-live-runners.ts).
+ * - While a runner holds a provider, the host checks it every
+ *   LIVE_RUNNER_RENEWAL_CHECK_MS and renews it once due, so a long run never
+ *   reaches Claude Code's own threshold even when nothing launches.
  * - invalid_grant and other 400/401 rejections are terminal: the provider is
  *   marked as needing a new login and is not retried until its credentials
  *   change. 429, 5xx and network failures back off exponentially.
@@ -32,6 +40,17 @@ import {
   parseClaudeTokenScopes,
   parseRetryAfterMs,
 } from './claude-oauth.js';
+import {
+  handOffClaudeOAuthRotation,
+  handOffClaudeOAuthToRunner,
+  liveClaudeOAuthProviderIds,
+  liveRunnerMissedRotation,
+  registerLiveClaudeOAuthRunner,
+  resetLiveClaudeOAuthRunnersForTest,
+  type LiveClaudeOAuthRunner,
+  type LiveRunnerHandoff,
+  type LiveRunnerHandoffOutcome,
+} from './claude-oauth-live-runners.js';
 import { logger } from './logger.js';
 import { updateProviderSessionCredentials } from './provider-session-credentials.js';
 import {
@@ -54,6 +73,18 @@ import {
 export const CLAUDE_OAUTH_REFRESH_LEAD_MS = 45 * 60_000;
 export const CLAUDE_OAUTH_REFRESH_JITTER_MS = 15 * 60_000;
 const TOKEN_REFRESH_TIMEOUT_MS = 30_000;
+/**
+ * How often a provider held by a live runner is checked for renewal. Far
+ * below the shortest lead (30 minutes), so the host renews long before Claude
+ * Code's own 5-minute threshold however long a run lasts.
+ */
+export const LIVE_RUNNER_RENEWAL_CHECK_MS = 5 * 60_000;
+/**
+ * How long a refresh waits for the hand-off to live runners. A Keychain item
+ * normally takes well under a second; a stuck `security` must not hold up the
+ * launches waiting on this refresh, so the hand-off then finishes on its own.
+ */
+const HANDOFF_WAIT_MS = 5_000;
 const BACKOFF_INITIAL_MS = 30_000;
 const BACKOFF_MAX_MS = 15 * 60_000;
 
@@ -98,6 +129,81 @@ interface TransientBackoff {
 const inFlightRefreshes = new Map<string, Promise<ClaudeOAuthRefreshOutcome>>();
 const transientBackoff = new Map<string, TransientBackoff>();
 const rotationListeners = new Set<(providerId: string) => void>();
+/** When the host last persisted a rotation of each provider (epoch ms). */
+const lastHostRotationAt = new Map<string, number>();
+let liveRunnerRenewalTimer: ReturnType<typeof setInterval> | null = null;
+
+/**
+ * Whether the host rotated the provider's credentials at or after `sinceMs`,
+ * e.g. while a runner launched at `sinceMs` was still running.
+ */
+export function claudeOAuthRotatedOnHostSince(
+  providerId: string,
+  sinceMs: number,
+): boolean {
+  const at = lastHostRotationAt.get(providerId);
+  return at !== undefined && at >= sinceMs;
+}
+
+function renewLiveRunnerProviders(): void {
+  for (const providerId of liveClaudeOAuthProviderIds()) {
+    void refreshClaudeProviderOAuth(providerId).then((outcome) => {
+      if (outcome.status === 'failed' || outcome.status === 'backoff') {
+        logger.warn(
+          { providerId, outcome },
+          'Live-runner Claude OAuth renewal did not complete',
+        );
+      }
+    });
+  }
+}
+
+/**
+ * Track a runner that holds a provider's Claude OAuth credentials until the
+ * returned release is called: host rotations are handed to it, and the
+ * provider is renewed on schedule while any runner holds it. A rotation that
+ * landed after `launchCredentials` were read is handed to it right away,
+ * before its Claude Code sends a request.
+ */
+export function trackLiveClaudeOAuthRunner(
+  runner: LiveClaudeOAuthRunner,
+  launchCredentials?: Pick<
+    ClaudeOAuthCredentials,
+    'accessToken' | 'refreshToken'
+  >,
+): () => void {
+  const release = registerLiveClaudeOAuthRunner(runner);
+  if (
+    launchCredentials &&
+    liveRunnerMissedRotation(runner.providerId, launchCredentials)
+  ) {
+    void handOffClaudeOAuthToRunner(runner).then((outcome) => {
+      logger.info(
+        {
+          providerId: runner.providerId,
+          folder: runner.folder,
+          agentId: runner.agentId,
+          outcome,
+        },
+        'Handed a Claude OAuth rotation made during launch to the new runner',
+      );
+    });
+  }
+  if (!liveRunnerRenewalTimer) {
+    liveRunnerRenewalTimer = setInterval(
+      renewLiveRunnerProviders,
+      LIVE_RUNNER_RENEWAL_CHECK_MS,
+    );
+    liveRunnerRenewalTimer.unref?.();
+  }
+  return () => {
+    release();
+    if (liveClaudeOAuthProviderIds().length === 0 && liveRunnerRenewalTimer) {
+      clearInterval(liveRunnerRenewalTimer);
+      liveRunnerRenewalTimer = null;
+    }
+  };
+}
 
 /**
  * Observe host-side rotations, e.g. to drop cached usage or retire runners
@@ -120,6 +226,10 @@ function credentialFingerprint(credentials: ClaudeOAuthCredentials): string {
 export function resetClaudeOAuthRefreshStateForTest(): void {
   transientBackoff.clear();
   inFlightRefreshes.clear();
+  lastHostRotationAt.clear();
+  resetLiveClaudeOAuthRunnersForTest();
+  if (liveRunnerRenewalTimer) clearInterval(liveRunnerRenewalTimer);
+  liveRunnerRenewalTimer = null;
 }
 
 /**
@@ -298,8 +408,13 @@ async function runRefresh(
     return { status: 'superseded' };
   }
   transientBackoff.delete(providerId);
-  logger.info({ providerId }, 'Refreshed Claude OAuth credentials on host');
+  lastHostRotationAt.set(providerId, Date.now());
 
+  // The previous access token is already refused, so every credentials file is
+  // written before anything is awaited: live host runners first, then every
+  // bound session. A container reads only its file and must not wait for the
+  // host runners' Keychain items.
+  const handoffDone = handOffClaudeOAuthRotation(providerId);
   const updated = getProviderById(providerId);
   if (updated) {
     try {
@@ -311,6 +426,19 @@ async function runRefresh(
       );
     }
   }
+  let waitTimer: ReturnType<typeof setTimeout> | undefined;
+  const handoff = await Promise.race([
+    handoffDone,
+    new Promise<'pending'>((resolve) => {
+      waitTimer = setTimeout(() => resolve('pending'), HANDOFF_WAIT_MS);
+    }),
+  ]);
+  clearTimeout(waitTimer);
+  logHostRotation(providerId, handoff);
+  if (handoff === 'pending') {
+    void handoffDone.then((late) => logHostRotation(providerId, late, 'late'));
+  }
+
   for (const listener of rotationListeners) {
     try {
       listener(providerId);
@@ -319,6 +447,39 @@ async function runRefresh(
     }
   }
   return { status: 'refreshed', credentials: refreshed };
+}
+
+/**
+ * One line per host rotation: how many runners held the provider and what
+ * each of them got. Never tokens.
+ */
+function logHostRotation(
+  providerId: string,
+  handoff: LiveRunnerHandoff[] | 'pending',
+  phase?: 'late',
+): void {
+  if (handoff === 'pending') {
+    logger.info(
+      { providerId, handoffPending: true },
+      'Refreshed Claude OAuth credentials on host',
+    );
+    return;
+  }
+  const count = (outcome: LiveRunnerHandoffOutcome) =>
+    handoff.filter((runner) => runner.outcome === outcome).length;
+  logger.info(
+    {
+      providerId,
+      liveRunners: handoff.length,
+      handedOff: count('handed_off'),
+      kept: count('kept'),
+      failed: count('failed'),
+      ...(handoff.length > 0 ? { runners: handoff } : {}),
+    },
+    phase === 'late'
+      ? 'Finished handing refreshed Claude OAuth credentials to live runners'
+      : 'Refreshed Claude OAuth credentials on host',
+  );
 }
 
 function recordTerminalFailure(

@@ -12,6 +12,14 @@ import {
 export const NATIVE_ROUTE_UNAVAILABLE_ERROR =
   "Progress was not delivered: this turn's native channel route is unavailable. Do not retry it. End the turn, or send your final answer once with send_message(delivery_role=final); the final uses the same route, so if it fails as well, do not retry it either.";
 
+/** send_image / send_file of an IM turn whose reply route is gone. */
+export const MEDIA_ROUTE_UNAVAILABLE_ERROR =
+  'Not delivered: this turn came from a native channel whose route is unavailable (for example, its message was recalled). Nothing was sent or shown in the Web. Do not retry it.';
+
+/** send_image / send_file of a quiet automation run that has not escalated. */
+export const QUIET_RUN_MEDIA_HELD_ERROR =
+  'Not delivered: this automation run is in quiet mode, so nothing goes to its chat. If the user should see this, call automation_notify_current_run first, then send it again.';
+
 /**
  * An IPC request file is disposable only after its result ACK is durable.
  * Legacy requests without requestId keep the fire-and-forget path.

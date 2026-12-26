@@ -55,17 +55,35 @@ export function decodeMarkdownImagePath(value: string): string {
 /** Absolute URLs, protocol-relative and root-relative paths are not files. */
 const NON_WORKSPACE_URL = /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i;
 
+/**
+ * Build a workspace file API URL from an already-decoded workspace-relative
+ * path (e.g. a stored `file` message attachment path).
+ */
+export function buildWorkspaceFileUrl(
+  kind: 'download' | 'preview' | 'office-preview' | 'content',
+  relativePath: string,
+  groupJid: string,
+  agentId?: string,
+): string {
+  const baseJid = workspaceJidOf(groupJid);
+  const encoded = toBase64Url(relativePath);
+  const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
+  return withBasePath(
+    `/api/groups/${encodeURIComponent(baseJid)}/files/${kind}/${encoded}${query}`,
+  );
+}
+
 function workspaceFileUrl(
   kind: 'download' | 'preview',
   path: string,
   groupJid: string,
   agentId?: string,
 ): string {
-  const baseJid = workspaceJidOf(groupJid);
-  const encoded = toBase64Url(decodeMarkdownImagePath(path));
-  const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
-  return withBasePath(
-    `/api/groups/${encodeURIComponent(baseJid)}/files/${kind}/${encoded}${query}`,
+  return buildWorkspaceFileUrl(
+    kind,
+    decodeMarkdownImagePath(path),
+    groupJid,
+    agentId,
   );
 }
 

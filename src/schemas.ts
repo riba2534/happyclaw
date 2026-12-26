@@ -488,6 +488,7 @@ export const AgentProfileRuntimePolicySchema = z
       .object({
         mode: AgentProfileRuntimePolicyModeSchema.optional(),
         ids: z.array(McpPolicyReferenceSchema).max(100).optional(),
+        optional_ids: z.array(McpPolicyReferenceSchema).max(100).optional(),
       })
       .optional(),
     subagents: AgentSubagentPolicySchema.nullable().optional(),
@@ -898,6 +899,8 @@ export const SystemSettingsSchema = z
     loginLockoutMinutes: z.number().int().min(1).max(1440).optional(),
     fallbackModel: z.string().max(64).optional(),
     allowMemberGuests: z.boolean().optional(),
+    turnTraceRetentionDays: z.number().int().min(0).max(3650).optional(),
+    endedSessionRetentionDays: z.number().int().min(0).max(3650).optional(),
   })
   .strict();
 

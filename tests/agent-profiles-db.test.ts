@@ -521,6 +521,128 @@ describe('AgentProfile DB model', () => {
     });
   });
 
+  test('optional MCP marks stay a subset of the selection and clear explicitly', () => {
+    const userId = 'agent-profile-user-optional-mcp';
+    seedUser(userId);
+    const profile = createAgentProfile({
+      ownerUserId: userId,
+      name: 'Optional MCP Agent',
+      runtimePolicy: {
+        mcp: {
+          mode: 'custom',
+          ids: ['user:github', 'phone'],
+          optional_ids: ['user:phone', 'user:not-selected'],
+        },
+      },
+    });
+    expect(profile.runtime_policy.mcp).toEqual({
+      mode: 'custom',
+      ids: ['user:github', 'phone'],
+      optional_ids: ['phone'],
+    });
+
+    const patch = (mcp: { ids?: string[]; optional_ids?: string[] }) =>
+      updateAgentProfile(profile.id, userId, { runtimePolicy: { mcp } })!
+        .runtime_policy.mcp;
+    // A client that does not know the field keeps the marks still selected.
+    expect(patch({ ids: ['user:phone', 'user:linear'] })).toEqual({
+      mode: 'custom',
+      ids: ['user:phone', 'user:linear'],
+      optional_ids: ['user:phone'],
+    });
+    expect(patch({ optional_ids: [] })).toEqual({
+      mode: 'custom',
+      ids: ['user:phone', 'user:linear'],
+    });
+  });
+
+  test('marking an MCP optional keeps the identity, so its sessions survive', () => {
+    const userId = 'agent-profile-user-optional-identity';
+    seedUser(userId);
+    const profile = createAgentProfile({
+      ownerUserId: userId,
+      name: 'Optional Identity Agent',
+      runtimePolicy: { mcp: { mode: 'custom', ids: ['user:phone'] } },
+    });
+    const patch = (mcp: { ids?: string[]; optional_ids?: string[] }) =>
+      updateAgentProfile(profile.id, userId, { runtimePolicy: { mcp } })!;
+
+    const marked = patch({ optional_ids: ['user:phone'] });
+    expect(marked.runtime_policy.mcp.optional_ids).toEqual(['user:phone']);
+    expect(marked).toMatchObject({
+      identity_hash: profile.identity_hash,
+      version: profile.version,
+    });
+    const reselected = patch({ ids: ['user:phone', 'user:github'] });
+    expect(reselected.identity_hash).not.toBe(profile.identity_hash);
+    expect(reselected.version).toBe(profile.version + 1);
+  });
+
+  // Computed by the release before optional_ids existed. A different value
+  // resets every session of every Agent once on upgrade.
+  test.each([
+    [
+      'defaults',
+      {},
+      '50d7f4a95bd8900564283733e68279d93e6c6742d22078e82ff8e7576dd77016',
+    ],
+    [
+      'selected MCP',
+      { mcp: { mode: 'custom', ids: ['user:github', 'phone'] } },
+      'ff7dc0dfbe0b79d42c26c08f0aea96936e9a3172ffcbfb53930d513efd1ad03d',
+    ],
+    [
+      'MCP off',
+      { mcp: { mode: 'disabled', ids: [] } },
+      'ea2cbdebe238a68346e6d5e985bdd0c82bb8615d0722ef7159c8e0e4b8c4c602',
+    ],
+    [
+      'every capability',
+      {
+        reasoning: { effort: 'high' },
+        context: { source: 'host_claude' },
+        skills: {
+          mode: 'custom',
+          ids: ['pdf'],
+          host: { mode: 'custom', ids: ['ship'] },
+        },
+        mcp: { mode: 'custom', ids: ['system:search'] },
+        subagents: {
+          model: null,
+          max_concurrent: 3,
+          definitions: [
+            {
+              name: 'reviewer',
+              description: 'Reviews',
+              prompt: 'Review.',
+              tools: ['Read'],
+              model: null,
+              effort: null,
+            },
+          ],
+        },
+      },
+      '3b23d5fdd667048add6b7043fc87b38db78d8b2cdf739ef0f05f2e4ff22ded94',
+    ],
+  ] as const)(
+    'the identity of an existing Agent is unchanged: %s',
+    (_name, policy, hash) => {
+      expect(
+        computeAgentProfileIdentityHash(
+          {
+            identity_prompt: 'You are a researcher.',
+            soul_prompt: '',
+            agents_prompt: 'Cite sources.',
+            tools_prompt: '',
+            prompt_mode: 'append',
+          },
+          policy as never,
+          'Research',
+        ),
+      ).toBe(hash);
+    },
+  );
+
   test('preserves legacy missing host Skill policy and deep-merges explicit host selection', () => {
     const legacy = normalizeAgentProfileRuntimePolicy({
       context: { source: 'host_claude' },

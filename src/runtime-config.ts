@@ -5322,6 +5322,13 @@ export interface SystemSettings {
   // '' = unset: HAPPYCLAW_DEPLOYMENT_MODE, then 'multi_user'
   // (src/deployment-mode.ts). Stored as configured, never as resolved.
   deploymentMode: '' | DeploymentMode;
+  // Days a turn's stored thinking and execution trace is kept (turn_traces);
+  // the messages stay. 0 = forever.
+  turnTraceRetentionDays: number;
+  // Days after its last activity an archived automation session or the
+  // session of an ended work item keeps its runtime directory
+  // (src/session-dir-reclaim.ts); messages and records stay. 0 = forever.
+  endedSessionRetentionDays: number;
 }
 
 export type DeploymentMode = 'multi_user' | 'single_user_host';
@@ -5360,7 +5367,12 @@ const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   allowMemberGuests: false,
   workspaceRoot: '',
   deploymentMode: '',
+  turnTraceRetentionDays: 90,
+  endedSessionRetentionDays: 30,
 };
+
+/** Upper bound of the retention settings: ten years. */
+const MAX_RETENTION_DAYS = 3650;
 
 type SystemSettingsSource = 'file' | 'env' | 'api';
 
@@ -5601,6 +5613,18 @@ function normalizeSystemSettings(
     ),
     workspaceRoot,
     deploymentMode,
+    turnTraceRetentionDays: numberField(
+      'turnTraceRetentionDays',
+      DEFAULT_SYSTEM_SETTINGS.turnTraceRetentionDays,
+      0,
+      MAX_RETENTION_DAYS,
+    ),
+    endedSessionRetentionDays: numberField(
+      'endedSessionRetentionDays',
+      DEFAULT_SYSTEM_SETTINGS.endedSessionRetentionDays,
+      0,
+      MAX_RETENTION_DAYS,
+    ),
   };
 
   if (invalidFields.size > 0) {
@@ -5668,6 +5692,8 @@ function buildEnvFallbackSettings(): SystemSettings {
       fallbackModel: process.env.FALLBACK_MODEL,
       pluginAutoScan: process.env.PLUGIN_AUTO_SCAN,
       allowMemberGuests: process.env.ALLOW_MEMBER_GUESTS,
+      turnTraceRetentionDays: process.env.TURN_TRACE_RETENTION_DAYS,
+      endedSessionRetentionDays: process.env.ENDED_SESSION_RETENTION_DAYS,
     },
     'env',
   );

@@ -281,7 +281,12 @@ PUT 可以携带 `model`、`effort`，请求整体替换该会话的选择：只
 
 由一个会话派生出的会话从它的选择开始：多任务派发的 Worker 复制派出会话当时的选择，
 团队模式的路由会话复制群绑定会话的选择，执行会话复制路由会话的选择。复制的是记录本身
-（含选择者），之后各自独立；启动时照常校验，失效则回到默认。
+（含选择者），之后各自独立；启动时照常校验，失效则回到默认。`work_delegate` 带 `model`、
+`effort` 时 Worker 改用它们：模型只能取派出会话实际生效的连接里的，校验同 PUT，不通过时
+不建工作项。只给 `effort` 时 Worker 用派出会话实际运行的模型（手选的或跟随智能体、
+主智能体得到的）；只给 `model` 且就是当前模型时按不填处理，沿用派出会话的档位；换了模型
+则按智能体显式档位、模型默认的顺序取。会话用工作区自带的 Provider 环境变量时没有可选的
+连接，指定别的模型或档位会被拒绝。`work_delegations` 列出每个 Worker 实际运行的模型和档位。
 
 `context-usage` 以 `agentId` 查询参数区分 Runtime Session，访问检查同
 `model-selection` 的 GET，返回
@@ -363,8 +368,27 @@ Web 客户端每次发送带一个 `clientMessageId`（UUID）；超时或网关
 `hasOriginal` 标记；原图由
 `GET /api/groups/:jid/messages/:messageId/attachments/:index/original`
 按需返回，`:index` 是附件在存储数组中的下标。存储的附件本身不变，Agent 仍然
-接收原分辨率图片。两个路由共用同一套工作区访问与 Host 执行权限检查，Runtime
+接收原分辨率图片。图片文件已丢失时，该附件没有 `data`，带 `"unavailable": true`，原图
+路由返回 404。两个路由共用同一套工作区访问与 Host 执行权限检查，Runtime
 Session 消息使用 `{workspaceJid}#agent:{sessionId}` 作为 `:jid`。
+
+Agent 用 `send_file` 发的文件是消息上的 `file` 附件，只存引用，不存内容（消息正文为
+`[文件: <name>]`）；`POST /api/messages` 不接受这种附件：
+
+```json
+{
+  "type": "file",
+  "path": "output/report.pdf",
+  "name": "report.pdf",
+  "size": 18423,
+  "agentId": "<会话 id>"
+}
+```
+
+`path` 是相对文件根的路径，`size` 是发送时的字节数；`agentId` 只在文件位于会话的独立
+worktree 时出现。内容用下文的文件读取接口取，`agentId` 作为查询参数带上，取到的是文件
+当前的内容。文件对访客隐藏时，访客收到的附件是 `{ "type": "file", "hidden": true }`，
+正文为 `[文件: 已隐藏]`。
 
 `POST /api/groups` 和 `PATCH /api/groups/:jid` 接受 `interaction_mode`
 （`assistant` 或 `proactive`），两者的响应体都会回显当前值。该字段存放在
@@ -437,7 +461,8 @@ Outbox 发出并写入消息；IM 回合的回复路由已不可用（输入被�
 还没有写入，所以回合结算写入轨迹之后，宿主再广播一条
 `{ "type": "message_trace", "chatJid", "messageChatJid", "messageId", "turnId", "agentId"? }`，
 告诉客户端哪条消息现在带轨迹（即回合最后一条 agent 消息），客户端据此补上
-`has_trace`，无需刷新。`GET /api/groups/:jid/turn-traces/:turnId` 返回：
+`has_trace`，无需刷新。轨迹超过保留天数被清理后，消息不再带 `has_trace`，下面的路由返回
+404；含进展步骤的轨迹只裁剪不删除，消息仍带 `has_trace`，路由在任何级别都只返回进展步骤。`GET /api/groups/:jid/turn-traces/:turnId` 返回：
 
 ```json
 {
@@ -689,7 +714,8 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
 
 读取接口（列表、`download`、`preview`、`office-preview`、`content`）对 owner 和持有有效
 授权的访客开放，访客看不到隐藏路径（返回 404），见 `docs/ACL-MATRIX.md`；写入接口只对
-owner 开放。`:path` 是工作区相对路径的 base64url。`preview` 带 `ETag` 与
+owner 开放。`:path` 是工作区相对路径的 base64url。`content` 只读文本类扩展名（其他 400），
+超过 10 MB 返回 413 `FILE_TOO_LARGE`。`preview` 带 `ETag` 与
 `Last-Modified`，`Cache-Control: private, no-cache`，`If-None-Match` 命中时回 304。
 
 `office-preview` 把 doc/docx/xls/xlsx/ppt/pptx/odt/ods/odp 转成 PDF 返回
@@ -940,7 +966,13 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 唯一性在数据库层的创建与改名里检查，Agent Builder 准备和发布草稿同样受约束。
 
 `runtime_policy.mcp.ids` 的引用可带 `system:`/`user:` 前缀，前缀不计入 id 的 128 字符
-上限。
+上限。`mcp.optional_ids`（可选）标出 `ids` 里可以缺少的服务器，不在 `ids` 里的标记会被
+丢弃，没有标记时响应不带这个字段。`custom` 模式下，必选服务器被停用或删除时运行以
+`agent_profile_unavailable` 失败；可选的会被跳过并记告警（也写进 `effective-capabilities` 的
+`run_context.warnings`），保存和导入时不算无效引用。停用或删除服务器时，只要还有智能体把它
+作为必选引用就返回 409，全部是可选引用时允许。这里只看是否配置并启用，不探测能否连上。
+PATCH 省略 `optional_ids` 时保留仍在 `ids` 里的标记，传 `[]` 清除；只改标记会停相关 Runner，
+但保留 SDK 会话。
 
 每个 profile 的 `runtime_policy.skills.host` 都是显式值（schema v84 起），宿主机
 Skills 不再随有效上下文来源隐式继承。
@@ -995,7 +1027,8 @@ Skills/MCP 时返回 409 `AGENT_IMPORT_MISSING_REFERENCES` 与 `missing`，带
 admin 导入时去掉宿主机上下文与宿主机 Skills；admin 导入会授予它们的文件时返回 409
 `AGENT_IMPORT_HOST_GRANTS` 与 `grants`，确认后带 `confirm_host_grants: true` 重发。
 成功返回 201
-`{profile, stripped, dropped}`。
+`{profile, stripped, dropped, skipped_optional_mcp}`；`skipped_optional_mcp` 是保留在智能体里、
+但本账号没有或已停用的可选 MCP，以后添加或启用同名 MCP 就会用上。
 
 `GET /api/agent-profiles` 的每个 profile 带 `model_config_id` 与 `model`（该配置内
 的模型，`null` 表示配置的默认模型）；`model_configs[]` 的每项带 `models[]`（`id`、
@@ -1325,7 +1358,9 @@ minimalClientVersion?, availableInPlans?, serviceTiers }`（字段取自官方
 
 系统：
 
-- `GET|PUT /api/config/system`
+- `GET|PUT /api/config/system`；`turnTraceRetentionDays`（默认 90）和
+  `endedSessionRetentionDays`（默认 30）是 0–3650 的整数天数，0 表示永久保留：前者到期删除回合的
+  思考摘要与执行轨迹（Agent 发过的进展保留），后者到期删除已归档自动化会话和已结束工作项会话的运行目录，消息与记录都保留
 - `GET|PUT /api/config/host-integration`，仅 admin；包含
   `adminHostOnlyMode`。从 `false` 切到 `true` 时会停稳管理员工作区运行器，并把
   active admin 拥有的工作区持久迁移为 Host；普通成员数据不变
@@ -1433,8 +1468,12 @@ Legacy 渠道 facade 位于 `/api/config/user-im/*`，涵盖飞书、Telegram、
 为 `null`。对派发型工作项调用 `POST /api/work-items/:id/stop` 时，工作项结束为
 `stopped`，Worker 停下，派出它的会话收到一条 `state="stopped"` 的 `work_report` 输入；
 `/approve` 不适用，派发型工作项一开始就可修改，调用返回 409。派出会话的 `/break` 或
-Web 停止不会取消队列里尚未处理的派发回报；Worker 一轮结束却没有交回结果（或运行彻底
-失败、计费被拒）时，工作项结束为 `failed`，派出会话收到 `state="failed"` 的回报。
+Web 停止不会取消队列里尚未处理的派发回报；Worker 一轮结束却没有交回结果时，宿主提醒它
+一次（时间线里的 `reminder` 事件，`text` 是它那一轮最后的文字），再次没有交回，或运行彻底
+失败、计费被拒时，工作项结束为 `failed`，派出会话收到 `state="failed"` 的回报，正文附
+Worker 最后的文字（含提醒之前那一轮的）。`work_followup` 默认排在 Worker 当前这一轮之后，
+`steer: true` 中断那一轮（Worker 还没开始作答时，等它开始后再中断），返回
+`{ delivery }`：`steered`、`started`、`queued`，或在等用量上限重置时为 `waiting`。
 
 ## Web Push
 

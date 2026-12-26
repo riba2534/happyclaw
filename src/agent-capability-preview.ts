@@ -387,10 +387,8 @@ export function buildAgentCapabilityPreview(options: {
           ),
         ),
       };
-  const runtimeManagedServers = resolveManagedMcpPolicy(
-    runtimeManagedLayers,
-    policy.mcp,
-  ).servers;
+  const { servers: runtimeManagedServers, skipped: skippedMcp } =
+    resolveManagedMcpPolicy(runtimeManagedLayers, policy.mcp);
   const contextMcpServers = workspaceDir
     ? loadClaudeContextMcpServers({
         workspaceDir,
@@ -431,6 +429,9 @@ export function buildAgentCapabilityPreview(options: {
     notes.push(
       `有 ${restrictedSystemIds.size} 个系统 MCP 仅限管理员，普通成员智能体不会继承。`,
     );
+  }
+  if (skippedMcp.length > 0) {
+    notes.push(`可选 MCP 当前不可用，运行时会跳过：${skippedMcp.join('、')}。`);
   }
   const subagents = previewSubagents(policy.subagents, options.subagentRun);
   notes.push(...subagents.notes);

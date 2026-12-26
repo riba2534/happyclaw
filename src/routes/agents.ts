@@ -23,7 +23,7 @@ import {
 } from '../session-worktree-store.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { canAccessGroup, canModifyGroup } from '../group-acl.js';
-import { canViewGroup } from '../guest-access.js';
+import { canViewGroup, previewForGuest } from '../guest-access.js';
 import {
   getRegisteredGroup,
   getAllRegisteredGroups,
@@ -414,7 +414,10 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
           pinned_at: a.pinned_at ?? null,
           latest_message: latest
             ? {
-                content: latest.content,
+                content:
+                  user.role === 'guest'
+                    ? previewForGuest(latest.content)
+                    : latest.content,
                 timestamp: latest.timestamp,
               }
             : null,
@@ -509,7 +512,10 @@ router.get('/:jid/sessions', authMiddleware, async (c) => {
           ...automationFields(a, automationNames),
           latest_message: latest
             ? {
-                content: latest.content,
+                content:
+                  user.role === 'guest'
+                    ? previewForGuest(latest.content)
+                    : latest.content,
                 timestamp: latest.timestamp,
               }
             : null,

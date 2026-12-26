@@ -1,7 +1,7 @@
 import { PhoneBarButton } from '../components/layout/PhonePageHeader';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { FolderPlus, Plus, SquarePen } from 'lucide-react';
+import { FolderPlus, Plus, Search, SquarePen } from 'lucide-react';
 import { useChatStore } from '../stores/chat';
 import { useAuthStore, useIsGuest } from '../stores/auth';
 import { ChatView } from '../components/chat/ChatView';
@@ -129,6 +129,7 @@ export function ChatPage() {
   const { startNewConversation, creatingSession } = useNewConversation();
   // One create-workspace dialog for the app, hosted by AppLayout.
   const setCreateOpen = useShellStore((s) => s.setCreateWorkspaceOpen);
+  const setPaletteOpen = useShellStore((s) => s.setPaletteOpen);
   const revealOnPhoneHome = useShellStore((s) => s.revealOnPhoneHome);
   const hasAnyGroup = agentSections.length > 0;
 
@@ -300,6 +301,11 @@ export function ChatPage() {
             <div className="flex min-w-0 flex-1 items-center gap-2 px-1">
               {brand}
             </div>
+            <PhoneBarButton
+              label="搜索会话与操作"
+              icon={<Search className="size-5" />}
+              onClick={() => setPaletteOpen(true)}
+            />
             {isGuest ? (
               <GuestBadge className="mr-2" />
             ) : (

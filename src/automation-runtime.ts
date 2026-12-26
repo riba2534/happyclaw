@@ -42,6 +42,7 @@ import {
   AUTOMATION_RUN_CONTEXT_ATTACHMENT_TYPE,
   getAutomationService,
   automationRunIdOf,
+  isAutomationRunSilenced,
   readAutomationRunContext,
   rememberRunLane,
   type AutomationRunContextItem,
@@ -53,15 +54,18 @@ import {
 import {
   ensureChatExists,
   getAgent,
+  getAgentBuilderInputMessage,
   getUserById,
   listAgentsByAutomationId,
   storeMessageDirect,
 } from './db.js';
+import { isDirectChannelRoute } from './channel-conversation-kind.js';
 import { resolveInputChannelReplySource } from './channel-reply-source.js';
 import { canExecuteOnHost } from './host-execution-policy.js';
 import { getChannelType } from './im-channel.js';
 import { logger } from './logger.js';
 import { getProviders, providerHasCredentials } from './runtime-config.js';
+import { getUsageLimitWait } from './runtime-state-store.js';
 import {
   saveSessionModelChoice,
   sessionHasModelChoice,
@@ -476,6 +480,31 @@ export function createAutomationRuntimeDeps(
       if (!sessionJid) return null;
       const routes = hooks.listSessionImRoutes(sessionJid);
       return routes.length === 1 ? routes[0] : null;
+    },
+
+    isPrivateRoute: (routeJid) =>
+      isDirectChannelRoute(routeJid, hooks.getGroup),
+
+    usageLimitWaitOf({ sessionJid, inputMessageId }) {
+      const session = resolveAutomationSession(sessionJid, hooks.getGroup);
+      const wait = session && getUsageLimitWait(session.laneJid);
+      if (wait?.state !== 'waiting') return null;
+      // Parking the input that hit the limit announces the wait on that
+      // input's IM route (parkInputForUsageLimitWait in index.ts), except
+      // for a quiet run, whose route is held back, and only for the first
+      // wait of an input.
+      const hit = getAgentBuilderInputMessage(session!.laneJid, wait.inputKey);
+      const told =
+        hit &&
+        !isAutomationRunSilenced(automationRunIdOf(hit)) &&
+        !(wait.inputKey === inputMessageId && wait.waitCount > 1);
+      return {
+        resetAt: wait.resetAt,
+        resumeAt: wait.resumeAt,
+        toldRouteJid: told
+          ? resolveInputChannelReplySource(hit.source_jid)
+          : null,
+      };
     },
 
     sessionExists(sessionJid) {

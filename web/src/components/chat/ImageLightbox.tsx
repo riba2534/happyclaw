@@ -2,6 +2,9 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { Dialog as DialogPrimitive } from 'radix-ui';
 import { ChevronLeft, ChevronRight, Download, X } from 'lucide-react';
 import { toast } from 'sonner';
+import { useBackDismiss } from '@/hooks/useBackDismiss';
+import { useMediaFailure } from '@/hooks/useMediaFailure';
+import { IMAGE_UNDECODABLE } from '@/lib/file-errors';
 import { cn } from '@/lib/utils';
 import {
   CrossOriginImageError,
@@ -10,6 +13,7 @@ import {
   prefersShareSheet,
   saveImageFile,
 } from '../../utils/download';
+import { PreviewCard, PreviewNotice } from './PreviewNotice';
 import { ZoomPanSurface } from './ZoomPanSurface';
 
 interface ImageLightboxProps {
@@ -44,8 +48,8 @@ function reportSaveError(err: unknown) {
 }
 
 /**
- * Full-screen image viewer. A Radix dialog, so it traps focus, closes on Esc,
- * locks page scroll and returns focus to the thumbnail. ←/→ and the side
+ * Full-screen image viewer. A Radix dialog, so it traps focus, closes on Esc
+ * (and on a phone's system back), locks page scroll and returns focus to the thumbnail. ←/→ and the side
  * buttons switch images. On touch (ZoomPanSurface) two fingers zoom about
  * their midpoint and pan, one finger pans the zoomed image, a double tap
  * zooms in or out, and at 1× a swipe switches images and a pull down closes.
@@ -81,6 +85,7 @@ export function ImageLightbox({
     setIsOpen(false);
     setTimeout(() => onClose(), 300);
   }, [onClose]);
+  useBackDismiss(!isClosing, handleClose);
 
   const show = useCallback(
     (index: number) => {
@@ -92,6 +97,7 @@ export function ImageLightbox({
 
   const src = images[currentIndex];
   const name = names?.[currentIndex];
+  const { failure, onError } = useMediaFailure(src, IMAGE_UNDECODABLE);
   // The share sheet opens only within the tap's user activation, which an
   // `await fetch()` of a large image outlasts. Where saving goes through it,
   // the image on screen is fetched once it has loaded (so from the cache)
@@ -238,15 +244,26 @@ export function ImageLightbox({
             onPull={setPull}
             onPullClose={handleClose}
           >
-            <img
-              src={src}
-              alt={`${currentIndex + 1} / ${images.length}`}
-              // The system image menu at 1× only: zoomed, a held finger pans.
-              className="max-h-[calc(var(--vvh,100dvh)-2rem)] max-w-[calc(100vw-2rem)] object-contain select-none in-data-[zoomed=false]:touch-callout-default sm:max-w-[calc(100vw-8rem)]"
-              draggable={false}
-              onLoad={() => setLoadedSrc(src)}
-              onClick={(e) => e.stopPropagation()}
-            />
+            {failure ? (
+              <PreviewCard>
+                <PreviewNotice
+                  fileName={name}
+                  message={failure}
+                  onDownload={handleSave}
+                />
+              </PreviewCard>
+            ) : (
+              <img
+                src={src}
+                alt={`${currentIndex + 1} / ${images.length}`}
+                // The system image menu at 1× only: zoomed, a held finger pans.
+                className="max-h-[calc(var(--vvh,100dvh)-2rem)] max-w-[calc(100vw-2rem)] object-contain select-none in-data-[zoomed=false]:touch-callout-default sm:max-w-[calc(100vw-8rem)]"
+                draggable={false}
+                onLoad={() => setLoadedSrc(src)}
+                onError={onError}
+                onClick={(e) => e.stopPropagation()}
+              />
+            )}
           </ZoomPanSurface>
 
           {/* Page indicator */}

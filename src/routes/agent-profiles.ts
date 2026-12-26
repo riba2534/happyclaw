@@ -101,10 +101,11 @@ import {
   isUnauthorizedHostSkills,
   validateRuntimePolicyReferences,
 } from '../agent-profile-policy.js';
+import { loadManagedMcpLayers, resolveManagedMcpPolicy } from '../mcp-utils.js';
 import {
   classifyRunContextSnapshot,
-  getRunContextSnapshot,
   hashRuntimePolicy,
+  latestRunContextSnapshot,
 } from '../run-context-snapshot.js';
 import {
   getProviderById,
@@ -717,6 +718,14 @@ agentProfileRoutes.post('/import', authMiddleware, async (c) => {
           profile,
           stripped: imported.stripped,
           dropped: missing,
+          // Kept, so an MCP of the same name added later is used at once:
+          // the user has to know the Agent already names it.
+          skipped_optional_mcp: resolveManagedMcpPolicy(
+            loadManagedMcpLayers(user.id, {
+              allowAdminOnlySystemMcp: user.role === 'admin',
+            }),
+            profile.runtime_policy.mcp,
+          ).skipped,
         },
         201,
       );
@@ -949,7 +958,9 @@ agentProfileRoutes.post(
       ownerRole: user.role === 'admin' ? 'admin' : 'member',
       subagentRun: modelResolution.subagentRun,
     });
-    const runContext = workspace ? getRunContextSnapshot(workspace.jid) : null;
+    const runContext = workspace
+      ? latestRunContextSnapshot(workspace.jid)
+      : null;
     return c.json({
       preview,
       model_resolution: modelResolution.resolution,

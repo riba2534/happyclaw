@@ -231,6 +231,25 @@ describe('TurnOutputCoordinator answer lanes', () => {
     });
   });
 
+  test('a staged final answers a turn whose SDK final is nothing but internal blocks', () => {
+    const coordinator = new TurnOutputCoordinator();
+    const internalOnly = '<internal>已汇报</internal>';
+    // Nothing staged: the host still sees the blocks and settles the silence.
+    expect(coordinator.resolvePrimaryAnswer(internalOnly)).toEqual({
+      text: internalOnly,
+      source: 'sdk_final',
+    });
+    coordinator.stageMessage('final', '发现 2 处异常');
+    expect(coordinator.resolvePrimaryAnswer(internalOnly)).toEqual({
+      text: '发现 2 处异常',
+      source: 'mcp_final',
+    });
+    // Anything visible outside the blocks is still the SDK's own answer.
+    expect(
+      coordinator.resolvePrimaryAnswer(`${internalOnly}一切正常`),
+    ).toMatchObject({ source: 'sdk_final' });
+  });
+
   test('staged MCP final is the fallback when SDK result is empty', () => {
     const coordinator = new TurnOutputCoordinator();
     coordinator.stageMessage('final', '工具生成的完整报告');

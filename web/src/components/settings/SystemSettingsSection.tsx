@@ -33,7 +33,9 @@ type NumericSettingKey =
   | 'containerMaxOutputSize'
   | 'maxConcurrentContainers'
   | 'maxLoginAttempts'
-  | 'loginLockoutMinutes';
+  | 'loginLockoutMinutes'
+  | 'turnTraceRetentionDays'
+  | 'endedSessionRetentionDays';
 
 interface FieldConfig {
   key: NumericSettingKey;
@@ -115,6 +117,38 @@ const fieldGroups: FieldGroup[] = [
         max: 100,
         step: 1,
         containerOnly: true,
+      },
+    ],
+  },
+  {
+    scope: 'runtime',
+    title: '数据保留',
+    description:
+      '服务每天自动清理一次过期数据，消息正文和图片不受影响。填 0 表示永久保留。',
+    fields: [
+      {
+        key: 'turnTraceRetentionDays',
+        label: '处理过程保留天数',
+        description:
+          '删除超过天数的思考摘要、工具调用和执行步骤，对应的旧消息不再能展开处理过程。回复正文、智能体在处理中发给你的进展、用量和运行记录都保留。',
+        unit: '天',
+        toDisplay: (value) => value,
+        toStored: (value) => value,
+        min: 0,
+        max: 3650,
+        step: 1,
+      },
+      {
+        key: 'endedSessionRetentionDays',
+        label: '已结束会话的运行目录保留天数',
+        description:
+          '只针对已归档的自动化会话和已结束工作项的会话：最后一次活动超过天数后，删除磁盘上的 Claude 运行目录，旧消息上的 Workflow 运行明细随之消失。消息、自动化运行记录和工作项都保留，再次发消息时会带上最近的对话重新开始。手动创建的会话和话题会话不清理。',
+        unit: '天',
+        toDisplay: (value) => value,
+        toStored: (value) => value,
+        min: 0,
+        max: 3650,
+        step: 1,
       },
     ],
   },

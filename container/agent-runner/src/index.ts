@@ -76,6 +76,7 @@ import {
   isHookToolProgress,
   StreamEventProcessor,
 } from './stream-processor.js';
+import { TaskPlan } from './task-plan.js';
 import {
   ActiveTurnStopper,
   consumeInterruptSentinel,
@@ -202,7 +203,10 @@ import {
   isProactiveFinalDeliveredSentinel,
   proactiveFinalWasDeliveredForInput,
 } from './proactive-turn-protocol.js';
-import { assessContextBudget } from './context-budget.js';
+import {
+  assessContextBudget,
+  readStartupContextUsage,
+} from './context-budget.js';
 import {
   findClaudeMdExcludeLeaks,
   resolveHostClaudeMdExcludes,
@@ -280,6 +284,8 @@ let latestSessionId: string | undefined;
 // Per-turn notes (memory, Owner Profile, channel, Agent anchor) already in
 // the current Claude session.
 const turnNotes = new TurnNoteLedger();
+// The session's task list behind the plan card, kept across its queries.
+const taskPlan = new TaskPlan();
 // Durable identity of the SDK input turn that currently owns runner output.
 // writeOutput snapshots it into every frame so direct status/error/session
 // frames cannot silently lose correlation just because they bypass emit().
@@ -312,6 +318,8 @@ const DEFAULT_ALLOWED_TOOLS = [
   // 'Skill' removed: since SDK 0.3.x skills are enabled via the `skills` option
   // (skills: 'all' below), not by listing a 'Skill' tool here. Keeping the dead
   // entry just invited confusion.
+  // Newer models get no task tools by default; this name turns on the whole
+  // group (TaskCreate, TaskUpdate, TaskList, TaskGet) in Claude Code 2.1.354.
   'TodoWrite',
   'ToolSearch',
   'NotebookEdit',
@@ -2736,7 +2744,7 @@ async function runQueryAttempt(
   // Initial drain to process any pre-existing files
   scheduleIpcPoll();
 
-  const processor = new StreamEventProcessor(emit, log);
+  const processor = new StreamEventProcessor(emit, log, taskPlan);
   const backgroundProtocolDebtWatchdog = new BackgroundProtocolDebtWatchdog();
   let backgroundProtocolDebtTimer: ReturnType<typeof setTimeout> | undefined;
   let backgroundProtocolFailureExitTimer:
@@ -3351,19 +3359,30 @@ async function runQueryAttempt(
       pluginWarnings: string[],
     ): Promise<void> => {
       let contextUsage: SDKControlGetContextUsageResponse | undefined;
+      let contextUsageEstimated = false;
       try {
-        contextUsage = await runSdkControlWithTimeout(
-          'getContextUsage',
-          () => q.getContextUsage(),
-          SDK_CONTEXT_USAGE_TIMEOUT_MS,
+        const startupUsage = await readStartupContextUsage((detail) =>
+          runSdkControlWithTimeout(
+            'getContextUsage',
+            () => q.getContextUsage({ detail }),
+            SDK_CONTEXT_USAGE_TIMEOUT_MS,
+          ),
         );
+        contextUsage = startupUsage.usage;
+        contextUsageEstimated = startupUsage.estimated;
+        if (startupUsage.recheckError !== undefined) {
+          const reason = startupUsage.recheckError;
+          log(
+            `[debug] exact context count failed, keeping the estimate: ${reason instanceof Error ? reason.message : String(reason)}`,
+          );
+        }
         if (contextUsage.skills) {
           log(
             `Skills: ${contextUsage.skills.includedSkills}/${contextUsage.skills.totalSkills} loaded, ${contextUsage.skills.tokens} tokens`,
           );
         }
         log(
-          `Context: ${contextUsage.totalTokens}/${contextUsage.maxTokens} tokens (${contextUsage.percentage.toFixed(1)}%)`,
+          `Context: ${contextUsage.totalTokens}/${contextUsage.maxTokens} tokens (${contextUsage.percentage.toFixed(1)}%, ${contextUsageEstimated ? 'estimated' : 'counted'})`,
         );
       } catch (ctxErr) {
         log(
@@ -3383,7 +3402,10 @@ async function runQueryAttempt(
         contextAudit.warnings.push(warning);
         logWarn(warning);
       }
-      const contextBudget = assessContextBudget(contextUsage);
+      const contextBudget = assessContextBudget(
+        contextUsage,
+        contextUsageEstimated,
+      );
       contextAudit.contextBudget = contextBudget;
       if (contextBudget.warning) {
         contextAudit.warnings.push(contextBudget.warning);
@@ -4026,6 +4048,7 @@ async function runQueryAttempt(
       if (message.type === 'system' && message.subtype === 'init') {
         newSessionId = message.session_id;
         turnNotes.bindSession(newSessionId);
+        taskPlan.bindSession(newSessionId, sessionId !== undefined);
         log(`Session initialized: ${newSessionId}`);
         // Mark transport ready and drain any IPC messages that arrived before init.
         sdkTransportReady = true;

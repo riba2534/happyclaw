@@ -1,3 +1,5 @@
+import { isSyntheticInput } from './multitask';
+
 export interface TimelineMessageLike {
   id: string;
   timestamp: string;
@@ -40,6 +42,30 @@ export function isMessageVisibleInTimeline(
     !message.is_from_me &&
     message.delivery_status &&
     HIDDEN_FOLLOW_UP_STATUSES.has(message.delivery_status)
+  );
+}
+
+// Notices and the prompts of retired scheduled tasks can also occur in older
+// transcripts. A task's result reads as an ordinary reply there, so it counts.
+const NON_CHAT_SOURCES = new Set([
+  'input_rejection_warning',
+  'provider_fallback_notice',
+  'scheduled_task_prompt',
+]);
+
+/** Chat search and session previews, matching getLatestMessagePreviewPerChat. */
+export function isSearchableMessage(
+  message: TimelineMessageLike & {
+    sender: string;
+    source_kind?: string | null;
+  },
+): boolean {
+  return (
+    isMessageVisibleInTimeline(message) &&
+    message.sender !== '__system__' &&
+    message.sender !== '__billing__' &&
+    !isSyntheticInput(message.source_kind) &&
+    !NON_CHAT_SOURCES.has(message.source_kind ?? '')
   );
 }
 

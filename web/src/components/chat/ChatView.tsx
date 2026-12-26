@@ -22,7 +22,7 @@ import { GUEST_READ_ONLY_NOTICE } from '../../lib/guest';
 import { useMediaQuery } from '../../hooks/useMediaQuery';
 import { useIsPhone } from '../layout/phone';
 import { isMessageVisibleInTimeline } from '../../lib/message-timeline';
-import { MessageList } from './MessageList';
+import { MessageList, type MessageListHandle } from './MessageList';
 import {
   ConversationStarters,
   EmptyConversationHeading,
@@ -62,6 +62,7 @@ import {
   Paintbrush,
   PanelRightClose,
   PanelRightOpen,
+  Search,
   Server,
   Settings2,
   SlidersHorizontal,
@@ -221,6 +222,18 @@ interface ChatViewProps {
 const IM_BANNER_TEXT =
   '未配置消息渠道（飞书 / Telegram / Discord / QQ / 微信 / 钉钉 / WhatsApp），无法在 IM 中与 HappyClaw 对话';
 
+// Give the phone's ⋯ sheet its history entry back before a second overlay
+// claims one, otherwise a late popstate closes the new overlay too.
+function afterHeaderSheetCloses(open: () => void) {
+  const afterClose = () => {
+    window.removeEventListener('popstate', afterClose);
+    window.clearTimeout(fallback);
+    open();
+  };
+  window.addEventListener('popstate', afterClose);
+  const fallback = window.setTimeout(afterClose, 300);
+}
+
 export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
   const { mode: displayMode, toggle: toggleDisplayMode } = useDisplayMode();
   const [panelOpen, setPanelOpen] = useState(false);
@@ -283,6 +296,7 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [terminalHeight, setTerminalHeight] = useState(TERMINAL_DEFAULT_HEIGHT);
   const [headerSheetOpen, setHeaderSheetOpen] = useState(false);
+  const transcriptRef = useRef<MessageListHandle>(null);
   const [mobileTerminal, setMobileTerminal] = useState(false);
   // null = dialog closed; WORKSPACE_BINDING = topic groups; other = session id
   const [bindingAgentId, setBindingAgentId] = useState<string | null>(null);
@@ -868,9 +882,9 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
   // Stable handlers for the memoized transcript and composer: this view also
   // re-renders for dialogs, panels and run status, which must not re-render
   // a long transcript or the composer.
-  const loadMoreActiveAgent = useStableCallback(() => {
-    if (sessionId) void loadAgentMessages(groupJid, sessionId, true);
-  });
+  const loadMoreActiveAgent = useStableCallback(async () =>
+    sessionId ? loadAgentMessages(groupJid, sessionId, true) : false,
+  );
   const sendActiveAgent = useStableCallback(handleActiveAgentSend);
   const stopActiveAgent = useStableCallback(() =>
     sessionJid ? interruptQuery(sessionJid) : false,
@@ -1275,6 +1289,14 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
     onSelect: () => void startConversationHere(),
   };
   const openWorkspaceSettings = () => setShowInteractionModeDialog(true);
+  const canSearch =
+    !!sessionId && !emptyConversation && !!activeAgentMessages?.length;
+  const openSearch = () => {
+    const transcript = transcriptRef.current;
+    if (!transcript) return;
+    if (isPhone) afterHeaderSheetCloses(transcript.openSearch);
+    else transcript.openSearch();
+  };
   // The phone header's ⋯ sheet: the workspace, then this session.
   const headerActions: SheetAction[][] = [
     canModifyWorkspaceConfig
@@ -1293,6 +1315,9 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
         ]
       : [],
     [
+      ...(canSearch
+        ? [{ label: '查找消息', icon: Search, onSelect: openSearch }]
+        : []),
       ...(canModifyWorkspaceConfig && sessionId
         ? [
             {
@@ -1314,10 +1339,8 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
         : []),
     ],
   ];
-  // The model and the context, both in the composer's model sheet (whose
-  // foot shows the usage). It opens once the ⋯ sheet has closed and given
-  // back its history entry (opened alongside, the two raced over it), and
-  // once the composer is there: its code may still be loading.
+  // The model and context usage share a sheet in the composer, whose code
+  // may still be loading.
   const openModelSheet = () => {
     const deadline = performance.now() + 3000;
     const clickPill = () => {
@@ -1326,13 +1349,7 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
       if (pill) pill.click();
       else if (performance.now() < deadline) requestAnimationFrame(clickPill);
     };
-    const afterClose = () => {
-      window.removeEventListener('popstate', afterClose);
-      window.clearTimeout(fallback);
-      clickPill();
-    };
-    window.addEventListener('popstate', afterClose);
-    const fallback = window.setTimeout(afterClose, 300);
+    afterHeaderSheetCloses(clickPill);
   };
   const contextFigures = contextUsageFigures(phoneContextUsage);
   // The model sheet lives in the composer, which read-only viewers lack.
@@ -1518,6 +1535,14 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
               phoneCapsule,
             )}
           >
+            {canSearch && !isPhone && (
+              <IconButton
+                label="查找消息"
+                icon={<Search />}
+                onClick={openSearch}
+                className="text-muted-foreground pointer-coarse:size-10"
+              />
+            )}
             {canModifyWorkspaceConfig && (
               <IconButton
                 label="工作区设置"
@@ -1701,6 +1726,7 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
             ) : (
               <MessageList
                 key={`conv-${sessionId}`}
+                ref={transcriptRef}
                 messages={activeAgentMessages || EMPTY_MESSAGES}
                 // Not loaded yet (first visit, or evicted from the message
                 // cache).

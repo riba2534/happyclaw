@@ -64,7 +64,7 @@ async function render(workMode?: WorkMode) {
         ]}
         loading={false}
         hasMore={false}
-        onLoadMore={() => undefined}
+        onLoadMore={async () => true}
         groupJid="web:alpha"
         agentId="main"
         workMode={workMode}

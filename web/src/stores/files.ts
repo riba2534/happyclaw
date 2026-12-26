@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { api, apiFetch, computeUploadTimeoutMs } from '../api/client';
+import { workspaceJidOf } from '../lib/session-jid';
 import { showToast } from '../utils/toast';
 
 /**
@@ -121,6 +122,17 @@ export function workspaceFilesUrl(
   if (agentId) query.set('agentId', agentId);
   const search = query.toString();
   return `/api/groups/${encodeURIComponent(jid)}/${suffix}${search ? `?${search}` : ''}`;
+}
+
+/**
+ * The session whose worktree the workspace's files are read from (the file
+ * panel's scope), or undefined for the workspace directory itself.
+ */
+export function useWorkspaceFileScope(
+  groupJid: string | undefined,
+): string | undefined {
+  const baseJid = workspaceJidOf(groupJid ?? '');
+  return useFileStore((s) => (baseJid ? s.fileScope[baseJid] : undefined));
 }
 
 /** One directory level of a workspace (`dir` is workspace-relative). */

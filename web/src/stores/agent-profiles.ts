@@ -133,6 +133,8 @@ export interface AgentProfileImportResult {
   profile: AgentProfile;
   stripped: AgentHostGrant[];
   dropped: AgentCapabilityReferences;
+  /** Optional MCP the Agent keeps although the account cannot run them now. */
+  skipped_optional_mcp: string[];
 }
 
 export const useAgentProfilesStore = create<AgentProfilesState>((set, get) => ({

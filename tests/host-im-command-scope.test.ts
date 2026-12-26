@@ -712,6 +712,7 @@ function runtimeControlLane(groups: Record<string, any>) {
     isNativeContextContainer,
     parseChannelAddress,
     cancelQueuedFollowUpsAtCutoff: vi.fn(() => []),
+    listQueuedFollowUps: () => [],
     broadcastFollowUpUpdate: vi.fn(),
     clearStandaloneProcessingIndicator: vi.fn(async () => {}),
     clearTrackedProcessingIndicators: vi.fn(async () => {}),
@@ -921,6 +922,7 @@ function recalledLane(
     clearTrackedProcessingIndicators: vi.fn(async () => {}),
     getStreamingSession: () => session,
     cancelRetryWaitChannelTurnsForInputs: vi.fn(() => 0),
+    endDelegatingRequests: vi.fn(),
     parseChannelAddress,
     registeredGroups: {},
     getRegisteredGroup: () => undefined,
@@ -985,6 +987,23 @@ describe('a recalled Feishu message is withdrawn (prod P2-4)', () => {
       'web:ws#agent:s1',
       'om_recalled',
     );
+  });
+
+  test('whatever became of it, what it asked for delegates nothing more', () => {
+    // Queued, running, or answered long ago while its Worker still runs.
+    for (const [status, pending] of [
+      ['queued', []],
+      [null, [{ id: 'om_recalled' }]],
+      [null, []],
+      ['released', []],
+    ] as const) {
+      const l = recalledLane([row(status)], { pending: [...pending] });
+      l.recalled(chat, 'om_recalled');
+      expect(l.globals.endDelegatingRequests).toHaveBeenCalledWith(
+        'web:ws#agent:s1',
+        ['om_recalled'],
+      );
+    }
   });
 
   test('one input of a larger executing batch is left running', () => {

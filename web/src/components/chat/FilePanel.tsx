@@ -39,8 +39,10 @@ import {
 } from '../../stores/files';
 import { useChatStore } from '../../stores/chat';
 import { useAuthStore, useIsGuest } from '../../stores/auth';
+import { useMediaFailure } from '../../hooks/useMediaFailure';
 import { useScrollIsolation } from '../../hooks/useScrollIsolation';
 import { api } from '../../api/client';
+import { downloadErrorMessage, IMAGE_UNDECODABLE } from '../../lib/file-errors';
 import { downloadFromUrl } from '../../utils/download';
 import { showToast } from '../../utils/toast';
 import { copyToClipboard } from '../../utils/clipboard';
@@ -70,13 +72,20 @@ import { useLongPress } from '../../hooks/useLongPress';
 import { useIsPhone } from '../layout/phone';
 import { FileUploadZone } from './FileUploadZone';
 import { MarkdownRenderer } from './MarkdownRenderer';
-import { PreviewDialog } from './PreviewDialog';
+import {
+  PREVIEW_FRAME_CLASS,
+  PREVIEW_SHELL_CLASS,
+  PreviewDialog,
+} from './PreviewDialog';
 import {
   buildPreviewUrl,
   MediaOverlay,
   OfficePreview,
   PdfPreview,
 } from './OfficePreview';
+import { PreviewNotice } from './PreviewNotice';
+import { WorkspaceFilePreview } from './WorkspaceFilePreview';
+import { isPreviewableFileName } from '../../lib/file-preview';
 import { OFFICE_EXTENSIONS } from '@/lib/office-extensions';
 import { ScrollEdgeAffordance } from '../common/ScrollEdgeAffordance';
 
@@ -228,12 +237,6 @@ type PreviewState =
   | { kind: 'audio'; file: FileEntry }
   | { kind: 'text'; file: FileEntry };
 
-// One frame for the text preview, Markdown viewer and editor, so switching
-// between them never moves or resizes the window. Full screen on phones.
-const PREVIEW_FRAME_CLASS =
-  'inset-0 h-[100dvh] w-screen sm:left-1/2 sm:top-1/2 sm:h-[90vh] sm:w-[calc(100vw-2rem)] sm:max-w-4xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:supports-[height:100dvh]:h-[90dvh]';
-const PREVIEW_SHELL_CLASS =
-  'flex h-full w-full flex-col bg-surface-raised [--md-table-bg:var(--surface-raised)] sm:animate-in sm:rounded-xl sm:shadow-floating sm:ring-1 sm:ring-foreground/10 sm:duration-200 sm:zoom-in-95';
 const PREVIEW_HEADER_CLASS =
   'flex h-12 shrink-0 items-center justify-between gap-2 border-b border-surface-border pr-2 pl-3 sm:pl-4';
 // Keyboard hints only; a phone has no Esc or Ctrl+S to press.
@@ -304,19 +307,32 @@ function ImagePreview({
   groupJid,
   file,
   onClose,
+  onDownload,
 }: {
   groupJid: string;
   file: FileEntry;
   onClose: () => void;
+  onDownload: () => void;
 }) {
+  const src = buildPreviewUrl(groupJid, file.path);
+  const { failure, onError } = useMediaFailure(src, IMAGE_UNDECODABLE);
   return (
-    <MediaOverlay onClose={onClose} fileName={file.name}>
-      <img
-        src={buildPreviewUrl(groupJid, file.path)}
-        alt={file.name}
-        className="max-h-[calc(100dvh-2rem)] max-w-[calc(100vw-2rem)] touch-callout-default object-contain rounded-lg"
-        onClick={(e) => e.stopPropagation()}
-      />
+    <MediaOverlay onClose={onClose} fileName={file.name} card={!!failure}>
+      {failure ? (
+        <PreviewNotice
+          fileName={file.name}
+          message={failure}
+          onDownload={onDownload}
+        />
+      ) : (
+        <img
+          src={src}
+          alt={file.name}
+          onError={onError}
+          className="max-h-[calc(100dvh-2rem)] max-w-[calc(100vw-2rem)] touch-callout-default object-contain rounded-lg"
+          onClick={(e) => e.stopPropagation()}
+        />
+      )}
     </MediaOverlay>
   );
 }
@@ -634,79 +650,6 @@ function MarkdownFileViewer({
   );
 }
 
-// ─── Video Preview Overlay ─────────────────────────────────────
-
-function VideoPreview({
-  groupJid,
-  file,
-  onClose,
-}: {
-  groupJid: string;
-  file: FileEntry;
-  onClose: () => void;
-}) {
-  return (
-    <MediaOverlay onClose={onClose} fileName={file.name} bgOpacity="90">
-      <video
-        src={buildPreviewUrl(groupJid, file.path)}
-        controls
-        autoPlay
-        className="max-w-[90vw] max-h-[90vh] rounded-lg"
-        tabIndex={0}
-      />
-    </MediaOverlay>
-  );
-}
-
-// ─── Audio Preview Overlay ─────────────────────────────────────
-
-function AudioPreview({
-  groupJid,
-  file,
-  onClose,
-}: {
-  groupJid: string;
-  file: FileEntry;
-  onClose: () => void;
-}) {
-  return (
-    <PreviewDialog
-      title={`播放 ${file.name}`}
-      onClose={onClose}
-      className="left-1/2 top-1/2 w-[calc(100vw-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-xl bg-surface-raised p-4 shadow-floating ring-1 ring-foreground/10"
-    >
-      <div className="flex flex-col items-center gap-4">
-        <div className="flex w-full items-center gap-3">
-          <Music className="size-8 shrink-0 text-cyan-500" />
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-title-sm text-foreground">
-              {file.name}
-            </p>
-            <p className="text-caption text-muted-foreground tabular-nums">
-              {formatSize(file.size)}
-            </p>
-          </div>
-          <IconButton
-            label="关闭"
-            hideTooltip
-            icon={<X />}
-            size="icon"
-            onClick={onClose}
-            className="text-muted-foreground"
-          />
-        </div>
-        <audio
-          src={buildPreviewUrl(groupJid, file.path)}
-          controls
-          autoPlay
-          className="w-full"
-          tabIndex={0}
-        />
-      </div>
-    </PreviewDialog>
-  );
-}
-
 // ─── Generic File Preview (for hidden files like .gitignore) ──
 
 function GenericTextPreview({
@@ -935,10 +878,7 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
     const url = workspaceFilesUrl(groupJid, `files/download/${encoded}`);
     downloadFromUrl(url, item.name).catch((err) => {
       console.error('Download failed:', err);
-      showToast(
-        '下载失败',
-        err instanceof Error ? err.message : '文件下载出错，请重试',
-      );
+      showToast('下载失败', downloadErrorMessage(err));
     });
   };
 
@@ -1372,6 +1312,7 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
           groupJid={groupJid}
           file={preview.file}
           onClose={() => setPreview(null)}
+          onDownload={() => handleDownload(preview.file)}
         />
       )}
       {preview?.kind === 'edit' && !readOnly && (
@@ -1394,6 +1335,7 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
           src={buildPreviewUrl(groupJid, preview.file.path)}
           file={preview.file}
           onClose={() => setPreview(null)}
+          onDownload={handleDownload}
         />
       )}
       {preview?.kind === 'office' && (
@@ -1404,27 +1346,26 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
           onDownload={handleDownload}
         />
       )}
-      {preview?.kind === 'video' && (
-        <VideoPreview
+      {(preview?.kind === 'video' ||
+        preview?.kind === 'audio' ||
+        (preview?.kind === 'text' &&
+          isPreviewableFileName(preview.file.name))) && (
+        <WorkspaceFilePreview
           groupJid={groupJid}
-          file={preview.file}
+          filePath={preview.file.path}
+          fileName={preview.file.name}
           onClose={() => setPreview(null)}
+          onDownload={() => handleDownload(preview.file)}
         />
       )}
-      {preview?.kind === 'audio' && (
-        <AudioPreview
-          groupJid={groupJid}
-          file={preview.file}
-          onClose={() => setPreview(null)}
-        />
-      )}
-      {preview?.kind === 'text' && (
-        <GenericTextPreview
-          groupJid={groupJid}
-          file={preview.file}
-          onClose={() => setPreview(null)}
-        />
-      )}
+      {preview?.kind === 'text' &&
+        !isPreviewableFileName(preview.file.name) && (
+          <GenericTextPreview
+            groupJid={groupJid}
+            file={preview.file}
+            onClose={() => setPreview(null)}
+          />
+        )}
     </div>
   );
 }

@@ -6,13 +6,17 @@ import {
   ownerImIdFromPersistedSender,
 } from '../src/agent-builder-turn-auth.js';
 import { getChannelType } from '../src/im-channel.js';
-import { skillMutationTurnRejection } from '../src/skill-ipc-authorization.js';
+import {
+  SKILL_MUTATION_NON_OWNER_REJECTION,
+  skillMutationTurnRejection,
+} from '../src/skill-ipc-authorization.js';
 import {
   followupInputItem,
   readTeamInput,
   withTeamInputAttachment,
 } from '../src/team-gate.js';
 import type { WorkItem } from '../src/work-items.js';
+import { isWorkspaceOwnerInput } from '../src/workspace-owner-identity.js';
 import { createRuntimeSourceHarness } from './helpers/runtime-source.js';
 
 const OWNER = 'owner-1';
@@ -27,6 +31,7 @@ interface Input {
   is_from_me: number;
   source_kind: string | null;
   automation_run_id: string | null;
+  attachments?: string | null;
 }
 
 function webInput(sender: string, extra: Partial<Input> = {}): Input {
@@ -86,10 +91,14 @@ function host(inputs: Record<string, Input>) {
         .filter(([, row]) => row.created_by === userId)
         .map(([jid, row]) => ({ jid, ...row })),
     getChannelType,
+    isWorkspaceOwnerInput,
+    readTeamInput,
   };
   const harness = createRuntimeSourceHarness(globals);
+  harness.install('buildWorkspaceOwnerIdentityLookup');
   harness.install('ownerTurnRejection');
   harness.install('ownerTurnOf');
+  harness.install('reportedDelegationTurnOf');
   const scope = agentBuilderTurnScope(FOLDER, 'main-1');
   const batch = (ids: string[], runtimeTurnId: string) =>
     ids.map((messageId) => ({
@@ -104,7 +113,27 @@ function host(inputs: Record<string, Input>) {
         ...args: unknown[]
       ) => { input: { chatJid: string; messageId: string } | null } | null
     )(FOLDER, owner ? { created_by: owner } : undefined, 'main-1', inputTurnId);
-  return { registry, scope, batch, ownerTurnOf };
+  const reportedTurnOf = (inputTurnId: string | null) =>
+    (globals.reportedDelegationTurnOf as (...args: unknown[]) => unknown)(
+      FOLDER,
+      { created_by: OWNER },
+      'main-1',
+      inputTurnId,
+    );
+  const ownerTurnRejection = () =>
+    (globals.ownerTurnRejection as (...args: unknown[]) => string | null)(
+      FOLDER,
+      scope,
+      OWNER,
+    );
+  return {
+    registry,
+    scope,
+    batch,
+    ownerTurnOf,
+    reportedTurnOf,
+    ownerTurnRejection,
+  };
 }
 
 describe('the owner turn of a delegation tool (ownerTurnOf)', () => {
@@ -180,6 +209,160 @@ describe('the owner turn of a delegation tool (ownerTurnOf)', () => {
     registry.startBatch(scope, batch(['a'], 'turn-1'));
     registry.enqueueBatch(scope, batch(['b'], 'turn-2'));
     expect(ownerTurnOf('turn-1')).toBeNull();
+  });
+});
+
+describe('a delegating turn with Worker reports in flight (reportedDelegationTurnOf)', () => {
+  const report = (workItemId: string, state = 'ready') =>
+    webInput('happyclaw-team', {
+      source_kind: 'work_item_input',
+      attachments: withTeamInputAttachment(null, {
+        type: 'team_input',
+        tag: 'work_report',
+        attrs: [['state', state]],
+        facts: { workItemId },
+      }),
+    });
+  const inputs = {
+    owner: webInput(OWNER),
+    member: webInput('someone-else'),
+    automation: webInput(OWNER, { source_kind: 'automation_prompt' }),
+    run: webInput(OWNER, { automation_run_id: 'run-1' }),
+    r1: report('w1'),
+    r2: report('w2'),
+    asked: report('w1', 'blocked'),
+    failed: report('w3', 'failed'),
+    stopped: report('w4', 'stopped'),
+    blocked: report('w5', 'blocked'),
+    assignment: webInput('happyclaw-team', { source_kind: 'work_item_input' }),
+  };
+  /** The turn `batches[named]` is, with every batch delivered in order. */
+  function turnOf(batches: (keyof typeof inputs)[][], named: number) {
+    const run = host(inputs);
+    batches.forEach((ids, index) =>
+      run.registry.enqueueBatch(run.scope, run.batch(ids, `turn-${index}`)),
+    );
+    return run.reportedTurnOf(`turn-${named}`);
+  }
+  const reported = (itemIds: string[], inFlightItemIds = itemIds) => ({
+    by: 'report',
+    itemIds,
+    inFlightItemIds,
+  });
+  const owner = { by: 'owner', input: { chatJid: LANE, messageId: 'owner' } };
+  /** A turn answering reports that may not go on from any of them. */
+  const goesNoFurther = expect.objectContaining({ by: 'report', itemIds: [] });
+
+  test('a turn answering finished reports speaks for their items', () => {
+    expect(turnOf([['r1']], 0)).toEqual(reported(['w1']));
+    expect(turnOf([['r1', 'r2']], 0)).toEqual(reported(['w1', 'w2']));
+    // A batch already piped behind another; every report in flight is named.
+    expect(turnOf([['r1'], ['r2']], 1)).toEqual(reported(['w2'], ['w1', 'w2']));
+    expect(turnOf([['r1'], ['r2']], 0)).toEqual(reported(['w1'], ['w1', 'w2']));
+    // No turn named, or one that is over.
+    const run = host(inputs);
+    run.registry.startBatch(run.scope, run.batch(['r1'], 'turn-0'));
+    expect(run.reportedTurnOf(null)).toBeNull();
+    expect(run.reportedTurnOf('turn-gone')).toBeNull();
+  });
+
+  test('a stopped, failed or blocked report hands on nothing', () => {
+    for (const id of ['stopped', 'failed', 'blocked'] as const) {
+      expect(turnOf([[id]], 0)).toEqual(goesNoFurther);
+      expect(turnOf([['r1', id]], 0)).toEqual(goesNoFurther);
+    }
+  });
+
+  test("an item's last report in the batch is the one that counts", () => {
+    // Answered by hand, it went on and finished before this turn ran.
+    expect(turnOf([['asked', 'r1']], 0)).toEqual(
+      reported(['w1'], ['w1', 'w1']),
+    );
+    expect(turnOf([['asked', 'r1', 'r2']], 0)).toEqual(
+      reported(['w1', 'w2'], ['w1', 'w1', 'w2']),
+    );
+    // Another item's question still stands, and so does one asked last.
+    expect(turnOf([['blocked', 'r1']], 0)).toEqual(goesNoFurther);
+    expect(turnOf([['r1', 'asked']], 0)).toEqual(goesNoFurther);
+  });
+
+  test('anything else the runner holds closes it', () => {
+    for (const id of ['member', 'automation', 'run', 'assignment'] as const) {
+      expect(turnOf([['r1', id]], 0)).toEqual(goesNoFurther);
+      expect(turnOf([['r1'], [id]], 0)).toEqual(goesNoFurther);
+      expect(turnOf([[id], ['r1']], 1)).toEqual(goesNoFurther);
+      expect(turnOf([['owner', id]], 0)).toBeNull();
+      expect(turnOf([[id]], 0)).toBeNull();
+    }
+  });
+
+  test("the owner's own input in the named batch is what it answers", () => {
+    expect(turnOf([['r1', 'owner']], 0)).toEqual(owner);
+    expect(turnOf([['owner', 'r1']], 0)).toEqual(owner);
+    // A question of the Worker the owner's message came with is no obstacle.
+    expect(turnOf([['blocked', 'owner']], 0)).toEqual(owner);
+    // A report delivered behind the owner's turn may be the one running: an
+    // earlier owner turn cannot be named to start afresh.
+    expect(turnOf([['owner'], ['r1']], 0)).toBeNull();
+    expect(turnOf([['owner'], ['r1']], 1)).toEqual(reported(['w1']));
+  });
+
+  test("the owner interrupting a report's turn is not that report's turn", () => {
+    const run = host(inputs);
+    run.registry.startBatch(run.scope, run.batch(['r1'], 'turn-0'));
+    run.registry.enqueueBatch(run.scope, run.batch(['owner'], 'turn-1'));
+    run.registry.stopBatch(run.scope, ['r1']);
+    expect(run.reportedTurnOf('turn-1')).toEqual(owner);
+    // The stopped turn delegates nothing more.
+    expect(run.reportedTurnOf('turn-0')).toEqual(goesNoFurther);
+  });
+
+  test('every other owner gate stays closed in such a turn', () => {
+    const noted = (run: ReturnType<typeof host>, turnId: string) => {
+      const load = (_jid: string, id: string) =>
+        inputs[id as keyof typeof inputs] ?? null;
+      // work_stop and work_followup.
+      expect(run.ownerTurnOf(turnId)).toBeNull();
+      // install_skill, automations and direct Workspace Memory writes.
+      expect(run.ownerTurnRejection()).toBe(SKILL_MUTATION_NON_OWNER_REJECTION);
+      // Agent Builder.
+      expect(() =>
+        run.registry.requireOwnerHumanTurn(run.scope, load, () => true),
+      ).toThrow('non-human turns');
+    };
+    const answering = host(inputs);
+    answering.registry.startBatch(
+      answering.scope,
+      answering.batch(['r1'], 'turn-0'),
+    );
+    expect(answering.reportedTurnOf('turn-0')).not.toBeNull();
+    noted(answering, 'turn-0');
+    const load = (_jid: string, id: string) =>
+      inputs[id as keyof typeof inputs] ?? null;
+    expect(
+      answering.registry.classifyActiveTurn(answering.scope, 'turn-0', load),
+    ).toBe('automation');
+    // Owner Profile.
+    expect(() =>
+      answering.registry.requireExactActiveOwnerHumanTurn(
+        answering.scope,
+        'turn-0',
+        load,
+        () => true,
+      ),
+    ).toThrow('non-human turns');
+
+    const interrupted = host(inputs);
+    interrupted.registry.startBatch(
+      interrupted.scope,
+      interrupted.batch(['r1'], 'turn-0'),
+    );
+    interrupted.registry.enqueueBatch(
+      interrupted.scope,
+      interrupted.batch(['owner'], 'turn-1'),
+    );
+    interrupted.registry.stopBatch(interrupted.scope, ['r1']);
+    noted(interrupted, 'turn-1');
   });
 });
 
@@ -278,7 +461,9 @@ describe("a delegated worker's finished turn (settleDelegatedWorkerTurn)", () =>
   }
 
   test('with nothing left for the lane, the worker ended without a result', () => {
-    expect(host({})).toHaveBeenCalledWith('worker-1', null);
+    expect(host({})).toHaveBeenCalledWith('worker-1', null, {
+      finalText: null,
+    });
   });
 
   test('a queued input or a batch piped past the cursor is not the end', () => {
@@ -304,7 +489,7 @@ describe("a delegated worker's finished turn (settleDelegatedWorkerTurn)", () =>
     };
     expect(
       host({ stored: ['followup-0', 'followup-1'] }, receipts),
-    ).toHaveBeenCalledWith('worker-1', null);
+    ).toHaveBeenCalledWith('worker-1', null, { finalText: null });
     // One piped behind it is not.
     expect(
       host({ stored: ['followup-1', 'followup-2'] }, receipts),
@@ -389,6 +574,14 @@ describe('a stop of the delegating session (breakLane)', () => {
       report.id,
     ]);
     expect(released).toEqual([[[report], 'recovery:uuid-1']]);
+  });
+
+  test('a report it keeps is relayed, but its request goes no further', () => {
+    const { globals } = host({ activeRunId: 'run-1', queued: [typed, report] });
+    const endDelegatingRequests = vi.fn();
+    globals.endDelegatingRequests = endDelegatingRequests;
+    (globals.breakLane as (...args: unknown[]) => unknown)(LANE, 'stop');
+    expect(endDelegatingRequests).toHaveBeenCalledWith(LANE, [report.id]);
   });
 
   test('keeps the queued reports of delegated items', () => {

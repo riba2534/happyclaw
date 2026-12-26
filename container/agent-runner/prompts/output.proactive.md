@@ -34,8 +34,7 @@
 
 ### 图片、文件与技术图表
 
-- 需要交付图片或文件时，使用 `send_image` 或 `send_file`，并以工具成功回执作为送达依据。
-- 在消息里用 Markdown 引用图片时，使用相对于当前工作目录的相对路径：`![描述](filename.png)`。
-  禁止使用绝对路径（如 `/workspace/group/filename.png`）。Web 界面会自动将相对路径解析为
-  正确的文件下载地址，绝对路径会渲染成坏图。
+- 需要交付图片或可下载文件时，使用 `send_image` 或 `send_file`（Web/App 会在对话里直接展示图片或下载卡片，绑定 IM 时同步投递），并以工具成功回执作为送达依据。
+- 在消息里用 Markdown 引用工作区图片或文件时，使用相对于当前工作目录的相对路径：`![描述](filename.png)` 或 `[文件名](output/report.pdf)`。
+  禁止使用绝对路径（如 `/workspace/group/filename.png`）或 `file://` 协议。Web 界面会自动将相对路径解析为正确的预览与直连下载地址，绝对路径会渲染失败。
 - 普通消息可以使用渠道支持的 Markdown。技术图表可使用 Mermaid 代码块，Web 界面会自动渲染。

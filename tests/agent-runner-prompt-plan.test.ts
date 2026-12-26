@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+
 import { describe, expect, test } from 'vitest';
 
 import {
@@ -248,6 +250,27 @@ describe('session kinds and their prompts', () => {
         backgroundTasks: 'background-tasks.delegated',
       },
     });
+  });
+
+  // The host shares one directory among the Workers, reminds one that did not
+  // report exactly once, and marks the reports a turn may delegate on from.
+  test('the multi-task prompts say what the host does', () => {
+    const text = (name: string) =>
+      fs.readFileSync(`container/agent-runner/prompts/${name}.md`, 'utf8');
+    const multi = text('background-tasks.multi');
+    const worker = text('delegated-worker');
+    const tools = fs.readFileSync(
+      'container/agent-runner/src/delegation-tools.ts',
+      'utf8',
+    );
+    // No Worker gets a git worktree, so none is told to ask for one.
+    for (const said of [multi, worker, tools]) {
+      expect(said).not.toMatch(/worktree/i);
+    }
+    expect(multi).toContain('chain="k/N"');
+    expect(multi).toContain('steer: true');
+    expect(worker).toMatch(/用 `blocked`.*然后结束本轮/);
+    expect(worker).toContain('宿主只提醒你一次');
   });
 
   test("the delegated worker's section is the session's output contract", () => {

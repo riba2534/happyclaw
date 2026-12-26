@@ -5,6 +5,7 @@
 //                  there than one canvas holds at 2x
 //          huge    cut on the 720 card too, in under 30,000 characters
 //          images  cut on the 720 card within a run of dark pictures
+//          picture a sent picture (an attachment) with a caption
 import { createRoot } from 'react-dom/client';
 import { ShareImageDialog } from '../../src/components/chat/ShareImageDialog';
 import type { Message } from '../../src/stores/chat';
@@ -35,6 +36,7 @@ const replies: Record<string, string> = {
   // One line each: tall for its length.
   huge: paragraphs(800, 0),
   // One paragraph of pictures, one per line, running past the cut.
+  picture: 'A caption.',
   images: `${paragraphs(20, 3)}\n\n${Array(70).fill(`![](${PICTURE})`).join(' ')}`,
 };
 
@@ -53,5 +55,9 @@ const message: Message = {
 };
 
 createRoot(document.getElementById('root')!).render(
-  <ShareImageDialog onClose={() => undefined} message={message} />,
+  <ShareImageDialog
+    onClose={() => undefined}
+    message={message}
+    images={reply === 'picture' ? [PICTURE] : undefined}
+  />,
 );

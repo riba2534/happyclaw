@@ -1044,6 +1044,30 @@ describe('receive-only WebSocket', () => {
     ws.close();
   });
 
+  test('a hidden file sent with send_file is not named in the broadcast', async () => {
+    const owner = await connect(ownerCookie);
+    const guest = await connect(guestCookie);
+    web.broadcastNewMessage(GRANTED, {
+      id: 'm-hidden-file',
+      chat_jid: GRANTED,
+      sender: 'happyclaw-agent',
+      sender_name: 'Agent',
+      content: '[文件: .env]',
+      attachments: JSON.stringify([
+        { type: 'file', path: 'app/.env', name: '.env', size: 12 },
+      ]),
+      timestamp: new Date().toISOString(),
+    } as any);
+    const received = (list: any[]) =>
+      list.find((m) => m.message?.id === 'm-hidden-file')?.message;
+    await until(() => received(owner.messages) && received(guest.messages));
+    expect(received(owner.messages).content).toBe('[文件: .env]');
+    expect(received(guest.messages).content).toBe('[文件: 已隐藏]');
+    expect(received(guest.messages).attachments).not.toContain('.env');
+    owner.ws.close();
+    guest.ws.close();
+  });
+
   test('usage, context usage and worktree details stay with the owner', async () => {
     const owner = await connect(ownerCookie);
     const guest = await connect(guestCookie);
@@ -1119,6 +1143,83 @@ describe('receive-only WebSocket', () => {
     expect(JSON.stringify(guest.messages)).not.toContain('0.42');
     owner.ws.close();
     guest.ws.close();
+  });
+});
+
+describe('files sent with send_file', () => {
+  const sent = (id: string, filePath: string, name: string) => ({
+    id,
+    sender: 'happyclaw-agent',
+    sender_name: 'Agent',
+    content: `[文件: ${name}]`,
+    attachments: JSON.stringify([
+      { type: 'file', path: filePath, name, size: 12 },
+    ]),
+  });
+  const messages = [
+    sent('f-open', 'out/report.pdf', 'report.pdf'),
+    sent('f-env', 'app/.env.production', '.env.production'),
+    // The display name may hide what the path says, and the other way round.
+    sent('f-key', 'certs/tls.pem', 'certificate.txt'),
+    sent('f-name', 'out/copy.txt', 'id_rsa.txt'),
+  ];
+  const HIDDEN = /env\.production|tls|certificate|copy\.txt|id_rsa/;
+
+  test('history and previews do not name hidden files to a guest', async () => {
+    const chatJid = `${GRANTED}#agent:${sessionOf(GRANTED)}`;
+    db.ensureChatExists(chatJid);
+    messages.forEach((m, index) =>
+      db.storeMessageDirect(
+        m.id,
+        chatJid,
+        m.sender,
+        m.sender_name,
+        m.content,
+        // Newer than anything the other tests store.
+        new Date(Date.now() + 60_000 + index).toISOString(),
+        true,
+        { attachments: m.attachments },
+      ),
+    );
+    const view = async (cookie: string) => {
+      const { body } = await call(cookie, 'GET', messagesOf(GRANTED));
+      return messages.map(({ id }) =>
+        body.messages.find((m: any) => m.id === id),
+      );
+    };
+    const [open, ...hidden] = await view(guestCookie);
+    expect(open).toMatchObject({
+      content: '[文件: report.pdf]',
+      attachments: messages[0].attachments,
+    });
+    for (const message of hidden) {
+      expect(message.content).toBe('[文件: 已隐藏]');
+      expect(JSON.parse(message.attachments)).toEqual([
+        { type: 'file', hidden: true },
+      ]);
+    }
+    expect((await view(ownerCookie)).map((m) => m.attachments)).toEqual(
+      messages.map((m) => m.attachments),
+    );
+
+    for (const url of [
+      '/api/groups',
+      `/api/groups/${GRANTED}/sessions`,
+      `/api/groups/${GRANTED}/agents`,
+    ]) {
+      const owner = await call(ownerCookie, 'GET', url);
+      const guest = await call(guestCookie, 'GET', url);
+      expect([url, JSON.stringify(owner.body)]).toEqual([
+        url,
+        expect.stringContaining('[文件: id_rsa.txt]'),
+      ]);
+      expect([url, JSON.stringify(guest.body)]).toEqual([
+        url,
+        expect.stringContaining('[文件]'),
+      ]);
+      expect(JSON.stringify(guest.body)).not.toMatch(HIDDEN);
+    }
+    for (const { id } of messages) db.deleteMessage(chatJid, id);
   });
 });
 

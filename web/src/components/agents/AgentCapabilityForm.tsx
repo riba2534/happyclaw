@@ -57,7 +57,8 @@ export interface AgentCapabilityFormValue {
   effort: AgentEffortLevel;
   skills: SkillSourcePolicy;
   hostSkills: SkillSourcePolicy;
-  mcp: SkillSourcePolicy;
+  /** optionalIds: the selected servers a run may start without. */
+  mcp: SkillSourcePolicy & { optionalIds: string[] };
   /** null when the Agent sets nothing about sub-agents. */
   subagents: AgentSubagentPolicy | null;
 }
@@ -78,6 +79,7 @@ export function capabilityFormFromProfile(
     mcp: {
       mode: policy.mcp.mode,
       ids: normalizeMcpPolicyReferences(policy.mcp.ids),
+      optionalIds: normalizeMcpPolicyReferences(policy.mcp.optional_ids ?? []),
     },
     subagents: policy.subagents ?? null,
   };
@@ -97,7 +99,14 @@ export function capabilityFormPolicy(value: AgentCapabilityFormValue): Pick<
       ids: value.skills.ids,
       host: { mode: value.hostSkills.mode, ids: value.hostSkills.ids },
     },
-    mcp: { mode: value.mcp.mode, ids: value.mcp.ids },
+    mcp: {
+      mode: value.mcp.mode,
+      ids: value.mcp.ids,
+      // In the order of ids, so toggling back equals what is saved; [] clears.
+      optional_ids: value.mcp.ids.filter((id) =>
+        value.mcp.optionalIds.includes(id),
+      ),
+    },
     // Saved as one unit; null clears what was set.
     subagents: value.subagents,
   };
@@ -507,6 +516,11 @@ export function AgentCapabilityForm({
                 options={mcpOptions}
                 selectedIds={value.mcp.ids}
                 onChange={(ids) => update({ mcp: { ...value.mcp, ids } })}
+                optionalIds={value.mcp.optionalIds}
+                onOptionalChange={(optionalIds) =>
+                  update({ mcp: { ...value.mcp, optionalIds } })
+                }
+                optionalHint="标为可选的 MCP 被停用或删除时，运行会跳过它；其余所选 MCP 不可用时，智能体不会启动。"
                 loading={mcpLoading}
                 error={mcpError}
                 emptyText="没有已启用的 HappyClaw MCP"

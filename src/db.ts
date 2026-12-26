@@ -11,6 +11,7 @@ import path from 'path';
 import { STORE_DIR, TIMEZONE } from './config.js';
 import { normalizeAgentEffort } from './agent-effort.js';
 import { logger } from './logger.js';
+import { isOptionalMcpReference } from './mcp-utils.js';
 import { isValidWorkspaceFolderName } from './workspace-folder.js';
 import {
   AgentProfile,
@@ -156,6 +157,11 @@ import {
   initRuntimeStateStore,
 } from './runtime-state-store.js';
 import { splitLegacyEmbeddedReferenceContent } from './message-prompt.js';
+import {
+  externalizeImages,
+  STORED_IMAGE_MARKER,
+  storedImagesInJson,
+} from './attachment-store.js';
 
 let db: InstanceType<typeof Database>;
 /**
@@ -421,9 +427,9 @@ function tableExists(tableName: string): boolean {
  * The sequence lives in a separate table so upgrading an existing installation
  * never rebuilds the large messages table. The mapping intentionally survives
  * message deletion and INSERT OR REPLACE: re-observing the same provider
- * message remains idempotent and cannot jump past a committed cursor. A
- * reply replaced in place is moved explicitly (`storeMessageDirect`'s
- * `resequenceReplacedReply`).
+ * message remains idempotent and cannot jump past a committed cursor. It goes
+ * when its chat is deleted. A reply replaced in place is moved explicitly
+ * (`storeMessageDirect`'s `resequenceReplacedReply`).
  */
 function ensureMessageIngestSequenceSchema(backfill: boolean): void {
   db.transaction(() => {
@@ -3346,6 +3352,8 @@ export function ensureChatExists(chatJid: string): void {
 /**
  * Store a message with full content (channel-agnostic).
  * Only call this for registered groups where message history is needed.
+ * Inline images in `attachments` go to files (attachment-store.ts); the row,
+ * and what the readers below return, only names them.
  */
 export function storeMessageDirect(
   msgId: string,
@@ -3386,6 +3394,7 @@ export function storeMessageDirect(
           | undefined)
       : undefined;
   const effectiveMsgId = existingFinalRow?.id || msgId;
+  const storedAttachments = attachments ? externalizeImages(attachments) : null;
   const insert = () =>
     stmts().storeMessageInsert.run(
       effectiveMsgId,
@@ -3396,7 +3405,7 @@ export function storeMessageDirect(
       toUtf8String(content, 'messages.content'),
       timestamp,
       isFromMe ? 1 : 0,
-      attachments ?? null,
+      storedAttachments,
       tokenUsage ?? null,
       channelContext ? JSON.stringify(channelContext) : null,
       meta?.turnId ?? null,
@@ -3448,7 +3457,52 @@ export function updateMessageAttachments(
 ): void {
   prepareCached(
     `UPDATE messages SET attachments = ? WHERE id = ? AND chat_jid = ?`,
-  ).run(attachmentsJson, msgId, chatJid);
+  ).run(externalizeImages(attachmentsJson), msgId, chatJid);
+}
+
+/** How long the scan below may hold the event loop at a time. */
+const REFERENCED_IMAGE_SCAN_SLICE_MS = 15;
+
+/**
+ * The stored images any message names, for removing the others. No index
+ * holds this, so it walks the whole table, inline images of older rows
+ * included, a slice at a time. Rows written meanwhile may be missed: their
+ * files are new enough to be kept anyway (attachment-store.ts). Null when
+ * `shouldStop` ended the walk early.
+ */
+export async function collectReferencedImages(
+  shouldStop?: () => boolean,
+): Promise<Set<string> | null> {
+  const referenced = new Set<string>();
+  const rows = db.prepare(
+    `SELECT rowid AS row_id,
+            CASE WHEN instr(attachments, @marker) > 0
+              THEN attachments END AS attachments
+     FROM messages WHERE rowid > @after ORDER BY rowid`,
+  );
+  let after = 0;
+  for (;;) {
+    if (shouldStop?.()) return null;
+    const sliceEnd = Date.now() + REFERENCED_IMAGE_SCAN_SLICE_MS;
+    let finished = true;
+    for (const row of rows.iterate({
+      marker: STORED_IMAGE_MARKER,
+      after,
+    }) as Iterable<{ row_id: number; attachments: string | null }>) {
+      after = row.row_id;
+      if (row.attachments) {
+        for (const sha256 of storedImagesInJson(row.attachments)) {
+          referenced.add(sha256);
+        }
+      }
+      if (Date.now() >= sliceEnd) {
+        finished = false;
+        break;
+      }
+    }
+    if (finished) return referenced;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
 }
 
 /** Return the sanitized provider context bound to one exact persisted turn. */
@@ -5718,6 +5772,71 @@ export function deleteTurnTracesForChat(chatJid: string): number {
   ).changes;
 }
 
+/** Where a walk over expired traces stands: the last row it looked at. */
+export interface TurnTraceCursor {
+  createdAt: string;
+  rowId: number;
+}
+
+/**
+ * Expire the next `limit` traces of turns older than `before`, oldest first.
+ * `progressOf` cuts stored steps to what the Agent told the user, which no
+ * message holds: a trace with some keeps only that, any other is dropped.
+ * Messages stay; those of a dropped trace stop being flagged as having one.
+ * A trace already cut down is passed over without a write. Callers go on from
+ * `next` until it is null.
+ */
+export function expireTurnTraces(input: {
+  before: string;
+  after: TurnTraceCursor | null;
+  limit: number;
+  progressOf: (stepsJson: string) => string | null;
+}): { deleted: number; trimmed: number; next: TurnTraceCursor | null } {
+  return runImmediateTransaction(() => {
+    const rows = prepareCached(`SELECT rowid AS row_id, created_at,
+         CASE WHEN steps_json LIKE '%"progress":true%'
+           THEN steps_json END AS steps_json,
+         thinking = '' AND thinking_duration_ms IS NULL
+           AND trace_json = '[]' AND steps_dropped = 0 AS only_steps
+       FROM turn_traces
+       WHERE created_at < @before AND (created_at, rowid) > (@createdAt, @rowId)
+       ORDER BY created_at, rowid LIMIT @limit`).all({
+      before: input.before,
+      limit: input.limit,
+      createdAt: input.after?.createdAt ?? '',
+      rowId: input.after?.rowId ?? 0,
+    }) as Array<{
+      row_id: number;
+      created_at: string;
+      steps_json: string | null;
+      only_steps: number;
+    }>;
+    let deleted = 0;
+    let trimmed = 0;
+    for (const row of rows) {
+      const progress = row.steps_json ? input.progressOf(row.steps_json) : null;
+      if (!progress) {
+        prepareCached('DELETE FROM turn_traces WHERE rowid = ?').run(
+          row.row_id,
+        );
+        deleted += 1;
+      } else if (!row.only_steps || progress !== row.steps_json) {
+        prepareCached(`UPDATE turn_traces
+           SET thinking = '', thinking_duration_ms = NULL, trace_json = '[]',
+               steps_json = ?, steps_dropped = 0
+           WHERE rowid = ?`).run(progress, row.row_id);
+        trimmed += 1;
+      }
+    }
+    const last = rows.length === input.limit ? rows[rows.length - 1] : null;
+    return {
+      deleted,
+      trimmed,
+      next: last && { createdAt: last.created_at, rowId: last.row_id },
+    };
+  });
+}
+
 /**
  * Drop traces whose turn no longer has any message (history cleared, messages
  * deleted, workspace removed). Safe to run at any time.
@@ -5760,6 +5879,40 @@ export function deleteTurnTracesForChatTree(chatJid: string): number {
       .changes +
     prepareCached(
       'DELETE FROM turn_traces WHERE chat_jid >= @from AND chat_jid < @to',
+    ).run(keyPrefixRange(`${chatJid}#agent:`)).changes
+  );
+}
+
+/**
+ * Drop the ingest-sequence rows of chats that no longer exist (sessions,
+ * workspaces and IM chats deleted before cleanup was wired in). A message
+ * deleted from a chat that still exists keeps its row, see
+ * `ensureMessageIngestSequenceSchema`. Safe to run at any time; does not touch
+ * live messages or reset AUTOINCREMENT.
+ */
+export function pruneOrphanMessageIngestSequences(): number {
+  if (!isDatabaseInitialized()) return 0;
+  return prepareCached(`DELETE FROM message_ingest_sequences
+     WHERE NOT EXISTS (
+       SELECT 1 FROM chats c
+       WHERE c.jid = message_ingest_sequences.chat_jid
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM messages m
+       WHERE m.chat_jid = message_ingest_sequences.chat_jid
+         AND m.id = message_ingest_sequences.message_id
+     )`).run().changes;
+}
+
+/** Delete ingest-sequence rows for `chatJid` and its `#agent:` Runtime Sessions. */
+function deleteMessageIngestSequencesForChatTree(chatJid: string): number {
+  if (!isDatabaseInitialized()) return 0;
+  return (
+    prepareCached(
+      'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
+    ).run(chatJid).changes +
+    prepareCached(
+      'DELETE FROM message_ingest_sequences WHERE chat_jid >= @from AND chat_jid < @to',
     ).run(keyPrefixRange(`${chatJid}#agent:`)).changes
   );
 }
@@ -5922,6 +6075,11 @@ export function normalizeAgentProfileRuntimePolicy(
   input?: RuntimePolicyInput | AgentProfileRuntimePolicy | null,
 ): AgentProfileRuntimePolicy {
   const raw = (input ?? {}) as RuntimePolicyInput | AgentProfileRuntimePolicy;
+  const mcpIds = normalizeIdList(raw.mcp?.ids);
+  const optionalMcp = { optional_ids: normalizeIdList(raw.mcp?.optional_ids) };
+  const optionalMcpIds = mcpIds.filter((id) =>
+    isOptionalMcpReference(optionalMcp, id),
+  );
   const normalized: AgentProfileRuntimePolicy = {
     reasoning: {
       effort: normalizeAgentEffort(raw.reasoning?.effort),
@@ -5981,7 +6139,8 @@ export function normalizeAgentProfileRuntimePolicy(
         ['inherit', 'custom', 'disabled'] as const,
         'inherit',
       ),
-      ids: normalizeIdList(raw.mcp?.ids),
+      ids: mcpIds,
+      ...(optionalMcpIds.length > 0 ? { optional_ids: optionalMcpIds } : {}),
     },
   };
   const subagents = normalizeSubagentPolicy(raw.subagents);
@@ -6007,7 +6166,14 @@ export function mergeAgentProfileRuntimePolicy(
       mode: value?.mode ?? current[key].mode,
       ids: value?.ids ?? current[key].ids,
     };
-    if (key !== 'skills') return merged;
+    if (key === 'mcp') {
+      // Normalization drops the marks of servers no longer selected.
+      const mcpValue = value as RuntimePolicyInput['mcp'];
+      return {
+        ...merged,
+        optional_ids: mcpValue?.optional_ids ?? current.mcp.optional_ids,
+      };
+    }
     const skillsValue = value as RuntimePolicyInput['skills'];
     if (skillsValue?.host === null) return merged;
     const currentHost = current.skills.host;
@@ -6284,7 +6450,9 @@ export function computeAgentProfileIdentityHash(
       : { reasoning: normalizedPolicy.reasoning }),
     context: { source: normalizedPolicy.context.source },
     skills: normalizedPolicy.skills,
-    mcp: normalizedPolicy.mcp,
+    // Without optional_ids: a mark changes no capability of a run that starts,
+    // so setting one must not reset the Agent's sessions.
+    mcp: { mode: normalizedPolicy.mcp.mode, ids: normalizedPolicy.mcp.ids },
     ...(subagents ? { subagents } : {}),
   };
   const defaultIdentityPolicy = {
@@ -9752,12 +9920,7 @@ export function ensureUserHomeGroup(
 }
 
 export function deleteChatHistory(chatJid: string): void {
-  const tx = db.transaction((jid: string) => {
-    prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(jid);
-    prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(jid);
-    prepareCached('DELETE FROM chats WHERE jid = ?').run(jid);
-  });
-  tx(chatJid);
+  db.transaction(deleteMessagesForChatJid)(chatJid);
 }
 
 /**
@@ -9868,23 +10031,10 @@ export function rebuildWorkspacePersistentState(input: {
       }
 
       for (const siblingJid of siblingJids) {
-        prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(
-          siblingJid,
-        );
-        prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(
-          siblingJid,
-        );
-        prepareCached('DELETE FROM chats WHERE jid = ?').run(siblingJid);
+        deleteMessagesForChatJid(siblingJid);
       }
       for (const agent of agents) {
-        const virtualJid = `${agent.chat_jid}#agent:${agent.id}`;
-        prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(
-          virtualJid,
-        );
-        prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(
-          virtualJid,
-        );
-        prepareCached('DELETE FROM chats WHERE jid = ?').run(virtualJid);
+        deleteMessagesForChatJid(`${agent.chat_jid}#agent:${agent.id}`);
       }
 
       if (deletedAgentIds.length > 0) {
@@ -9955,9 +10105,7 @@ export function deleteImGroupRecord(jid: string): void {
       jid,
     );
     prepareCached('DELETE FROM registered_groups WHERE jid = ?').run(jid);
-    prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(jid);
-    prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(jid);
-    prepareCached('DELETE FROM chats WHERE jid = ?').run(jid);
+    deleteMessagesForChatJid(jid);
     prepareCached('DELETE FROM user_pinned_groups WHERE jid = ?').run(jid);
     prepareCached('DELETE FROM im_context_bindings WHERE source_jid = ?').run(
       jid,
@@ -10080,6 +10228,7 @@ export function deleteGroupData(
     prepareCached(
       'DELETE FROM messages WHERE chat_jid >= @from AND chat_jid < @to',
     ).run(sessionChats);
+    deleteMessageIngestSequencesForChatTree(jid);
     deleteTurnTracesForChatTree(jid);
     prepareCached('DELETE FROM chats WHERE jid = ?').run(jid);
     prepareCached('DELETE FROM chats WHERE jid >= @from AND jid < @to').run(
@@ -10372,6 +10521,14 @@ export function getLatestMessagePreviewPerChat(
      JOIN messages m ON m.rowid = (
        SELECT x.rowid FROM messages x INDEXED BY idx_messages_jid_ts
        WHERE x.chat_jid = j.value
+         AND COALESCE(x.sender, '') NOT IN ('__system__', '__billing__')
+         AND COALESCE(x.source_kind, '') NOT IN (
+           'work_item_input', 'automation_prompt', 'input_rejection_warning',
+           'provider_fallback_notice', 'scheduled_task_prompt'
+         )
+         AND (x.is_from_me = 1 OR COALESCE(x.delivery_status, '') NOT IN (
+           'queued', 'promoting', 'cancelled', 'subsumed'
+         ))
        ORDER BY x.timestamp DESC, x.id DESC
        LIMIT 1
      )`,
@@ -11879,6 +12036,27 @@ export function archiveInactiveConversationAgents(
   return result.changes;
 }
 
+/**
+ * Sessions made for one automation run or work item that are over and have
+ * not been active since `before`: the ones whose runtime directories may go
+ * (session-dir-reclaim.ts, which checks each again before it removes them).
+ */
+export function listEndedTemporarySessions(before: string): SubAgent[] {
+  return (
+    prepareCached(`SELECT a.* FROM agents a
+       WHERE a.kind = 'conversation'
+         AND COALESCE(a.last_active_at, a.created_at) < @before
+         AND ((a.source_kind = 'automation' AND a.status = 'completed')
+           OR (a.source_kind = 'work_item' AND a.status != 'running'
+             AND EXISTS (
+               SELECT 1 FROM work_items w
+               WHERE w.agent_id = a.id AND w.status = 'ended'
+                 AND COALESCE(w.ended_at, w.updated_at) < @before
+             )))
+       ORDER BY a.created_at`).all({ before }) as Array<Record<string, unknown>>
+  ).map(mapAgentRow);
+}
+
 export function getRunningTaskAgentsByChat(chatJid: string): SubAgent[] {
   const rows = prepareCached(
     "SELECT * FROM agents WHERE chat_jid = ? AND kind = 'task' AND status = 'running'",
@@ -12162,8 +12340,12 @@ export function listConversationAgentsByJids(
   return result;
 }
 
+/** Delete one chat: its row, messages, ingest sequences and turn traces. */
 export function deleteMessagesForChatJid(chatJid: string): void {
   prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(chatJid);
+  prepareCached('DELETE FROM message_ingest_sequences WHERE chat_jid = ?').run(
+    chatJid,
+  );
   prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(chatJid);
   prepareCached('DELETE FROM chats WHERE jid = ?').run(chatJid);
 }
@@ -12242,6 +12424,27 @@ export function cancelPendingInboundMessage(
   return result.changes === 1;
 }
 
+/**
+ * Note on a stored input that its sender called the request off: they stopped
+ * the turn it started, or recalled it. A steer leaves no such note.
+ */
+export function markInputCalledOff(chatJid: string, messageId: string): void {
+  prepareCached(
+    `UPDATE messages SET finalization_reason = 'interrupted'
+     WHERE chat_jid = ? AND id = ? AND is_from_me = 0`,
+  ).run(chatJid, messageId);
+}
+
+/** Whether an input is still stored, not withdrawn and not called off. */
+export function isInputStanding(chatJid: string, messageId: string): boolean {
+  return !!prepareCached(
+    `SELECT 1 FROM messages
+     WHERE chat_jid = ? AND id = ? AND is_from_me = 0
+       AND COALESCE(delivery_status, '') <> 'cancelled'
+       AND finalization_reason IS NULL`,
+  ).get(chatJid, messageId);
+}
+
 /** Read only the durable payload needed to resume post-persist channel effects. */
 export function getMessagePayload(
   chatJid: string,
@@ -12312,6 +12515,8 @@ export function deleteMessage(chatJid: string, messageId: string): boolean {
   const result = prepareCached(
     'DELETE FROM messages WHERE id = ? AND chat_jid = ?',
   ).run(messageId, chatJid);
+  // Its ingest sequence stays (see ensureMessageIngestSequenceSchema): if the
+  // provider sends the message again, it is history, not new input.
   // The turn's trace outlives a single message, not the turn itself.
   if (result.changes > 0 && turnId) deleteTurnTraceIfOrphan(chatJid, turnId);
   return result.changes > 0;

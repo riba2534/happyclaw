@@ -201,6 +201,59 @@ describe('conversational Agent Builder', () => {
     expect(published.profile.version).toBe(existing.version + 1);
   });
 
+  test('publishes optional MCP marks, and a later definition without them clears them', async () => {
+    const profile = db.createAgentProfile({
+      ownerUserId: userId,
+      name: 'Optional MCP',
+      agentsPrompt: 'Work.',
+    });
+    const current = () => db.getAgentProfileForUser(profile.id, userId)!;
+    const prepare = (turn: string, mcp: Record<string, unknown>) =>
+      builder.prepareAgentBuilderDraft(actor(turn), {
+        targetAgentProfileId: profile.id,
+        expectedAgentVersion: current().version,
+        definition: {
+          ...definition('Optional MCP'),
+          runtime_policy: { ...definition('x').runtime_policy, mcp },
+        },
+      });
+    const publish = (
+      turn: string,
+      prepared: ReturnType<typeof builder.prepareAgentBuilderDraft>,
+    ) =>
+      builder.publishAgentBuilderDraft(
+        actor(turn, prepared.preview.confirmation_phrase),
+        prepared.draft.id,
+        prepared.draft.revision,
+      );
+
+    // The server is not configured: only a required reference is refused.
+    expect(() =>
+      prepare('optional-mcp-0', { mode: 'custom', ids: ['user:phone'] }),
+    ).toThrow(/unavailable capabilities/);
+    const optional = {
+      mode: 'custom',
+      ids: ['user:phone'],
+      optional_ids: ['user:phone'],
+    };
+    await publish('optional-mcp-2', prepare('optional-mcp-1', optional));
+    expect(current().runtime_policy.mcp).toEqual(optional);
+
+    const mcpDir = path.join(dataDir, 'mcp-servers', userId);
+    fs.mkdirSync(mcpDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(mcpDir, 'servers.json'),
+      JSON.stringify({ servers: { phone: { enabled: true, command: 'x' } } }),
+    );
+    try {
+      const required = { mode: 'custom', ids: ['user:phone'] };
+      await publish('optional-mcp-4', prepare('optional-mcp-3', required));
+      expect(current().runtime_policy.mcp).toEqual(required);
+    } finally {
+      fs.rmSync(mcpDir, { recursive: true, force: true });
+    }
+  });
+
   test('rejects the retired tool security mode from draft definitions', () => {
     expect(() =>
       builder.prepareAgentBuilderDraft(actor('turn-5'), {

@@ -359,6 +359,46 @@ describe('buildAgentCapabilityPreview', () => {
     );
   });
 
+  test('says which optional MCP servers a run would skip', () => {
+    const profile = {
+      id: 'optional-mcp-profile',
+      owner_user_id: 'owner',
+      name: 'Optional MCP Agent',
+      identity_prompt: '',
+      include_claude_preset: true,
+      avatar_emoji: null,
+      avatar_color: null,
+      avatar_url: null,
+      identity_hash: 'hash',
+      version: 1,
+      is_default: false,
+      status: 'active' as const,
+      created_at: '',
+      updated_at: '',
+      runtime_policy: {
+        context: {
+          source: 'managed' as const,
+          auto_compact_window: 0,
+          auto_compact_percentage: 0,
+        },
+        skills: { mode: 'inherit' as const, ids: [] },
+        mcp: {
+          mode: 'custom' as const,
+          ids: ['user:managed', 'user:phone'],
+          optional_ids: ['user:managed', 'user:phone'],
+        },
+      },
+    };
+    const preview = buildAgentCapabilityPreview({
+      profile: profile as any,
+      ownerRole: 'admin',
+    });
+    expect(preview.mcp.entries.map((entry) => entry.id)).toEqual(['managed']);
+    expect(preview.notes).toContain(
+      '可选 MCP 当前不可用，运行时会跳过：user:phone。',
+    );
+  });
+
   test('marks an inherited plugin MCP definition change as a new manifest', () => {
     const profile = {
       id: 'plugin-mcp-profile',

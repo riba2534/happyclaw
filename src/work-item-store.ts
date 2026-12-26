@@ -536,6 +536,17 @@ export function countOpenDelegatedWorkItems(
   return row.n;
 }
 
+/** Every item one input of a session led to delegate, ended ones included. */
+export function countDelegatedWorkItemsOfInput(
+  originAgentId: string,
+  originInputId: string,
+): number {
+  const row = stmt(
+    "SELECT COUNT(*) AS n FROM work_items WHERE origin_agent_id = ? AND origin_input_id = ? AND origin = 'delegated'",
+  ).get(originAgentId, originInputId) as { n: number };
+  return row.n;
+}
+
 /** A workspace's item by its `#seq`. */
 export function getWorkItemBySeq(
   workspaceJid: string,

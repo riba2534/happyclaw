@@ -12,6 +12,7 @@ import {
   Check,
   Ellipsis,
   ImageDown,
+  ImageOff,
   OctagonAlert,
   TriangleAlert,
 } from 'lucide-react';
@@ -46,6 +47,10 @@ import { ProcessCard, hasProcess } from './ProcessCard';
 import { LazyTurnTrace } from './LazyTurnTrace';
 import { MessageContextMenu } from './MessageContextMenu';
 import { ImageLightbox } from './ImageLightbox';
+import {
+  FileAttachmentCard,
+  type FileAttachmentItem,
+} from './FileAttachmentCard';
 import { CollapsibleUserText } from './CollapsibleUserText';
 import { InfoTip } from '../common/InfoTip';
 import { useIsPhone } from '../layout/phone';
@@ -114,19 +119,33 @@ interface MessageBubbleProps {
   agentAvatarColor?: string | null;
 }
 
-interface MessageAttachment {
+interface ImageMessageAttachment {
   type: 'image';
   /**
    * base64. For stored history this is a downscaled thumbnail — a page of
    * full-resolution photos reached tens of MB and the browser failed the whole
    * request, blanking the history. `hasOriginal` marks the ones whose full
-   * image must be fetched separately.
+   * image must be fetched separately. Absent when `unavailable`.
    */
-  data: string;
+  data?: string;
   mimeType?: string;
   name?: string;
   hasOriginal?: boolean;
   originalBytes?: number;
+  /** The server no longer has the file. */
+  unavailable?: boolean;
+}
+
+type MessageAttachment = ImageMessageAttachment | FileAttachmentItem;
+
+function isFilePlaceholderOnly(
+  content: string,
+  files: FileAttachmentItem[],
+): boolean {
+  const trimmed = content.trim();
+  if (!trimmed) return true;
+  const expected = files.map((file) => `[文件: ${file.name}]`).join('\n');
+  return trimmed === expected;
 }
 
 // Shared formatters: toLocaleString with options builds a new formatter on
@@ -478,21 +497,18 @@ export const MessageBubble = memo(
           : null,
       [message.is_from_me, message.token_usage, completedWorkflowRuns],
     );
-    const presentedMessage =
-      presentedContent === message.content
-        ? message
-        : { ...message, content: presentedContent };
     const displayDate = new Date(getMessageDisplayTimestamp(message));
     const time = Number.isNaN(displayDate.getTime())
       ? 'Invalid Date'
       : FULL_TIME_FORMATTER.format(displayDate).replace(/\//g, '-');
     const shortTime = formatShortTime(getMessageDisplayTimestamp(message));
 
-    // Parse image attachments
+    // Parse image & file attachments
     const attachments: MessageAttachment[] = message.attachments
       ? (() => {
           try {
-            return JSON.parse(message.attachments);
+            const parsed = JSON.parse(message.attachments);
+            return Array.isArray(parsed) ? parsed : [];
           } catch {
             return [];
           }
@@ -501,9 +517,22 @@ export const MessageBubble = memo(
     // Carry each attachment's position in the stored array: the original-image
     // endpoint indexes the full list, so filtering to images first would point
     // a mixed-attachment message at the wrong entry.
-    const images = attachments
+    const allImages = attachments
       .map((att, attachmentIndex) => ({ ...att, attachmentIndex }))
-      .filter((att) => att.type === 'image');
+      .filter(
+        (att): att is ImageMessageAttachment & { attachmentIndex: number } =>
+          att.type === 'image',
+      );
+    const images = allImages.filter((att) => !att.unavailable);
+    const unavailableImages = allImages.length - images.length;
+    const files = attachments.filter(
+      (att): att is FileAttachmentItem =>
+        att.type === 'file' &&
+        typeof att.path === 'string' &&
+        att.path.length > 0 &&
+        typeof att.name === 'string' &&
+        att.name.length > 0,
+    );
     // Inline `src` stays the thumbnail; the lightbox is what needs full
     // resolution, so it pulls the original on open instead of inflating the
     // history payload for every image on screen.
@@ -513,8 +542,19 @@ export const MessageBubble = memo(
         : `data:${img.mimeType || 'image/png'};base64,${img.data}`,
     );
 
-    // Check if content is empty (only whitespace) and we have images
-    const hasOnlyImages = !presentedContent.trim() && images.length > 0;
+    // `send_image` names its picture on the first line, for places that show
+    // no pictures (copy, search, previews). Next to the picture it is noise;
+    // a caption after it stays.
+    const bodyContent =
+      message.is_from_me && images.length > 0
+        ? presentedContent.replace(/^\[图片: .*\](?:\n|$)/, '')
+        : presentedContent;
+    // Check if content is empty (or only the send_file fallback placeholder)
+    const hasOnlyAttachments =
+      (!presentedContent.trim() && allImages.length > 0) ||
+      (files.length > 0 && isFilePlaceholderOnly(presentedContent, files));
+    const hasBody =
+      !hasOnlyAttachments && (images.length === 0 || !!bodyContent.trim());
     const executionTrace = processShown &&
       !settledSteps &&
       traceEvents &&
@@ -693,7 +733,8 @@ export const MessageBubble = memo(
           <Suspense>
             <ShareImageDialog
               onClose={() => setShowShareDialog(false)}
-              message={presentedMessage}
+              message={{ ...message, content: bodyContent }}
+              images={allImageSrcs}
               agentName={agentIdentity.name}
               agentAvatarUrl={agentAvatarUrl}
               agentAvatarEmoji={agentAvatarEmoji}
@@ -705,7 +746,7 @@ export const MessageBubble = memo(
     );
 
     const renderImages = (className?: string) =>
-      images.length > 0 && (
+      allImages.length > 0 && (
         <div className={cn('mb-2 flex flex-wrap gap-2', className)}>
           {images.map((img, i) => (
             <button
@@ -720,6 +761,27 @@ export const MessageBubble = memo(
                 className="max-h-48 max-w-48 object-cover"
               />
             </button>
+          ))}
+          {unavailableImages > 0 && (
+            <span className="flex items-center gap-1.5 rounded-xl border border-dashed border-surface-border px-3 py-2 text-caption text-muted-foreground">
+              <ImageOff className="size-4 shrink-0" aria-hidden="true" />
+              {unavailableImages === 1
+                ? '图片不可用'
+                : `${unavailableImages} 张图片不可用`}
+            </span>
+          )}
+        </div>
+      );
+
+    const renderFiles = (className?: string) =>
+      files.length > 0 && (
+        <div className={cn('mb-2 flex flex-col gap-2', className)}>
+          {files.map((file, i) => (
+            <FileAttachmentCard
+              key={`${file.path}-${i}`}
+              file={file}
+              groupJid={workspaceJid}
+            />
           ))}
         </div>
       );
@@ -761,7 +823,7 @@ export const MessageBubble = memo(
             )}
             {incompleteBadge}
             <div className="flex items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 has-[[aria-expanded=true]]:opacity-100 pointer-coarse:opacity-100">
-              {!hasOnlyImages && (
+              {!hasOnlyAttachments && (
                 <IconButton
                   label="复制"
                   size="icon-xs"
@@ -828,16 +890,17 @@ export const MessageBubble = memo(
           ))}
 
           {renderImages()}
+          {renderFiles()}
 
           {/* Content — strip first-child top margin for consistent spacing */}
-          {!hasOnlyImages && (
+          {hasBody && (
             <div
               className="min-w-0 overflow-hidden [&>div>*:first-child]:!mt-0"
               {...pressToOpenMenu}
             >
               {isAI ? (
                 <FinalMarkdown
-                  content={presentedContent}
+                  content={bodyContent}
                   groupJid={workspaceJid}
                   variant="chat"
                 />
@@ -889,8 +952,9 @@ export const MessageBubble = memo(
               <AutomationOriginLink automation={automationOrigin} />
             )}
             <div className="relative flex flex-col items-end">
-              {renderImages(cn('justify-end', hasOnlyImages && 'mb-0'))}
-              {!hasOnlyImages && (
+              {renderImages(cn('justify-end', hasOnlyAttachments && 'mb-0'))}
+              {renderFiles(cn('items-end', hasOnlyAttachments && 'mb-0'))}
+              {!hasOnlyAttachments && (
                 <div
                   className="rounded-[1.25rem] bg-muted px-4 py-2.5 text-foreground phone:rounded-xl phone:border phone:border-surface-border phone:bg-surface-raised phone:p-3"
                   {...pressToOpenMenu}
@@ -987,11 +1051,12 @@ export const MessageBubble = memo(
           ))}
 
           {renderImages('mb-3')}
+          {renderFiles('mb-3')}
 
-          {!hasOnlyImages && (
+          {hasBody && (
             <div className={REPLY_BODY_CLASS} {...pressToOpenMenu}>
               <FinalMarkdown
-                content={presentedContent}
+                content={bodyContent}
                 groupJid={workspaceJid}
                 variant="chat"
               />
@@ -1015,13 +1080,17 @@ export const MessageBubble = memo(
             <TokenUsageDisplay view={usageView} className="phone:hidden" />
           )}
           <div className="flex items-center gap-0.5 transition-opacity lg:opacity-0 lg:group-hover:opacity-100 lg:focus-within:opacity-100 lg:has-[[aria-expanded=true]]:opacity-100 phone:gap-0">
-            <IconButton
-              label="复制消息"
-              size="icon-xs"
-              icon={copied ? <Check className="text-primary-text" /> : <Copy />}
-              onClick={handleCopy}
-              className="text-muted-foreground pointer-coarse:size-10 phone:size-11"
-            />
+            {!hasOnlyAttachments && (
+              <IconButton
+                label="复制消息"
+                size="icon-xs"
+                icon={
+                  copied ? <Check className="text-primary-text" /> : <Copy />
+                }
+                onClick={handleCopy}
+                className="text-muted-foreground pointer-coarse:size-10 phone:size-11"
+              />
+            )}
             <IconButton
               label="生成分享图片"
               size="icon-xs"
