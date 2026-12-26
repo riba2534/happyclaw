@@ -670,6 +670,7 @@ import {
 import {
   countOpenWorkItems,
   followupCopyIdsOf,
+  endDelegatingRequests,
   failDelegatedWorkerRun,
   handleWorkIpc,
   isDelegatedReportInput,
@@ -4541,15 +4542,17 @@ async function deliverTerminalFailureNotice(input: {
  * still starting would lose its whole assignment. Memory is enough: a
  * restart ends the turn, and its input runs again before the queued steer.
  */
-const heldSteers = new Map<string, string>();
+const heldSteers = new Map<string, string[]>();
 
-/** The model has begun a lane's turn: the steer held for it interrupts it. */
+/** The model has begun a lane's turn: a steer held for it interrupts it. */
 function releaseHeldSteer(laneJid: string): void {
-  const messageId = heldSteers.get(laneJid);
-  if (!messageId) return;
+  const messageIds = heldSteers.get(laneJid) ?? [];
   heldSteers.delete(laneJid);
-  // Refused when the input has run or was withdrawn meanwhile.
-  steerQueuedFollowUpBatch(laneJid, messageId);
+  for (const messageId of messageIds) {
+    // Refused when the input has run or was withdrawn meanwhile. One interrupt
+    // serves them all: the whole queue is the next batch.
+    if (steerQueuedFollowUpBatch(laneJid, messageId).ok) return;
+  }
 }
 
 /**
@@ -4573,7 +4576,12 @@ function admitComposedLaneInput(input: {
     requestedMode: held ? 'queue' : (input.mode ?? 'queue'),
   });
   if (disposition === 'started') return 'started';
-  if (held) heldSteers.set(input.laneJid, input.messageId);
+  if (held) {
+    heldSteers.set(input.laneJid, [
+      ...(heldSteers.get(input.laneJid) ?? []),
+      input.messageId,
+    ]);
+  }
   broadcastFollowUpUpdate(input.laneJid);
   return held || disposition === 'steered' ? 'steered' : 'queued';
 }
@@ -17848,6 +17856,8 @@ function handleChannelMessageRecalled(
   };
   for (const row of rows) {
     const logicalJid = row.chat_jid;
+    // Also when its turn is long over: a Worker it asked for may still run.
+    endDelegatingRequests(logicalJid, [messageId]);
     if (row.delivery_status === 'awaiting_companion') {
       // A merged-forward root held for its companion note: it has not run.
       withdrawBeforeExecution(row);
@@ -18198,6 +18208,13 @@ function breakLane(
     deliveryUpdatedAt,
     isDelegatedReportInput,
   );
+  // Nor does it delegate the next stage of what was asked before the stop.
+  endDelegatingRequests(
+    targetJid,
+    listQueuedFollowUps(targetJid)
+      .filter(isDelegatedReportInput)
+      .map((item) => item.id),
+  );
   cancelAutomationInputs(cancelled, 'break');
   for (const item of cancelled) {
     broadcastFollowUpUpdate(targetJid, {
@@ -18282,6 +18299,26 @@ function retrySnapshotInputs(laneJid: string, snapshot: MessageRetrySnapshot) {
 }
 
 /**
+ * An explicit stop interrupts a lane's query: what its inputs asked for ends.
+ * Inputs piped while the runner booted share the turn of the batch it started
+ * on, and the query then covers only them; the registry still has that batch.
+ */
+function endRequestsOfStoppedQuery(
+  laneJid: string,
+  inputIds: readonly string[],
+): void {
+  const agentId = agentIdOfJid(laneJid);
+  const session = agentId ? getAgent(agentId) : undefined;
+  if (!session) return;
+  const running = activeAgentBuilderTurns.activeBatch(
+    agentBuilderTurnScope(session.group_folder, session.id),
+  );
+  endDelegatingRequests(laneJid, [
+    ...new Set([...inputIds, ...running.map((turn) => turn.messageId)]),
+  ]);
+}
+
+/**
  * An explicit stop ended a lane's armed retry: the batch the failed attempt
  * read is settled as stopped, like a stopped turn, and never runs again.
  */
@@ -18291,6 +18328,10 @@ function settleStoppedRetryBatch(
 ): void {
   if (!snapshot) return;
   const inputs = retrySnapshotInputs(laneJid, snapshot);
+  endDelegatingRequests(
+    laneJid,
+    inputs.map((input) => input.id),
+  );
   cancelAutomationInputs(inputs, 'break');
   advanceCursors(laneJid, snapshot.cursor);
   closeRetryWaitTurnsOfInputs(laneJid, inputs, 'Input stopped between retries');
@@ -19995,6 +20036,7 @@ async function main(): Promise<void> {
       }
     },
   );
+  queue.setOnQueryStopped(endRequestsOfStoppedQuery);
   queue.setOnRetryStopped(settleStoppedRetryBatch);
   // Billing: user-level concurrent container limit
   queue.setUserConcurrentLimitChecker(checkOwnerConcurrentLimit);

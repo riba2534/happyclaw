@@ -230,6 +230,7 @@ describe('a delegating turn with Worker reports in flight (reportedDelegationTur
     run: webInput(OWNER, { automation_run_id: 'run-1' }),
     r1: report('w1'),
     r2: report('w2'),
+    asked: report('w1', 'blocked'),
     failed: report('w3', 'failed'),
     stopped: report('w4', 'stopped'),
     blocked: report('w5', 'blocked'),
@@ -249,6 +250,8 @@ describe('a delegating turn with Worker reports in flight (reportedDelegationTur
     inFlightItemIds,
   });
   const owner = { by: 'owner', input: { chatJid: LANE, messageId: 'owner' } };
+  /** A turn answering reports that may not go on from any of them. */
+  const goesNoFurther = expect.objectContaining({ by: 'report', itemIds: [] });
 
   test('a turn answering finished reports speaks for their items', () => {
     expect(turnOf([['r1']], 0)).toEqual(reported(['w1']));
@@ -265,16 +268,31 @@ describe('a delegating turn with Worker reports in flight (reportedDelegationTur
 
   test('a stopped, failed or blocked report hands on nothing', () => {
     for (const id of ['stopped', 'failed', 'blocked'] as const) {
-      expect(turnOf([[id]], 0)).toBeNull();
-      expect(turnOf([['r1', id]], 0)).toBeNull();
+      expect(turnOf([[id]], 0)).toEqual(goesNoFurther);
+      expect(turnOf([['r1', id]], 0)).toEqual(goesNoFurther);
     }
+  });
+
+  test("an item's last report in the batch is the one that counts", () => {
+    // Answered by hand, it went on and finished before this turn ran.
+    expect(turnOf([['asked', 'r1']], 0)).toEqual(
+      reported(['w1'], ['w1', 'w1']),
+    );
+    expect(turnOf([['asked', 'r1', 'r2']], 0)).toEqual(
+      reported(['w1', 'w2'], ['w1', 'w1', 'w2']),
+    );
+    // Another item's question still stands, and so does one asked last.
+    expect(turnOf([['blocked', 'r1']], 0)).toEqual(goesNoFurther);
+    expect(turnOf([['r1', 'asked']], 0)).toEqual(goesNoFurther);
   });
 
   test('anything else the runner holds closes it', () => {
     for (const id of ['member', 'automation', 'run', 'assignment'] as const) {
-      expect(turnOf([['r1', id]], 0)).toBeNull();
-      expect(turnOf([['r1'], [id]], 0)).toBeNull();
-      expect(turnOf([[id], ['r1']], 1)).toBeNull();
+      expect(turnOf([['r1', id]], 0)).toEqual(goesNoFurther);
+      expect(turnOf([['r1'], [id]], 0)).toEqual(goesNoFurther);
+      expect(turnOf([[id], ['r1']], 1)).toEqual(goesNoFurther);
+      expect(turnOf([['owner', id]], 0)).toBeNull();
+      expect(turnOf([[id]], 0)).toBeNull();
     }
   });
 
@@ -296,7 +314,7 @@ describe('a delegating turn with Worker reports in flight (reportedDelegationTur
     run.registry.stopBatch(run.scope, ['r1']);
     expect(run.reportedTurnOf('turn-1')).toEqual(owner);
     // The stopped turn delegates nothing more.
-    expect(run.reportedTurnOf('turn-0')).toBeNull();
+    expect(run.reportedTurnOf('turn-0')).toEqual(goesNoFurther);
   });
 
   test('every other owner gate stays closed in such a turn', () => {
@@ -556,6 +574,14 @@ describe('a stop of the delegating session (breakLane)', () => {
       report.id,
     ]);
     expect(released).toEqual([[[report], 'recovery:uuid-1']]);
+  });
+
+  test('a report it keeps is relayed, but its request goes no further', () => {
+    const { globals } = host({ activeRunId: 'run-1', queued: [typed, report] });
+    const endDelegatingRequests = vi.fn();
+    globals.endDelegatingRequests = endDelegatingRequests;
+    (globals.breakLane as (...args: unknown[]) => unknown)(LANE, 'stop');
+    expect(endDelegatingRequests).toHaveBeenCalledWith(LANE, [report.id]);
   });
 
   test('keeps the queued reports of delegated items', () => {
