@@ -126,7 +126,6 @@ const INPUT_SUMMARY_KEYS: readonly string[] = [
   'prompt',
   'name',
   'subject',
-  'taskId',
 ];
 
 function formatInputSummary(key: string, value: string): string {
