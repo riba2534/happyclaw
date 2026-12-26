@@ -38,6 +38,7 @@ const EVENT_TYPE_LABELS: Record<string, string> = {
   passkey_added: '添加通行密钥',
   passkey_removed: '删除通行密钥',
   passkeys_revoked: '撤销通行密钥',
+  pair_code_issued: '生成设备配对码',
   session_revoked: '撤销会话',
   user_created: '创建用户',
   user_updated: '更新用户',

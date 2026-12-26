@@ -1,18 +1,23 @@
-import { useEffect, useState } from 'react';
-import {
-  Check,
-  Copy,
-  Loader2,
-  QrCode,
-  RefreshCw,
-  Smartphone,
-} from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Copy, Loader2, QrCode, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { PasswordInput } from '@/components/common/PasswordInput';
 import { api } from '../../api/client';
+import { authErrorCode, authErrorMessage } from '../../lib/auth-errors';
+import { copyToClipboard } from '../../utils/clipboard';
+import { APP_BASE } from '../../utils/url';
 import { SettingsGroup, SettingsRow, SettingsSection } from './SettingsLayout';
-import { getErrorMessage } from './types';
+import { CodeInput } from './TwoFactorSection';
 
 interface IssuedPairPayload {
   code: string;
@@ -22,73 +27,87 @@ interface IssuedPairPayload {
   ttl_seconds: number;
 }
 
+/**
+ * 设置 > 安全: a single-use QR code that signs a native client in. The app
+ * gets a session of its own, so making one takes the password and, with
+ * two-factor on, a code.
+ */
 export function MobilePairingSection() {
   const [issued, setIssued] = useState<IssuedPairPayload | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [copied, setCopied] = useState(false);
   const [remainingSec, setRemainingSec] = useState(0);
+  const [open, setOpen] = useState(false);
+  const [password, setPassword] = useState('');
+  const [code, setCode] = useState('');
+  const [needsCode, setNeedsCode] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!issued) {
-      setRemainingSec(0);
-      return;
-    }
-    const update = () => {
-      const ms = Date.parse(issued.expires_at) - Date.now();
-      setRemainingSec(Math.max(0, Math.ceil(ms / 1000)));
-    };
+    if (!issued) return;
+    // Counted from its arrival: the device's clock may differ from the server's.
+    const deadline = Date.now() + issued.ttl_seconds * 1000;
+    const update = () =>
+      setRemainingSec(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
     update();
     const timer = window.setInterval(update, 1000);
     return () => window.clearInterval(timer);
   }, [issued]);
 
-  const generateCode = async () => {
-    setLoading(true);
-    setCopied(false);
+  const start = () => {
+    setPassword('');
+    setCode('');
+    setError(null);
+    setOpen(true);
+    // Should this fail, the server asks for the code (MFA_REQUIRED).
+    void api
+      .get<{ enabled: boolean }>('/api/auth/2fa')
+      .then((status) => setNeedsCode(status.enabled))
+      .catch(() => undefined);
+  };
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
     try {
-      const res = await api.post<IssuedPairPayload>('/api/auth/pair-codes', {});
-      setIssued(res);
-    } catch (error) {
-      toast.error(getErrorMessage(error, '生成配对二维码失败，请稍后重试'));
+      const next = await api.post<IssuedPairPayload>('/api/auth/pair-codes', {
+        password,
+        ...(needsCode ? { code: code.trim() } : {}),
+        base_path: APP_BASE,
+      });
+      setRemainingSec(next.ttl_seconds);
+      setIssued(next);
+      setOpen(false);
+    } catch (err) {
+      // A code is spent once checked; the next try needs a fresh one.
+      if (authErrorCode(err) !== 'CURRENT_PASSWORD_INCORRECT') setCode('');
+      if (authErrorCode(err) === 'MFA_REQUIRED') setNeedsCode(true);
+      setError(authErrorMessage(err, '生成配对二维码失败，请稍后重试'));
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
 
-  const copyLink = async () => {
-    if (!issued) return;
-    try {
-      await navigator.clipboard.writeText(issued.pair_url);
-      setCopied(true);
-      toast.success('已复制配对链接');
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      toast.error('复制失败，请手动复制链接');
-    }
+  const copyLink = (link: string) => {
+    void copyToClipboard(link)
+      .then(() => toast.success('配对链接已复制'))
+      .catch(() => toast.error('复制失败，请手动选择复制'));
   };
 
-  const expired = !!issued && remainingSec === 0;
+  const expired = remainingSec === 0;
 
   return (
     <SettingsSection
       title="Apple 客户端扫码配对"
-      description="使用一次性 120 秒配对码快速登录 HappyClaw iOS / iPadOS / macOS，无需输入密码。"
+      description="用一次性二维码登录 HappyClaw 的 iOS / iPadOS / macOS 客户端，不用在客户端里输入密码"
     >
       <SettingsGroup>
         <SettingsRow
-          label="生成配对二维码"
-          description="二维码内仅含一次性短命配对码，扫描确认后即刻失效"
+          label="配对二维码"
+          description="120 秒内有效，只能用一次。拿到它的人可以登录你的账号，不要发给别人"
           control={
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={loading}
-              onClick={() => void generateCode()}
-            >
-              {loading ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : issued ? (
+            <Button type="button" variant="outline" size="sm" onClick={start}>
+              {issued ? (
                 <RefreshCw className="size-3.5" />
               ) : (
                 <QrCode className="size-3.5" />
@@ -97,58 +116,94 @@ export function MobilePairingSection() {
             </Button>
           }
         />
-
         {issued && (
-          <div className="px-4 pb-4 pt-2 flex flex-col sm:flex-row items-center gap-5 border-t border-border/50">
-            <div className="relative rounded-xl border border-border bg-white p-2.5 shadow-xs shrink-0">
-              <img
-                src={issued.qr_data_url}
-                alt="HappyClaw 客户端配对二维码"
-                className={`size-44 rounded-md ${expired ? 'opacity-25 blur-[1px]' : ''}`}
-              />
-              {expired && (
-                <div className="absolute inset-0 flex items-center justify-center">
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={() => void generateCode()}
-                  >
-                    已过期，刷新
-                  </Button>
-                </div>
-              )}
-            </div>
-
-            <div className="flex-1 min-w-0 space-y-2.5 text-sm">
-              <div className="flex items-center gap-2 font-medium">
-                <Smartphone className="size-4 text-primary-text" />
-                <span>打开 HappyClaw App →「扫码配对」扫描左侧二维码</span>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                {expired
-                  ? '该配对码已过期，请点击重新生成。'
-                  : `有效期剩余 ${remainingSec} 秒 · 仅限单次使用`}
+          <div className="flex flex-col items-center gap-4 px-4 py-4 sm:flex-row">
+            <img
+              src={issued.qr_data_url}
+              alt="客户端配对二维码"
+              className={`size-44 shrink-0 rounded-lg bg-white p-1 ${expired ? 'opacity-20' : ''}`}
+            />
+            <div className="min-w-0 space-y-2">
+              <p className="text-body">
+                打开 HappyClaw 客户端，选择「扫码配对」扫描二维码
               </p>
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  disabled={expired}
-                  onClick={() => void copyLink()}
-                >
-                  {copied ? (
-                    <Check className="size-3.5 text-success" />
-                  ) : (
-                    <Copy className="size-3.5" />
-                  )}
-                  {copied ? '已复制配对链接' : '复制配对链接'}
-                </Button>
-              </div>
+              <p
+                className="text-caption text-muted-foreground tabular-nums"
+                aria-live={expired ? 'polite' : undefined}
+              >
+                {expired
+                  ? '二维码已过期，请重新生成'
+                  : `剩余 ${remainingSec} 秒`}
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={expired}
+                onClick={() => copyLink(issued.pair_url)}
+              >
+                <Copy className="size-3.5" />
+                复制配对链接
+              </Button>
             </div>
           </div>
         )}
       </SettingsGroup>
+
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="sm:max-w-md" autoFocusOnPhone={!needsCode}>
+          <form onSubmit={submit} className="grid gap-4">
+            <DialogHeader>
+              <DialogTitle>生成配对二维码</DialogTitle>
+              <DialogDescription>
+                {needsCode
+                  ? '扫码的设备会登录你的账号。先输入当前密码和验证器 App 上的验证码确认是你本人。'
+                  : '扫码的设备会登录你的账号。先输入当前密码确认是你本人。'}
+              </DialogDescription>
+            </DialogHeader>
+            {error && (
+              <p role="alert" className="text-body text-error">
+                {error}
+              </p>
+            )}
+            <PasswordInput
+              id="pairing-password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              placeholder="当前密码"
+              aria-label="当前密码"
+              autoComplete="current-password"
+              autoFocus
+            />
+            {needsCode && (
+              <CodeInput
+                id="pairing-code"
+                value={code}
+                onChange={setCode}
+                allowRecovery
+              />
+            )}
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setOpen(false)}
+              >
+                取消
+              </Button>
+              <Button
+                type="submit"
+                disabled={
+                  busy || !password || (needsCode && code.trim().length < 6)
+                }
+              >
+                {busy && <Loader2 className="animate-spin" />}
+                生成
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </SettingsSection>
   );
 }

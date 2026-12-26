@@ -23,19 +23,24 @@ import {
   RegisterSchema,
   ProfileUpdateSchema,
   ChangePasswordSchema,
+  PairCodeCreateSchema,
+  PairCodeRedeemSchema,
   TwoFactorCodeSchema,
   TwoFactorDisableSchema,
   TwoFactorEnableSchema,
 } from '../schemas.js';
 import { isTotpEnabled } from '../auth-factor-store.js';
 import {
-  clearPairingCodesForUser,
+  dropPairingCodeForUser,
   issuePairingCode,
+  PAIR_CODE_TTL_MS,
   redeemPairingCode,
+  resolvePairingOrigin,
 } from '../auth-pair-codes.js';
 import {
   confirmTotpEnrolment,
   createMfaChallenge,
+  credentialStamp,
   failMfaChallenge,
   mfaChallengeIsCurrent,
   peekMfaChallenge,
@@ -80,6 +85,7 @@ import {
   checkLoginRateLimit,
   reserveLoginAttempt,
   settleLoginAttempt,
+  ipBucketKey,
   validateUsername,
   validatePassword,
   generateUserId,
@@ -91,6 +97,7 @@ import {
 } from '../password-hash-busy.js';
 import type { AuthUser, User, UserPublic } from '../types.js';
 import { logger } from '../logger.js';
+import { GUEST_READ_ONLY_ERROR } from '../guest-access.js';
 import { getGuestAccountState } from '../guest-accounts.js';
 import {
   invalidateSessionCache,
@@ -587,16 +594,14 @@ authRoutes.post('/login/2fa', authJsonBodyLimit, async (c) => {
   });
 });
 
-/** Create the session of a completed login and answer with the user. */
-export function issueLoginSession(
-  c: Context<{ Variables: Variables }>,
+/** Create the session of a completed login; returns it with the user. */
+function startLoginSession(
   user: User,
   username: string,
   ip: string,
   ua: string | null,
   details?: Record<string, unknown>,
-): Response {
-  // Success — create session
+): { token: string; user: User } {
   const token = generateSessionToken();
   const now = new Date().toISOString();
   createUserSession({
@@ -632,7 +637,25 @@ export function issueLoginSession(
     user_agent: ua,
     ...(details ? { details } : {}),
   });
-  const updatedUser = getUserById(user.id) ?? user;
+  return { token, user: getUserById(user.id) ?? user };
+}
+
+/** Create the session of a completed login and answer with the user. */
+export function issueLoginSession(
+  c: Context<{ Variables: Variables }>,
+  user: User,
+  username: string,
+  ip: string,
+  ua: string | null,
+  details?: Record<string, unknown>,
+): Response {
+  const { token, user: updatedUser } = startLoginSession(
+    user,
+    username,
+    ip,
+    ua,
+    details,
+  );
   const setupStatus =
     updatedUser.role === 'admin' ? buildSetupStatus() : undefined;
 
@@ -881,6 +904,8 @@ authRoutes.post('/logout', authMiddleware, (c) => {
     deleteUserSession(sessionId);
     invalidateSessionCache(sessionId);
   }
+  // Also one minted in another session of theirs.
+  dropPairingCodeForUser(user.id);
   logAuthEvent({
     event_type: 'logout',
     username: user.username,
@@ -1249,6 +1274,9 @@ authRoutes.post('/2fa/enable', authMiddleware, authJsonBodyLimit, async (c) => {
   if (!codes) return c.json(MFA_INVALID, 400);
   settleLoginAttempt(attempt.username, attempt.ip, 'verified');
   const sessionsRevoked = revokeOtherSessions(user.id, c.get('sessionId'));
+  // Dropped here, not only outdated: turning two-factor off again would bring
+  // back the credentials a code from before was minted under.
+  dropPairingCodeForUser(user.id);
   logAuthEvent({
     event_type: 'mfa_enabled',
     username: user.username,
@@ -1498,147 +1526,132 @@ authRoutes.get('/avatars/:filename', async (c) => {
   });
 });
 
-function resolvePublicServerOrigin(
-  c: Context<{ Variables: Variables }>,
-): string {
-  const originHeader = c.req.header('origin');
-  if (originHeader) {
-    try {
-      const parsed = new URL(originHeader);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        return parsed.origin;
-      }
-    } catch {
-      /* ignore malformed Origin */
-    }
-  }
-  const forwardedProto = c.req
-    .header('x-forwarded-proto')
-    ?.split(',')[0]
-    ?.trim();
-  const forwardedHost = c.req.header('x-forwarded-host')?.split(',')[0]?.trim();
-  const host = forwardedHost || c.req.header('host');
-  if (host) {
-    const proto =
-      forwardedProto === 'https' || forwardedProto === 'http'
-        ? forwardedProto
-        : new URL(c.req.url).protocol.replace(':', '');
-    return `${proto}://${host}`;
-  }
-  return new URL(c.req.url).origin;
-}
+// --- QR pairing of native clients ---
 
-// POST /api/auth/pair-codes - Mint a 120s single-use QR pairing code for native clients
-authRoutes.post('/pair-codes', authMiddleware, async (c) => {
-  const authUser = c.get('user') as AuthUser;
-  if (authUser.role === 'guest') {
-    return c.json({ error: '访客账号不支持生成设备配对码' }, 403);
-  }
-  const fullUser = getUserById(authUser.id);
-  if (!fullUser || fullUser.status !== 'active') {
-    return c.json({ error: '账号不可用' }, 403);
-  }
-  if (fullUser.must_change_password) {
-    return c.json({ error: '请先完成密码修改后再配对移动设备' }, 403);
-  }
+const PAIR_CODE_INVALID = {
+  error: '配对码无效或已过期，请在网页端重新生成二维码',
+  code: 'PAIR_CODE_INVALID',
+};
 
-  const origin = resolvePublicServerOrigin(c);
-  const issued = await issuePairingCode(fullUser.id, fullUser.username, origin);
+/**
+ * Mint a pairing code. Whoever redeems it gets a session of their own, so
+ * minting takes what adding a passkey takes: a stolen session alone must not
+ * be able to turn itself into one that outlives it.
+ */
+authRoutes.post('/pair-codes', authMiddleware, authJsonBodyLimit, async (c) => {
+  const user = c.get('user') as AuthUser;
+  // Not on the guest allowlist either.
+  if (user.role === 'guest') {
+    return c.json({ error: GUEST_READ_ONLY_ERROR }, 403);
+  }
+  const origin = resolvePairingOrigin(
+    c.req.header('origin'),
+    c.req.header('host'),
+  );
+  if (!origin) {
+    return c.json(
+      {
+        error:
+          'This address is not allowed for pairing; add it to CORS_ALLOWED_ORIGINS',
+        code: 'PAIR_ORIGIN_NOT_ALLOWED',
+      },
+      400,
+    );
+  }
+  const validation = PairCodeCreateSchema.safeParse(
+    await c.req.json().catch(() => ({})),
+  );
+  if (!validation.success) return c.json(INVALID_REQUEST, 400);
+  const { password, code, base_path: basePath = '' } = validation.data;
+  const fullUser = getUserById(user.id);
+  if (!fullUser) return c.json({ error: 'User not found' }, 404);
+  // Taken before the awaited check: a password or two-factor change that
+  // lands during it leaves the new code already void.
+  const credentials = credentialStamp(user.id, fullUser.password_hash);
+  const denied = await reauthenticate(c, user, password, code);
+  if (denied) return denied;
+
+  const issued = await issuePairingCode(
+    { userId: user.id, sessionId: c.get('sessionId'), credentials },
+    `${origin}${basePath}`,
+  );
   logAuthEvent({
-    event_type: 'login_success',
-    username: fullUser.username,
+    event_type: 'pair_code_issued',
+    username: user.username,
     ip_address: getClientIp(c),
     user_agent: c.req.header('user-agent') || null,
-    details: { action: 'pair_code_issued' },
   });
+  c.header('Cache-Control', 'private, no-store');
   return c.json({
     code: issued.code,
     pair_url: issued.pairUrl,
     qr_data_url: issued.qrDataUrl,
     expires_at: issued.expiresAt,
-    ttl_seconds: issued.ttlSeconds,
+    ttl_seconds: PAIR_CODE_TTL_MS / 1000,
   });
 });
 
-// POST /api/auth/pair-codes/redeem - Exchange a one-time QR pairing code for a signed Bearer session
-authRoutes.post('/pair-codes/redeem', async (c) => {
+/**
+ * Exchange a pairing code for a session (public). Every refusal reads the
+ * same, so nothing tells whether a code existed; the audit log has the
+ * reason. Failures are limited per client (IPv6 by /64); clients whose
+ * address tells nobody apart share one bucket.
+ */
+authRoutes.post('/pair-codes/redeem', authJsonBodyLimit, async (c) => {
+  const validation = PairCodeRedeemSchema.safeParse(
+    await c.req.json().catch(() => ({})),
+  );
   const ip = getClientIp(c);
-  const ua = c.req.header('user-agent') || null;
-  const body = (await c.req.json().catch(() => ({}))) as {
-    code?: unknown;
-    device_name?: unknown;
-  };
-  const code = typeof body.code === 'string' ? body.code : '';
-  const deviceName =
-    typeof body.device_name === 'string'
-      ? body.device_name.trim().slice(0, 80)
-      : '';
+  const client = ipBucketKey(ip) ?? 'unknown';
+  // Upper case: login attempts are keyed by lowercased usernames, so none can
+  // fill this bucket.
+  const attemptKey = `PAIR-CODE:${client}`;
+  const { maxLoginAttempts, loginLockoutMinutes } = getSystemSettings();
+  const rateCheck = reserveLoginAttempt(
+    attemptKey,
+    client,
+    maxLoginAttempts,
+    loginLockoutMinutes,
+    { perIp: false },
+  );
+  if (!rateCheck.allowed) {
+    return tooManyAttemptsResponse(c, rateCheck.retryAfterSeconds);
+  }
 
-  const redeemed = redeemPairingCode(code);
-  if (!redeemed.ok) {
+  const deviceName = validation.data?.device_name || undefined;
+  const userAgent = c.req.header('user-agent') || null;
+  const ua = deviceName
+    ? `${deviceName}${userAgent ? ` (${userAgent})` : ''}`
+    : userAgent;
+  // The token goes out in the body, so a browser gets none here either.
+  const redeemed =
+    validation.success && !isBrowserRequest(c)
+      ? redeemPairingCode(validation.data.code)
+      : ({ problem: 'malformed' } as const);
+  if ('problem' in redeemed) {
     logAuthEvent({
       event_type: 'login_failed',
-      username: 'pair-code',
+      username: ('username' in redeemed && redeemed.username) || '',
       ip_address: ip,
       user_agent: ua,
-      details: { reason: `pair_code_${redeemed.reason}` },
+      details: { method: 'qr_pair_code', reason: redeemed.problem },
     });
-    return c.json(
-      {
-        error:
-          redeemed.reason === 'expired'
-            ? '配对码已过期，请在网页端重新生成二维码'
-            : '配对码无效或已被使用',
-        code:
-          redeemed.reason === 'expired'
-            ? 'PAIR_CODE_EXPIRED'
-            : 'PAIR_CODE_INVALID',
-      },
-      400,
-    );
+    return c.json(PAIR_CODE_INVALID, 400);
   }
-
-  const user = getUserById(redeemed.userId);
-  if (!user || user.status !== 'active' || user.must_change_password) {
-    clearPairingCodesForUser(redeemed.userId);
-    return c.json({ error: '账号状态已变更，无法完成配对' }, 403);
-  }
-
-  const token = generateSessionToken();
-  const now = new Date().toISOString();
-  const effectiveUa = deviceName ? `${deviceName}${ua ? ` (${ua})` : ''}` : ua;
-  createUserSession({
-    id: token,
-    user_id: user.id,
-    ip_address: ip,
-    user_agent: effectiveUa,
-    created_at: now,
-    expires_at: sessionExpiresAt(),
-    last_active_at: now,
-  });
-  updateUserFields(user.id, { last_login_at: now });
-  try {
-    if (user.role !== 'guest') {
-      ensureUserHomeGroup(user.id, user.role, user.username);
-    }
-  } catch (err) {
-    logger.warn(
-      { err, userId: user.id },
-      'Failed to ensure home group during QR pairing',
-    );
-  }
-  logAuthEvent({
-    event_type: 'login_success',
-    username: user.username,
-    ip_address: ip,
-    user_agent: effectiveUa,
-    details: { method: 'qr_pair_code', device_name: deviceName || undefined },
-  });
-
+  settleLoginAttempt(attemptKey, client, 'success', { perIp: false });
+  const { user } = redeemed;
+  const { token, user: updated } = startLoginSession(
+    user,
+    user.username,
+    ip,
+    ua,
+    { method: 'qr_pair_code', device_name: deviceName },
+  );
+  c.header('Cache-Control', 'private, no-store');
   return c.json({
     success: true,
     session_token: signSessionToken(token),
-    user: toUserPublic(getUserById(user.id) ?? user),
+    user: toUserPublic(updated),
   });
 });
 

@@ -51,6 +51,11 @@ export const GUEST_ROUTE_ALLOWLIST: ReadonlyArray<{
     note: 'log in again (passkey)',
   },
   {
+    method: 'POST',
+    pattern: /^\/api\/auth\/pair-codes\/redeem$/,
+    note: 'log in again (pairing code)',
+  },
+  {
     method: 'GET',
     pattern: new RegExp(`^/api/auth/avatars/${SEG}$`),
     note: 'avatar images',

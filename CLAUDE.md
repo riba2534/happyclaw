@@ -826,6 +826,12 @@ Channel Reliability 的 Inbox/Turn/Outbox/Card 表由
   换了主机名的凭据不被接受。登录与注册 challenge 分开存放，登录 challenge 每个客户端最多 50 个
   （分不出客户端的共用一个名额）。改密码和管理员重置二次验证都不删除通行密钥，管理员用
   `DELETE /api/admin/users/:id/passkeys` 撤销（连同进行中的注册）；本人删除需要当前密码。
+- 扫码配对（`src/auth-pair-codes.ts`）：网页端生成 120 秒、单次使用的配对码，原生客户端兑换成自己的
+  30 天会话。生成要经 `reauthenticate`（当前密码，开了二次验证还要验证码），访客不能生成。配对码绑定
+  生成时的密码、二次验证设置和生成它的会话，兑换时对着数据库复核，任何一项变了或会话已结束就作废；
+  开启二次验证和退出登录另外显式清除。兑换按客户端限流，失败一律同一个 400，原因只进审计。二维码里的
+  地址只取经 `isAllowedPageOrigin`（与通行密钥同一规则）核对过的 `Origin`，不从 `Host` 或
+  `X-Forwarded-Host` 推导。没有 Apple 通行密钥桥接页：自定义 URL scheme 交接没有 PKCE，不要加回来。
 - `canAccessGroup`、`canModifyGroup` 和 `canDeleteGroup` 不提供 admin 全局旁路；
   工作区和渠道资源按 `created_by` 隔离。
 - Host 工作区额外要求 admin 角色。
