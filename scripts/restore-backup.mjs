@@ -18,8 +18,12 @@ const MANAGED_BACKUP_COMPONENTS = [
   'avatars',
   'extra',
   'builtin-skills',
+  'attachments',
   'db',
 ];
+// Added after the first format-2 archives: one made before then does not list
+// it, and restoring that archive leaves the live directory alone.
+const COMPONENTS_ADDED_LATER = ['attachments'];
 const TAR_LISTING_BUFFER_LIMIT = 64 * 1024 * 1024;
 
 function usage() {
@@ -274,7 +278,11 @@ function readBackupManifest(stagedDataDir) {
   const managedComponents = [...new Set(parsed.managedComponents)];
   const presentComponents = [...new Set(parsed.presentComponents)];
   if (
-    managedComponents.length !== MANAGED_BACKUP_COMPONENTS.length ||
+    MANAGED_BACKUP_COMPONENTS.some(
+      (component) =>
+        !managedComponents.includes(component) &&
+        !COMPONENTS_ADDED_LATER.includes(component),
+    ) ||
     managedComponents.some(
       (value) => typeof value !== 'string' || !allowed.has(value),
     ) ||

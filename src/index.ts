@@ -626,6 +626,7 @@ import {
   stripVirtualJidSuffix,
 } from './utils.js';
 import { normalizeImageAttachment } from './message-attachments.js';
+import { inlineStoredImage } from './attachment-store.js';
 import {
   startWebServer,
   broadcastToWebClients,
@@ -7498,7 +7499,14 @@ export function collectMessageImages(
       );
       for (let index = 0; index < parsed.length; index++) {
         if (excludedIndexes.has(index)) continue;
-        const item = normalizeImageAttachment(parsed[index], {
+        const stored = inlineStoredImage(parsed[index]);
+        if (stored?.unavailable) {
+          logger.warn(
+            { chatJid, messageId: msg.id, index },
+            'Message image is no longer on disk, the agent goes without it',
+          );
+        }
+        const item = normalizeImageAttachment(stored, {
           onMimeMismatch: ({ declaredMime, detectedMime }) => {
             logger.warn(
               { chatJid, messageId: msg.id, declaredMime, detectedMime },
