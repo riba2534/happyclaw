@@ -6332,7 +6332,9 @@ export function computeAgentProfileIdentityHash(
       : { reasoning: normalizedPolicy.reasoning }),
     context: { source: normalizedPolicy.context.source },
     skills: normalizedPolicy.skills,
-    mcp: normalizedPolicy.mcp,
+    // Without optional_ids: a mark changes no capability of a run that starts,
+    // so setting one must not reset the Agent's sessions.
+    mcp: { mode: normalizedPolicy.mcp.mode, ids: normalizedPolicy.mcp.ids },
     ...(subagents ? { subagents } : {}),
   };
   const defaultIdentityPolicy = {
