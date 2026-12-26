@@ -855,3 +855,26 @@ export function getWorkspaceMemorySnapshot(
     },
   };
 }
+
+/**
+ * Non-sensitive log summary for a memory snapshot. Omits the raw user query
+ * and tokenized bigrams so private message text does not land in host info
+ * logs or bloat pretty-printed output.
+ */
+export function summarizeMemorySnapshotForLog(
+  snapshot: ReturnType<typeof getWorkspaceMemorySnapshot>,
+): {
+  storeRevision: number;
+  itemCount: number;
+  termCount: number;
+  queryLength: number;
+  itemRevisions: Array<{ id: string; revision: number }>;
+} {
+  return {
+    storeRevision: snapshot.storeRevision,
+    itemCount: snapshot.items.length,
+    termCount: snapshot.retrievalTrace.terms.length,
+    queryLength: snapshot.retrievalTrace.query?.length ?? 0,
+    itemRevisions: snapshot.retrievalTrace.itemRevisions,
+  };
+}

@@ -171,6 +171,32 @@ describe('Workspace Memory recall', () => {
     // The rest of the budget still carries the standing context.
     expect(result.items).toHaveLength(3);
     expect(result.retrievalTrace.terms).toEqual(['mac', 'mini', '部署']);
+
+    const logSummary = service.summarizeMemorySnapshotForLog(result);
+    expect(logSummary).toEqual({
+      storeRevision: result.storeRevision,
+      itemCount: 3,
+      termCount: 3,
+      queryLength: '帮我看看 Mac mini 怎么部署的？'.length,
+      itemRevisions: result.retrievalTrace.itemRevisions,
+    });
+    expect(JSON.stringify(logSummary)).not.toContain('帮我看看');
+    expect(logSummary).not.toHaveProperty('query');
+    expect(logSummary).not.toHaveProperty('terms');
+  });
+
+  test('runtime memory snapshot INFO log omits raw retrievalTrace', () => {
+    const source = fs.readFileSync(
+      path.join(process.cwd(), 'src/index.ts'),
+      'utf8',
+    );
+    const idx = source.indexOf(
+      'Workspace Memory snapshot retrieved for runtime turn',
+    );
+    expect(idx).toBeGreaterThan(-1);
+    const snippet = source.slice(Math.max(0, idx - 300), idx + 80);
+    expect(snippet).toContain('summarizeMemorySnapshotForLog(snapshot)');
+    expect(snippet).not.toContain('retrievalTrace:');
   });
 
   test('an English turn recalls the relevant memory ahead of more important ones', () => {
