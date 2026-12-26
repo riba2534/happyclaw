@@ -163,7 +163,7 @@ useChatStore.setState({
   loading: false,
   loadGroups: async () => undefined,
   loadAgents: async () => undefined,
-  loadAgentMessages: async () => undefined,
+  loadAgentMessages: async () => true,
   hydrateAgentMessages: async () => undefined,
   refreshAgentMessages: async () => undefined,
   restoreActiveState: async () => undefined,

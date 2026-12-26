@@ -153,6 +153,78 @@ describe('getLatestMessagePreviewPerChat', () => {
         .get('web:gamma')?.content,
     ).toBe('newer');
   });
+
+  test('skips hidden inputs and notices before choosing each chat’s latest preview', () => {
+    const inputs = [
+      ...(['queued', 'promoting', 'cancelled', 'subsumed'] as const).map(
+        (deliveryStatus) => ({ sender: 'u', meta: { deliveryStatus } }),
+      ),
+      ...(
+        [
+          'automation_prompt',
+          'work_item_input',
+          'input_rejection_warning',
+          'provider_fallback_notice',
+          'scheduled_task_prompt',
+        ] as const
+      ).map((sourceKind) => ({ sender: 'u', meta: { sourceKind } })),
+      { sender: '__billing__', meta: {} },
+      { sender: '__system__', meta: {} },
+    ];
+    const jids = inputs.map(({ sender, meta }, i) => {
+      const jid = 'web:preview-' + i;
+      db.ensureChatExists(jid);
+      db.storeMessageDirect(
+        'a',
+        jid,
+        'u',
+        'U',
+        'visible',
+        '2026-01-01',
+        false,
+        {
+          meta: { deliveryStatus: 'released' },
+        },
+      );
+      db.storeMessageDirect(
+        'b',
+        jid,
+        sender,
+        'U',
+        'hidden',
+        '2026-01-02',
+        false,
+        { meta },
+      );
+      return jid;
+    });
+    const preview = db.getLatestMessagePreviewPerChat(jids);
+    for (const jid of jids) {
+      expect(preview.get(jid)?.content).toBe('visible');
+    }
+  });
+
+  test('previews the result of a retired scheduled task, as the transcript shows it', () => {
+    const jid = 'web:preview-task-result';
+    db.ensureChatExists(jid);
+    const add = (id: string, sourceKind: any, fromMe: boolean) =>
+      db.storeMessageDirect(
+        id,
+        jid,
+        'u',
+        'U',
+        id,
+        `2026-01-0${id === 'prompt' ? 1 : 2}`,
+        fromMe,
+        { meta: { sourceKind } },
+      );
+    add('prompt', 'scheduled_task_prompt', false);
+    expect(db.getLatestMessagePreviewPerChat([jid]).has(jid)).toBe(false);
+    add('result', 'scheduled_task_result', true);
+    expect(db.getLatestMessagePreviewPerChat([jid]).get(jid)?.content).toBe(
+      'result',
+    );
+  });
 });
 
 describe('batched session-list lookups', () => {

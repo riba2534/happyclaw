@@ -100,6 +100,13 @@ export interface MessageInputHandle {
   acceptDrop: (dataTransfer: DataTransfer) => void;
 }
 
+interface FollowUpEdit {
+  id: string;
+  initial: string;
+  content: string;
+  saving: boolean;
+}
+
 interface MessageInputProps {
   /**
    * 发送回调。返回 boolean 表示发送是否成功：
@@ -230,13 +237,13 @@ export const MessageInput = memo(function MessageInput({
     getDefaultFollowUpMode(),
   );
   const [actingOn, setActingOn] = useState<Set<string>>(() => new Set());
-  const [editingFollowUpId, setEditingFollowUpId] = useState<string | null>(
-    null,
-  );
-  const [editingFollowUpContent, setEditingFollowUpContent] = useState('');
-  const [savingFollowUpId, setSavingFollowUpId] = useState<string | null>(null);
-  const editingFollowUpInitialContentRef = useRef('');
-  const editingFollowUpContentRef = useRef('');
+  const [followUpEdit, setFollowUpEdit] = useState<FollowUpEdit | null>(null);
+  // Two shortcuts can arrive before React has committed the disabled buttons.
+  const editRef = useRef<FollowUpEdit | null>(null);
+  const updateEdit = useCallback((edit: FollowUpEdit | null) => {
+    editRef.current = edit;
+    setFollowUpEdit(edit);
+  }, []);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -720,42 +727,41 @@ export const MessageInput = memo(function MessageInput({
     }
   };
 
-  const beginEditingFollowUp = (item: QueuedFollowUp) => {
-    setEditingFollowUpId(item.id);
-    setEditingFollowUpContent(item.content);
-    editingFollowUpInitialContentRef.current = item.content;
-    editingFollowUpContentRef.current = item.content;
-  };
-
-  const saveFollowUpEdit = async (item: QueuedFollowUp) => {
-    const nextContent = editingFollowUpContentRef.current.trim();
-    if (!nextContent) return;
-    setSavingFollowUpId(item.id);
-    const saved = await handleFollowUpAction(item, 'edit', nextContent);
-    setSavingFollowUpId(null);
-    if (saved) {
-      setEditingFollowUpId(null);
-      setEditingFollowUpContent('');
-      editingFollowUpInitialContentRef.current = '';
-      editingFollowUpContentRef.current = '';
-    }
-  };
-
   const followUpAction = useStableCallback(
     (item: QueuedFollowUp, action: FollowUpQueueAction) =>
       handleFollowUpAction(item, action),
   );
-  const beginEditFollowUp = useStableCallback(beginEditingFollowUp);
-  const saveEditedFollowUp = useStableCallback(saveFollowUpEdit);
-  const changeEditedFollowUp = useStableCallback((value: string) => {
-    editingFollowUpContentRef.current = value;
-    setEditingFollowUpContent(value);
+  const beginEditFollowUp = useStableCallback((item: QueuedFollowUp) => {
+    if (editRef.current) return;
+    updateEdit({
+      id: item.id,
+      initial: item.content,
+      content: item.content,
+      saving: false,
+    });
+  });
+  const saveEditedFollowUp = useStableCallback(async (item: QueuedFollowUp) => {
+    const edit = editRef.current;
+    if (!edit || edit.saving || edit.id !== item.id) return;
+    const content = edit.content.trim();
+    if (!content) return;
+    const pending = { ...edit, saving: true };
+    updateEdit(pending);
+    let saved = false;
+    try {
+      saved = await handleFollowUpAction(item, 'edit', content);
+    } catch {
+      showSendError('保存排队消息失败，修改已保留，请重试');
+    } finally {
+      if (editRef.current === pending) updateEdit(saved ? null : edit);
+    }
+  });
+  const changeEditedFollowUp = useStableCallback((content: string) => {
+    const edit = editRef.current;
+    if (edit && !edit.saving) updateEdit({ ...edit, content });
   });
   const cancelFollowUpEdit = useStableCallback(() => {
-    setEditingFollowUpId(null);
-    setEditingFollowUpContent('');
-    editingFollowUpInitialContentRef.current = '';
-    editingFollowUpContentRef.current = '';
+    if (!editRef.current?.saving) updateEdit(null);
   });
 
   // A run can finish while the user is editing the next queued message. The
@@ -763,26 +769,20 @@ export const MessageInput = memo(function MessageInput({
   // queue before Save can be clicked. Never silently discard what the user
   // typed: move an unsaved edit back into the main composer and explain why.
   useEffect(() => {
-    if (!editingFollowUpId || savingFollowUpId === editingFollowUpId) return;
-    if (queuedFollowUps.some((item) => item.id === editingFollowUpId)) return;
+    if (
+      !followUpEdit ||
+      followUpEdit.saving ||
+      editRef.current !== followUpEdit
+    )
+      return;
+    if (queuedFollowUps.some((item) => item.id === followUpEdit.id)) return;
 
-    const recovered = editingFollowUpContentRef.current.trim();
-    const initialContent = editingFollowUpInitialContentRef.current.trim();
-    setEditingFollowUpId(null);
-    setEditingFollowUpContent('');
-    editingFollowUpInitialContentRef.current = '';
-    editingFollowUpContentRef.current = '';
-
-    if (!recovered || recovered === initialContent) return;
+    const recovered = followUpEdit.content.trim();
+    updateEdit(null);
+    if (!recovered || recovered === followUpEdit.initial.trim()) return;
     appendComposerText(editor, recovered, { gap: 1, focus: false });
     showSendError('这条消息已开始处理，未保存的修改已移到输入框', 5000);
-  }, [
-    editor,
-    editingFollowUpId,
-    queuedFollowUps,
-    savingFollowUpId,
-    showSendError,
-  ]);
+  }, [editor, followUpEdit, queuedFollowUps, showSendError, updateEdit]);
 
   const handleStop = async () => {
     if (!onStop || stopping || disabled) return;
@@ -989,7 +989,7 @@ export const MessageInput = memo(function MessageInput({
     !hasPayload &&
     queuedFollowUps.length === 0 &&
     !palette.open &&
-    !editingFollowUpId &&
+    !followUpEdit &&
     !sendError;
   const dockCard = dock && !pill;
   const dockApi = useMemo<ComposerDockApi>(
@@ -1091,10 +1091,10 @@ export const MessageInput = memo(function MessageInput({
                 // Typing with the keyboard up needs the room more than the
                 // queue; editing a queued item is the exception (its own
                 // field is up).
-                collapseNow={!!isKeyboardVisible && !editingFollowUpId}
+                collapseNow={!!isKeyboardVisible && !followUpEdit}
                 actingOn={actingOn}
-                editingFollowUpId={editingFollowUpId}
-                editingFollowUpContent={editingFollowUpContent}
+                editingFollowUpId={followUpEdit?.id ?? null}
+                editingFollowUpContent={followUpEdit?.content ?? ''}
                 handleFollowUpAction={followUpAction}
                 beginEditingFollowUp={beginEditFollowUp}
                 saveFollowUpEdit={saveEditedFollowUp}

@@ -1284,7 +1284,7 @@ useChatStore.setState({
   agentHasMore: { [sessionId]: false },
   followUps: { [sessionJid]: followUps },
   loading: false,
-  loadAgentMessages: async () => undefined,
+  loadAgentMessages: async () => true,
   hydrateAgentMessages: async () => undefined,
   refreshAgentMessages: async () => undefined,
   restoreActiveState: async () => undefined,
