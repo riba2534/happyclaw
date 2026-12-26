@@ -85,9 +85,10 @@ Agent Profile（身份、四段 Prompt、能力策略）
   派发、停止和跟进都只接受工作区主人亲自发起的轮次（与 `install_skill` 同一闸门；派发请求不带
   `inputTurnId` 时按非主人拒绝），并受计费闸门约束；每个会话最多 3 个、每个工作区最多 5 个未结束，
   主人的一条输入（`originInputId`）累计最多派出 10 个。处理回报的那一轮不算主人亲自发起，只有
-  `work_delegate` 例外：回报全是正常完成（`ready`）、来源是 Web 或主人私聊、没有别人的输入时，可以
-  接着派下一阶段，沿用原请求的来源，最多连续 `DELEGATED_MAX_CHAIN_DEPTH` 次（回报带 `chain="k/N"`
-  表示还能续派）；完整条件见 `docs/ACL-MATRIX.md` §4。独立 worktree
+  `work_delegate` 例外：各任务的最后一条回报都是正常完成（`ready`）、来源是 Web 或主人私聊、没有别人的
+  输入、主人也没有停止那一轮或撤回原消息（`/steer` 与「发送」不算停止；记在原输入的
+  `messages.finalization_reason` 上，重启后仍有效）时，可以接着派下一阶段，沿用原请求的来源，最多连续
+  `DELEGATED_MAX_CHAIN_DEPTH` 次（回报带 `chain="k/N"` 表示还能续派）；完整条件见 `docs/ACL-MATRIX.md` §4。独立 worktree
   会话与自动化运行会话不能派发。Worker 的 summary 不超过 4000 字，更长的结果写进文件。Worker
   一轮结束却没交回 ready、failed 或 blocked 时，宿主提醒它一次（每个任务只一次，重启不重复；计费
   闸门不放行时不提醒），再没交回就记为失败；运行失败、被计费拒绝时直接记为失败。失败通知带上 Worker

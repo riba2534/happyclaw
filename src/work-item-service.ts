@@ -33,6 +33,8 @@ import {
   getUserById,
   getWorkspaceWorkMode,
   getGroupsByTargetAgent,
+  isInputStanding,
+  markInputCalledOff,
   listChannelMountsByWorkspace,
 } from './db.js';
 import { getChannelType } from './im-channel.js';
@@ -115,6 +117,7 @@ import {
   queueTeamReply,
 } from './work-item-runtime.js';
 import { getUsageLimitWait } from './runtime-state-store.js';
+import { agentIdOfJid } from './utils.js';
 import type { TeamMountView, WorkItemDetail } from './work-items.js';
 import {
   admitMessage,
@@ -2217,6 +2220,8 @@ const DELEGATION_ERRORS = {
     '只有工作区主人亲自发起的对话可以停止或跟进后台任务；请把用户的意思转告主人。',
   worktree: '独立 worktree 会话暂不支持派出后台任务；请在当前会话里完成。',
   stoppedBeforeStart: '这个后台任务在 Worker 启动前已被停止，没有开始执行。',
+  reportTurn:
+    '处理后台任务回报的这一轮不能再派出任务；先把结果汇报给用户，由用户决定下一步。',
   chainDepthLimit: (maxDepth: number) =>
     `连续续派已达上限（最多 ${maxDepth} 次）；先把目前的结果汇报给用户，需要用户再发一条消息才能继续派出。`,
   requestLimit: `用户这一次请求累计派出的后台任务已达上限（${DELEGATED_PER_REQUEST} 个）；先把目前的结果汇报给用户，需要用户再发一条消息才能继续派出。`,
@@ -2244,8 +2249,10 @@ function isPrivateRoute(jid: string): boolean {
 /**
  * Whether the turn that answers `item`'s report may delegate the next stage.
  * Only finished work goes on: a stop, a failure or a question is the owner's
- * to answer. And only where nobody else speaks: in a session a group writes
- * to, its members' words are in the context the turn would act on.
+ * to answer. Only while the request stands: stopping its turn or recalling
+ * it calls it off (endDelegatingRequests). And only where nobody else speaks:
+ * in a session a group writes to, its members' words are in the context the
+ * turn would act on.
  */
 function mayContinueFrom(
   item: WorkItem | undefined,
@@ -2256,7 +2263,8 @@ function mayContinueFrom(
     !item.originAgentId ||
     !item.originInputId ||
     !item.mandate.requesterIsOwner ||
-    !isPrivateRoute(item.sourceRouteJid)
+    !isPrivateRoute(item.sourceRouteJid) ||
+    !isInputStanding(item.channelJid, item.originInputId)
   ) {
     return false;
   }
@@ -2286,9 +2294,9 @@ function requireContinuableReports(
       mayContinueFrom(item) &&
       item.originAgentId === lane.agentId
       ? item
-      : fail(DELEGATION_ERRORS.notOwner);
+      : fail(DELEGATION_ERRORS.reportTurn);
   });
-  const parent = parents.at(-1) ?? fail(DELEGATION_ERRORS.notOwner);
+  const parent = parents.at(-1) ?? fail(DELEGATION_ERRORS.reportTurn);
   const depth =
     1 +
     Math.max(
@@ -2296,6 +2304,34 @@ function requireContinuableReports(
     );
   if (depth > maxDepth) fail(DELEGATION_ERRORS.chainDepthLimit(maxDepth));
   return { parent, depth };
+}
+
+/**
+ * The owner stopped the turns of these inputs of a session, or recalled them:
+ * what they asked for ends here. A stopped turn that answered a report calls
+ * off the request the report belongs to. Workers already at work go on and
+ * their reports are relayed as usual, but no turn delegates on from them.
+ * Kept on the input itself, so it outlives a restart.
+ */
+export function endDelegatingRequests(
+  laneJid: string,
+  inputIds: readonly string[],
+): void {
+  const agentId = agentIdOfJid(laneJid);
+  const agent = agentId ? getAgent(agentId) : undefined;
+  if (
+    !agent ||
+    !mayDelegateWork(agent) ||
+    (getWorkspaceWorkMode(agent.group_folder) !== 'multi' &&
+      !hasDelegatedWorkItems(agent.id))
+  ) {
+    return;
+  }
+  for (const inputId of inputIds) {
+    const input = getAgentBuilderInputMessage(laneJid, inputId);
+    const item = input && delegatedItemOfReport(input);
+    markInputCalledOff(laneJid, item?.originInputId ?? inputId);
+  }
 }
 
 /** Why a delegated item stopped: its event text, and what its session reads. */
@@ -2400,10 +2436,18 @@ interface DelegatedReportCandidate {
 export function isDelegatedReportInput(
   input: DelegatedReportCandidate,
 ): boolean {
-  if (input.source_kind !== 'work_item_input') return false;
+  return !!delegatedItemOfReport(input);
+}
+
+/** The delegated item an input reports on, if it is such a report. */
+function delegatedItemOfReport(
+  input: DelegatedReportCandidate,
+): WorkItem | undefined {
+  if (input.source_kind !== 'work_item_input') return undefined;
   const header = readTeamInput(input.attachments);
   const id = header?.tag === 'work_report' ? header.facts?.workItemId : null;
-  return !!id && getWorkItem(id)?.origin === 'delegated';
+  const item = id ? getWorkItem(id) : undefined;
+  return item?.origin === 'delegated' ? item : undefined;
 }
 
 /**

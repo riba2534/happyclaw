@@ -31,6 +31,8 @@ const { GroupQueue } = await import('../src/group-queue.js');
 const { sessionIpcDir } = await import('../src/utils.js');
 const { createRuntimeSourceHarness } =
   await import('./helpers/runtime-source.js');
+const { AgentBuilderTurnRegistry, agentBuilderTurnScope } =
+  await import('../src/agent-builder-turn-auth.js');
 
 const LANE = 'web:mt-ws#agent:worker-1';
 let queue: InstanceType<typeof GroupQueue>;
@@ -68,7 +70,7 @@ function host() {
   const queued = new Set<string>();
   const globals: Record<string, unknown> = {
     queue,
-    heldSteers: new Map<string, string>(),
+    heldSteers: new Map<string, string[]>(),
     resolveFollowUpMode: (mode?: string) => mode ?? 'queue',
     setMessageFollowUp: (_lane: string, id: string) => queued.add(id),
     getQueuedFollowUp: (_lane: string, id: string) =>
@@ -186,6 +188,22 @@ describe('steering a delegated Worker', () => {
     expect(interrupted()).toBeNull();
   });
 
+  test('of two sent while it starts, one withdrawn does not take the other along', () => {
+    for (const withdrawn of ['followup-1', 'followup-2']) {
+      const lane = host();
+      const assignment = startWorker();
+      registerRunner();
+      expect(lane.follow('followup-1', 'steer')).toBe('steered');
+      expect(lane.follow('followup-2', 'steer')).toBe('steered');
+      lane.queued.delete(withdrawn);
+      lane.stream(modelOutput(assignment));
+      expect(interrupted()).toBe(assignment);
+      queue = new GroupQueue();
+      queue.setHostModeChecker(() => true);
+      fs.rmSync(path.join(DATA_DIR, 'ipc'), { recursive: true, force: true });
+    }
+  });
+
   test('an ordinary follow-up only queues, and an idle Worker just starts', () => {
     const lane = host();
     expect(lane.follow('followup-0', 'steer')).toBe('started');
@@ -194,5 +212,68 @@ describe('steering a delegated Worker', () => {
     expect(lane.follow('followup-1')).toBe('queued');
     lane.stream(modelOutput(assignment));
     expect(interrupted()).toBeNull();
+  });
+});
+
+describe('an explicit stop of the query a session answers', () => {
+  const cover = (...ids: string[]) =>
+    queue.setCurrentQueryCoverage(LANE, queue.getActiveQueryId(LANE)!, {
+      coveredCursors: ids.map((id) => ({ timestamp: id, id })),
+      cursor: { timestamp: ids.at(-1)!, id: ids.at(-1)! },
+    });
+
+  test('names its inputs, whatever stage it is at; a steer names none', () => {
+    const stopped = vi.fn();
+    queue.setOnQueryStopped(stopped);
+    startWorker();
+    cover('in-1', 'in-2');
+    // Still booting: the interrupt itself waits for the runner.
+    expect(queue.interruptQuery(LANE)).toBe(true);
+    expect(stopped).not.toHaveBeenCalled();
+    expect(queue.interruptQuery(LANE, undefined, 'stop')).toBe(true);
+    expect(stopped).toHaveBeenLastCalledWith(LANE, ['in-1', 'in-2']);
+    registerRunner();
+    stopped.mockClear();
+    queue.interruptQuery(LANE, queue.getActiveQueryId(LANE)!);
+    expect(stopped).not.toHaveBeenCalled();
+    queue.interruptQuery(LANE, undefined, 'stop');
+    expect(stopped).toHaveBeenCalledWith(LANE, ['in-1', 'in-2']);
+    // A stop naming a query that is over stops nothing.
+    stopped.mockClear();
+    expect(queue.interruptQuery(LANE, 'query-gone', 'stop')).toBe(false);
+    queue.markRunnerQueryIdle(LANE);
+    expect(queue.interruptQuery(LANE, undefined, 'stop')).toBe(false);
+    expect(stopped).not.toHaveBeenCalled();
+  });
+
+  test('ends what the whole turn asked for, the batch its runner booted on included', () => {
+    const endDelegatingRequests = vi.fn();
+    const registry = new AgentBuilderTurnRegistry();
+    const globals: Record<string, unknown> = {
+      endDelegatingRequests,
+      activeAgentBuilderTurns: registry,
+      agentBuilderTurnScope,
+      getAgent: (id: string) => ({ id, group_folder: 'mt-ws' }),
+    };
+    const harness = createRuntimeSourceHarness(globals);
+    harness.install('endRequestsOfStoppedQuery');
+    // As main() wires it.
+    harness.installCallArgument(
+      'onQueryStopped',
+      'main',
+      'queue.setOnQueryStopped',
+      0,
+    );
+    registry.set(agentBuilderTurnScope('mt-ws', 'worker-1'), LANE, 'in-cold');
+    queue.setOnQueryStopped(
+      globals.onQueryStopped as Parameters<typeof queue.setOnQueryStopped>[0],
+    );
+    startWorker();
+    cover('in-piped');
+    queue.interruptQuery(LANE, undefined, 'stop');
+    expect(endDelegatingRequests).toHaveBeenCalledWith(LANE, [
+      'in-piped',
+      'in-cold',
+    ]);
   });
 });

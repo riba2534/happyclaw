@@ -12424,6 +12424,27 @@ export function cancelPendingInboundMessage(
   return result.changes === 1;
 }
 
+/**
+ * Note on a stored input that its sender called the request off: they stopped
+ * the turn it started, or recalled it. A steer leaves no such note.
+ */
+export function markInputCalledOff(chatJid: string, messageId: string): void {
+  prepareCached(
+    `UPDATE messages SET finalization_reason = 'interrupted'
+     WHERE chat_jid = ? AND id = ? AND is_from_me = 0`,
+  ).run(chatJid, messageId);
+}
+
+/** Whether an input is still stored, not withdrawn and not called off. */
+export function isInputStanding(chatJid: string, messageId: string): boolean {
+  return !!prepareCached(
+    `SELECT 1 FROM messages
+     WHERE chat_jid = ? AND id = ? AND is_from_me = 0
+       AND COALESCE(delivery_status, '') <> 'cancelled'
+       AND finalization_reason IS NULL`,
+  ).get(chatJid, messageId);
+}
+
 /** Read only the durable payload needed to resume post-persist channel effects. */
 export function getMessagePayload(
   chatJid: string,

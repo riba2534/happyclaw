@@ -128,6 +128,7 @@ function automationDefaults(): Record<string, unknown> {
     // Multi-task mode: no delegated work item, so nothing to keep or fail.
     isDelegatedReportInput: () => false,
     failDelegatedWorkerRun: () => {},
+    endDelegatingRequests: () => {},
     // utils.ts reads config at import; tests mock config, so not imported.
     agentIdOfJid: (jid: string) =>
       jid.includes('#agent:') ? jid.split('#agent:')[1] || null : null,
