@@ -130,7 +130,7 @@ const fieldGroups: FieldGroup[] = [
         key: 'turnTraceRetentionDays',
         label: '处理过程保留天数',
         description:
-          '删除超过天数的思考摘要、工具调用和执行步骤，对应的旧消息不再能展开处理过程。回复正文、用量和运行记录都保留。',
+          '删除超过天数的思考摘要、工具调用和执行步骤，对应的旧消息不再能展开处理过程。回复正文、智能体在处理中发给你的进展、用量和运行记录都保留。',
         unit: '天',
         toDisplay: (value) => value,
         toStored: (value) => value,
