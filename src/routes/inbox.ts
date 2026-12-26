@@ -22,10 +22,12 @@ import type { AuthUser } from '../types.js';
 import { listVisibleGroupEntries } from './groups.js';
 
 /**
- * How far back a session is searched. Only a session that has gone on without
- * a person for this long (an automation's) reaches it.
+ * How far back a session is searched: messages, and agent turns, whose stored
+ * steps are what costs. Only a session that has gone on without a person for
+ * this long (an automation's) reaches either.
  */
 const MAX_HISTORY_ROWS = 200;
+const MAX_HISTORY_TURNS = 20;
 
 /** Inputs nobody typed as the session's next message. */
 const NOT_AN_ANSWER: ReadonlySet<string> = new Set([
@@ -91,7 +93,7 @@ function findOpenQuestion(
   exposure: TurnTraceExposure,
 ): OpenQuestion | null {
   const asked: OpenQuestion[] = [];
-  const doneTurns = new Set<string>();
+  const turns = new Set<string>();
   // Rows come in ingest order, but a reply is stored when its turn ends and a
   // held one moves to the end again: a message in front of it may have been
   // sent after the question. So the two are compared by time.
@@ -103,16 +105,14 @@ function findOpenQuestion(
       closedAt = Date.parse(ranAt ?? row.timestamp);
       break;
     }
-    if (!row.is_from_me || !row.turn_id || doneTurns.has(row.turn_id)) continue;
-    if (
+    if (!row.is_from_me || !row.turn_id || turns.has(row.turn_id)) continue;
+    if (turns.size === MAX_HISTORY_TURNS) break;
+    // The newest message of a turn is its last word; they share the steps.
+    turns.add(row.turn_id);
+    const stopped =
       row.source_kind === 'interrupt_partial' &&
-      row.finalization_reason === 'interrupted'
-    ) {
-      doneTurns.add(row.turn_id);
-      continue;
-    }
-    if (!row.steps_json) continue;
-    doneTurns.add(row.turn_id);
+      row.finalization_reason === 'interrupted';
+    if (stopped || !row.steps_json) continue;
     const step = viewSteps(parseStoredSteps(row.steps_json), exposure)
       .filter((s) => s.toolName === QUESTION_TOOL_NAME && s.questions?.length)
       .at(-1);

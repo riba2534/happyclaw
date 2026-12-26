@@ -157,6 +157,9 @@ import {
   initRuntimeStateStore,
 } from './runtime-state-store.js';
 import { splitLegacyEmbeddedReferenceContent } from './message-prompt.js';
+// Whoever deletes a chat's messages or cancels an input goes through here, so
+// this is where the frames that showed them are dropped as well.
+import { wsResumeBuffer } from './ws-resume-buffer.js';
 
 let db: InstanceType<typeof Database>;
 /**
@@ -3989,7 +3992,9 @@ function transitionFollowUp(
       messageId,
       ...from,
     );
-    return result.changes === 1 ? normalizeQueuedFollowUpRow(current) : null;
+    if (result.changes !== 1) return null;
+    if (to === 'cancelled') wsResumeBuffer.forget(chatJid);
+    return normalizeQueuedFollowUpRow(current);
   })();
 }
 
@@ -4218,6 +4223,7 @@ export function cancelQueuedFollowUpsAtCutoff(
       }
       cancelCoveredRoot.run(updatedAt, chatJid, item.id);
     }
+    wsResumeBuffer.forget(chatJid);
     return items;
   })();
 }
@@ -9811,6 +9817,7 @@ export function deleteChatHistory(chatJid: string): void {
     prepareCached('DELETE FROM chats WHERE jid = ?').run(jid);
   });
   tx(chatJid);
+  wsResumeBuffer.forget(chatJid);
 }
 
 /**
@@ -9931,6 +9938,7 @@ export function rebuildWorkspacePersistentState(input: {
           siblingJid,
         );
         prepareCached('DELETE FROM chats WHERE jid = ?').run(siblingJid);
+        wsResumeBuffer.forget(siblingJid);
       }
       for (const agent of agents) {
         const virtualJid = `${agent.chat_jid}#agent:${agent.id}`;
@@ -9944,6 +9952,7 @@ export function rebuildWorkspacePersistentState(input: {
           virtualJid,
         );
         prepareCached('DELETE FROM chats WHERE jid = ?').run(virtualJid);
+        wsResumeBuffer.forget(virtualJid);
       }
 
       if (deletedAgentIds.length > 0) {
@@ -10041,6 +10050,7 @@ export function deleteImGroupRecord(jid: string): void {
     );
   });
   tx();
+  wsResumeBuffer.forget(jid);
 }
 
 export function deleteGroupData(
@@ -10163,6 +10173,7 @@ export function deleteGroupData(
     ).run(jid);
   });
   tx();
+  wsResumeBuffer.forget(jid);
 }
 
 // --- User pinned groups ---
@@ -12240,6 +12251,7 @@ export function deleteMessagesForChatJid(chatJid: string): void {
   );
   prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(chatJid);
   prepareCached('DELETE FROM chats WHERE jid = ?').run(chatJid);
+  wsResumeBuffer.forget(chatJid);
 }
 
 export function getMessage(
@@ -12313,7 +12325,9 @@ export function cancelPendingInboundMessage(
        AND COALESCE(delivery_status, '') NOT IN
          ('cancelled', 'subsumed', 'queued', 'promoting')`,
   ).run(updatedAt, chatJid, messageId);
-  return result.changes === 1;
+  if (result.changes !== 1) return false;
+  wsResumeBuffer.forget(chatJid);
+  return true;
 }
 
 /** Read only the durable payload needed to resume post-persist channel effects. */
@@ -12390,6 +12404,7 @@ export function deleteMessage(chatJid: string, messageId: string): boolean {
   // provider sends the message again, it is history, not new input.
   // The turn's trace outlives a single message, not the turn itself.
   if (result.changes > 0 && turnId) deleteTurnTraceIfOrphan(chatJid, turnId);
+  if (result.changes > 0) wsResumeBuffer.forget(chatJid);
   return result.changes > 0;
 }
 

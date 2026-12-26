@@ -166,7 +166,7 @@ import {
   startWebSocketHeartbeat,
 } from './ws-heartbeat.js';
 import {
-  WsResumeBuffer,
+  wsResumeBuffer,
   type BufferedWsFrame,
   type WsFrameScope,
   type WsResumeRequest,
@@ -2371,9 +2371,6 @@ export function isWsClientBackedUp(client: {
 /** Drops a client only after it stays over the limit for 10s / 3 checks. */
 const wsBackpressure = createBackpressureTracker();
 
-/** What resumable clients may have missed; empty while there are none. */
-const wsResumeBuffer = new WsResumeBuffer();
-
 /**
  * Read `resume=1`, `afterSeq` and `streamId` from `/ws?...`; null for a client
  * that does not ask to resume.
@@ -2615,6 +2612,14 @@ function normalizeRuntimeJid(chatJid: string): string {
   return `${normalizeHomeJid(baseJid)}${chatJid.slice(markerIndex)}`;
 }
 
+/** What a frame about `chatJid` is about, for a resuming client (WsFrameScope). */
+function frameScopeOf(chatJid: string): WsFrameScope {
+  const shownIn = normalizeRuntimeJid(chatJid);
+  return shownIn === chatJid
+    ? { chatJid }
+    : { chatJid: shownIn, sourceJid: chatJid };
+}
+
 /**
  * Send a chat's event to its owner and, as `guestMsg`, to the guests watching
  * it: the same message by default, a trimmed copy, or nothing (null) for
@@ -2631,17 +2636,17 @@ function broadcastToGroupAudience(
   // Unresolvable ownership: nobody, admins included.
   if (!audience) return;
   const { ownerId, guestIds } = audience;
-  const chatJid = normalizeRuntimeJid(aclJid);
+  const scope = frameScopeOf(aclJid);
   if (guestMsg === msg) {
-    safeBroadcast(msg, adminOnly, new Set([ownerId, ...guestIds]), { chatJid });
+    safeBroadcast(msg, adminOnly, new Set([ownerId, ...guestIds]), scope);
     return;
   }
   safeBroadcast(msg, adminOnly, new Set([ownerId]), {
-    chatJid,
+    ...scope,
     ownerOnly: true,
   });
   if (guestMsg && guestIds.length > 0) {
-    safeBroadcast(guestMsg, adminOnly, new Set(guestIds), { chatJid });
+    safeBroadcast(guestMsg, adminOnly, new Set(guestIds), scope);
   }
 }
 
@@ -2653,7 +2658,7 @@ export function broadcastToWebClients(chatJid: string, text: string): void {
     { type: 'agent_reply', chatJid: jid, text, timestamp },
     isHostGroupJid(chatJid),
     allowedUserIds,
-    { chatJid: jid },
+    frameScopeOf(chatJid),
   );
 }
 
@@ -2769,9 +2774,12 @@ export function broadcastMessageDeleted(
     messageId,
     ...(agentId ? { agentId } : {}),
   };
-  safeBroadcast(wsMsg, isHostGroupJid(jid), allowedUserIds, {
-    chatJid: jid,
-  });
+  safeBroadcast(
+    wsMsg,
+    isHostGroupJid(jid),
+    allowedUserIds,
+    frameScopeOf(baseChatJid),
+  );
 }
 
 /**
@@ -2800,9 +2808,12 @@ export function broadcastMessageTrace(
     turnId,
     ...(agentId ? { agentId } : {}),
   };
-  safeBroadcast(wsMsg, isHostGroupJid(jid), allowedUserIds, {
-    chatJid: jid,
-  });
+  safeBroadcast(
+    wsMsg,
+    isHostGroupJid(jid),
+    allowedUserIds,
+    frameScopeOf(baseChatJid),
+  );
 }
 
 export function broadcastFollowUpUpdate(
@@ -2826,9 +2837,12 @@ export function broadcastFollowUpUpdate(
     ...(agentId ? { agentId } : {}),
     ...(transition ? { transition } : {}),
   };
-  safeBroadcast(msg, isHostGroupJid(baseChatJid), allowedUserIds, {
-    chatJid: jid,
-  });
+  safeBroadcast(
+    msg,
+    isHostGroupJid(baseChatJid),
+    allowedUserIds,
+    frameScopeOf(baseChatJid),
+  );
 }
 
 /** Tell clients a Session's usage-limit wait started (resumeAt) or ended. */
@@ -2848,7 +2862,7 @@ export function broadcastUsageLimitWait(
     msg,
     isHostGroupJid(baseChatJid),
     getGroupAllowedUserIds(baseChatJid),
-    { chatJid: normalizeHomeJid(baseChatJid) },
+    frameScopeOf(baseChatJid),
   );
 }
 
@@ -2859,7 +2873,7 @@ export function broadcastTyping(chatJid: string, isTyping: boolean): void {
     { type: 'typing', chatJid: jid, isTyping },
     isHostGroupJid(chatJid),
     allowedUserIds,
-    { chatJid: jid },
+    frameScopeOf(chatJid),
   );
 }
 
@@ -3934,9 +3948,12 @@ export function broadcastRunnerState(
     chatJid: jid,
     state,
   };
-  safeBroadcast(msg, isHostGroupJid(baseJid), allowedUserIds, {
-    chatJid: jid,
-  });
+  safeBroadcast(
+    msg,
+    isHostGroupJid(baseJid),
+    allowedUserIds,
+    frameScopeOf(chatJid),
+  );
   if (state === 'idle') pruneOrphanedAgentSnapshots(jid);
 }
 
@@ -3987,7 +4004,7 @@ export function broadcastRunStarted(
     },
     isHostGroupJid(baseJid),
     allowedUserIds,
-    { chatJid: jid },
+    frameScopeOf(chatJid),
   );
 }
 
@@ -4055,7 +4072,7 @@ export function broadcastRunFinished(
     },
     isHostGroupJid(baseJid),
     allowedUserIds,
-    { chatJid: jid },
+    frameScopeOf(chatJid),
   );
 
   if (current?.runId !== runId) return;

@@ -57,6 +57,7 @@ const webContext = await import('../src/web-context.js');
 const groupRoutes = (await import('../src/routes/groups.js')).default;
 const turnTraceRoutes = (await import('../src/routes/turn-traces.js')).default;
 const { TurnTraceTracker } = await import('../src/turn-trace.js');
+const { wsResumeBuffer } = await import('../src/ws-resume-buffer.js');
 
 const OWNER_ID = 'visibility-owner';
 const STRANGER_ID = 'visibility-stranger';
@@ -242,6 +243,49 @@ describe('workspace process_visibility API', () => {
     expect(db.getSession(folder)).toBe('sdk-session-keep');
     expect(sessions[folder]).toBe('sdk-session-keep');
   });
+
+  test.each([
+    ['the visibility', { process_visibility: 'hidden' }],
+    ['the reply mode', { interaction_mode: 'proactive' }],
+  ])(
+    'changing %s takes what it showed out of a WebSocket resume',
+    async (name, change) => {
+      asUser(OWNER_ID);
+      const { jid } = workspace(
+        `visibility-resume-${name.length}`,
+        name === 'the reply mode' ? 'assistant' : 'proactive',
+        'full',
+      );
+      const all = () => true;
+      const fresh = { afterSeq: null, streamId: null };
+      const { streamId } = wsResumeBuffer.resume(OWNER_ID, fresh, all).ack;
+      const cursor = () => ({
+        afterSeq: wsResumeBuffer.resume(OWNER_ID, fresh, all).ack.latestSeq - 1,
+        streamId,
+      });
+      wsResumeBuffer.record(
+        OWNER_ID,
+        { type: 'stream_event', chatJid: jid },
+        { adminOnly: false, scope: { chatJid: `${jid}#agent:s1` } },
+      );
+      const missed = cursor();
+
+      // Saving the values it already has takes nothing away.
+      expect(
+        (await patchGroup(jid, { process_visibility: 'full' })).status,
+      ).toBe(200);
+      expect(wsResumeBuffer.resume(OWNER_ID, missed, all).ack).toMatchObject({
+        replayed: 1,
+        gap: false,
+      });
+
+      expect((await patchGroup(jid, change)).status).toBe(200);
+      expect(wsResumeBuffer.resume(OWNER_ID, missed, all).ack).toMatchObject({
+        replayed: 0,
+        gap: true,
+      });
+    },
+  );
 
   test('an Assistant workspace may store the setting too', async () => {
     asUser(OWNER_ID);

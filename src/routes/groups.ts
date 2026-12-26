@@ -49,6 +49,7 @@ import {
   parseSessionPageLimit,
   sliceSessionPage,
 } from '../session-list-page.js';
+import { wsResumeBuffer } from '../ws-resume-buffer.js';
 import {
   dirtyWorktreesConflict,
   findDirtySessionWorktrees,
@@ -102,6 +103,7 @@ import {
   getOrCreateDefaultAgentProfile,
   getWorkspaceAgentProfileId,
   getWorkspaceInteractionMode,
+  getWorkspaceProcessVisibility,
   setWorkspaceInteractionMode,
   setWorkspaceProcessVisibility,
   getWorkspaceModes,
@@ -635,7 +637,9 @@ function buildGroupsPayload(
           source_kind: session.source_kind ?? null,
           latest_message: preview
             ? {
-                content: preview.content,
+                content: isGuest
+                  ? previewForGuest(preview.content)
+                  : preview.content,
                 timestamp: preview.timestamp,
               }
             : null,
@@ -1928,6 +1932,8 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
           `Workspace ${jid} has no AgentProfile binding for interaction mode update`,
         );
       }
+      // What an assistant showed of its process, a proactive workspace may not.
+      if (interactionModeChanged) wsResumeBuffer.forget(jid);
       if (executionModeChanged || interactionModeChanged) {
         // SDK resume state is environment-bound. Never carry a host session
         // into a container, or an assistant/proactive transcript across output
@@ -2023,11 +2029,13 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   // changes nothing the Agent does, so it neither waits for the runtime to
   // quiesce nor restarts it. A running turn follows the new value on its next
   // event.
-  if (
-    process_visibility !== undefined &&
-    !setWorkspaceProcessVisibility(existing.folder, process_visibility)
-  ) {
-    return agentProfileMissing(c, '过程可见性');
+  if (process_visibility !== undefined) {
+    const changed =
+      process_visibility !== getWorkspaceProcessVisibility(existing.folder);
+    if (!setWorkspaceProcessVisibility(existing.folder, process_visibility)) {
+      return agentProfileMissing(c, '过程可见性');
+    }
+    if (changed) wsResumeBuffer.forget(jid);
   }
 
   // The work mode decides the tools and prompt a session's runner starts
