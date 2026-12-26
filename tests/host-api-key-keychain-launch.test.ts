@@ -74,14 +74,16 @@ function securityRunner(request: {
     const service = request.args[request.args.indexOf('-s') + 1];
     const value = HARNESS.keychain.get(service);
     if (value === undefined) {
-      const error = new Error('security item not found') as Error & {
-        stderr: string;
-      };
-      error.stderr =
-        'security: The specified item could not be found in the keychain.';
-      throw error;
+      throw Object.assign(new Error('security item not found'), {
+        exitCode: 44,
+        stderr:
+          'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n',
+      });
     }
     return Promise.resolve({ stdout: value, stderr: '' });
+  }
+  if (request.args[0] === 'default-keychain') {
+    return Promise.resolve({ stdout: '"login.keychain-db"\n', stderr: '' });
   }
   if (HARNESS.failWrites) throw new Error('keychain write failed');
   if (request.args[0] === '-i') {
@@ -359,6 +361,9 @@ function resetHarness(): void {
   HARNESS.failWrites = false;
   HARNESS.harvestFailure = 'none';
   HARNESS.warnMock.mockClear();
+  for (const provider of runtimeConfig.getProviders()) {
+    runtimeConfig.deleteProvider(provider.id);
+  }
   fs.rmSync(path.join(DATA_DIR, 'sessions'), { recursive: true, force: true });
   fs.rmSync(path.join(DATA_DIR, 'ipc'), { recursive: true, force: true });
   fs.rmSync(path.join(DATA_DIR, 'logs'), { recursive: true, force: true });
@@ -672,7 +677,7 @@ describe('official API-key host Keychain cleanup', () => {
   );
 
   test.each(['read', 'write'] as const)(
-    'blocks spawn on a real Keychain cleanup %s failure',
+    'starts on the API key after a Keychain cleanup %s failure and keeps the sign-in',
     async (failure) => {
       const folder = `host-api-key-cleanup-${failure}-error`;
       const oauth = runtimeConfig.createProvider({
@@ -701,21 +706,80 @@ describe('official API-key host Keychain cleanup', () => {
       );
       HARNESS.failReads = failure === 'read';
       HARNESS.failWrites = failure === 'write';
-      const before = HARNESS.spawns.length;
+      HARNESS.warnMock.mockClear();
 
-      const result = await launch(folder, apiKey.id);
-      expect(result).toMatchObject({
-        status: 'error',
-        result:
-          '宿主机模式启动失败：无法清理 macOS Keychain OAuth 凭据，已阻止第三方模型启动',
-        error: '无法清理 macOS Keychain OAuth 凭据，已阻止第三方模型启动',
+      expect(await launch(folder, apiKey.id)).toMatchObject({
+        status: 'success',
       });
-      expect(HARNESS.spawns).toHaveLength(before);
+      expect(HARNESS.spawns.at(-1)?.env.ANTHROPIC_API_KEY).toBe(
+        'sk-ant-api03-cleanup-error',
+      );
+      expect(HARNESS.warnMock).toHaveBeenCalledWith(
+        expect.objectContaining({ folder }),
+        'Failed to clean up macOS Keychain OAuth; starting on the official API key anyway',
+      );
+      expect(JSON.stringify(HARNESS.warnMock.mock.calls)).not.toMatch(
+        /sk-ant-o[ar]t01/,
+      );
       expect(JSON.parse(HARNESS.keychain.get(service)!)).toMatchObject({
         claudeAiOauth: REFRESHED_A,
       });
+
+      // Once the Keychain works again, the refresh Claude Code made is still
+      // there for the OAuth connection.
+      HARNESS.failReads = false;
+      HARNESS.failWrites = false;
+      expect(await launch(folder, oauth.id)).toMatchObject({
+        status: 'success',
+      });
+      expect(
+        JSON.parse(fs.readFileSync(credentialsPath(folder), 'utf8'))
+          .claudeAiOauth,
+      ).toEqual(REFRESHED_A);
+      expect(
+        runtimeConfig.providerToConfig(runtimeConfig.getProviderById(oauth.id)!)
+          .claudeOAuthCredentials,
+      ).toMatchObject({ refreshToken: REFRESHED_A.refreshToken });
     },
   );
+
+  test('an API-key session that never held OAuth stores nothing in the Keychain', async () => {
+    const folder = 'host-api-key-never-oauth';
+    const apiKey = runtimeConfig.createProvider({
+      name: 'API key only',
+      type: 'official',
+      enabled: true,
+      anthropicApiKey: 'sk-ant-api03-only',
+    });
+    HARNESS.failWrites = true;
+    expect(await launch(folder, apiKey.id)).toMatchObject({
+      status: 'success',
+    });
+    expect(HARNESS.removeCalls).toHaveLength(1);
+    expect(HARNESS.keychain.size).toBe(0);
+    // No write was even tried, so there is nothing to warn about.
+    expect(HARNESS.warnMock).not.toHaveBeenCalled();
+  });
+
+  test('a custom endpoint is still blocked by a Keychain cleanup failure', async () => {
+    const folder = 'host-api-key-custom-endpoint-blocked';
+    const custom = runtimeConfig.createProvider({
+      name: 'Custom endpoint blocked',
+      type: 'third_party',
+      enabled: true,
+      anthropicBaseUrl: 'https://gateway.example.test',
+      anthropicAuthToken: 'gateway-token',
+      anthropicModel: 'gateway-model',
+    });
+    HARNESS.failReads = true;
+    expect(await launch(folder, custom.id)).toMatchObject({
+      status: 'error',
+      result:
+        '宿主机模式启动失败：无法清理 macOS Keychain OAuth 凭据，已阻止启动',
+      error: '无法清理 macOS Keychain OAuth 凭据，已阻止启动',
+    });
+    expect(HARNESS.spawns).toHaveLength(0);
+  });
 
   test('does not clear Keychain for OAuth, setup-token, or no-credential launches', async () => {
     const oauthFolder = 'host-api-key-non-api-oauth';

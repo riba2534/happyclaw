@@ -575,7 +575,6 @@ describe('Keychain sync without a default Keychain', () => {
       'default-keychain',
       'find-generic-password',
       'find-generic-password',
-      'default-keychain',
     ]);
     expect(fake.items.size).toBe(0);
     expect(fake.failedCreates).toEqual([]);
@@ -627,7 +626,6 @@ describe('Keychain sync without a default Keychain', () => {
     expect(kinds(fake)).toEqual([
       'find-generic-password',
       'find-generic-password',
-      'default-keychain',
     ]);
     expect(load).not.toHaveBeenCalled();
     expect(fake.items.size).toBe(0);
@@ -813,22 +811,17 @@ describe('Keychain sync without a default Keychain', () => {
   ])(
     'a default-Keychain probe that fails otherwise keeps the Keychain path: %s',
     async (_label, error) => {
-      for (const op of ['reconcile', 'remove'] as const) {
-        const fake = freshNoDefault();
-        fake.beforeRequest = (request) => {
-          if (request.args[0] === 'default-keychain') throw error;
-        };
-        const store = fake.store();
-        const run =
-          op === 'reconcile'
-            ? store.reconcile(CONFIG_DIR, {
-                providerId: 'official-a',
-                claudeAiOauth: OAUTH,
-              })
-            : store.remove(CONFIG_DIR, 'gateway-a');
-        await expect(run).rejects.toBeInstanceOf(MacosKeychainCredentialError);
-        expect(fake.failedCreates).toEqual([OWNER]);
-      }
+      const fake = freshNoDefault();
+      fake.beforeRequest = (request) => {
+        if (request.args[0] === 'default-keychain') throw error;
+      };
+      await expect(
+        fake.store().reconcile(CONFIG_DIR, {
+          providerId: 'official-a',
+          claudeAiOauth: OAUTH,
+        }),
+      ).rejects.toBeInstanceOf(MacosKeychainCredentialError);
+      expect(fake.failedCreates).toEqual([OWNER]);
     },
   );
 
@@ -1490,6 +1483,40 @@ describe('previous-owner Keychain refresh harvest', () => {
     );
     return { fake, store, service, ownershipService, ownership };
   }
+
+  test.each([undefined, { preserveOnHarvestFailure: true }])(
+    'cleanup records no owner when there is no login and no record (%o)',
+    async (options) => {
+      const service = claudeKeychainServiceName(CONFIG_DIR);
+      const ownershipService = claudeKeychainOwnershipServiceName(CONFIG_DIR);
+      const mcpOnly = JSON.stringify({ mcpOAuth: { keep: true } });
+      for (const item of [undefined, mcpOnly]) {
+        const fake = new FakeKeychain();
+        if (item) fake.items.set(service, item);
+        // Nothing is written, so a Keychain that refuses writes is no error.
+        fake.failWrites = true;
+        await fake.store().remove(CONFIG_DIR, 'next', undefined, options);
+        expect(fake.items.get(service)).toBe(item);
+        expect(fake.items.has(ownershipService)).toBe(false);
+      }
+
+      // An unreadable record is not a missing one: it is replaced, or every
+      // later OAuth launch would fail on it.
+      const fake = new FakeKeychain();
+      fake.items.set(service, mcpOnly);
+      fake.items.set(ownershipService, '{not-json');
+      const run = fake.store().remove(CONFIG_DIR, 'next', undefined, options);
+      if (!options) {
+        await expect(run).rejects.toThrow(MacosKeychainCredentialError);
+        return;
+      }
+      await run;
+      expect(JSON.parse(fake.items.get(ownershipService)!)).toMatchObject({
+        providerId: 'next',
+        credentialFingerprint: null,
+      });
+    },
+  );
 
   test.each([
     [

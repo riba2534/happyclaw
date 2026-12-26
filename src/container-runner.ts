@@ -4664,11 +4664,10 @@ export async function runHostAgent(
       hasExplicitWorkspaceClaudeAuth(containerOverride) ||
       pureOfficialApiKeyLaunch;
 
-    // Host runners reconcile the Keychain only at spawn. When this spawn hands
-    // the item to another owner (or removes OAuth on a non-OAuth override),
-    // adopt the previous Provider's pending SDK refresh first (CAS on that
-    // Provider's stored credential). Do not project into the previous owner's
-    // session .credentials.json.
+    // When this spawn hands the Keychain item to another owner (or removes
+    // OAuth on a non-OAuth override), adopt the previous Provider's pending SDK
+    // refresh first (CAS on that Provider's stored credential). Do not project
+    // into the previous owner's session .credentials.json.
     const hostKeychainPreviousOwnerHarvest = {
       loadProviderCredentials: (providerId: string) => {
         const provider = getProviders().find(
@@ -4728,12 +4727,21 @@ export async function runHostAgent(
             : undefined,
         );
       } catch (err) {
-        logger.error(
+        if (!pureOfficialApiKeyLaunch) {
+          logger.error(
+            { folder: group.folder, err },
+            'Failed to remove macOS Keychain OAuth for workspace provider',
+          );
+          return hostModeSetupError(
+            '无法清理 macOS Keychain OAuth 凭据，已阻止启动',
+          );
+        }
+        // Requests use the API key whatever the Keychain holds, and nothing is
+        // removed before the previous owner has it: a sign-in left in the item
+        // stays there for that connection's next launch to reconcile.
+        logger.warn(
           { folder: group.folder, err },
-          'Failed to remove macOS Keychain OAuth for workspace provider',
-        );
-        return hostModeSetupError(
-          '无法清理 macOS Keychain OAuth 凭据，已阻止第三方模型启动',
+          'Failed to clean up macOS Keychain OAuth; starting on the official API key anyway',
         );
       }
     }

@@ -2,10 +2,11 @@
  * macOS Keychain credential reconciliation for host-mode Claude runners.
  *
  * Claude Code prefers its Keychain item over `.credentials.json`. HappyClaw
- * therefore has to reconcile that item before every host spawn. A separate
- * ownership item records which provider owns the credential and the last
- * credential fingerprint HappyClaw confirmed. That lets us distinguish an SDK
- * refresh from an explicit provider update without putting tokens in metadata.
+ * therefore has to reconcile that item before every host spawn and whenever it
+ * hands a host rotation to a live runner. A separate ownership item records
+ * which provider owns the credential and the last credential fingerprint
+ * HappyClaw confirmed. That lets us distinguish an SDK refresh from an explicit
+ * provider update without putting tokens in metadata.
  *
  * The Claude item can also contain MCP OAuth state. We only replace or remove
  * `claudeAiOauth`; every unrelated field is preserved.
@@ -90,8 +91,8 @@ export type SecurityCommandRunner = (
 /**
  * Lets a reconcile/remove that hands the Keychain item to a different owner
  * (or strips OAuth credentials on a non-OAuth override) first adopt an SDK
- * refresh the previous owner left behind. Host runners only reconcile at
- * spawn, so the previous owner's rotated refresh token exists nowhere else;
+ * refresh the previous owner left behind. Claude Code writes its own refresh
+ * only to this item, so the rotated refresh token exists nowhere else;
  * overwriting or removing it unharvested strands that Provider on a refresh
  * token the authorization server has already invalidated.
  */
@@ -933,27 +934,23 @@ export class MacosKeychainCredentialStore {
     harvest: KeychainPreviousOwnerHarvest | undefined,
     ownership: KeychainOwnership,
     existingOauth: KeychainClaudeAiOauth,
-  ): Promise<'not_needed' | 'harvested' | 'failed'> {
-    if (!ownership.credentialFingerprint) return 'not_needed';
-    // Unchanged since HappyClaw's last confirmed write: ordinary callers have
-    // nothing to adopt. The opt-in API-key path performs a provider snapshot
-    // check separately because it must decide whether the item may be removed.
-    const keychainUnchanged =
-      oauthFingerprint(existingOauth) === ownership.credentialFingerprint;
-    if (keychainUnchanged) return 'not_needed';
-    if (!harvest) return 'failed';
-
+  ): Promise<void> {
+    if (!harvest || !ownership.credentialFingerprint) return;
+    // Unchanged since HappyClaw's last confirmed write: nothing to adopt.
+    if (oauthFingerprint(existingOauth) === ownership.credentialFingerprint) {
+      return;
+    }
     let previous: KeychainClaudeAiOauth;
     try {
       const loaded = harvest.loadProviderCredentials(ownership.providerId);
-      if (!loaded) return 'failed';
+      if (!loaded) return;
       previous = normalizeClaudeAiOauth(loaded);
-    } catch {
+    } catch (err) {
       logger.warn(
-        { providerId: ownership.providerId },
+        { err, providerId: ownership.providerId },
         'Failed to load previous Keychain OAuth owner for refresh harvest',
       );
-      return 'failed';
+      return;
     }
     // An explicit update of the previous Provider since our write wins.
     // Matching ownership.credentialFingerprint is the same lineage gate the
@@ -963,7 +960,7 @@ export class MacosKeychainCredentialStore {
         { providerId: ownership.providerId },
         'Skipped previous-owner Keychain OAuth harvest (store no longer matches ownership fingerprint)',
       );
-      return 'not_needed';
+      return;
     }
     // Only a lifetime-extending rewrite is evidence of an SDK refresh.
     if (existingOauth.expiresAt <= previous.expiresAt) {
@@ -971,7 +968,7 @@ export class MacosKeychainCredentialStore {
         { providerId: ownership.providerId },
         'Skipped previous-owner Keychain OAuth harvest (Keychain expiry not later)',
       );
-      return 'not_needed';
+      return;
     }
     try {
       const persisted = await harvest.persistProviderRefresh(
@@ -988,20 +985,18 @@ export class MacosKeychainCredentialStore {
           },
           'Harvested previous-owner Keychain OAuth refresh before overwrite',
         );
-        return 'harvested';
+      } else {
+        logger.warn(
+          { providerId: ownership.providerId },
+          'Declined previous-owner Keychain OAuth refresh harvest (CAS mismatch)',
+        );
       }
-      logger.warn(
-        { providerId: ownership.providerId },
-        'Declined previous-owner Keychain OAuth refresh harvest (CAS mismatch)',
-      );
-      return 'failed';
-    } catch {
+    } catch (err) {
       // Best effort: never block the newly selected Provider's spawn.
       logger.warn(
-        { providerId: ownership.providerId },
+        { err, providerId: ownership.providerId },
         'Failed to persist previous-owner Keychain OAuth refresh harvest',
       );
-      return 'failed';
     }
   }
 
@@ -1124,12 +1119,9 @@ export class MacosKeychainCredentialStore {
         this.read(service),
         this.read(`${service}${OWNERSHIP_SUFFIX}`),
       ]);
-      if (
-        await this.nothingToSyncWithoutDefaultKeychain(
-          existingRead,
-          ownershipRead,
-        )
-      ) {
+      // Nothing to strip and no earlier owner to supersede: a session that
+      // never held an OAuth login needs no ownership record either.
+      if (existingRead.confirmedMissing && ownershipRead.confirmedMissing) {
         return;
       }
       const existingJson = existingRead.value;
@@ -1172,10 +1164,10 @@ export class MacosKeychainCredentialStore {
             isClearedClaudeAiOauth(payload.claudeAiOauth)
               ? null
               : normalizeClaudeAiOauth(payload.claudeAiOauth);
-        } catch {
+        } catch (err) {
           if (options.preserveOnHarvestFailure) {
             logger.warn(
-              { service, providerId },
+              { err, service, providerId },
               'Preserved macOS Keychain OAuth because the credential payload is unknown',
             );
             return;
@@ -1212,6 +1204,7 @@ export class MacosKeychainCredentialStore {
         }
         const merged = mergeClaudeKeychainPayload(existingJson, null);
         if (merged !== null) await this.write(service, merged);
+        else if (ownershipRead.confirmedMissing) return;
       }
       await this.writeOwnership(service, providerId, null);
     });
