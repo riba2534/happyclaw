@@ -473,6 +473,109 @@ describe('visible session previews', () => {
     expect(useChatStore.getState().agentMessages[id]).toBeUndefined();
   });
 
+  const deferredList = () => {
+    let settle!: (latest: Message | null | Error) => void;
+    apiGetMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          settle = (latest) =>
+            latest instanceof Error
+              ? reject(latest)
+              : resolve({ agents: [{ ...agent, latest_message: latest }] });
+        }),
+    );
+    const done = useChatStore.getState().loadAgents(jid, { force: true });
+    return {
+      settle: async (latest: Message | null | Error) => {
+        settle(latest);
+        await new Promise((resolve) => setTimeout(resolve));
+      },
+      done,
+    };
+  };
+
+  it.each(['broadcast', 'queue load'])(
+    'asks the server for the preview when an unloaded session’s input returns to the queue (%s)',
+    async (source) => {
+      useChatStore.setState({ agentMessages: {} });
+      push(next);
+      expect(preview()?.content).toBe(next.content);
+      const items = [
+        {
+          ...next,
+          delivery_status: 'queued',
+          delivery_mode: 'queue',
+          delivery_priority: 0,
+        } as const,
+      ];
+      apiGetMock.mockImplementation(async (url: string) =>
+        url.startsWith('/api/follow-ups')
+          ? { items }
+          : { agents: [{ ...agent, latest_message: first }] },
+      );
+      // A usage-limit wait broadcasts the queue without a transition.
+      if (source === 'broadcast') {
+        useChatStore.getState().handleFollowUpUpdate(next.chat_jid, items);
+      } else {
+        await useChatStore.getState().loadFollowUps(next.chat_jid);
+      }
+      await vi.waitFor(() => expect(preview()?.content).toBe(first.content));
+      expect(useChatStore.getState().agentMessages[id]).toBeUndefined();
+      const lists = () =>
+        apiGetMock.mock.calls.filter(([url]) => url.endsWith('/agents')).length;
+      expect(lists()).toBe(1);
+      // The same queue again withdraws nothing more.
+      useChatStore.getState().handleFollowUpUpdate(next.chat_jid, items);
+      expect(lists()).toBe(1);
+    },
+  );
+
+  it.each(['before', 'after'])(
+    'keeps a list that lands %s the refresh superseding it fails',
+    async (order) => {
+      useChatStore.setState({ agents: {}, agentMessages: {} });
+      const list = deferredList();
+      const refresh = deferredList();
+      if (order === 'before') {
+        await list.settle(first);
+        // The refresh may still say otherwise.
+        expect(useChatStore.getState().agents[jid]).toBeUndefined();
+        await refresh.settle(new Error('offline'));
+      } else {
+        await refresh.settle(new Error('offline'));
+        await list.settle(first);
+      }
+      await Promise.all([list.done, refresh.done]);
+      expect(preview()?.content).toBe(first.content);
+    },
+  );
+
+  it.each(['before', 'after'])(
+    'drops a list that lands %s the refresh superseding it',
+    async (order) => {
+      useChatStore.setState({ agents: {}, agentMessages: {} });
+      const list = deferredList();
+      const refresh = deferredList();
+      if (order === 'before') await list.settle(next);
+      await refresh.settle(first);
+      if (order === 'after') await list.settle(next);
+      await Promise.all([list.done, refresh.done]);
+      expect(preview()?.content).toBe(first.content);
+    },
+  );
+
+  it('does not bring a withdrawn preview back when only the older list lands', async () => {
+    push(next);
+    const list = deferredList();
+    // Loaded history: the preview falls back to the message before it, and
+    // the refresh this asks for fails (offline).
+    transition('cancelled');
+    expect(preview()?.content).toBe(first.content);
+    await list.settle(next);
+    await list.done;
+    expect(preview()?.content).toBe(first.content);
+  });
+
   it('keeps the newest visible row by timestamp and id, capped at 280 code points', () => {
     push({ ...next, id: 'z', content: '字'.repeat(279) + '😀额外' });
     push({ ...next, id: 'a' });

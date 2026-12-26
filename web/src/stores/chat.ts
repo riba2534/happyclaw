@@ -813,6 +813,10 @@ function evictViewedConversations(
   return agentMessages ? { agentMessages, agentHasMore } : {};
 }
 const loadAgentsInFlight = new Map<string, Promise<void>>();
+// Session lists are numbered as they are requested; per workspace, the newest
+// one that landed. An older list arriving later must not replace it.
+let agentListRequests = 0;
+const landedAgentList = new Map<string, number>();
 let loadGroupsInFlight: Promise<void> | null = null;
 
 interface GroupsResponse {
@@ -2238,6 +2242,23 @@ function patchFollowUpMessages(
   }
   return patch;
 }
+
+/**
+ * Whether a queue update withdrew the preview of a session whose history is
+ * not loaded: only the server knows the message before it.
+ */
+function lostPreview(
+  before: ChatState,
+  after: ChatState,
+  chatJid: string,
+): boolean {
+  const jid = workspaceJidOf(chatJid);
+  const agentId = sessionIdOf(chatJid);
+  if (!agentId || after.agentMessages[agentId]) return false;
+  const preview = (s: ChatState) =>
+    s.agents[jid]?.find((a) => a.id === agentId)?.latest_message;
+  return !!preview(before) && !preview(after);
+}
 const MAX_EVENT_LOG = 30;
 const MAX_TRACE_EVENTS = 200;
 const MAX_TASK_TAIL = 4000;
@@ -3580,16 +3601,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const data = await api.get<{ items: QueuedFollowUp[] }>(
         `/api/follow-ups?${new URLSearchParams({ chatJid })}`,
       );
+      const before = get();
       set((s) => ({
         followUps: { ...s.followUps, [chatJid]: data.items },
         ...patchFollowUpMessages(s, chatJid, data.items),
       }));
+      if (lostPreview(before, get(), chatJid)) {
+        void get().loadAgents(workspaceJidOf(chatJid), { force: true });
+      }
     } catch (err) {
       console.warn('[follow-ups] failed to load queue', err);
     }
   },
 
   handleFollowUpUpdate: (chatJid, items, transition) => {
+    const before = get();
     set((s) => ({
       followUps: { ...s.followUps, [chatJid]: items },
       ...patchFollowUpMessages(s, chatJid, items, transition),
@@ -3608,7 +3634,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       transition &&
       agents[jid]?.some((a) => a.id === agentId) &&
       !agentMessages[agentId]?.some((m) => m.id === transition.id);
-    if (missing || loadAgentsInFlight.has(jid)) {
+    // An input put back in the queue (a usage-limit wait) has no transition.
+    if (
+      missing ||
+      lostPreview(before, get(), chatJid) ||
+      loadAgentsInFlight.has(jid)
+    ) {
       void loadAgents(jid, { force: true });
     }
   },
@@ -4855,14 +4886,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const before = new Map(
       get().agents[jid]?.map((a) => [a.id, a.latest_message]),
     );
+    const order = ++agentListRequests;
+    const newerRequest = () => {
+      const newest = loadAgentsInFlight.get(jid);
+      return newest === request ? undefined : newest;
+    };
     const request = (async () => {
       try {
         const data = await api.get<{ agents: AgentInfo[] }>(
           `/api/groups/${encodeURIComponent(jid)}/agents`,
         );
+        // A refresh after cancellation or deletion supersedes this list,
+        // unless it fails: then this one is the best there is.
+        for (let newer; (newer = newerRequest()); ) await newer;
+        if ((landedAgentList.get(jid) ?? 0) > order) return;
+        landedAgentList.set(jid, order);
         set((s) => {
-          // A refresh after cancellation or deletion supersedes an older page.
-          if (loadAgentsInFlight.get(jid) !== request) return s;
           // title_generating comes only with status updates; a reload keeps
           // it while the title it waits for has not been written yet.
           const previous = new Map(
@@ -4876,13 +4915,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
             )
             .map((a) => {
               const prev = previous.get(a.id);
-              // A newer live preview arrived after this list was requested.
               const latest = prev?.latest_message;
+              const asked = before.get(a.id);
+              const listed = a.latest_message;
+              // The preview changed after this list was requested: a newer
+              // message arrived, or the listed one was withdrawn.
               if (
-                latest &&
-                latest !== before.get(a.id) &&
-                (!a.latest_message ||
-                  latest.timestamp >= a.latest_message.timestamp)
+                prev &&
+                latest !== asked &&
+                (!listed ||
+                  listed.timestamp === asked?.timestamp ||
+                  (latest && latest.timestamp >= listed.timestamp))
               ) {
                 a = {
                   ...a,
