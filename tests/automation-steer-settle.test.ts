@@ -222,6 +222,7 @@ async function world(options: WorldOptions = {}) {
     agentStreamInterrupted: false,
     agentStreamSteered: false,
     agentInterruptFinalized: false,
+    agentInterruptedInputId: null,
     agentStreamingSession: undefined,
     agentStreamingAccText: '',
     heldAgentParts: [],

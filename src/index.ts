@@ -12240,6 +12240,9 @@ async function processAgentConversation(
   let agentStreamInterrupted = false;
   let agentStreamSteered = false;
   let agentInterruptFinalized = false;
+  // The turn those three describe. A warm runner goes on to later turns, and
+  // the first output of one clears them.
+  let agentInterruptedInputId: string | null = null;
   // Set when the container drained mid-query so the finally block finalizes
   // the card as "reconnecting" instead of leaving a zombie 生成中 card.
   let agentClosed = false;
@@ -13184,6 +13187,7 @@ async function processAgentConversation(
     agentStreamingAccText = '';
     clearStreamingSnapshot(virtualChatJid);
     agentInterruptFinalized = true;
+    agentInterruptedInputId = inputId;
     commitCursor(inputId);
     settleInterruptedChannelTurn(
       agentChannelTurnRuntimes,
@@ -13269,6 +13273,18 @@ async function processAgentConversation(
         'Superseded agent turn output suppressed during steer transition',
       );
       return;
+    }
+    // An earlier turn was stopped, not this one: if the runner dies here, the
+    // cleanup must save what this turn wrote and must not call it stopped.
+    if (
+      agentInterruptedInputId !== null &&
+      output.inputTurnId &&
+      output.inputTurnId !== agentInterruptedInputId
+    ) {
+      agentInterruptedInputId = null;
+      agentStreamInterrupted = false;
+      agentStreamSteered = false;
+      agentInterruptFinalized = false;
     }
     // The only input of this run was recalled: settle it first, then drop
     // the interrupted query's trailing stream output until it ends so no
@@ -13574,6 +13590,7 @@ async function processAgentConversation(
         );
         agentStreamInterrupted = true;
         agentStreamSteered ||= steered;
+        agentInterruptedInputId = output.inputTurnId ?? lastProcessed.id;
         // No terminal output follows this event: the turn's run ends here.
         automationTurns.settleInterrupted(
           output,

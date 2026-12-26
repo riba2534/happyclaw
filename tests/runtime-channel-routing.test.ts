@@ -197,6 +197,7 @@ function makeOutputRuntime() {
     agentRecallSuppression: false,
     mainRecalledInputIds: new Set(),
     agentRecalledInputIds: new Set(),
+    agentInterruptedInputId: null,
   };
   const harness = createRuntimeSourceHarness(globals);
   harness.install('sendMessageWithOutcome');

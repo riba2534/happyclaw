@@ -53,6 +53,7 @@ function host(teamRole: Record<string, unknown>) {
     takeRecallStop: () => undefined,
     agentRecallSuppression: false,
     agentRecalledInputIds: new Set(),
+    agentInterruptedInputId: null,
     agentChannelTurnRuntimes: new Map(),
     activateAgentProjectionForInput: vi.fn(async () => {}),
     resolveProviderFailureClass: () => 'quota',
