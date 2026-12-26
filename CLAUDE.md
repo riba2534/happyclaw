@@ -804,6 +804,10 @@ Channel Reliability 的 Inbox/Turn/Outbox/Card 表由
 ## 8. 认证与权限
 
 - Cookie 会话使用 HMAC 签名，密钥来自环境变量、持久文件或首次自动生成。
+- 原生客户端可用 `Authorization: Bearer` 带同一种签名 token。一个请求只用一个身份：Bearer 签名有效
+  时用它，否则用 Cookie；HTTP、`/ws` 与访客 Guard 都经 `verifySessionFromHeaders`
+  （`src/middleware/auth.ts`），不要另写解析。token 只在响应体里给原生客户端：带 `Sec-Fetch-Site` 或
+  `Origin` 的请求视为浏览器，不返回。以 Bearer 认证的请求不设置也不清除 Cookie（它可能属于另一个用户）。
 - 二次验证（TOTP，`src/totp.ts`、`src/auth-mfa.ts`）：开启后密码正确只换来一个内存中的
   challenge（5 分钟、5 次、单次使用），`POST /api/auth/login/2fa` 交验证码或恢复码后才下发会话，
   失败与密码失败共用登录限流；发 challenge 时不清除已有的失败计数，第二步成功才清除。challenge

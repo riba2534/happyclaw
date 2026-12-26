@@ -162,17 +162,34 @@ function tooManyAttemptsResponse(
   );
 }
 
+const NATIVE_CLIENT_VALUES = new Set(['native', 'ios', 'macos', 'android']);
+
+/**
+ * Whether a browser sent the request, by headers a page's script can neither
+ * set nor remove. Browsers leave Sec-Fetch-Site out on a plain HTTP address
+ * but still name the Origin of every POST and PUT. A passkey login needs an
+ * Origin from native clients too; browsers offer passkeys only where they
+ * also send Sec-Fetch-Site. (Not Sec-Fetch-Mode: Node's fetch sends it.)
+ */
+function isBrowserRequest(c: Context<{ Variables: Variables }>): boolean {
+  if (c.req.header('sec-fetch-site')) return true;
+  return (
+    !!c.req.header('origin') && !c.req.path.endsWith('/auth/passkey/login')
+  );
+}
+
 /**
  * Native clients (iOS / macOS / Android) opt in to receiving the HMAC-signed
  * session token in the JSON response body so they can persist it in Keychain
- * and authenticate HTTP + WebSocket requests with `Authorization: Bearer`.
- * Web browsers never send this header, keeping their session HttpOnly-only.
+ * and authenticate HTTP + WebSocket requests with `Authorization: Bearer`; a
+ * request that already did so needs no opt-in. A browser never gets it, even
+ * when a page's script asks: its session stays in HttpOnly cookies.
  */
-const NATIVE_CLIENT_VALUES = new Set(['native', 'ios', 'macos', 'android']);
-
 function wantsNativeSessionToken(
   c: Context<{ Variables: Variables }>,
 ): boolean {
+  if (isBrowserRequest(c)) return false;
+  if (c.get('sessionSource') === 'bearer') return true;
   const client = c.req.header('x-happyclaw-client')?.trim().toLowerCase();
   return !!client && NATIVE_CLIENT_VALUES.has(client);
 }
@@ -184,6 +201,37 @@ function sessionTokenField(
   return wantsNativeSessionToken(c)
     ? { session_token: signSessionToken(token) }
     : {};
+}
+
+/**
+ * The answer to a user changing their own password: every session ended, so
+ * it hands over the one that replaces this request's. A Bearer request gets
+ * it in the body only; cookies it may also carry can be another user's and
+ * are left alone.
+ */
+export function replacedSessionResponse(
+  c: Context<{ Variables: Variables }>,
+  user: User,
+  token: string,
+): Response {
+  const headers = {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'private, no-store',
+  };
+  return new Response(
+    JSON.stringify({
+      success: true,
+      user: toUserPublic(user),
+      ...sessionTokenField(c, token),
+    }),
+    {
+      status: 200,
+      headers:
+        c.get('sessionSource') === 'bearer'
+          ? headers
+          : sessionCookieHeaders(c, token, headers),
+    },
+  );
 }
 
 // --- Helper Functions ---
@@ -820,7 +868,7 @@ authRoutes.post('/logout', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
   // A browser that moved between HTTP and HTTPS can still send a live session
   // under the other cookie name. Expiring the cookies alone would leave that
-  // session valid server-side, so end every signed session this browser
+  // session valid server-side, so end every signed session this client
   // presents for the same user. Sessions on other devices are untouched.
   const sessionIds = new Set<string>([c.get('sessionId')]);
   for (const token of getVerifiedSessionTokens(
@@ -839,6 +887,8 @@ authRoutes.post('/logout', authMiddleware, (c) => {
     ip_address: getClientIp(c),
   });
 
+  // Cookies next to a Bearer token can be another user's: leave them.
+  if (c.get('sessionSource') === 'bearer') return c.json({ success: true });
   return new Response(JSON.stringify({ success: true }), {
     status: 200,
     headers: clearedSessionCookieHeaders({
@@ -1013,16 +1063,7 @@ authRoutes.put('/password', authMiddleware, async (c) => {
     details: { cleared_force_change: true, sessions_revoked: true },
   });
 
-  const updated = getUserById(user.id)!;
-  return new Response(
-    JSON.stringify({ success: true, user: toUserPublic(updated) }),
-    {
-      status: 200,
-      headers: sessionCookieHeaders(c, newToken, {
-        'Content-Type': 'application/json',
-      }),
-    },
-  );
+  return replacedSessionResponse(c, getUserById(user.id)!, newToken);
 });
 
 // --- Re-authentication of a signed-in user ---

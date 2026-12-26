@@ -2,7 +2,7 @@
 
 本文档描述当前授权边界。具体中间件和条件分支以代码为准：
 
-- Cookie 与 Permission Middleware：`src/web-context.ts`
+- 会话（Cookie 或 Bearer）与 Permission Middleware：`src/middleware/auth.ts`
 - 资源级工作区判断：`canAccessGroup()`、`canModifyGroup()`、`canDeleteGroup()`
 - IM Owner 命令：`src/im-command-utils.ts`
 - 渠道响应对象：`src/im-audience-policy.ts`
@@ -53,7 +53,11 @@
 | `/api/health`                        | GET  | 不返回敏感运行详情     |
 | `/api/build`                         | GET  | 只返回前端构建标识     |
 
-`/ws` 不是 Public。Upgrade 时必须同时通过 Cookie Session 与 Origin 校验。
+`/ws` 不是 Public。Upgrade 时必须同时通过 Origin 校验与会话校验（Cookie 或
+`Authorization: Bearer`）；Bearer 请求同样先查 Origin。
+
+一个请求只代表一个身份：Bearer 签名有效时用它，否则用 Cookie，HTTP、`/ws` 与访客 Guard 共用
+`verifySessionFromHeaders()`。浏览器请求（带 `Sec-Fetch-Site` 或 `Origin`）的响应体不含会话 token。
 
 内嵌 ChatGPT/Codex 网关 `/gateway/chatgpt/v1/messages`（含 `/count_tokens`）不使用
 Cookie Session，也不是 Public：只接受当前存活 Runner 或宿主机一次性查询的临时网关
@@ -515,7 +519,8 @@ Agent MCP 调用没有 Cookie，但必须携带由主进程创建的运行上下
   不变。读取路径单独使用 `canViewGroup` = Access ∨ 有效授权。有效授权要求：授权行
   存在；访客 active；owner active 且能持有访客；工作区 `created_by` 仍是授权 owner。
   IM 行与 `#agent:` 虚拟 JID 先解析到所属 `web:*` 工作区再判断。
-- 全局 Guard 挂在 `/api/*` 所有路由之前（`authMiddleware` 再查一次）：访客请求只放行
+- 全局 Guard 挂在 `/api/*` 所有路由之前（`authMiddleware` 再查一次，Cookie 与 Bearer 会话
+  相同）：访客请求只放行
   `GUEST_ROUTE_ALLOWLIST` 中的 (方法, 路径)，其余一律 403
   `Guest accounts are read-only`，新路由默认拒绝。每次访客请求都重新读取 owner
   状态，owner 被禁用/删除或 `allowMemberGuests` 关闭（member owner）后立即 403，

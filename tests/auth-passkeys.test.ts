@@ -391,6 +391,32 @@ describe('passkeys', () => {
     expect(list.passkeys[0].last_used_at).not.toBeNull();
   });
 
+  test('a native login gets its token in the body, a page never does', async () => {
+    const authenticator = new SoftAuthenticator('alice');
+    expect((await register(authenticator)).status).toBe(200);
+    const signIn = async (headers: Record<string, string>) => {
+      const options = await loginOptions();
+      return app.request('/api/auth/passkey/login', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-happyclaw-client': 'ios',
+          // Required of every passkey login, so it does not mean a browser.
+          origin: ORIGIN,
+          host: HOST,
+          ...headers,
+        },
+        body: JSON.stringify({ response: authenticator.get(options) }),
+      });
+    };
+    const native = await signIn({});
+    expect(native.status).toBe(200);
+    expect((await native.json()).session_token).toMatch(/^[0-9a-f]{64}\./);
+    const page = await signIn({ 'sec-fetch-site': 'same-origin' });
+    expect(page.status).toBe(200);
+    expect(await page.json()).not.toHaveProperty('session_token');
+  });
+
   test('a challenge is single use', async () => {
     const options = await loginOptions();
     const first = await request('/api/auth/passkey/login', {

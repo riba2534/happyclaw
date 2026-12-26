@@ -267,6 +267,8 @@ export interface WebDeps {
 export type Variables = {
   user: AuthUser;
   sessionId: string;
+  /** Which header authenticated the request. */
+  sessionSource: 'cookie' | 'bearer';
 };
 
 let deps: WebDeps | null = null;

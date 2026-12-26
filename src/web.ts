@@ -1508,7 +1508,8 @@ function setupWebSocket(server: any): WebSocketServer {
       }
     }
 
-    // Verify session from Cookie or Authorization: Bearer (HMAC signature + DB lookup).
+    // Verify the session of the Bearer token or cookie, resolved as over HTTP
+    // (HMAC signature + DB lookup).
     // WebSocket upgrade cannot return Set-Cookie, so legacy cookies are
     // accepted here but upgraded on the next HTTP request instead.
     const cookieHeader = request.headers.cookie as string | undefined;

@@ -77,41 +77,39 @@ export interface HeaderVerifiedSession {
 }
 
 /**
- * Resolve and verify a session token from Cookie and/or Authorization headers.
- * Cookies keep precedence for browsers; native clients may send a signed
- * session token via `Authorization: Bearer <signed-token>` (unsigned legacy
- * tokens are never accepted over Bearer).
+ * The one session a request acts as: its Bearer token when that carries a
+ * valid signature, otherwise its cookie. HTTP, the WebSocket upgrade and the
+ * guest guard all resolve it here, so a request that carries two identities
+ * is the same user everywhere. A Bearer token whose session has ended is
+ * refused, not replaced by the cookie. Unsigned legacy tokens are accepted
+ * from cookies only.
  */
 export function verifySessionFromHeaders(
   cookieHeader: string | undefined,
-  authorizationHeader?: string | undefined,
+  authorizationHeader: string | undefined,
 ): HeaderVerifiedSession | null {
-  let allValues = getAllCookieValues(cookieHeader, SESSION_COOKIE_NAME_SECURE);
-  if (allValues.length === 0) {
-    allValues = getAllCookieValues(cookieHeader, SESSION_COOKIE_NAME_PLAIN);
-  }
-  if (allValues.length > 0) {
-    const cookieVerified = tryVerifyAny(allValues);
-    if (cookieVerified) {
-      return { ...cookieVerified, source: 'cookie' };
-    }
-  }
-
   const bearer = extractBearerToken(authorizationHeader);
-  if (bearer) {
-    const bearerVerified = verifySessionToken(bearer);
-    if (bearerVerified && !bearerVerified.legacy) {
-      return { ...bearerVerified, source: 'bearer' };
-    }
+  const bearerVerified = bearer ? verifySessionToken(bearer) : null;
+  if (bearerVerified && !bearerVerified.legacy) {
+    return { ...bearerVerified, source: 'bearer' };
   }
 
-  return null;
+  // Try both cookie names, preferring the secure variant
+  let cookieValues = getAllCookieValues(
+    cookieHeader,
+    SESSION_COOKIE_NAME_SECURE,
+  );
+  if (cookieValues.length === 0) {
+    cookieValues = getAllCookieValues(cookieHeader, SESSION_COOKIE_NAME_PLAIN);
+  }
+  const cookieVerified = tryVerifyAny(cookieValues);
+  return cookieVerified ? { ...cookieVerified, source: 'cookie' } : null;
 }
 
 /** Every verified session token carried by Cookie and Authorization headers. */
 export function getVerifiedSessionTokens(
   cookieHeader: string | undefined,
-  authorizationHeader?: string | undefined,
+  authorizationHeader: string | undefined,
 ): string[] {
   const tokens = new Set<string>();
   for (const name of [SESSION_COOKIE_NAME_SECURE, SESSION_COOKIE_NAME_PLAIN]) {
@@ -177,9 +175,10 @@ export const authMiddleware = async (c: any, next: any) => {
     must_change_password: session.must_change_password,
   } as AuthUser);
   c.set('sessionId', token);
+  c.set('sessionSource', source);
 
   // Transparently upgrade unsigned legacy cookie to HMAC-signed
-  if (legacy && source === 'cookie') {
+  if (legacy) {
     appendSessionCookies(c, token);
     logger.info(
       'Upgraded unsigned session cookie to HMAC-signed for user %s',

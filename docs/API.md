@@ -6,7 +6,8 @@
 ## 约定
 
 - API 默认前缀为 `/api`，WebSocket 为 `/ws`。
-- 除明确标记 Public 的接口外，均需要有效的 HappyClaw Cookie Session。
+- 除明确标记 Public 的接口外，均需要有效的 HappyClaw 会话：Cookie，或原生客户端的
+  `Authorization: Bearer`（见「认证」末尾）。
 - 资源接口还会执行 owner、角色、Permission、Host 执行权限等检查，见
   [ACL 权限矩阵](ACL-MATRIX.md)。
 - 其他用户的资源通常以 `404` 返回，避免泄漏资源是否存在。
@@ -145,14 +146,21 @@ unavailable_reason, two_factor_enabled }`，`unavailable_reason` 说明当前页
 会话 Cookie 在 HTTPS 下名为 `__Host-happyclaw_session`，HTTP 下名为
 `happyclaw_session`；每次下发会话都会同时让另一个名称过期。`POST /api/auth/logout`
 让两个名称都过期，并删除该请求在两个名称下及 `Authorization: Bearer` 中携带、且属于
-同一用户的全部会话；其他设备的会话不受影响。
+同一用户的全部会话；其他设备的会话不受影响。以 Bearer 认证的退出不改动 Cookie。
 
 原生客户端（iOS / macOS / Android）在调用 `/api/auth/setup`、`/api/auth/login`、
 `/api/auth/login/2fa`、`/api/auth/passkey/login` 或 `/api/auth/register` 时携带请求头
 `X-HappyClaw-Client: ios`（也接受 `native`、`macos`、`android`），响应体将附带
-HMAC 签名的 `session_token`（响应带 `Cache-Control: private, no-store`）。后续 HTTP
-请求和 `/ws` 握手可使用 `Authorization: Bearer <session_token>` 认证；Bearer 方式只
-接受有效签名的 token，不接受未签名的历史 token。
+HMAC 签名的 `session_token`（响应带 `Cache-Control: private, no-store`）。浏览器发出的请求
+一律不返回它，会话只在 HttpOnly Cookie 里：带 `Sec-Fetch-Site` 或 `Origin` 就视为浏览器
+（`/passkey/login` 本身要求 `Origin`，只看 `Sec-Fetch-Site`），原生客户端不要带这两个头。
+
+后续 HTTP 请求和 `/ws` 握手可使用 `Authorization: Bearer <session_token>` 认证；Bearer 方式只
+接受有效签名的 token，不接受未签名的历史 token。请求同时带 Bearer 和 Cookie 时，Bearer 签名有效
+就只用 Bearer（会话已结束时返回 401，不改用 Cookie），否则用 Cookie；HTTP、`/ws` 和访客 Guard
+用同一个判断。会话过期、吊销、停用账号、强制改密和登录限流与 Cookie 会话相同。以 Bearer 认证的
+改密码（`PUT /api/auth/password`，以及管理员用 `PATCH /api/admin/users/:id` 改自己的密码）在响应体
+返回替换后的 `session_token`，旧 token 随即失效，且不设置 Cookie。
 
 ## 访客账号
 
@@ -1779,7 +1787,7 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 
 ## WebSocket
 
-`/ws` 在 Upgrade 时校验 Cookie Session 和 Origin。
+`/ws` 在 Upgrade 时校验 Origin 和会话（Cookie 或 Bearer，规则与 HTTP 相同）。
 
 客户端主要操作：
 

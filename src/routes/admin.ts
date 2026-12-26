@@ -22,6 +22,7 @@ import {
 import {
   checkCurrentPassword,
   isUsernameConflictError,
+  replacedSessionResponse,
   toUserPublic,
 } from './auth.js';
 import type {
@@ -66,7 +67,6 @@ import {
   hashPassword,
   generateInviteCode,
   generateSessionToken,
-  sessionCookieHeaders,
   sessionExpiresAt,
 } from '../auth.js';
 import {
@@ -895,15 +895,7 @@ adminRoutes.patch(
 
         // When admin resets their own password, hand over the new session
         if (selfSession) {
-          return new Response(
-            JSON.stringify({ success: true, user: toUserPublic(updated) }),
-            {
-              status: 200,
-              headers: sessionCookieHeaders(c, selfSession.id, {
-                'Content-Type': 'application/json',
-              }),
-            },
-          );
+          return replacedSessionResponse(c, updated, selfSession.id);
         }
 
         return c.json({ success: true, user: toUserPublic(updated) });
