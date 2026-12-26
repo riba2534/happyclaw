@@ -83,14 +83,8 @@ function addClient(sessionId: string, userId: string, role = 'admin') {
   return client;
 }
 
-// Every broadcast carries the per-user resume sequence; the payload is what
-// these tests compare.
 const received = (client: ReturnType<typeof addClient>) =>
-  client.send.mock.calls.map(([raw]) => {
-    const { seq, ...message } = JSON.parse(raw);
-    expect(seq).toEqual(expect.any(Number));
-    return message;
-  });
+  client.send.mock.calls.map(([raw]) => JSON.parse(raw));
 
 describe('the notice that a turn trace is stored', () => {
   test('names the workspace chat, the message and the turn', () => {

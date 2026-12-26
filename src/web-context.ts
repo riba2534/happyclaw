@@ -40,6 +40,8 @@ export interface WsClientInfo {
   userId: string;
   role: UserRole;
   presence?: WsClientPresence;
+  /** Connected with `/ws?resume=1`: gets numbered frames (see ws-resume-buffer). */
+  resumable?: boolean;
 }
 
 export interface WebDeps {

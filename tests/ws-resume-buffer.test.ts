@@ -1,75 +1,112 @@
 /**
- * The resume handshake of the per-user WebSocket frame buffer: every
- * connection is answered with a ws_resume_ack that names the stream, and a
- * cursor that cannot be trusted is reported as a gap instead of being replayed.
+ * The per-user WebSocket frame buffer behind `/ws?resume=1`: what a resuming
+ * client gets back, that everything it does not get back is reported as a gap,
+ * and what the buffer may hold.
  */
 import { describe, expect, test } from 'vitest';
 
-import { WsResumeBuffer } from '../src/ws-resume-buffer.js';
+import {
+  WsResumeBuffer,
+  type BufferedWsFrame,
+  type WsResumeLimits,
+  type WsResumeRequest,
+} from '../src/ws-resume-buffer.js';
 
+const ABOUT = { adminOnly: false, scope: null };
+const FRESH: WsResumeRequest = { afterSeq: null, streamId: null };
+const all = () => true;
 const frame = (text: string) => ({ type: 'stream_event', text });
+const seqs = (frames: BufferedWsFrame[]) => frames.map((f) => f.seq);
 
-function bufferWith(count: number, userId = 'user-a'): WsResumeBuffer {
-  const buf = new WsResumeBuffer({ maxFramesPerUser: 16, frameTtlMs: 60_000 });
-  for (let i = 1; i <= count; i += 1) buf.record(userId, frame(`f${i}`), 1000);
-  return buf;
+/** A buffer whose `userId` has a stream with `count` frames recorded at 1000. */
+function bufferWith(
+  count: number,
+  limits: Partial<WsResumeLimits> = {},
+  userId = 'user-a',
+) {
+  const buf = new WsResumeBuffer({
+    maxFramesPerUser: 16,
+    ttlMs: 60_000,
+    ...limits,
+  });
+  const { streamId } = buf.resume(userId, FRESH, all, 1000).ack;
+  for (let i = 1; i <= count; i += 1) {
+    buf.record(userId, frame(`f${i}`), ABOUT, 1000);
+  }
+  return { buf, streamId };
 }
 
-describe('ws_resume_ack', () => {
-  test('is answered without a cursor, even before any frame exists', () => {
+describe('a stream', () => {
+  test('starts with the first resumable connection; before it nothing is kept', () => {
     const buf = new WsResumeBuffer();
-    const { frames, ack } = buf.resume(
-      'user-a',
-      { afterSeq: null, streamId: null },
-      1000,
+    expect(buf.record('user-a', frame('early'), ABOUT, 900)).toBe(
+      JSON.stringify(frame('early')),
     );
+    expect([...buf.userIds()]).toEqual([]);
+    expect(buf.bytes).toBe(0);
+
+    const { frames, ack } = buf.resume('user-a', FRESH, all, 1000);
     expect(frames).toEqual([]);
     expect(ack).toEqual({
       type: 'ws_resume_ack',
-      streamId: expect.any(String),
+      streamId: expect.stringMatching(/.+/),
       afterSeq: 0,
       latestSeq: 0,
       replayed: 0,
       gap: false,
     });
-    expect(ack.streamId.length).toBeGreaterThan(0);
+    expect([...buf.userIds()]).toEqual(['user-a']);
   });
 
-  test('reports the current position when the client sends no cursor', () => {
-    const buf = bufferWith(3);
-    const { ack } = buf.resume(
-      'user-a',
-      { afterSeq: null, streamId: null },
-      2000,
-    );
-    expect(ack).toMatchObject({
-      afterSeq: 3,
-      latestSeq: 3,
-      replayed: 0,
-      gap: false,
-    });
+  test('keeps its id across frames and connections, and is per user', () => {
+    const { buf, streamId } = bufferWith(1);
+    const again = buf.resume('user-a', FRESH, all, 2000);
+    const other = buf.resume('user-b', FRESH, all, 2000);
+    expect(again.ack).toMatchObject({ streamId, latestSeq: 1, gap: false });
+    expect(other.ack.streamId).not.toBe(streamId);
+    expect(other.ack.latestSeq).toBe(0);
   });
 
-  test('replays the missed frames of the same stream without a gap', () => {
-    const buf = bufferWith(3);
-    const { ack: first } = buf.resume(
-      'user-a',
-      { afterSeq: null, streamId: null },
-      2000,
-    );
-    buf.record('user-a', frame('f4'), 3000);
-    buf.record('user-a', frame('f5'), 3000);
+  test('ends, with its memory, once no client has been connected for the ttl', () => {
+    const { buf, streamId } = bufferWith(3);
+    buf.sweep(new Set(['user-a']), 100_000);
+    // Connected: the stream stays, its expired frames do not.
+    expect([...buf.userIds()]).toEqual(['user-a']);
+    expect(buf.bytes).toBe(0);
+
+    buf.record('user-a', frame('f4'), ABOUT, 110_000);
+    buf.sweep(new Set(), 160_000);
+    expect(buf.bytes).toBeGreaterThan(0);
+    buf.sweep(new Set(), 160_001);
+    expect([...buf.userIds()]).toEqual([]);
+    expect(buf.bytes).toBe(0);
 
     const { frames, ack } = buf.resume(
       'user-a',
-      { afterSeq: 3, streamId: first.streamId },
+      { afterSeq: 3, streamId },
+      all,
+      170_000,
+    );
+    expect(frames).toEqual([]);
+    expect(ack.streamId).not.toBe(streamId);
+    expect(ack).toMatchObject({ latestSeq: 0, gap: true });
+  });
+});
+
+describe('resuming', () => {
+  test('replays the missed frames of the same stream without a gap', () => {
+    const { buf, streamId } = bufferWith(5);
+    const { frames, ack } = buf.resume(
+      'user-a',
+      { afterSeq: 3, streamId },
+      all,
       4000,
     );
-    expect(frames.map((f) => f.seq)).toEqual([4, 5]);
-    expect(JSON.parse(frames[0]!.json)).toEqual({ ...frame('f4'), seq: 4 });
+    expect(seqs(frames)).toEqual([4, 5]);
+    expect(JSON.parse(frames[0].json)).toEqual({ ...frame('f4'), seq: 4 });
     expect(ack).toEqual({
       type: 'ws_resume_ack',
-      streamId: first.streamId,
+      streamId,
       afterSeq: 3,
       latestSeq: 5,
       replayed: 2,
@@ -77,252 +114,164 @@ describe('ws_resume_ack', () => {
     });
   });
 
-  test('a caught-up client gets an empty replay and no gap', () => {
-    const buf = bufferWith(3);
-    const { ack: first } = buf.resume(
-      'user-a',
-      { afterSeq: null, streamId: null },
-      2000,
-    );
+  test('a caught-up client gets nothing and no gap', () => {
+    const { buf, streamId } = bufferWith(3);
     const { frames, ack } = buf.resume(
       'user-a',
-      { afterSeq: 3, streamId: first.streamId },
+      { afterSeq: 3, streamId },
+      all,
       3000,
     );
     expect(frames).toEqual([]);
     expect(ack).toMatchObject({ latestSeq: 3, replayed: 0, gap: false });
   });
 
-  test('a cursor from another stream is a gap and replays nothing', () => {
-    const buf = bufferWith(5);
-    const { frames, ack } = buf.resume(
-      'user-a',
-      { afterSeq: 2, streamId: 'stream-of-an-earlier-process' },
-      2000,
-    );
-    expect(frames).toEqual([]);
-    expect(ack).toMatchObject({
-      afterSeq: 2,
-      latestSeq: 5,
-      replayed: 0,
-      gap: true,
-    });
-    expect(ack.streamId).not.toBe('stream-of-an-earlier-process');
-  });
-
-  test('a restarted server is a new stream: the old id reads as a gap', () => {
-    const before = bufferWith(4);
-    const { ack: old } = before.resume(
-      'user-a',
-      { afterSeq: null, streamId: null },
-      2000,
-    );
-    // The process restarts: a fresh buffer, a fresh counter.
-    const after = bufferWith(1);
-    const { frames, ack } = after.resume(
-      'user-a',
-      { afterSeq: 4, streamId: old.streamId },
-      3000,
-    );
-    expect(ack.streamId).not.toBe(old.streamId);
-    expect(frames).toEqual([]);
-    expect(ack).toMatchObject({ latestSeq: 1, replayed: 0, gap: true });
-  });
-
-  test('after restart when new latestSeq exceeds old cursor, mismatched streamId still reports gap and replays nothing', () => {
-    const before = bufferWith(4);
-    const { ack: old } = before.resume(
-      'user-a',
-      { afterSeq: null, streamId: null },
-      2000,
-    );
-    // Restarted process has already broadcast past the client's old cursor (8 > 4).
-    const after = bufferWith(8);
-    const { frames, ack } = after.resume(
-      'user-a',
-      { afterSeq: 4, streamId: old.streamId },
-      3000,
-    );
-    expect(ack.streamId).not.toBe(old.streamId);
-    expect(frames).toEqual([]);
-    expect(ack).toEqual({
-      type: 'ws_resume_ack',
-      streamId: ack.streamId,
-      afterSeq: 4,
-      latestSeq: 8,
-      replayed: 0,
-      gap: true,
-    });
-  });
-
-  test('after LRU user eviction and recreation with latestSeq > afterSeq, old streamId reports gap and replays nothing', () => {
-    const buf = new WsResumeBuffer({
-      maxFramesPerUser: 16,
-      frameTtlMs: 60_000,
-      maxUsers: 16,
-    });
-    for (let i = 1; i <= 4; i += 1) {
-      buf.record('user-a', frame(`old-${i}`), 1000);
-    }
-    const { ack: old } = buf.resume(
-      'user-a',
-      { afterSeq: null, streamId: null },
-      1500,
-    );
-    // Fill capacity with 16 more recent users so user-a is evicted as the least recently active.
-    for (let u = 1; u <= 16; u += 1) {
-      buf.record(`user-${u}`, frame('other'), 2000 + u);
-    }
-    // User-a's entry is recreated with a fresh counter and climbs past old cursor (8 > 4).
-    for (let i = 1; i <= 8; i += 1) {
-      buf.record('user-a', frame(`new-${i}`), 3000 + i);
-    }
-    const { frames, ack } = buf.resume(
-      'user-a',
-      { afterSeq: 4, streamId: old.streamId },
-      4000,
-    );
-    expect(ack.streamId).not.toBe(old.streamId);
-    expect(frames).toEqual([]);
-    expect(ack).toEqual({
-      type: 'ws_resume_ack',
-      streamId: ack.streamId,
-      afterSeq: 4,
-      latestSeq: 8,
-      replayed: 0,
-      gap: true,
-    });
-  });
-
-  test('a cursor ahead of the stream is a gap, with or without a stream id', () => {
-    const buf = bufferWith(2);
-    const { ack: current } = buf.resume(
-      'user-a',
-      { afterSeq: null, streamId: null },
-      2000,
-    );
-    for (const streamId of [current.streamId, null]) {
+  test('a cursor from another stream, or without one, is a gap', () => {
+    // As after a restart whose new count already passed the old cursor.
+    const { buf, streamId } = bufferWith(8);
+    for (const foreign of ['stream-of-an-earlier-process', null]) {
       const { frames, ack } = buf.resume(
         'user-a',
-        { afterSeq: 9, streamId },
-        3000,
+        { afterSeq: 4, streamId: foreign },
+        all,
+        2000,
       );
       expect(frames).toEqual([]);
-      expect(ack).toMatchObject({
-        afterSeq: 9,
-        latestSeq: 2,
+      expect(ack).toEqual({
+        type: 'ws_resume_ack',
+        streamId,
+        afterSeq: 4,
+        latestSeq: 8,
         replayed: 0,
         gap: true,
       });
     }
-    // Nothing recorded yet for this user, but the client claims to have seen frames.
-    const empty = new WsResumeBuffer();
-    expect(
-      empty.resume('user-a', { afterSeq: 1, streamId: null }, 1000).ack,
-    ).toMatchObject({ latestSeq: 0, gap: true });
   });
 
-  test('frames that fell out of the window are a gap; the rest are still replayed', () => {
-    const buf = bufferWith(20);
-    const { ack: current } = buf.resume(
-      'user-a',
-      { afterSeq: null, streamId: null },
-      2000,
-    );
+  test('a cursor ahead of the stream is a gap', () => {
+    const { buf, streamId } = bufferWith(2);
     const { frames, ack } = buf.resume(
       'user-a',
-      { afterSeq: 1, streamId: current.streamId },
+      { afterSeq: 9, streamId },
+      all,
+      3000,
+    );
+    expect(frames).toEqual([]);
+    expect(ack).toMatchObject({ afterSeq: 9, latestSeq: 2, gap: true });
+  });
+
+  test('frames beyond the count are a gap; the rest are still replayed', () => {
+    const { buf, streamId } = bufferWith(20);
+    const { frames, ack } = buf.resume(
+      'user-a',
+      { afterSeq: 1, streamId },
+      all,
       3000,
     );
     expect(ack).toMatchObject({ latestSeq: 20, replayed: 16, gap: true });
-    expect(frames[0]!.seq).toBe(5);
+    expect(frames[0].seq).toBe(5);
+    expect(
+      buf.resume('user-a', { afterSeq: 4, streamId }, all, 3000).ack,
+    ).toMatchObject({ replayed: 16, gap: false });
   });
 
-  test('the stream id stays put across frames and connections, and is per user', () => {
+  test('expired frames are a gap even when none is left', () => {
+    const { buf, streamId } = bufferWith(3);
+    const { frames, ack } = buf.resume(
+      'user-a',
+      { afterSeq: 1, streamId },
+      all,
+      61_001,
+    );
+    expect(frames).toEqual([]);
+    expect(ack).toMatchObject({ latestSeq: 3, gap: true });
+  });
+
+  test('an oversized frame is numbered, not kept, and a gap for cursors before it', () => {
+    const { buf, streamId } = bufferWith(1, { maxFrameBytes: 4096 });
+    const big = buf.record('user-a', frame('x'.repeat(5000)), ABOUT, 1200);
+    expect(JSON.parse(big).seq).toBe(2);
+    const resumeAt = (afterSeq: number) =>
+      buf.resume('user-a', { afterSeq, streamId }, all, 1300);
+    expect(resumeAt(1).ack).toMatchObject({ replayed: 0, gap: true });
+
+    buf.record('user-a', frame('small'), ABOUT, 1400);
+    expect(seqs(resumeAt(1).frames)).toEqual([3]);
+    expect(resumeAt(1).ack.gap).toBe(true);
+    expect(seqs(resumeAt(2).frames)).toEqual([3]);
+    expect(resumeAt(2).ack.gap).toBe(false);
+  });
+
+  test('a frame the user may no longer see is withheld and reported as a gap', () => {
+    const { buf, streamId } = bufferWith(1);
+    const about = (chatJid: string) => ({
+      adminOnly: false,
+      scope: { chatJid },
+    });
+    buf.record('user-a', frame('kept'), about('web:mine'), 1000);
+    buf.record('user-a', frame('revoked'), about('web:revoked'), 1000);
+    const visible = (f: BufferedWsFrame) => f.scope?.chatJid !== 'web:revoked';
+
+    const missedBoth = buf.resume(
+      'user-a',
+      { afterSeq: 1, streamId },
+      visible,
+      2000,
+    );
+    expect(seqs(missedBoth.frames)).toEqual([2]);
+    expect(missedBoth.ack).toMatchObject({ replayed: 1, gap: true });
+    // Nothing withheld is among what this client missed.
+    expect(
+      buf.resume('user-a', { afterSeq: 3, streamId }, visible, 2000).ack.gap,
+    ).toBe(false);
+  });
+});
+
+describe('memory limits', () => {
+  // Two bytes per UTF-16 unit, which is what a CJK string occupies.
+  const text = '汉'.repeat(500);
+  const size = JSON.stringify({ ...frame(text), seq: 1 }).length * 2;
+
+  test('one user is held to a byte limit, and what it drops is a gap', () => {
+    const { buf, streamId } = bufferWith(0, { maxBytesPerUser: size * 3 });
+    for (let i = 0; i < 9; i += 1) buf.record('user-a', frame(text), ABOUT);
+    expect(buf.bytes).toBe(size * 3);
+    const { frames, ack } = buf.resume(
+      'user-a',
+      { afterSeq: 2, streamId },
+      all,
+    );
+    expect(seqs(frames)).toEqual([7, 8, 9]);
+    expect(ack.gap).toBe(true);
+    expect(
+      buf.resume('user-a', { afterSeq: 6, streamId }, all).ack,
+    ).toMatchObject({ replayed: 3, gap: false });
+  });
+
+  test('all users together are held to a byte limit, oldest frames first', () => {
+    const { buf, streamId } = bufferWith(0, { maxTotalBytes: size * 4 });
+    const b = buf.resume('user-b', FRESH, all, 1000).ack.streamId;
+    buf.record('user-a', frame(text), ABOUT, 1000);
+    buf.record('user-b', frame(text), ABOUT, 1001);
+    for (let i = 0; i < 4; i += 1) {
+      buf.record('user-a', frame(text), ABOUT, 1002 + i);
+    }
+    expect(buf.bytes).toBe(size * 4);
+    // The two oldest went, one of each user, and both are told.
+    expect(
+      buf.resume('user-a', { afterSeq: 0, streamId }, all, 1010).ack,
+    ).toMatchObject({ latestSeq: 5, replayed: 4, gap: true });
+    expect(
+      buf.resume('user-b', { afterSeq: 0, streamId: b }, all, 1010).ack,
+    ).toMatchObject({ latestSeq: 1, replayed: 0, gap: true });
+  });
+
+  test('the default limits bound a user who only ever gets large frames', () => {
     const buf = new WsResumeBuffer();
-    const a1 = buf.resume('user-a', { afterSeq: null, streamId: null }, 1000);
-    buf.record('user-a', frame('f1'), 1500);
-    const a2 = buf.resume('user-a', { afterSeq: 0, streamId: null }, 2000);
-    const b = buf.resume('user-b', { afterSeq: null, streamId: null }, 2000);
-    expect(a2.ack.streamId).toBe(a1.ack.streamId);
-    expect(a2.ack).toMatchObject({ replayed: 1, gap: false });
-    expect(b.ack.streamId).not.toBe(a1.ack.streamId);
-    expect(b.ack.latestSeq).toBe(0);
-  });
-
-  test('a cleared user starts a new stream', () => {
-    const buf = bufferWith(3);
-    const before = buf.resume('user-a', { afterSeq: null, streamId: null });
-    buf.clearUser('user-a');
-    const after = buf.resume('user-a', {
-      afterSeq: 3,
-      streamId: before.ack.streamId,
-    });
-    expect(after.ack.streamId).not.toBe(before.ack.streamId);
-    expect(after.ack).toMatchObject({ latestSeq: 0, gap: true });
-  });
-
-  test('an oversized frame skipped from retention reports a gap for cursors before it', () => {
-    const buf = new WsResumeBuffer({
-      maxFramesPerUser: 16,
-      maxFrameBytes: 4096,
-      frameTtlMs: 60_000,
-    });
-    const f1 = buf.record('user-a', frame('small-1'), 1000);
-    const { ack: handshake } = buf.resume(
-      'user-a',
-      { afterSeq: null, streamId: null },
-      1100,
-    );
-    expect(f1.seq).toBe(1);
-
-    // Oversized frame gets seq=2 but is not retained in RAM.
-    const f2 = buf.record('user-a', frame('x'.repeat(5000)), 1200);
-    expect(f2.seq).toBe(2);
-
-    // Cursor before the skipped frame sees a gap even when no later frame exists.
-    const atSkip = buf.resume(
-      'user-a',
-      { afterSeq: 1, streamId: handshake.streamId },
-      1300,
-    );
-    expect(atSkip.frames).toEqual([]);
-    expect(atSkip.ack).toMatchObject({
-      afterSeq: 1,
-      latestSeq: 2,
-      replayed: 0,
-      gap: true,
-    });
-
-    // After another small frame (seq=3), cursor=1 still sees gap=true while
-    // cursor=2 (already past the skipped frame) replays seq=3 cleanly with gap=false.
-    const f3 = buf.record('user-a', frame('small-3'), 1400);
-    expect(f3.seq).toBe(3);
-
-    const beforeSkip = buf.resume(
-      'user-a',
-      { afterSeq: 1, streamId: handshake.streamId },
-      1500,
-    );
-    expect(beforeSkip.frames.map((f) => f.seq)).toEqual([3]);
-    expect(beforeSkip.ack).toMatchObject({
-      afterSeq: 1,
-      latestSeq: 3,
-      replayed: 1,
-      gap: true,
-    });
-
-    const pastSkip = buf.resume(
-      'user-a',
-      { afterSeq: 2, streamId: handshake.streamId },
-      1600,
-    );
-    expect(pastSkip.frames.map((f) => f.seq)).toEqual([3]);
-    expect(pastSkip.ack).toMatchObject({
-      afterSeq: 2,
-      latestSeq: 3,
-      replayed: 1,
-      gap: false,
-    });
+    buf.resume('user-a', FRESH, all);
+    const large = frame('汉'.repeat(40_000));
+    for (let i = 0; i < 256; i += 1) buf.record('user-a', large, ABOUT);
+    expect(buf.bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+    expect(buf.bytes).toBeGreaterThan(3 * 1024 * 1024);
   });
 });

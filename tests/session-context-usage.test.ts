@@ -187,12 +187,7 @@ function addClient(userId: string) {
 
 const pushed = (client: ReturnType<typeof addClient>) =>
   client.send.mock.calls
-    .map(([raw]) => {
-      // The per-user resume sequence is stamped on every broadcast.
-      const { seq, ...message } = JSON.parse(raw);
-      expect(seq).toEqual(expect.any(Number));
-      return message;
-    })
+    .map(([raw]) => JSON.parse(raw))
     .filter((message) => message.type === 'context_usage');
 
 describe('reading how full a context is', () => {

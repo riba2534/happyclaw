@@ -1089,9 +1089,7 @@ describe('receive-only WebSocket', () => {
 
     const types = (list: any[]) =>
       list
-        .filter(
-          (m) => m.type !== 'active_run_snapshot' && m.type !== 'ws_resume_ack',
-        )
+        .filter((m) => m.type !== 'active_run_snapshot')
         .map((m) => (m.type === 'stream_event' ? m.event.eventType : m.type))
         .sort();
     expect(types(owner.messages)).toEqual([

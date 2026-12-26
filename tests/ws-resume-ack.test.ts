@@ -1,8 +1,9 @@
 /**
- * The resume handshake on a real `/ws` connection: the server always answers
- * with one ws_resume_ack after any replayed frames, names its stream, and
- * reports a gap instead of replaying when the client's cursor belongs to
- * another stream or runs ahead of this one.
+ * WebSocket resume on real `/ws` connections. A client asks for it with
+ * `resume=1`: it is answered with one ws_resume_ack after any replayed frames,
+ * its frames are numbered, and a replay goes through today's permissions. A
+ * client that does not ask gets the connection it always had, and nothing is
+ * kept for it.
  */
 import fs from 'node:fs';
 import http from 'node:http';
@@ -10,7 +11,15 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 
-import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+  vi,
+} from 'vitest';
 import { WebSocket } from 'ws';
 
 vi.hoisted(() => {
@@ -36,8 +45,16 @@ const web = await import('../src/web.js');
 const db = await import('../src/db.js');
 const auth = await import('../src/auth.js');
 const { SESSION_COOKIE_NAME_PLAIN } = await import('../src/config.js');
+const { invalidateUserSessions } = await import('../src/web-context.js');
 
-const USER = 'resume-user';
+const OWNER = 'resume-owner';
+const NEXT_OWNER = 'resume-next-owner';
+const GUEST = 'resume-guest';
+const ADMIN = 'resume-admin';
+const TURNED_GUEST = 'resume-turned-guest';
+const WS = 'web:resume-ws';
+const OTHER_WS = 'web:resume-other';
+const HOST_WS = 'web:resume-host';
 
 function mintCookie(userId: string): string {
   const token = auth.generateSessionToken();
@@ -54,10 +71,22 @@ function mintCookie(userId: string): string {
   return `${SESSION_COOKIE_NAME_PLAIN}=${auth.signSessionToken(token)}`;
 }
 
+function workspace(jid: string, owner: string, executionMode = 'container') {
+  db.setRegisteredGroup(jid, {
+    name: jid,
+    folder: jid.slice(4),
+    added_at: '2026-12-01T00:00:00.000Z',
+    executionMode,
+    created_by: owner,
+    is_home: false,
+  } as Parameters<typeof db.setRegisteredGroup>[1]);
+}
+
 let server: http.Server;
 let wss: ReturnType<typeof web.attachWebSocketForTest>;
 let port = 0;
-let cookie = '';
+let heartbeat: () => void;
+const cookies: Record<string, string> = {};
 
 beforeAll(async () => {
   fs.mkdirSync(path.join(tmp, 'db'), { recursive: true });
@@ -65,22 +94,44 @@ beforeAll(async () => {
   process.env.HAPPYCLAW_SKIP_MIGRATION_BACKUP = '1';
   db.initDatabase();
   const now = new Date().toISOString();
-  db.createUser({
-    id: USER,
-    username: 'resume_user',
-    password_hash: 'x',
-    display_name: USER,
-    role: 'member',
-    status: 'active',
-    created_at: now,
-    updated_at: now,
-  });
-  cookie = mintCookie(USER);
+  for (const [id, role] of [
+    [OWNER, 'admin'],
+    [NEXT_OWNER, 'admin'],
+    [ADMIN, 'admin'],
+    [GUEST, 'guest'],
+    [TURNED_GUEST, 'guest'],
+  ] as const) {
+    db.createUser({
+      id,
+      username: id.replaceAll('-', '_'),
+      password_hash: 'x',
+      display_name: id,
+      role,
+      status: 'active',
+      created_at: now,
+      updated_at: now,
+      guest_owner_id:
+        role !== 'guest' ? null : id === GUEST ? OWNER : NEXT_OWNER,
+    });
+    cookies[id] = mintCookie(id);
+  }
 
   server = http.createServer();
+  const intervals = vi.spyOn(globalThis, 'setInterval');
   wss = web.attachWebSocketForTest(server);
+  heartbeat = intervals.mock.calls[0][0] as () => void;
+  intervals.mockRestore();
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   port = (server.address() as AddressInfo).port;
+});
+
+beforeEach(() => {
+  workspace(WS, OWNER);
+  workspace(OTHER_WS, OWNER);
+  workspace(HOST_WS, ADMIN, 'host');
+  db.replaceGuestWorkspaceGrants(GUEST, OWNER, [WS, OTHER_WS]);
+  // Every test starts without streams: nobody has been connected for an hour.
+  web.sweepWsResumeBuffer(Date.now() + 60 * 60_000);
 });
 
 afterAll(async () => {
@@ -90,44 +141,144 @@ afterAll(async () => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-/** Connect and collect every frame up to and including the first ws_resume_ack. */
-function connect(query = ''): Promise<{ frames: any[]; ack: any }> {
+interface Client {
+  frames: any[];
+  extensions: string;
+  /** Resolves with the frames once everything sent so far has arrived. */
+  settled: () => Promise<any[]>;
+  close: () => Promise<void>;
+}
+
+function connect(userId: string, query = ''): Promise<Client> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws${query}`, {
-      headers: { cookie },
+      headers: { cookie: cookies[userId] },
     });
     const frames: any[] = [];
-    const timer = setTimeout(() => {
-      ws.terminate();
-      reject(new Error('no ws_resume_ack within 2s'));
-    }, 2000);
-    ws.on('message', (data) => {
-      const message = JSON.parse(data.toString());
-      if (message.type !== 'ws_resume_ack') {
-        frames.push(message);
-        return;
-      }
-      clearTimeout(timer);
-      ws.close();
-      resolve({ frames, ack: message });
+    let extensions = '';
+    ws.once('upgrade', (res) => {
+      extensions = String(res.headers['sec-websocket-extensions'] ?? '');
     });
+    ws.on('message', (data) => frames.push(JSON.parse(data.toString())));
     ws.once('unexpected-response', (_req, res) =>
       reject(new Error(`upgrade rejected ${res.statusCode}`)),
     );
     ws.once('error', reject);
+    ws.once('open', () =>
+      resolve({
+        frames,
+        extensions,
+        settled: async () => {
+          // Frames arrive in order, so a protocol pong follows them all.
+          await new Promise<void>((done) => {
+            ws.once('pong', () => done());
+            ws.ping();
+          });
+          return frames;
+        },
+        close: () =>
+          new Promise<void>((done) => {
+            ws.once('close', () => done());
+            ws.close();
+          }),
+      }),
+    );
   });
 }
 
-const statusFrame = (n: number) => ({
-  status: 'connecting' as const,
-  error: `n${n}`,
-});
-const replayed = (frames: any[]) =>
-  frames.filter((f) => f.type === 'whatsapp_status').map((f) => f.seq);
+/** Connect asking to resume; what was replayed, and the one ack after it. */
+async function resume(
+  userId: string,
+  cursor?: { afterSeq: number | string; streamId?: string },
+): Promise<{ replayed: any[]; ack: any; client: Client }> {
+  const client = await connect(
+    userId,
+    `?${new URLSearchParams({
+      resume: '1',
+      ...(cursor
+        ? {
+            afterSeq: String(cursor.afterSeq),
+            ...(cursor.streamId ? { streamId: cursor.streamId } : {}),
+          }
+        : {}),
+    })}`,
+  );
+  const frames = await client.settled();
+  const acks = frames.filter((f) => f.type === 'ws_resume_ack');
+  expect(acks).toHaveLength(1);
+  expect(frames.at(-1)).toBe(acks[0]);
+  return {
+    replayed: frames.slice(0, -1),
+    ack: acks[0],
+    client,
+  };
+}
 
-describe('ws_resume_ack on connect', () => {
-  test('is sent even before the server has broadcast anything', async () => {
-    const { ack } = await connect();
+/** Start `userId`'s stream and leave, as a phone that lost its socket. */
+async function startStream(userId: string): Promise<string> {
+  const { ack, client } = await resume(userId);
+  await client.close();
+  return ack.streamId;
+}
+
+const status = (userId: string, n: number) =>
+  web.broadcastWhatsAppStatus(userId, 'account-a', {
+    status: 'connecting',
+    error: `n${n}`,
+  });
+
+let messageCount = 0;
+const message = (jid: string, content: string) => {
+  messageCount += 1;
+  web.broadcastNewMessage(`${jid}#agent:s1`, {
+    id: `m-${messageCount}`,
+    chat_jid: `${jid}#agent:s1`,
+    sender: 'happyclaw-agent',
+    sender_name: 'HappyClaw',
+    content,
+    timestamp: new Date().toISOString(),
+    is_from_me: true,
+    token_usage: '{"costUSD":1}',
+  });
+};
+const contents = (frames: any[]) =>
+  frames.filter((f) => f.type === 'new_message').map((f) => f.message.content);
+
+describe('a client that does not ask to resume', () => {
+  test('gets the same bytes as before: no ack, no seq, no compression', async () => {
+    const plain = await connect(OWNER);
+    const resumable = await resume(OWNER);
+    message(WS, 'x'.repeat(2000));
+    const frames = await plain.settled();
+    await resumable.client.settled();
+    await Promise.all([plain.close(), resumable.client.close()]);
+
+    expect(plain.extensions).toBe('');
+    expect(frames.map((f) => f.type)).toEqual(['new_message']);
+    expect(frames[0]).not.toHaveProperty('seq');
+    // The other socket of the same user, which asked, got it numbered.
+    const { seq, ...payload } = resumable.client.frames.at(-1);
+    expect(seq).toBe(1);
+    expect(payload).toEqual(frames[0]);
+  });
+
+  test('has nothing kept for it, connected or not', async () => {
+    const plain = await connect(OWNER);
+    for (let n = 0; n < 5; n += 1) status(OWNER, n);
+    await plain.close();
+    status(OWNER, 5);
+    // A stream started now has numbered nothing yet.
+    const { ack, client } = await resume(OWNER);
+    await client.close();
+    expect(ack).toMatchObject({ latestSeq: 0, replayed: 0, gap: false });
+  });
+});
+
+describe('ws_resume_ack', () => {
+  test('answers a first connection with the position to continue from', async () => {
+    const { ack, replayed, client } = await resume(OWNER);
+    await client.close();
+    expect(replayed).toEqual([]);
     expect(ack).toEqual({
       type: 'ws_resume_ack',
       streamId: expect.any(String),
@@ -138,115 +289,254 @@ describe('ws_resume_ack on connect', () => {
     });
   });
 
-  test('replays missed frames of the same stream, then acks without a gap', async () => {
-    const { ack: first } = await connect();
-    // Frames broadcast while the client is away land in its buffer.
-    for (let n = 1; n <= 3; n += 1) {
-      web.broadcastWhatsAppStatus(USER, 'account-a', statusFrame(n));
-    }
-    const { frames, ack } = await connect(
-      `?afterSeq=${first.latestSeq + 1}&streamId=${encodeURIComponent(first.streamId)}`,
-    );
-    const latest = first.latestSeq + 3;
-    expect(replayed(frames)).toEqual([latest - 1, latest]);
+  test('follows the frames missed since the cursor', async () => {
+    const streamId = await startStream(OWNER);
+    for (let n = 1; n <= 3; n += 1) status(OWNER, n);
+    const { replayed, ack, client } = await resume(OWNER, {
+      afterSeq: 1,
+      streamId,
+    });
+    expect(replayed.map((f) => [f.seq, f.error])).toEqual([
+      [2, 'n2'],
+      [3, 'n3'],
+    ]);
     expect(ack).toEqual({
       type: 'ws_resume_ack',
-      streamId: first.streamId,
-      afterSeq: first.latestSeq + 1,
-      latestSeq: latest,
+      streamId,
+      afterSeq: 1,
+      latestSeq: 3,
       replayed: 2,
       gap: false,
     });
-  });
-
-  test('a stream id from another process is a gap and nothing is replayed', async () => {
-    web.broadcastWhatsAppStatus(USER, 'account-a', statusFrame(9));
-    const { frames, ack } = await connect(
-      '?afterSeq=1&streamId=from-before-the-restart',
-    );
-    expect(replayed(frames)).toEqual([]);
-    expect(ack).toMatchObject({ afterSeq: 1, replayed: 0, gap: true });
-    expect(ack.streamId).not.toBe('from-before-the-restart');
-  });
-
-  test('a cursor ahead of the stream is a gap', async () => {
-    const { ack: current } = await connect();
-    const ahead = current.latestSeq + 50;
-    const { frames, ack } = await connect(
-      `?afterSeq=${ahead}&streamId=${encodeURIComponent(current.streamId)}`,
-    );
-    expect(replayed(frames)).toEqual([]);
-    expect(ack).toMatchObject({
-      streamId: current.streamId,
-      afterSeq: ahead,
-      latestSeq: current.latestSeq,
-      replayed: 0,
-      gap: true,
+    // Live frames go on in the same count.
+    status(OWNER, 4);
+    expect((await client.settled()).at(-1)).toMatchObject({
+      seq: 4,
+      error: 'n4',
     });
+    await client.close();
   });
 
-  test('an old client without a stream id still resumes by seq', async () => {
-    const { ack: current } = await connect();
-    web.broadcastWhatsAppStatus(USER, 'account-a', statusFrame(10));
-    const { frames, ack } = await connect(`?afterSeq=${current.latestSeq}`);
-    expect(replayed(frames)).toEqual([current.latestSeq + 1]);
-    expect(ack).toMatchObject({
-      streamId: current.streamId,
-      latestSeq: current.latestSeq + 1,
-      replayed: 1,
-      gap: false,
-    });
+  test('a cursor alone asks to resume too; one that cannot be trusted is a gap', async () => {
+    const streamId = await startStream(OWNER);
+    status(OWNER, 1);
+    for (const cursor of [
+      { afterSeq: 0 },
+      { afterSeq: 0, streamId: 'from-before-the-restart' },
+      { afterSeq: 50, streamId },
+      { afterSeq: 'abc', streamId },
+    ]) {
+      const { ack, client } = await resume(OWNER, cursor);
+      await client.close();
+      expect(ack).toMatchObject({ streamId, latestSeq: 1, gap: true });
+    }
+    const bare = await connect(OWNER, `?afterSeq=0&streamId=${streamId}`);
+    const frames = await bare.settled();
+    await bare.close();
+    expect(frames.map((f) => f.type)).toEqual([
+      'whatsapp_status',
+      'ws_resume_ack',
+    ]);
+    expect(frames[1].gap).toBe(false);
+  });
+
+  test('two sockets of one user get one frame under one seq', async () => {
+    const a = (await resume(OWNER)).client;
+    const b = (await resume(OWNER)).client;
+    status(OWNER, 1);
+    const last = [(await a.settled()).at(-1), (await b.settled()).at(-1)];
+    await Promise.all([a.close(), b.close()]);
+    expect(last[0]).toMatchObject({ type: 'whatsapp_status', seq: 1 });
+    expect(last[1]).toEqual(last[0]);
+  });
+
+  test('negotiates compression without context takeover', async () => {
+    const { client } = await resume(OWNER);
+    await client.close();
+    expect(client.extensions).toContain('permessage-deflate');
+    expect(client.extensions).toContain('server_no_context_takeover');
+    expect(client.extensions).toContain('client_no_context_takeover');
+  });
+
+  test('the stream outlives a short absence, not a long one', async () => {
+    const streamId = await startStream(OWNER);
+    web.sweepWsResumeBuffer(Date.now() + 60_000);
+    const back = await resume(OWNER, { afterSeq: 0, streamId });
+    expect(back.ack).toMatchObject({ streamId, gap: false });
+    // Connected all the time: it stays however long that is.
+    web.sweepWsResumeBuffer(Date.now() + 60 * 60_000);
+    await back.client.close();
+    const again = await resume(OWNER, { afterSeq: 0, streamId });
+    expect(again.ack.streamId).toBe(streamId);
+    await again.client.close();
+    web.sweepWsResumeBuffer(Date.now() + 3 * 60 * 60_000);
+    const late = await resume(OWNER, { afterSeq: 0, streamId });
+    await late.client.close();
+    expect(late.ack.gap).toBe(true);
+    expect(late.ack.streamId).not.toBe(streamId);
   });
 });
 
-describe('live delivery stamping', () => {
-  /** Open a socket and resolve once its ws_resume_ack arrived. */
-  function open(): Promise<{
-    ws: WebSocket;
-    frames: any[];
-    extensions: string;
-  }> {
-    return new Promise((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
-        headers: { cookie },
-      });
-      const frames: any[] = [];
-      let extensions = '';
-      ws.once('upgrade', (res) => {
-        extensions = String(res.headers['sec-websocket-extensions'] ?? '');
-      });
-      ws.on('message', (data) => {
-        const message = JSON.parse(data.toString());
-        if (message.type === 'ws_resume_ack') {
-          resolve({ ws, frames, extensions });
-          return;
-        }
-        frames.push(message);
-      });
-      ws.once('error', reject);
-    });
+test('the heartbeat releases what nobody came back for', async () => {
+  const streamId = await startStream(OWNER);
+  status(OWNER, 1);
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6 * 60_000 });
+  try {
+    heartbeat();
+  } finally {
+    vi.useRealTimers();
   }
+  const { ack, client } = await resume(OWNER, { afterSeq: 1, streamId });
+  await client.close();
+  expect(ack.streamId).not.toBe(streamId);
+  expect(ack).toMatchObject({ latestSeq: 0, gap: true });
+});
 
-  test('negotiates permessage-deflate without context takeover', async () => {
-    const { ws, extensions } = await open();
-    ws.close();
-    expect(extensions).toContain('permessage-deflate');
-    expect(extensions).toContain('server_no_context_takeover');
-    expect(extensions).toContain('client_no_context_takeover');
+describe('a replay goes through the permissions of now', () => {
+  test('a guest whose grant was withdrawn gets none of that workspace', async () => {
+    const streamId = await startStream(GUEST);
+    message(WS, 'withdrawn');
+    message(OTHER_WS, 'still granted');
+    const before = await resume(GUEST, { afterSeq: 0, streamId });
+    await before.client.close();
+    expect(contents(before.replayed)).toEqual(['withdrawn', 'still granted']);
+    expect(before.ack.gap).toBe(false);
+
+    db.replaceGuestWorkspaceGrants(GUEST, OWNER, [OTHER_WS]);
+    const after = await resume(GUEST, { afterSeq: 0, streamId });
+    await after.client.close();
+    expect(contents(after.replayed)).toEqual(['still granted']);
+    expect(after.ack).toMatchObject({ replayed: 1, gap: true });
   });
 
-  test('two sockets of one user receive one frame with the same seq', async () => {
-    const a = await open();
-    const b = await open();
-    web.broadcastWhatsAppStatus(USER, 'account-a', statusFrame(20));
-    await new Promise((r) => setTimeout(r, 100));
-    a.ws.close();
-    b.ws.close();
-    const seqA = replayed(a.frames);
-    const seqB = replayed(b.frames);
-    expect(seqA).toHaveLength(1);
-    expect(seqB).toEqual(seqA);
-    const { ack } = await connect();
-    expect(ack.latestSeq).toBe(seqA[0]);
+  test('a workspace that changed hands is replayed to neither its old owner nor their guest', async () => {
+    const owner = await startStream(OWNER);
+    const guest = await startStream(GUEST);
+    message(WS, 'before the transfer');
+    web.broadcastRunnerState(`${WS}#agent:s1`, 'running');
+    web.broadcastGroupCreated(WS, 'resume-ws', 'Resume', OWNER);
+    status(OWNER, 1);
+    workspace(WS, NEXT_OWNER);
+    for (const [user, streamId, kept] of [
+      [OWNER, owner, ['whatsapp_status']],
+      [GUEST, guest, []],
+    ] as const) {
+      const { replayed, ack, client } = await resume(user, {
+        afterSeq: 0,
+        streamId,
+      });
+      await client.close();
+      expect(replayed.map((f) => f.type)).toEqual(kept);
+      expect(ack.gap).toBe(true);
+    }
+  });
+
+  test('a demoted admin does not get the frames of a Host workspace', async () => {
+    const streamId = await startStream(ADMIN);
+    message(HOST_WS, 'on the host');
+    web.broadcastDockerPullLog('layer 1');
+    const before = await resume(ADMIN, { afterSeq: 0, streamId });
+    await before.client.close();
+    expect(before.replayed.map((f) => f.type)).toEqual([
+      'new_message',
+      'docker_pull_log',
+    ]);
+
+    db.updateUserFields(ADMIN, { role: 'member' });
+    invalidateUserSessions(ADMIN);
+    try {
+      const after = await resume(ADMIN, { afterSeq: 0, streamId });
+      await after.client.close();
+      expect(after.replayed).toEqual([]);
+      expect(after.ack).toMatchObject({ latestSeq: 2, gap: true });
+    } finally {
+      db.updateUserFields(ADMIN, { role: 'admin' });
+      invalidateUserSessions(ADMIN);
+    }
+  });
+
+  test('a disabled account, or the guest of one, cannot reconnect at all', async () => {
+    const owner = await startStream(OWNER);
+    const guest = await startStream(GUEST);
+    message(WS, 'before');
+    db.updateUserFields(OWNER, { status: 'disabled' });
+    invalidateUserSessions(OWNER);
+    try {
+      await expect(
+        resume(OWNER, { afterSeq: 0, streamId: owner }),
+      ).rejects.toThrow('upgrade rejected 401');
+      await expect(
+        resume(GUEST, { afterSeq: 0, streamId: guest }),
+      ).rejects.toThrow('upgrade rejected 401');
+    } finally {
+      db.updateUserFields(OWNER, { status: 'active' });
+      invalidateUserSessions(OWNER);
+    }
+  });
+
+  test('a guest is replayed what a guest sees live, the owner what an owner does', async () => {
+    const owner = await startStream(OWNER);
+    const guest = await startStream(GUEST);
+    message(WS, 'with usage');
+    web.broadcastStreamEvent(
+      WS,
+      { eventType: 'usage', usage: { costUSD: 1 } } as any,
+      's1',
+    );
+    await web.broadcastContextUsage('resume-ws', 's1', {
+      tokens: 5,
+    } as any);
+    web.broadcastWorkItemEvent({
+      type: 'work_item_updated',
+      workspaceJid: WS,
+      item: { id: 'w1' },
+    } as any);
+    web.broadcastAutomationEvent({
+      type: 'automation_run_updated',
+      ownerId: OWNER,
+      workspaceJid: WS,
+      automationId: 'a1',
+      run: { id: 'r1', preCheck: { stdout: 'secret', stderr: 'secret' } },
+    } as any);
+
+    const asOwner = await resume(OWNER, { afterSeq: 0, streamId: owner });
+    const asGuest = await resume(GUEST, { afterSeq: 0, streamId: guest });
+    await Promise.all([asOwner.client.close(), asGuest.client.close()]);
+    expect(asOwner.ack.gap).toBe(false);
+    expect(asGuest.ack.gap).toBe(false);
+
+    const types = (frames: any[]) => frames.map((f) => f.type);
+    expect(types(asOwner.replayed)).toEqual(
+      expect.arrayContaining(['context_usage', 'work_item_updated']),
+    );
+    expect(types(asGuest.replayed)).toEqual([
+      'new_message',
+      'automation_run_updated',
+    ]);
+    expect(asOwner.replayed[0].message.token_usage).toBeDefined();
+    expect(asGuest.replayed[0].message).not.toHaveProperty('token_usage');
+    expect(JSON.stringify(asGuest.replayed)).not.toContain('secret');
+  });
+
+  test('the owner copy of a frame is not replayed to someone who is a guest now', async () => {
+    db.updateUserFields(TURNED_GUEST, { role: 'member' });
+    workspace(WS, TURNED_GUEST);
+    const streamId = await startStream(TURNED_GUEST);
+    message(WS, 'with usage');
+    web.broadcastRunnerState(`${WS}#agent:s1`, 'running');
+
+    // The workspace goes to someone who lets its former owner watch.
+    workspace(WS, NEXT_OWNER);
+    db.updateUserFields(TURNED_GUEST, { role: 'guest' });
+    invalidateUserSessions(TURNED_GUEST);
+    db.replaceGuestWorkspaceGrants(TURNED_GUEST, NEXT_OWNER, [WS]);
+    const { replayed, ack, client } = await resume(TURNED_GUEST, {
+      afterSeq: 0,
+      streamId,
+    });
+    await client.close();
+    // Not the message with its usage; the frame both kinds get is fine.
+    expect(replayed.map((f) => f.type)).toEqual(['runner_state']);
+    expect(ack.gap).toBe(true);
   });
 });

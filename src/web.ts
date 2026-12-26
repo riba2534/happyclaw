@@ -174,7 +174,12 @@ import {
   createWebSocketHeartbeat,
   startWebSocketHeartbeat,
 } from './ws-heartbeat.js';
-import { WsResumeBuffer, type WsResumeRequest } from './ws-resume-buffer.js';
+import {
+  WsResumeBuffer,
+  type BufferedWsFrame,
+  type WsFrameScope,
+  type WsResumeRequest,
+} from './ws-resume-buffer.js';
 import { recordRunContextSnapshot } from './run-context-snapshot.js';
 import {
   appendTraceEvent,
@@ -1437,8 +1442,8 @@ function setupWebSocket(server: any): WebSocketServer {
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: 8 * 1024 * 1024,
-    // Compress frames >= 1 KiB (long assistant replies, thinking streams, snapshots)
-    // while leaving tiny delta/control frames uncompressed for minimal CPU overhead.
+    // Only negotiated for a resumable client (see the upgrade handler). Small
+    // delta and control frames are not worth compressing.
     perMessageDeflate: {
       threshold: 1024,
       zlibDeflateOptions: { level: 1 },
@@ -1470,12 +1475,17 @@ function setupWebSocket(server: any): WebSocketServer {
         'WebSocket heartbeat timeout, terminated dead connections',
       );
     }
+    sweepWsResumeBuffer();
   });
 
   server.on('upgrade', (request: any, socket: any, head: any) => {
     let pathname: string;
+    let searchParams: URLSearchParams;
     try {
-      ({ pathname } = new URL(request.url, `http://${request.headers.host}`));
+      ({ pathname, searchParams } = new URL(
+        request.url,
+        `http://${request.headers.host}`,
+      ));
     } catch {
       socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       socket.destroy();
@@ -1594,6 +1604,12 @@ function setupWebSocket(server: any): WebSocketServer {
       return;
     }
     request.__happyclawSessionId = token;
+    request.__happyclawResume = parseWsResumeRequest(searchParams);
+    // A client that does not ask to resume gets the plain connection it always
+    // had: browsers offer compression on every socket.
+    if (!request.__happyclawResume) {
+      delete request.headers['sec-websocket-extensions'];
+    }
 
     wss.handleUpgrade(request, socket, head, (ws) => {
       wss.emit('connection', ws, request);
@@ -1602,6 +1618,8 @@ function setupWebSocket(server: any): WebSocketServer {
 
   wss.on('connection', (ws, request: any) => {
     const sessionId = request?.__happyclawSessionId as string | undefined;
+    const resumeRequest = (request?.__happyclawResume ??
+      null) as WsResumeRequest | null;
     logger.info('WebSocket client connected');
     // 心跳状态：浏览器由协议栈自动回 pong，前端无需改动。
     heartbeat.track(ws);
@@ -1612,6 +1630,7 @@ function setupWebSocket(server: any): WebSocketServer {
       sessionId: sessionId || '',
       userId: connSession?.user_id || '',
       role: (connSession?.role || 'member') as UserRole,
+      ...(resumeRequest ? { resumable: true } : {}),
     });
 
     // Push an authoritative logical-run snapshot on every connection. A warm
@@ -1680,25 +1699,18 @@ function setupWebSocket(server: any): WebSocketServer {
       }
     }
 
-    // Resumable stream handshake. Every connection gets exactly one
-    // ws_resume_ack (after any replayed frames) so a client can tell "nothing
-    // new" from "the server lost its buffer": `/ws?afterSeq=N&streamId=S`
-    // replays this user's frames after N when S is still the current stream;
-    // a different stream or a cursor ahead of it is reported as a gap.
-    if (connSession) {
-      const resume = wsResumeBuffer.resume(
+    // Resume handshake, for a client that asked for it: what it missed, then
+    // exactly one ws_resume_ack. All in this tick, so no live frame comes
+    // in between.
+    if (connSession && resumeRequest) {
+      const { frames, ack } = wsResumeBuffer.resume(
         connSession.user_id,
-        parseWsResumeRequest(request),
+        resumeRequest,
+        replayFilterFor(connSession.user_id),
       );
-      for (const frame of resume.frames) {
-        try {
-          ws.send(frame.json);
-        } catch {
-          break;
-        }
-      }
       try {
-        ws.send(JSON.stringify(resume.ack satisfies WsMessageOut));
+        for (const frame of frames) ws.send(frame.json);
+        ws.send(JSON.stringify(ack satisfies WsMessageOut));
       } catch {
         /* client not ready */
       }
@@ -2381,32 +2393,82 @@ export function isWsClientBackedUp(client: {
 /** Drops a client only after it stays over the limit for 10s / 3 checks. */
 const wsBackpressure = createBackpressureTracker();
 
-/** Per-user resumable frame buffer behind `?afterSeq=N&streamId=S`. */
+/** What resumable clients may have missed; empty while there are none. */
 const wsResumeBuffer = new WsResumeBuffer();
 
-/** Read the resume cursor (`afterSeq`) and stream identity (`streamId`) from `/ws?...`. */
-function parseWsResumeRequest(request: {
-  url?: string;
-  headers?: { host?: string };
-}): WsResumeRequest {
-  let params: URLSearchParams;
-  try {
-    params = new URL(
-      request.url || '/ws',
-      `http://${request.headers?.host || 'localhost'}`,
-    ).searchParams;
-  } catch {
-    return { afterSeq: null, streamId: null };
-  }
-  let afterSeq: number | null = null;
+/**
+ * Read `resume=1`, `afterSeq` and `streamId` from `/ws?...`; null for a client
+ * that does not ask to resume.
+ */
+function parseWsResumeRequest(params: URLSearchParams): WsResumeRequest | null {
   const rawSeq = params.get('afterSeq');
-  if (rawSeq && /^\d+$/.test(rawSeq)) {
-    const parsed = Number(rawSeq);
-    if (Number.isSafeInteger(parsed)) afterSeq = parsed;
+  if (params.get('resume') !== '1' && rawSeq === null) return null;
+  return {
+    // An unreadable cursor is still a cursor: -1 is before every frame and
+    // belongs to no stream, so it is answered with a gap.
+    afterSeq:
+      rawSeq === null ? null : /^\d{1,15}$/.test(rawSeq) ? Number(rawSeq) : -1,
+    streamId: params.get('streamId'),
+  };
+}
+
+/** Release the resume streams nobody is connected to, and expired frames. */
+export function sweepWsResumeBuffer(now: number = Date.now()): void {
+  const connected = new Set<string>();
+  for (const client of wsClients.values()) {
+    if (client.resumable) connected.add(client.userId);
   }
-  // Only compared for equality, never stored: any unknown value reads as a
-  // different stream.
-  return { afterSeq, streamId: params.get('streamId') || null };
+  wsResumeBuffer.sweep(connected, now);
+}
+
+/** The delivery rule of a broadcast (see safeBroadcast) for one user. */
+function receivesBroadcast(
+  user: { id: string; role: UserRole },
+  adminOnly: boolean,
+  allowedUserIds: Set<string> | null | undefined,
+): boolean {
+  // Host-mode workspace events are admin-only, except for a guest whose
+  // active grant on this workspace already put it in allowedUserIds.
+  if (
+    adminOnly &&
+    user.role !== 'admin' &&
+    !(user.role === 'guest' && allowedUserIds?.has(user.id))
+  ) {
+    return false;
+  }
+  // Group isolation: only the workspace owner can see this group's events.
+  // allowedUserIds === null means ownership unresolvable → default-deny EVERYONE
+  // (including admin). 故意这样：解析失败时宁可不广播也不要意外泄漏。
+  return allowedUserIds === undefined || !!allowedUserIds?.has(user.id);
+}
+
+/**
+ * Whether a buffered frame may be replayed to this user now: the rule of a
+ * live broadcast, against today's role, ownership and guest grants. A frame
+ * sent before a grant was withdrawn, a workspace changed hands or an admin was
+ * demoted does not come back.
+ */
+function replayFilterFor(userId: string): (frame: BufferedWsFrame) => boolean {
+  const role = getUserById(userId)?.role;
+  const byScope = new Map<string, boolean>();
+  return ({ adminOnly, scope }) => {
+    if (!role) return false;
+    const user = { id: userId, role };
+    if (!scope) return receivesBroadcast(user, adminOnly, undefined);
+    const key = `${scope.chatJid} ${!!scope.ownerOnly} ${adminOnly}`;
+    let allowed = byScope.get(key);
+    if (allowed === undefined) {
+      allowed = receivesBroadcast(
+        user,
+        adminOnly || isHostGroupJid(stripVirtualJidSuffix(scope.chatJid)),
+        getGroupAllowedUserIds(scope.chatJid, {
+          includeGuests: !scope.ownerOnly,
+        }),
+      );
+      byScope.set(key, allowed);
+    }
+    return allowed;
+  };
 }
 
 /**
@@ -2426,36 +2488,30 @@ function parseWsResumeRequest(request: {
  *     管理员意外看到本不该看的群组事件。注意先前文档说"only admin can see"
  *     与代码不一致，代码 default-deny 更安全所以保留代码、对齐注释。
  *   - Set<string>: only these workspace owners
+ * @param scope - The workspace chat the message shows up in (null: none), from
+ *   which a replay to a resuming client works out again who may see it
  */
 function safeBroadcast(
   msg: WsMessageOut,
-  adminOnly = false,
-  allowedUserIds?: Set<string> | null,
+  adminOnly: boolean,
+  allowedUserIds: Set<string> | null | undefined,
+  scope: WsFrameScope | null,
 ): void {
-  // Stamp a per-user monotonic `seq` into the resume ring buffer for every
-  // user that will receive this frame — also while disconnected, so a mobile
-  // client reconnecting with `?afterSeq=N` recovers it. A seq is only ever
-  // stamped for a user the frame is delivered to: the client treats any skipped
-  // seq as a gap and resyncs. One seq per user, however many sockets it has.
-  const recordObj = msg as unknown as Record<string, unknown>;
-  const perUserData = new Map<string, string>();
-  const stampFor = (userId: string): string => {
-    let json = perUserData.get(userId);
-    if (json === undefined) {
-      json = wsResumeBuffer.record(userId, recordObj).json;
-      perUserData.set(userId, json);
-    }
-    return json;
-  };
-  if (allowedUserIds && allowedUserIds.size > 0) {
-    for (const userId of allowedUserIds) {
-      // Admin-only frames reach admins and the guests granted this workspace
-      // (they are in allowedUserIds); the same rule as the live filter below.
-      if (adminOnly) {
-        const role = getUserById(userId)?.role;
-        if (role !== 'admin' && role !== 'guest') continue;
-      }
-      stampFor(userId);
+  const data = JSON.stringify(msg);
+  // Users with a resume stream get the frame numbered, connected or not; one
+  // seq per user, however many sockets they have. Only a frame the user may
+  // receive takes a seq: the client reads a skipped one as a gap.
+  const numbered = new Map<string, string>();
+  for (const userId of wsResumeBuffer.userIds()) {
+    const role = getUserById(userId)?.role;
+    if (
+      role &&
+      receivesBroadcast({ id: userId, role }, adminOnly, allowedUserIds)
+    ) {
+      numbered.set(
+        userId,
+        wsResumeBuffer.record(userId, msg, { adminOnly, scope }),
+      );
     }
   }
 
@@ -2492,23 +2548,14 @@ function safeBroadcast(
       continue;
     }
 
-    // Host-mode workspace events are admin-only, except for a guest whose
-    // active grant on this workspace already put it in allowedUserIds.
     if (
-      adminOnly &&
-      session.role !== 'admin' &&
-      !(session.role === 'guest' && allowedUserIds?.has(session.user_id))
+      !receivesBroadcast(
+        { id: session.user_id, role: session.role },
+        adminOnly,
+        allowedUserIds,
+      )
     ) {
       continue;
-    }
-
-    // Group isolation: only the workspace owner can see this group's events.
-    // allowedUserIds === null means ownership unresolvable → default-deny EVERYONE
-    // (including admin). 故意这样：解析失败时宁可不广播也不要意外泄漏。
-    if (allowedUserIds !== undefined) {
-      if (allowedUserIds === null || !allowedUserIds.has(session.user_id)) {
-        continue;
-      }
     }
 
     if (wsBackpressure.observe(client, isWsClientBackedUp(client))) {
@@ -2521,10 +2568,11 @@ function safeBroadcast(
       continue;
     }
 
-    const payloadToSend = stampFor(session.user_id);
+    const frame = clientInfo.resumable ? numbered.get(session.user_id) : data;
+    if (frame === undefined) continue;
 
     try {
-      client.send(payloadToSend);
+      client.send(frame);
     } catch {
       wsClients.delete(client);
     }
@@ -2605,13 +2653,17 @@ function broadcastToGroupAudience(
   // Unresolvable ownership: nobody, admins included.
   if (!audience) return;
   const { ownerId, guestIds } = audience;
+  const chatJid = normalizeRuntimeJid(aclJid);
   if (guestMsg === msg) {
-    safeBroadcast(msg, adminOnly, new Set([ownerId, ...guestIds]));
+    safeBroadcast(msg, adminOnly, new Set([ownerId, ...guestIds]), { chatJid });
     return;
   }
-  safeBroadcast(msg, adminOnly, new Set([ownerId]));
+  safeBroadcast(msg, adminOnly, new Set([ownerId]), {
+    chatJid,
+    ownerOnly: true,
+  });
   if (guestMsg && guestIds.length > 0) {
-    safeBroadcast(guestMsg, adminOnly, new Set(guestIds));
+    safeBroadcast(guestMsg, adminOnly, new Set(guestIds), { chatJid });
   }
 }
 
@@ -2623,6 +2675,7 @@ export function broadcastToWebClients(chatJid: string, text: string): void {
     { type: 'agent_reply', chatJid: jid, text, timestamp },
     isHostGroupJid(chatJid),
     allowedUserIds,
+    { chatJid: jid },
   );
 }
 
@@ -2738,7 +2791,9 @@ export function broadcastMessageDeleted(
     messageId,
     ...(agentId ? { agentId } : {}),
   };
-  safeBroadcast(wsMsg, isHostGroupJid(jid), allowedUserIds);
+  safeBroadcast(wsMsg, isHostGroupJid(jid), allowedUserIds, {
+    chatJid: jid,
+  });
 }
 
 /**
@@ -2767,7 +2822,9 @@ export function broadcastMessageTrace(
     turnId,
     ...(agentId ? { agentId } : {}),
   };
-  safeBroadcast(wsMsg, isHostGroupJid(jid), allowedUserIds);
+  safeBroadcast(wsMsg, isHostGroupJid(jid), allowedUserIds, {
+    chatJid: jid,
+  });
 }
 
 export function broadcastFollowUpUpdate(
@@ -2791,7 +2848,9 @@ export function broadcastFollowUpUpdate(
     ...(agentId ? { agentId } : {}),
     ...(transition ? { transition } : {}),
   };
-  safeBroadcast(msg, isHostGroupJid(baseChatJid), allowedUserIds);
+  safeBroadcast(msg, isHostGroupJid(baseChatJid), allowedUserIds, {
+    chatJid: jid,
+  });
 }
 
 /** Tell clients a Session's usage-limit wait started (resumeAt) or ended. */
@@ -2811,6 +2870,7 @@ export function broadcastUsageLimitWait(
     msg,
     isHostGroupJid(baseChatJid),
     getGroupAllowedUserIds(baseChatJid),
+    { chatJid: normalizeHomeJid(baseChatJid) },
   );
 }
 
@@ -2821,6 +2881,7 @@ export function broadcastTyping(chatJid: string, isTyping: boolean): void {
     { type: 'typing', chatJid: jid, isTyping },
     isHostGroupJid(chatJid),
     allowedUserIds,
+    { chatJid: jid },
   );
 }
 
@@ -3699,6 +3760,7 @@ export function broadcastGroupCreated(
     { type: 'group_created', jid, folder, name },
     false,
     allowedUserIds,
+    { chatJid: jid },
   );
 }
 
@@ -3713,7 +3775,7 @@ export function broadcastBillingUpdate(
   };
   // Send only to the specific user
   const allowedUserIds = new Set([userId]);
-  safeBroadcast(msg, false, allowedUserIds);
+  safeBroadcast(msg, false, allowedUserIds, null);
 }
 
 /**
@@ -3721,7 +3783,10 @@ export function broadcastBillingUpdate(
  * workspace, the latter without pre-run check output (as over REST).
  */
 export function broadcastAutomationEvent(event: AutomationWsEvent): void {
-  safeBroadcast(event, false, new Set([event.ownerId]));
+  safeBroadcast(event, false, new Set([event.ownerId]), {
+    chatJid: event.workspaceJid,
+    ownerOnly: true,
+  });
   if (getRegisteredGroup(event.workspaceJid)?.created_by !== event.ownerId) {
     return;
   }
@@ -3731,7 +3796,9 @@ export function broadcastAutomationEvent(event: AutomationWsEvent): void {
     event.type === 'automation_run_updated'
       ? { ...event, run: redactAutomationRunForGuest(event.run) }
       : event;
-  safeBroadcast(guestEvent, false, new Set(guests));
+  safeBroadcast(guestEvent, false, new Set(guests), {
+    chatJid: event.workspaceJid,
+  });
 }
 
 /**
@@ -3741,7 +3808,10 @@ export function broadcastAutomationEvent(event: AutomationWsEvent): void {
 export function broadcastWorkItemEvent(event: WorkItemWsEvent): void {
   const ownerId = getRegisteredGroup(event.workspaceJid)?.created_by;
   if (!ownerId) return;
-  safeBroadcast(event, false, new Set([ownerId]));
+  safeBroadcast(event, false, new Set([ownerId]), {
+    chatJid: event.workspaceJid,
+    ownerOnly: true,
+  });
 }
 
 export function broadcastWhatsAppStatus(
@@ -3763,7 +3833,7 @@ export function broadcastWhatsAppStatus(
     ...state,
   };
   const allowedUserIds = new Set([userId]);
-  safeBroadcast(msg, false, allowedUserIds);
+  safeBroadcast(msg, false, allowedUserIds, null);
 }
 
 export function broadcastChannelAccountStatus(
@@ -3784,7 +3854,7 @@ export function broadcastChannelAccountStatus(
     accountId,
     ...state,
   };
-  safeBroadcast(msg, false, new Set([userId]));
+  safeBroadcast(msg, false, new Set([userId]), null);
 }
 
 export function broadcastAgentStatus(
@@ -3886,7 +3956,9 @@ export function broadcastRunnerState(
     chatJid: jid,
     state,
   };
-  safeBroadcast(msg, isHostGroupJid(baseJid), allowedUserIds);
+  safeBroadcast(msg, isHostGroupJid(baseJid), allowedUserIds, {
+    chatJid: jid,
+  });
   if (state === 'idle') pruneOrphanedAgentSnapshots(jid);
 }
 
@@ -3937,6 +4009,7 @@ export function broadcastRunStarted(
     },
     isHostGroupJid(baseJid),
     allowedUserIds,
+    { chatJid: jid },
   );
 }
 
@@ -3965,6 +4038,7 @@ export async function broadcastContextUsage(
         isHostGroupJid(jid),
         // Token usage; REST denies guests context-usage too.
         getGroupAllowedUserIds(jid, { includeGuests: false }),
+        { chatJid: jid, ownerOnly: true },
       );
     }
   } catch (err) {
@@ -4003,6 +4077,7 @@ export function broadcastRunFinished(
     },
     isHostGroupJid(baseJid),
     allowedUserIds,
+    { chatJid: jid },
   );
 
   if (current?.runId !== runId) return;
@@ -4020,14 +4095,19 @@ export function broadcastRunFinished(
 }
 
 export function broadcastDockerPullLog(line: string): void {
-  safeBroadcast({ type: 'docker_pull_log', line }, true);
+  safeBroadcast({ type: 'docker_pull_log', line }, true, undefined, null);
 }
 
 export function broadcastDockerPullComplete(
   success: boolean,
   error?: string,
 ): void {
-  safeBroadcast({ type: 'docker_pull_complete', success, error }, true);
+  safeBroadcast(
+    { type: 'docker_pull_complete', success, error },
+    true,
+    undefined,
+    null,
+  );
 }
 
 // --- Server Startup ---
