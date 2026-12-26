@@ -12646,7 +12646,6 @@ async function processAgentConversation(
       ? admittedWarmAgentInputs.get(inputTurnId)
       : undefined;
     if (inputTurnId && !admittedInput) return;
-    const admittedAgentLifecycle = admittedInput?.lifecycle;
     const agentInputAdmitted = !!admittedInput;
     const targetSourceJid = teamRole
       ? null
@@ -12697,44 +12696,27 @@ async function processAgentConversation(
         heldAgentParts = [];
         heldAgentDbMsgId = null;
         heldAgentDbTurnId = null;
-        if (previousAgentSession?.isActive()) {
+        if (
+          previousAgentSession &&
+          !isStreamingSessionSettled(previousAgentSession)
+        ) {
           try {
             await previousAgentSession.complete(txt);
+            if (!isStreamingSessionSettled(previousAgentSession)) {
+              await previousAgentSession.abort('').catch(() => {});
+            }
           } catch {
             await previousAgentSession.abort('').catch(() => {});
           }
         }
-      } else if (previousAgentSession?.isActive()) {
+      } else if (
+        previousAgentSession &&
+        !isStreamingSessionSettled(previousAgentSession)
+      ) {
         await previousAgentSession.abort('新消息已开始').catch(() => {});
       }
       previousAgentSession?.dispose();
       agentStreamingAccText = '';
-      const nextProjectionJid = targetSourceJid
-        ? streamingSessionJidFor(targetSourceJid)
-        : undefined;
-      agentStreamingSession =
-        targetSourceJid &&
-        nextProjectionJid &&
-        inputTurnId &&
-        agentInputAdmitted
-          ? await createReplyStreamingSession(
-              targetSourceJid,
-              (messageId) =>
-                registerMessageIdMapping(messageId, nextProjectionJid),
-              admittedAgentLifecycle,
-              inputTurnId,
-            ).catch(() => undefined)
-          : undefined;
-      if (agentStreamingSession && nextProjectionJid) {
-        streamingSessionJid = nextProjectionJid;
-        registerStreamingSession(nextProjectionJid, agentStreamingSession);
-        if (inputTurnId) {
-          agentStreamingSessionsByInput.set(inputTurnId, {
-            session: agentStreamingSession,
-            jid: nextProjectionJid,
-          });
-        }
-      }
     })().catch((err) => {
       logger.warn(
         { err, chatJid, agentId, inputTurnId },
