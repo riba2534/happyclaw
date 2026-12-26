@@ -840,6 +840,8 @@ Channel Reliability 的 Inbox/Turn/Outbox/Card 表由
   `DELETE /api/admin/users/:id/passkeys` 撤销（连同进行中的注册）；本人删除需要当前密码。
 - `canAccessGroup`、`canModifyGroup` 和 `canDeleteGroup` 不提供 admin 全局旁路；
   工作区和渠道资源按 `created_by` 隔离。
+  唯一例外是额外挂载：`PATCH /api/groups/:jid` 的 `additional_mounts` 只有有效的 admin 能改，
+  可以改别人的容器工作区，须单独提交；能挂什么仍按工作区所有者判定（`docs/ACL-MATRIX.md` §4.2.1）。
 - Host 工作区额外要求 admin 角色。
 - 配对（或绑定后学习到）的私聊发送者在机器人里等同账号主人本人：可以 `/list`、`/bind` 到主人的
   全部工作区（包括 Host 工作区）；配对登记在 Home，配对私聊的发送者在任意工作区按主人轮次判定。
