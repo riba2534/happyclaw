@@ -2832,8 +2832,9 @@ export function broadcastFollowUpUpdate(
   chatJid: string,
   transition?: FollowUpTransition,
 ): void {
-  // The queue's images are read from their files: not for nobody.
-  if (wsClients.size === 0) return;
+  // The queue's images are read from their files: not for nobody, which a
+  // client that lost its socket and may resume is not.
+  if (wsClients.size === 0 && !wsResumeBuffer.active) return;
   let baseChatJid = chatJid;
   let agentId: string | undefined;
   if (chatJid.includes('#agent:')) {

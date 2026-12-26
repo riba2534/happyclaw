@@ -113,6 +113,15 @@ export class WsResumeBuffer {
     return this.streams.keys();
   }
 
+  /**
+   * Whether frames are recorded for anyone, connected or not. A broadcast may
+   * be skipped for want of clients only when this is false too: a frame that
+   * is never numbered is one a returning client is not told about.
+   */
+  get active(): boolean {
+    return this.streams.size > 0;
+  }
+
   /** Memory the kept frames can occupy, over all users. */
   get bytes(): number {
     return this.totalBytes;

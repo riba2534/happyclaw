@@ -41,11 +41,21 @@ vi.mock('../src/logger.js', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+const readImages = vi.hoisted(() => vi.fn());
+vi.mock('../src/attachment-store.js', async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import('../src/attachment-store.js')>();
+  readImages.mockImplementation(real.inlineStoredImages);
+  return { ...real, inlineStoredImages: readImages };
+});
+
 const web = await import('../src/web.js');
 const db = await import('../src/db.js');
 const auth = await import('../src/auth.js');
 const { SESSION_COOKIE_NAME_PLAIN } = await import('../src/config.js');
-const { invalidateUserSessions } = await import('../src/web-context.js');
+const { invalidateUserSessions, wsClients } =
+  await import('../src/web-context.js');
+const { wsResumeBuffer } = await import('../src/ws-resume-buffer.js');
 const { executeSessionReset } = await import('../src/commands.js');
 
 const OWNER = 'resume-owner';
@@ -391,6 +401,137 @@ test('the heartbeat releases what nobody came back for', async () => {
   await client.close();
   expect(ack.streamId).not.toBe(streamId);
   expect(ack).toMatchObject({ latestSeq: 0, gap: true });
+});
+
+describe('while the only client is away', () => {
+  const LANE = `${WS}#agent:s1`;
+  const nobodyConnected = () =>
+    vi.waitFor(() => expect(wsClients.size).toBe(0));
+
+  test('a queue change is replayed; without a stream the queue is not even read', async () => {
+    db.ensureChatExists(LANE);
+    db.storeMessageDirect(
+      'queued-away',
+      LANE,
+      OWNER,
+      'owner',
+      'later',
+      new Date().toISOString(),
+      false,
+      { meta: { deliveryStatus: 'queued' } },
+    );
+    await nobodyConnected();
+    readImages.mockClear();
+    web.broadcastFollowUpUpdate(LANE);
+    expect(readImages).not.toHaveBeenCalled();
+
+    const streamId = await startStream(OWNER);
+    await nobodyConnected();
+    web.broadcastFollowUpUpdate(LANE);
+    expect(readImages).toHaveBeenCalled();
+    db.releaseQueuedFollowUp(LANE, 'queued-away');
+    web.broadcastFollowUpUpdate(LANE);
+    const { replayed, ack, client } = await resume(OWNER, {
+      afterSeq: 0,
+      streamId,
+    });
+    await client.close();
+    expect(
+      replayed.map((f) => [f.type, f.items.map((item: any) => item.id)]),
+    ).toEqual([
+      ['follow_up_update', ['queued-away']],
+      ['follow_up_update', []],
+    ]);
+    expect(ack).toMatchObject({ latestSeq: 2, replayed: 2, gap: false });
+  });
+
+  test('every kind of broadcast is numbered', async () => {
+    db.createAgent({
+      id: 'away',
+      group_folder: 'resume-ws',
+      chat_jid: WS,
+      name: 'away',
+      prompt: '',
+      status: 'idle',
+      kind: 'conversation',
+      created_by: OWNER,
+      created_at: '2026-12-01T00:00:00.000Z',
+    } as Parameters<typeof db.createAgent>[0]);
+    const send: Record<string, () => unknown> = {
+      broadcastToWebClients: () => web.broadcastToWebClients(WS, 'text'),
+      broadcastNewMessage: () => message(WS, 'text'),
+      broadcastMessageDeleted: () => web.broadcastMessageDeleted(LANE, 'm'),
+      broadcastMessageTrace: () => web.broadcastMessageTrace(LANE, 'm', 't'),
+      broadcastFollowUpUpdate: () => web.broadcastFollowUpUpdate(LANE),
+      broadcastUsageLimitWait: () => web.broadcastUsageLimitWait(LANE, null),
+      broadcastTyping: () => web.broadcastTyping(WS, true),
+      broadcastGroupCreated: () =>
+        web.broadcastGroupCreated(WS, 'resume-ws', 'Resume', OWNER),
+      broadcastBillingUpdate: () =>
+        web.broadcastBillingUpdate(OWNER, { allowed: true } as any),
+      broadcastAutomationEvent: () =>
+        web.broadcastAutomationEvent({
+          type: 'automation_changed',
+          ownerId: OWNER,
+          workspaceJid: WS,
+          automationId: 'a1',
+        } as any),
+      broadcastWorkItemEvent: () =>
+        web.broadcastWorkItemEvent({
+          type: 'work_item_updated',
+          workspaceJid: WS,
+          item: { id: 'w1' },
+        } as any),
+      broadcastWhatsAppStatus: () => status(OWNER, 1),
+      broadcastChannelAccountStatus: () =>
+        web.broadcastChannelAccountStatus(OWNER, 'account-a', {
+          transportStatus: 'connected',
+        } as any),
+      broadcastAgentStatus: () =>
+        web.broadcastAgentStatus(WS, 's1', 'running', 's1', ''),
+      broadcastAgentRemoved: () => web.broadcastAgentRemoved(WS, 's9', 's9'),
+      broadcastTitleGenerating: () =>
+        web.broadcastTitleGenerating(WS, 'away', true),
+      broadcastRunnerState: () => web.broadcastRunnerState(LANE, 'running'),
+      broadcastRunStarted: () => web.broadcastRunStarted(LANE, 'run', 1),
+      broadcastStreamEvent: () =>
+        web.broadcastStreamEvent(
+          WS,
+          { eventType: 'text_delta', text: 'x', queryRunId: 'run' } as any,
+          's1',
+        ),
+      broadcastContextUsage: () =>
+        web.broadcastContextUsage('resume-ws', 's1', { tokens: 1 } as any),
+      broadcastRunFinished: () =>
+        web.broadcastRunFinished(LANE, 'run', 'completed' as any, 2),
+      broadcastDockerPullLog: () => web.broadcastDockerPullLog('layer'),
+      broadcastDockerPullComplete: () => web.broadcastDockerPullComplete(true),
+    };
+    // A new broadcast function belongs in the list above.
+    expect(Object.keys(send).sort()).toEqual(
+      Object.keys(web)
+        .filter((name) => name.startsWith('broadcast'))
+        .sort(),
+    );
+
+    const streamId = await startStream(OWNER);
+    await nobodyConnected();
+    const numbered: Record<string, number> = {};
+    let latest = 0;
+    for (const [name, broadcast] of Object.entries(send)) {
+      await broadcast();
+      const { ack } = wsResumeBuffer.resume(
+        OWNER,
+        { afterSeq: null, streamId },
+        () => true,
+      );
+      numbered[name] = ack.latestSeq - latest;
+      latest = ack.latestSeq;
+    }
+    expect(numbered).toEqual(
+      Object.fromEntries(Object.keys(send).map((name) => [name, 1])),
+    );
+  });
 });
 
 describe('what was taken down is not replayed', () => {
