@@ -829,14 +829,24 @@ export class AutomationEngine implements AutomationScheduler {
   finishRun(
     runId: string,
     status: AutomationRunStatus,
-    fields: { resultText?: string | null; error?: string | null } = {},
+    fields: {
+      resultText?: string | null;
+      error?: string | null;
+      /** A success the agent ended without a visible answer: a quiet run. */
+      silent?: boolean;
+    } = {},
   ): AutomationRun | null {
     const now = this.now();
     const nowIso = now.toISOString();
     const settled = inAutomationTransaction(() => {
       const run = getAutomationRun(runId);
       if (!run || isTerminalRunStatus(run.status)) return null;
+      const automation = getAutomation(run.automationId);
       run.status = status;
+      // In quiet mode the run is already quiet unless the agent escalated
+      // it, and an escalation stands.
+      if (status === 'success' && fields.silent && !automation?.silentWhenIdle)
+        run.silenced = true;
       run.finishedAt = nowIso;
       run.resultText = fields.resultText ?? run.resultText;
       run.error = fields.error ?? run.error;
@@ -848,7 +858,6 @@ export class AutomationEngine implements AutomationScheduler {
         run.readAt = nowIso;
       }
       saveAutomationRun(run);
-      const automation = getAutomation(run.automationId);
       if (!automation) return { run, automation: null };
       automation.lastFinishedAt = nowIso;
       if (automation.status === 'active') {
@@ -883,13 +892,24 @@ export class AutomationEngine implements AutomationScheduler {
     automation: Automation,
     run: AutomationRun,
   ): Promise<void> {
-    const sessionJid = run.sessionJid ?? automation.targetSessionJid;
-    const resolved = this.deps.resolveDeliveryRoute({
-      automation,
-      sessionJid,
-      preferredRouteJid: automation.deliveryRouteJid,
-    });
-    const imRoute = isImRoute(resolved) ? resolved : null;
+    // Notices go to the chat of the run's own session when it has one. Most
+    // runs have none: a fresh run's session is brand new, a persistent one
+    // rarely has a chat bound to it, and a bound session may have none
+    // either, for instance because the chat that created the automation is
+    // bound to another session of the workspace. Those are told over the
+    // stored route while it still leads into the workspace (see
+    // AutomationRuntimeDeps.resolveDeliveryRoute).
+    const routeFor = (sessionJid: string | null): string | null => {
+      const resolved = this.deps.resolveDeliveryRoute({
+        automation,
+        sessionJid,
+        preferredRouteJid: automation.deliveryRouteJid,
+      });
+      return isImRoute(resolved) ? resolved : null;
+    };
+    const runSessionJid = run.sessionJid ?? automation.targetSessionJid;
+    const sessionRoute = runSessionJid ? routeFor(runSessionJid) : null;
+    const imRoute = sessionRoute ?? routeFor(null);
     const send = (routeJid: string, text: string) =>
       this.deps.sendAutomationNotice({ automation, routeJid, text });
 
@@ -914,14 +934,21 @@ export class AutomationEngine implements AutomationScheduler {
     if (recovered) {
       await send(imRoute, `自动化「${automation.name}」已恢复正常`);
     }
-    if (automation.sessionMode !== 'bound' && !run.silenced) {
-      const summary = summarize(run.resultText);
-      await send(
-        imRoute,
-        summary
-          ? `自动化「${automation.name}」已完成：${summary}`
-          : `自动化「${automation.name}」已完成，结果见会话`,
-      );
+    // Only a bound agent run answers on an IM route, and only when its
+    // session has a chat: that answer is its own delivery. Any other result
+    // is told here; a script's output in particular is only ever posted into
+    // its session.
+    const answeredInChat =
+      automation.sessionMode === 'bound' &&
+      automation.execution === 'agent' &&
+      sessionRoute !== null;
+    if (answeredInChat || run.silenced) return;
+    const summary = summarize(run.resultText);
+    if (summary) {
+      await send(imRoute, `自动化「${automation.name}」已完成：${summary}`);
+    } else if (automation.execution === 'agent') {
+      // A script that printed nothing has nothing to tell.
+      await send(imRoute, `自动化「${automation.name}」已完成，结果见会话`);
     }
   }
 
@@ -937,7 +964,10 @@ export class AutomationEngine implements AutomationScheduler {
     onRunInputSettled: (runId, outcome) => {
       switch (outcome.status) {
         case 'success':
-          this.finishRun(runId, 'success', { resultText: outcome.resultText });
+          this.finishRun(runId, 'success', {
+            resultText: outcome.resultText,
+            silent: outcome.silent,
+          });
           break;
         case 'failed':
         case 'interrupted':
