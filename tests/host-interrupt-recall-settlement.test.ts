@@ -800,7 +800,7 @@ describe('startup order', () => {
     // Before follow-up recovery (which can start Runners) and replay.
     expect(repairAt).toBeLessThan(main.indexOf('  recoverDurableFollowUps('));
     expect(repairAt).toBeLessThan(
-      main.indexOf('  recoverConversationAgents();'),
+      main.indexOf('  recoverConversationAgents(interruptedLanes);'),
     );
     const discardAt = main.indexOf(
       'await discardWithdrawnTurnCardsAfterConnect(withdrawnTurnCardCleanups);',

@@ -16058,11 +16058,14 @@ async function recoverStuckPendingGroups(): Promise<void> {
 }
 
 /**
- * Startup recovery for conversation agents.
- * After restart, running conversation agents have dead processes.
- * Reset their status and re-trigger processing if they have pending messages.
+ * Startup, before the Web server or anything else can start a run: put the
+ * sessions the previous process left back to where their last finished turn
+ * ended. Their Runners are dead, and what those had been handed over IPC
+ * without committing it is read from the database again, by whichever run
+ * comes first. Returns the lanes with input left from before this start.
  */
-function recoverConversationAgents(): void {
+function resetInterruptedSessions(): Set<string> {
+  recoverStartupTypedIpcDeliveries();
   // Archive long-inactive sessions first so restart recovery only walks the
   // genuinely live set; production grew this monotonically (51 → 73 in three
   // days) because conversation agents had no inactivity terminal state.
@@ -16077,8 +16080,9 @@ function recoverConversationAgents(): void {
       'Recovery: archived inactive conversation agents',
     );
   }
+  const interruptedLanes = new Set<string>();
   const agents = listActiveConversationAgents();
-  if (agents.length === 0) return;
+  if (agents.length === 0) return interruptedLanes;
 
   logger.info(
     { count: agents.length },
@@ -16087,25 +16091,10 @@ function recoverConversationAgents(): void {
 
   for (const agent of agents) {
     try {
-      const chatJid = agent.chat_jid;
-      const agentId = agent.id;
-
       // Reset running → idle (process is dead)
-      if (agent.status === 'running') {
-        updateAgentStatus(agentId, 'idle');
-        broadcastAgentStatus(
-          chatJid,
-          agentId,
-          'idle',
-          agent.name,
-          agent.prompt,
-          agent.result_summary ?? undefined,
-          agent.kind,
-        );
-      }
+      if (agent.status === 'running') updateAgentStatus(agent.id, 'idle');
 
-      // Check for pending messages on the virtual JID
-      const virtualChatJid = `${chatJid}#agent:${agentId}`;
+      const virtualChatJid = `${agent.chat_jid}#agent:${agent.id}`;
       const committedCursor = lastCommittedCursor[virtualChatJid];
       const pullCursor = lastAgentTimestamp[virtualChatJid];
       const pullWasAhead =
@@ -16123,15 +16112,42 @@ function recoverConversationAgents(): void {
           'Startup recovery rewound conversation-agent IPC delivery',
         );
       }
-      const sinceCursor = committedCursor || EMPTY_CURSOR;
-      const pending = getMessagesSince(virtualChatJid, sinceCursor);
+      const leftover = getMessagesSinceBounded(
+        virtualChatJid,
+        committedCursor || EMPTY_CURSOR,
+        1,
+      );
+      if (leftover.messages.length > 0) interruptedLanes.add(virtualChatJid);
+    } catch (err) {
+      logger.error(
+        { err, agentId: agent.id, groupFolder: agent.group_folder },
+        'Recovery: failed to reset conversation agent, skipping',
+      );
+    }
+  }
+  return interruptedLanes;
+}
 
-      if (pending.length > 0) {
-        logger.info(
-          { agentId, agentName: agent.name, pendingCount: pending.length },
-          'Recovery: re-triggering conversation agent with pending messages',
-        );
+/**
+ * Startup recovery for conversation agents, once the channels are connected:
+ * run the sessions that still have pending input. The Web has been open since
+ * before that, so a lane may already be served by a run this process started.
+ * That run reads everything pending from the committed cursor on
+ * (resetInterruptedSessions), and a second one would find nothing left.
+ */
+function recoverConversationAgents(interruptedLanes: Set<string>): void {
+  for (const agent of listActiveConversationAgents()) {
+    try {
+      const chatJid = agent.chat_jid;
+      const agentId = agent.id;
+      const virtualChatJid = `${chatJid}#agent:${agentId}`;
+      const pending = getMessagesSince(
+        virtualChatJid,
+        lastCommittedCursor[virtualChatJid] || EMPTY_CURSOR,
+      );
+      if (pending.length === 0) continue;
 
+      if (interruptedLanes.has(virtualChatJid)) {
         // Store a system notice so the user sees something in the chat
         const now = new Date().toISOString();
         const noticeId = `system-recover-${agentId}-${Date.now()}`;
@@ -16154,13 +16170,17 @@ function recoverConversationAgents(): void {
           is_from_me: true,
           source_jid: virtualChatJid,
         });
-
-        // Enqueue the agent conversation for processing
-        const taskId = `agent-recover:${agentId}:${Date.now()}`;
-        queue.enqueueTask(virtualChatJid, taskId, async () => {
-          return processAgentConversation(chatJid, agentId);
-        });
       }
+
+      if (queue.laneHasInputTask(virtualChatJid)) continue;
+      logger.info(
+        { agentId, agentName: agent.name, pendingCount: pending.length },
+        'Recovery: re-triggering conversation agent with pending messages',
+      );
+      const taskId = `agent-recover:${agentId}:${Date.now()}`;
+      queue.enqueueTask(virtualChatJid, taskId, async () => {
+        return processAgentConversation(chatJid, agentId);
+      });
     } catch (err) {
       logger.error(
         { err, agentId: agent.id, groupFolder: agent.group_folder },
@@ -19411,6 +19431,7 @@ async function main(): Promise<void> {
   // Before follow-up recovery or any Runner can claim a Turn: withdrawn
   // inputs must be settled, never fenced, replayed or re-run.
   const withdrawnTurnCardCleanups = repairWithdrawnChannelTurnsOnStartup();
+  const interruptedLanes = resetInterruptedSessions();
 
   // Plugin catalog scan: one shot 5s after startup + every 1h thereafter.
   // Disabled when SystemSettings.pluginAutoScan = false; admin can still
@@ -20539,8 +20560,7 @@ async function main(): Promise<void> {
   // request is invisible until fallback polling and can lose the race with
   // the Runner-side deadline.
   startIpcWatcher();
-  recoverStartupTypedIpcDeliveries();
-  recoverConversationAgents();
+  recoverConversationAgents(interruptedLanes);
   // Fire automations only after every persisted IPC receipt has been
   // rewound/discarded and conversation recovery has normalized its cursors.
   // Otherwise an overdue run can race startup recovery with a fresh Runner.

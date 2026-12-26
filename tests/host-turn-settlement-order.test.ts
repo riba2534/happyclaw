@@ -31,7 +31,7 @@ describe('Host turn settlement ordering', () => {
     const watcher = source.lastIndexOf('startIpcWatcher();');
     const scheduler = source.lastIndexOf('automationScheduler?.start();');
     const conversationRecovery = source.lastIndexOf(
-      'recoverConversationAgents();',
+      'recoverConversationAgents(interruptedLanes);',
     );
 
     expect(watcher).toBeGreaterThanOrEqual(0);
