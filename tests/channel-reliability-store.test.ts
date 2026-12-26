@@ -1199,6 +1199,82 @@ describe('durable streaming card state and cleanup', () => {
     expect(reliability.getChannelOutboxItem(outbox.item.id)).toBeUndefined();
     expect(reliability.getStreamingCardRecord(card.id)).toBeUndefined();
   });
+
+  test('uncertain outbox blocks retention within the window but expires past recordsBefore', () => {
+    const inbox = reliability.recordChannelInbox({
+      ...route,
+      externalMessageId: 'evt-uncertain-ret',
+      rawPayload: { text: 'old uncertain' },
+      normalizedPayload: { text: 'old uncertain' },
+      status: 'queued',
+      now: '2020-02-01T00:00:00.000Z',
+    });
+    const inboxClaim = reliability.claimNextChannelInbox('worker', 1_000, {
+      now: '2020-02-01T00:00:00.010Z',
+    })!;
+    reliability.completeChannelInbox(inboxClaim, '2020-02-01T00:00:00.020Z');
+    const turn = reliability.createChannelTurnRun({
+      ...route,
+      inboxId: inbox.item.id,
+      idempotencyKey: 'turn:uncertain-retention',
+      now: '2020-02-01T00:00:00.030Z',
+    }).run;
+    const turnClaim = reliability.claimNextChannelTurnRun(
+      'turn-worker',
+      1_000,
+      {
+        now: '2020-02-01T00:00:00.040Z',
+      },
+    )!;
+    reliability.completeChannelTurnRun(turnClaim, {
+      now: '2020-02-01T00:00:00.050Z',
+    });
+    const outbox = reliability.enqueueChannelOutbox({
+      ...route,
+      turnRunId: turn.id,
+      ordinal: 0,
+      kind: 'text',
+      payload: { text: 'uncertain payload' },
+      now: '2020-02-01T00:00:00.040Z',
+    }).item;
+    const outboxClaim = reliability.claimChannelOutboxById(
+      outbox.id,
+      'sender',
+      1_000,
+      '2020-02-01T00:00:00.050Z',
+    )!;
+    reliability.markChannelOutboxSending(
+      outboxClaim,
+      '2020-02-01T00:00:00.060Z',
+    );
+    // Lease expires later so the outbox enters `uncertain` at 2020-02-10.
+    reliability.reconcileExpiredChannelOutbox('2020-02-10T00:00:00.000Z');
+    expect(reliability.getChannelOutboxItem(outbox.id)?.status).toBe(
+      'uncertain',
+    );
+
+    // Before the uncertain row ages past recordsBefore, the turn stays pinned.
+    expect(
+      reliability.cleanupChannelReliability({
+        payloadsBefore: '2020-02-05T00:00:00.000Z',
+        recordsBefore: '2020-02-05T00:00:00.000Z',
+      }),
+    ).toMatchObject({ turnsDeleted: 0, inboxDeleted: 0 });
+    expect(reliability.getChannelTurnRun(turn.id)).toBeDefined();
+    expect(reliability.getChannelOutboxItem(outbox.id)).toBeDefined();
+
+    // Once the uncertain row itself is older than recordsBefore, the turn and
+    // inbox are cleaned up and cascade removes the expired uncertain outbox.
+    expect(
+      reliability.cleanupChannelReliability({
+        payloadsBefore: '2020-03-15T00:00:00.000Z',
+        recordsBefore: '2020-03-15T00:00:00.000Z',
+      }),
+    ).toMatchObject({ turnsDeleted: 1, inboxDeleted: 1 });
+    expect(reliability.getChannelTurnRun(turn.id)).toBeUndefined();
+    expect(reliability.getChannelOutboxItem(outbox.id)).toBeUndefined();
+    expect(reliability.getChannelInboxItem(inbox.item.id)).toBeUndefined();
+  });
 });
 
 describe('uncertain outbox operator surface', () => {

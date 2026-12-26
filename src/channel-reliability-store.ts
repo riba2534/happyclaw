@@ -2880,6 +2880,9 @@ export function cleanupChannelReliability(
     let cursorsDeleted = 0;
     if (input.recordsBefore) {
       // Cascades remove outbox/cards before their terminal parent run.
+      // An `uncertain` outbox row waits for operator reconciliation, so it
+      // stays protected within the retention window, but once older than
+      // `recordsBefore` it stops pinning its expired parent turn and inbox.
       turnsDeleted = connection
         .prepare(
           `DELETE FROM turn_runs
@@ -2889,6 +2892,10 @@ export function cleanupChannelReliability(
                SELECT 1 FROM channel_outbox
                WHERE channel_outbox.turn_run_id = turn_runs.id
                  AND channel_outbox.status NOT IN ('delivered','failed','cancelled')
+                 AND NOT (
+                   channel_outbox.status = 'uncertain'
+                   AND channel_outbox.updated_at < ?
+                 )
              )
              AND NOT EXISTS (
                SELECT 1 FROM streaming_cards
@@ -2896,7 +2903,7 @@ export function cleanupChannelReliability(
                  AND streaming_cards.status NOT IN ('completed','aborted','failed')
              )`,
         )
-        .run(input.recordsBefore).changes;
+        .run(input.recordsBefore, input.recordsBefore).changes;
       // A transport replays everything after `cursor.position - lookback`
       // on startup/reconnect backfill. A quiet chat keeps its cursor for
       // months, so deleting the dedupe receipts in that window would let a
