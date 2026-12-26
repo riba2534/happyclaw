@@ -419,26 +419,39 @@ describe('saving an automation model', () => {
     expect(bound).toMatchObject({ sessionMode: 'bound', model: null });
   });
 
-  test('the agent tools never change the model', async () => {
+  test('the agent tools never change the model or the notice length', async () => {
     const service = core();
     const made = service.create(owner, {
       workspaceJid: WS,
       ...harness.draft({ sessionMode: 'persistent' }),
       model: GLM,
+      noticeFullText: true,
     });
     const result = await service.handleIpc(ownerTurn, {
       type: 'automation_update',
       requestId: 'r1',
       id: made.id,
       expectedRevision: made.revision,
-      // A stray field a Runner might send: neither a clear nor a new pick.
-      patch: { name: '周报', model: null } as never,
+      // Stray fields a Runner might send: neither a clear nor a new pick.
+      patch: { name: '周报', model: null, noticeFullText: false } as never,
       timestamp: new Date().toISOString(),
     });
     expect(result).toMatchObject({ success: true });
     expect(store.getAutomation(made.id)).toMatchObject({
       name: '周报',
       model: GLM,
+      noticeFullText: true,
+    });
+    const created = await service.handleIpc(ownerTurn, {
+      type: 'automation_create',
+      requestId: 'r2',
+      ...harness.draft({ name: '月报' }),
+      noticeFullText: true,
+      timestamp: new Date().toISOString(),
+    } as never);
+    expect(created).toMatchObject({
+      success: true,
+      automation: { name: '月报', noticeFullText: false },
     });
   });
 });

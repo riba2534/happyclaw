@@ -59,6 +59,7 @@ import {
 import { channelConversationJid } from './channel-address.js';
 import { TIMEZONE } from './config.js';
 import { logger } from './logger.js';
+import { splitMarkdownWithCodeFences } from './markdown-fence-split.js';
 import { formatUsageLimitResumeTime } from './usage-limit-wait.js';
 
 const RECONCILE_INTERVAL_MS = 60_000;
@@ -221,10 +222,32 @@ export function isImRoute(jid: string | null | undefined): jid is string {
   return !!jid && !jid.startsWith('web:');
 }
 
-function summarize(text: string | null, max = 300): string | null {
+function summarize(
+  text: string | null,
+  max: number = AUTOMATION_LIMITS.noticeSummaryMax,
+): string | null {
   const trimmed = text?.trim();
   if (!trimmed) return null;
   return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
+}
+
+/**
+ * The whole result for a completion notice; every connector splits a long
+ * message by itself. Past the limit it ends with a pointer to the session,
+ * with a code block the cut falls into closed.
+ */
+function fullNoticeText(text: string | null): string | null {
+  const trimmed = text?.trim();
+  if (!trimmed) return null;
+  const [head, rest] = splitMarkdownWithCodeFences(
+    trimmed,
+    AUTOMATION_LIMITS.noticeFullTextMax,
+  );
+  const body =
+    rest === undefined ? head : `${head.trimEnd()}\n\n…（全文见会话）`;
+  // Several lines start on a line of their own, so that a heading or a list
+  // renders.
+  return body.includes('\n') ? `\n\n${body}` : body;
 }
 
 export interface AutomationEngineOptions {
@@ -1040,10 +1063,12 @@ export class AutomationEngine implements AutomationScheduler {
       automation.execution === 'agent' &&
       sessionRoute !== null;
     if (answeredInChat || run.silenced) return;
-    const summary = summarize(run.resultText);
-    if (summary && !withholdDetails) {
-      await send(imRoute, `自动化「${automation.name}」已完成：${summary}`);
-    } else if (summary || automation.execution === 'agent') {
+    const result = automation.noticeFullText
+      ? fullNoticeText(run.resultText)
+      : summarize(run.resultText);
+    if (result && !withholdDetails) {
+      await send(imRoute, `自动化「${automation.name}」已完成：${result}`);
+    } else if (result || automation.execution === 'agent') {
       // A script that printed nothing has nothing to tell.
       await send(imRoute, `自动化「${automation.name}」已完成，结果见会话`);
     }

@@ -286,10 +286,35 @@ describe('automation form', () => {
       sessionMode: 'fresh',
       targetSessionJid: null,
       silentWhenIdle: true,
+      noticeFullText: false,
       execution: 'agent',
       schedule: { kind: 'cron', cronExpr: '0 9 * * *' },
     });
     expect(onClose).toHaveBeenCalled();
+  });
+
+  test('completion notices with the whole result are a switch', async () => {
+    await render({});
+    await fillBasics();
+    const toggle = byLabel<HTMLButtonElement>('完成通知带全文');
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    await act(async () => toggle.click());
+    await submit();
+    expect(posted()).toMatchObject({ noticeFullText: true });
+    act(() => root?.unmount());
+    document.body.innerHTML = '';
+
+    const saved = automation({ noticeFullText: true });
+    useAutomationsStore.setState({ automations: [saved] });
+    mocks.patch.mockResolvedValue({ automation: saved });
+    await render({ automation: saved });
+    const kept = byLabel<HTMLButtonElement>('完成通知带全文');
+    expect(kept.getAttribute('aria-checked')).toBe('true');
+    await act(async () => kept.click());
+    await submit();
+    expect(mocks.patch.mock.calls[0][1]).toMatchObject({
+      noticeFullText: false,
+    });
   });
 
   test('weekly preset generates its cron with the browser zone', async () => {

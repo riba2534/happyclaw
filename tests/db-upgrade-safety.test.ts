@@ -236,6 +236,8 @@ describe('schema version head', () => {
     // by auth-factor-store.ts (schema-v93-auth-factors.test.ts).
     // v94: passkeys, webauthn_credentials, created by auth-factor-store.ts
     // (schema-v94-passkeys.test.ts).
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(94);
+    // v95: automations.notice_full_text, whether completion notices carry the
+    // whole result (schema-v95-automation-notice.test.ts).
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(95);
   });
 });
