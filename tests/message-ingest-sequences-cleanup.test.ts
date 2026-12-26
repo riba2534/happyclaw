@@ -65,14 +65,33 @@ afterAll(() => {
 });
 
 describe('message_ingest_sequences cleanup', () => {
-  test('deleteMessage removes only the deleted message sequence row', () => {
+  test('a deleted message the provider sends again is not new input', () => {
     const chat = 'web:ws-single#agent:s1';
     storeMsg(chat, 'm1', 'first');
     storeMsg(chat, 'm2', 'second');
-    expect(ingestRows(chat).map((r) => r.message_id)).toEqual(['m1', 'm2']);
+    const committed = db.getMessageCursor(chat, 'm2')!;
+    const before = ingestRows(chat);
 
-    expect(db.deleteMessage(chat, 'm1')).toBe(true);
-    expect(ingestRows(chat).map((r) => r.message_id)).toEqual(['m2']);
+    expect(db.deleteMessage(chat, 'm2')).toBe(true);
+    // Nor after a restart, which prunes orphans and forgets what the
+    // connector had seen.
+    db.pruneOrphanMessageIngestSequences();
+    expect(ingestRows(chat)).toEqual(before);
+
+    storeMsg(chat, 'm2', 'second');
+    expect(ingestRows(chat)).toEqual(before);
+    expect(db.getMessagesSince(chat, committed)).toEqual([]);
+  });
+
+  test('a cursor without a sequence keeps its place when its message is deleted', () => {
+    const chat = 'web:ws-anchor#agent:s1';
+    for (const id of ['m1', 'm2', 'm3']) storeMsg(chat, id);
+    const legacy = { timestamp: '2026-12-25T00:00:00.000Z', id: 'm2' };
+
+    db.deleteMessage(chat, 'm2');
+    db.pruneOrphanMessageIngestSequences();
+    // Reading from zero would run m1 again.
+    expect(db.getMessagesSince(chat, legacy).map((m) => m.id)).toEqual(['m3']);
   });
 
   test('deleteMessagesForChatJid and deleteChatHistory remove chat sequences without affecting siblings', () => {
@@ -106,7 +125,7 @@ describe('message_ingest_sequences cleanup', () => {
     expect(ingestRows(other).map((r) => r.message_id)).toEqual(['other-m1']);
   });
 
-  test('pruneOrphanMessageIngestSequences removes legacy orphans and preserves live rows', () => {
+  test('pruneOrphanMessageIngestSequences removes the rows of deleted chats only', () => {
     const liveChat = 'web:ws-prune#agent:live';
     storeMsg(liveChat, 'live-1');
     const conn = new Database(dbPath);
@@ -120,15 +139,18 @@ describe('message_ingest_sequences cleanup', () => {
         .prepare(
           'INSERT INTO message_ingest_sequences (chat_jid, message_id) VALUES (?, ?)',
         )
-        .run(liveChat, 'ghost-2');
+        .run(liveChat, 'deleted-1');
     } finally {
       conn.close();
     }
 
     const pruned = db.pruneOrphanMessageIngestSequences();
-    expect(pruned).toBe(2);
+    expect(pruned).toBe(1);
     expect(ingestRows('web:ws-gone#agent:old')).toEqual([]);
-    expect(ingestRows(liveChat).map((r) => r.message_id)).toEqual(['live-1']);
+    expect(ingestRows(liveChat).map((r) => r.message_id)).toEqual([
+      'live-1',
+      'deleted-1',
+    ]);
   });
 
   test('INSERT OR REPLACE via storeMessageDirect preserves original ingest sequence', () => {

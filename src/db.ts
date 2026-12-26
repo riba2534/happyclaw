@@ -421,9 +421,9 @@ function tableExists(tableName: string): boolean {
  * The sequence lives in a separate table so upgrading an existing installation
  * never rebuilds the large messages table. The mapping intentionally survives
  * message deletion and INSERT OR REPLACE: re-observing the same provider
- * message remains idempotent and cannot jump past a committed cursor. A
- * reply replaced in place is moved explicitly (`storeMessageDirect`'s
- * `resequenceReplacedReply`).
+ * message remains idempotent and cannot jump past a committed cursor. It goes
+ * when its chat is deleted. A reply replaced in place is moved explicitly
+ * (`storeMessageDirect`'s `resequenceReplacedReply`).
  */
 function ensureMessageIngestSequenceSchema(backfill: boolean): void {
   db.transaction(() => {
@@ -5765,14 +5765,20 @@ export function deleteTurnTracesForChatTree(chatJid: string): number {
 }
 
 /**
- * Drop ingest-sequence rows whose message no longer exists (deleted chats,
- * sessions, workspaces, or single messages from before cleanup was wired in).
- * Safe to run at any time; does not touch live messages or reset AUTOINCREMENT.
+ * Drop the ingest-sequence rows of chats that no longer exist (sessions,
+ * workspaces and IM chats deleted before cleanup was wired in). A message
+ * deleted from a chat that still exists keeps its row, see
+ * `ensureMessageIngestSequenceSchema`. Safe to run at any time; does not touch
+ * live messages or reset AUTOINCREMENT.
  */
 export function pruneOrphanMessageIngestSequences(): number {
   if (!isDatabaseInitialized()) return 0;
   return prepareCached(`DELETE FROM message_ingest_sequences
      WHERE NOT EXISTS (
+       SELECT 1 FROM chats c
+       WHERE c.jid = message_ingest_sequences.chat_jid
+     )
+     AND NOT EXISTS (
        SELECT 1 FROM messages m
        WHERE m.chat_jid = message_ingest_sequences.chat_jid
          AND m.id = message_ingest_sequences.message_id
@@ -12356,11 +12362,8 @@ export function deleteMessage(chatJid: string, messageId: string): boolean {
   const result = prepareCached(
     'DELETE FROM messages WHERE id = ? AND chat_jid = ?',
   ).run(messageId, chatJid);
-  if (result.changes > 0) {
-    prepareCached(
-      'DELETE FROM message_ingest_sequences WHERE chat_jid = ? AND message_id = ?',
-    ).run(chatJid, messageId);
-  }
+  // Its ingest sequence stays (see ensureMessageIngestSequenceSchema): if the
+  // provider sends the message again, it is history, not new input.
   // The turn's trace outlives a single message, not the turn itself.
   if (result.changes > 0 && turnId) deleteTurnTraceIfOrphan(chatJid, turnId);
   return result.changes > 0;
