@@ -1271,12 +1271,7 @@ export const MessageList = memo(function MessageList({
 
   return (
     <div className="relative flex-1 overflow-hidden overflow-x-hidden">
-      <div
-        ref={parentRef}
-        // Room below the last row, unless a phone dock floating over the
-        // list already reserves it (--list-end-room, set by the dock).
-        className="h-full overflow-y-auto overflow-x-hidden pb-[var(--list-end-room,2.5rem)]"
-      >
+      <div ref={parentRef} className="h-full overflow-y-auto overflow-x-hidden">
         {/* Clips the follow glide's translation of the content, which would
             otherwise add scroll range below it. A clip, unlike hidden, is
             not a scroll container: sticky rows still stick to the scroller. */}
@@ -1289,9 +1284,11 @@ export const MessageList = memo(function MessageList({
             className={cn(
               // A phone's header and composer dock float over the list;
               // ChatView and the dock publish how much of it they cover.
-              // The bottom room is on the content, not the scroller, so a
-              // taller dock re-pins a reader at the bottom like a taller row.
-              'mx-auto min-w-0 px-4 pt-[calc(1.5rem+var(--chat-top-inset,0px))] pb-[calc(var(--composer-dock-height,0px)+var(--composer-dock-lift,0px))]',
+              // Keep the end room (--list-end-room, set to 0px by the phone
+              // dock) on the content inside overflow-y-clip so trailing cards'
+              // bottom margins cannot collapse out of the clip boundary and
+              // slice off their bottom ring/shadow.
+              'mx-auto min-w-0 px-4 pt-[calc(1.5rem+var(--chat-top-inset,0px))] pb-[calc(var(--list-end-room,2.5rem)+var(--composer-dock-height,0px)+var(--composer-dock-lift,0px))]',
               // Sticky rows (StreamingDisplay) stick below the header.
               '[&_[data-follow-sticky]]:top-[var(--chat-top-inset,0px)]',
               displayMode !== 'compact' && 'max-w-3xl lg:px-6',
