@@ -83,7 +83,13 @@ Agent Profile（身份、四段 Prompt、能力策略）
   先处理它。Worker 还没开始作答时（冷启动，或刚取走一条跟进）不立即中断，等模型对这一轮产出内容后再
   中断，否则这一轮的输入会连同派活一起被消费掉而没进 SDK 会话；Worker 在等用量上限时跟进排到重置之后。
   派发、停止和跟进都只接受工作区主人亲自发起的轮次（与 `install_skill` 同一闸门；派发请求不带 `inputTurnId` 时按非主人拒绝），每个会话最多 3 个、
-  每个工作区最多 5 个未结束，并受计费闸门约束；处理回报的那一轮不算主人亲自发起。独立 worktree
+  每个工作区最多 5 个未结束，主人的一条输入累计最多派出 10 个（含已结束的，按 `originInputId` 统计），
+  并受计费闸门约束。处理回报的那一轮不算主人亲自发起，只对 `work_delegate` 有一个例外：`inputTurnId`
+  指明的那一批全是正常完成（`ready`）的回报、来源是 Web 或主人私聊、会话没有绑定群聊也不是话题会话，且
+  Runner 手里没有别人的输入时，可以接着派下一阶段（停止、失败、受阻的回报都不行），沿用原请求的来源；
+  连续续派的深度取全部在途回报的最大值加一，上限 `DELEGATED_MAX_CHAIN_DEPTH`，回报带 `chain="k/N"`
+  表示这一轮还能续派。那一批里有主人自己的输入时（例如插话打断回报轮），按主人亲自发起、以那条输入为准。
+  `install_skill`、记忆直写、自动化、`work_stop`、`work_followup` 等在这样的轮次里仍被拒绝。独立 worktree
   会话与自动化运行会话不能派发。Worker 的 summary 不超过 4000 字，更长的结果写进文件。Worker
   一轮结束却没交回 ready、failed 或 blocked 时，宿主提醒它一次（每个任务只一次，消息 id 固定，重启不
   重复；计费闸门不放行时不提醒），再没交回就记为失败；运行失败、被计费拒绝时直接记为失败。失败通知告知
@@ -874,6 +880,7 @@ Web 持久设置 > 环境变量 > 代码默认值
 | `MAX_CONCURRENT_CONTAINERS`          | `20`                              | Docker 并发                                                           |
 | `CONTAINER_MEMORY_LIMIT`             | 不限制                            | 单个容器内存上限，须带单位，同设 swap                                 |
 | `MAX_FILE_SIZE_MB`                   | `50`                              | Web/IM 入站文件上限                                                   |
+| `DELEGATED_MAX_CHAIN_DEPTH`          | `4`                               | 多任务模式处理回报的轮次连续续派的上限；0 关闭，最大 20               |
 | `CORS_ALLOWED_ORIGINS`               | 仅 localhost                      | WebSocket Origin 白名单                                               |
 | `TRUST_PROXY`                        | `false`                           | 是否信任反向代理来源头                                                |
 | `TZ`                                 | 系统时区                          | 调度时区；无效值回退并告警                                            |

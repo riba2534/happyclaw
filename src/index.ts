@@ -451,6 +451,7 @@ import {
   ownerImIdFromDirectConversationJid,
   ownerImIdFromPersistedSender,
   resolveTrustedDirectOwnerUpgrade,
+  type DelegationTurn,
 } from './agent-builder-turn-auth.js';
 import {
   ActiveChannelTurnRegistry,
@@ -9634,19 +9635,18 @@ function ownerTurnOf(
 }
 
 /**
- * Verified `<work_report>` work-item IDs in the calling turn batch when every
- * delivered input is either a host-composed `work_item_input` or a verified
- * workspace-owner human input (never a non-owner group member or automation).
+ * work_delegate only: who the calling turn speaks for when Worker reports are
+ * among the inputs the runner holds, which ownerTurnOf refuses (see
+ * AgentBuilderTurnRegistry.delegationTurn).
  */
-function reportTurnWorkItemIdsOf(
+function reportedDelegationTurnOf(
   sourceGroup: string,
   sourceGroupEntry: RegisteredGroup | undefined,
   ipcAgentId: string,
   inputTurnId: string | null,
-): string[] | null {
+): DelegationTurn | null {
   const ownerUserId = sourceGroupEntry?.created_by;
-  if (!ownerUserId || !inputTurnId) return null;
-  const turnScope = agentBuilderTurnScope(sourceGroup, ipcAgentId);
+  if (!ownerUserId) return null;
   const ownerIdentity = {
     ownerUserId,
     workspaceFolder: sourceGroup,
@@ -9655,15 +9655,21 @@ function reportTurnWorkItemIdsOf(
       registeredGroups[jid] ?? getRegisteredGroup(jid),
     ownerRegistrations: () => getGroupsByOwner(ownerUserId),
   };
-  return activeAgentBuilderTurns.verifiedWorkReportItemIds(
-    turnScope,
+  return activeAgentBuilderTurns.delegationTurn(
+    agentBuilderTurnScope(sourceGroup, ipcAgentId),
     inputTurnId,
     getAgentBuilderInputMessage,
-    (persisted) => isWorkspaceOwnerInput(persisted, ownerIdentity),
-    (persisted) => {
-      const header = readTeamInput(persisted.attachments);
-      return header?.tag === 'work_report' && header.facts?.workItemId
-        ? header.facts.workItemId
+    (input) => isWorkspaceOwnerInput(input, ownerIdentity),
+    (input) => {
+      const header = readTeamInput(input.attachments);
+      const itemId = header?.tag === 'work_report' && header.facts?.workItemId;
+      return itemId
+        ? {
+            itemId,
+            ready: header.attrs.some(
+              ([name, value]) => name === 'state' && value === 'ready',
+            ),
+          }
         : null;
     },
   );
@@ -9918,8 +9924,8 @@ async function processTaskIpc(
         agentId: ipcAgentId,
         ownerTurn: (inputTurnId) =>
           ownerTurnOf(sourceGroup, sourceGroupEntry, ipcAgentId, inputTurnId),
-        reportTurnWorkItemIds: (inputTurnId) =>
-          reportTurnWorkItemIdsOf(
+        reportedTurn: (inputTurnId) =>
+          reportedDelegationTurnOf(
             sourceGroup,
             sourceGroupEntry,
             ipcAgentId,

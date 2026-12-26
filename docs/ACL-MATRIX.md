@@ -299,7 +299,19 @@ admin。admin 没有跨 owner bypass，不存在与无权限都返回 404。
 主人亲自发起的轮次，判定与 `install_skill` 相同（执行中和已排队的每条输入都必须是主人本人
 的人工输入；处理回报的 `work_item_input` 轮次和自动化轮次都不算），请求还必须用
 `inputTurnId` 指明这一轮，过期的请求不借用当前轮次；另有每会话 3 个、每工作区 5 个
-未结束派发的上限和计费闸门。`work_stop`、`work_followup` 只能作用于本会话派出的工作项，
+未结束派发、主人一条输入累计 10 个（含已结束的）的上限和计费闸门。
+
+`work_delegate` 对处理 Worker 回报的轮次有一个例外，其他同闸门的能力（`install_skill`、
+Workspace Memory 直写、自动化、Agent Builder、Owner Profile、`work_stop`、`work_followup`）
+没有。Runner 手里的每条输入必须是主人本人的人工输入或本会话派出任务的回报，出现群成员或自动化
+的输入即拒绝；然后只看 `inputTurnId` 指明的那一批：
+
+- 有主人本人的输入：按主人亲自发起，来源和深度以那条输入为准；它之后已有回报交给 Runner 时拒绝。
+- 全是回报：每条都必须是 `ready`，任务的 `outcome` 为 `completed`，派出时的来源是 Web 或私聊
+  （会话类型未知按群聊处理），派出会话没有绑定群聊、也不是话题会话；被停止的轮次不能再派。连续
+  续派的深度取全部在途回报的最大值加一，不超过 `DELEGATED_MAX_CHAIN_DEPTH`（默认 4，0 关闭）。
+
+`work_stop`、`work_followup` 只能作用于本会话派出的工作项，
 并且同样只接受主人亲自发起的轮次；只读的 `work_delegations` 不受此限。工作区切回单任务
 后，有过派发的会话仍可用这三个工具跟进已派出的任务，只是不能再派新的。团队会话调用这四个
 工具一律被拒绝；派发型 Worker 被收走的工具与团队执行会话相同。

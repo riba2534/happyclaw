@@ -187,8 +187,8 @@ export interface WorkMandate {
   settingsVersion: number;
   writable: boolean;
   /**
-   * Hop count from the original human owner turn (`0` or absent = direct human
-   * turn; `1+` = chained from a verified `<work_report>` turn).
+   * Delegated items only: how many finished items in a row led to this one
+   * without the owner speaking; absent when the owner's own turn delegated it.
    */
   delegationDepth?: number;
 }
@@ -519,9 +519,11 @@ export const WORK_SUMMARY_CHAR_LIMIT = 4000;
 export const DELEGATED_OPEN_PER_SESSION = 3;
 /** Open delegated items one workspace may have at a time. */
 export const DELEGATED_OPEN_PER_WORKSPACE = 5;
+/** Items one input of the owner may lead to in all, ended ones included. */
+export const DELEGATED_PER_REQUEST = 10;
 /**
- * Maximum chained hops allowed when delegating from a verified `<work_report>`
- * turn (0 = disabled, default 4; overridable via DELEGATED_MAX_CHAIN_DEPTH).
+ * Default of the DELEGATED_MAX_CHAIN_DEPTH variable: how often in a row a
+ * turn answering a finished item's report may delegate the next one; 0: never.
  */
 export const DELEGATED_MAX_CHAIN_DEPTH = 4;
 /** `work_delegate.task`, in characters. */

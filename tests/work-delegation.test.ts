@@ -1404,229 +1404,260 @@ describe('a workspace back in single-task mode (A)', () => {
   });
 });
 
-describe('chained work_delegate from verified <work_report> turns (#1029)', () => {
-  function reportCallerOf(
-    agentId: string,
-    reportIds: string[] | null,
-  ): service.WorkIpcCaller {
-    return {
-      folder: FOLDER,
-      agentId,
-      ownerTurn: () => null,
-      reportTurnWorkItemIds: () => reportIds,
-    };
-  }
+describe("a turn answering a Worker's report delegates the next stage (#1029)", () => {
+  /** The owner's own direct chat, and an ordinary group. */
+  const OWNER_DM = 'telegram:111#account:tg-a';
+  const GROUP_JID = 'telegram:-1001#account:tg-a';
+  const REFUSED = {
+    ok: false,
+    error: '只有工作区主人亲自发起的对话可以派出后台任务；请在当前会话里完成。',
+  };
 
-  test('allows chained delegation up to DELEGATED_MAX_CHAIN_DEPTH, preserving original input & route', async () => {
-    const origin = ownerInput(MAIN, {
-      sourceJid: TOPIC_JID,
-    });
-    const stage0 = await delegateOk(MAIN, { title: '阶段 0' }, origin);
-    expect(stage0.mandate.delegationDepth).toBeUndefined();
-    expect(stage0.originInputId).toBe(origin.messageId);
-    expect(stage0.sourceRouteJid).toBe(TOPIC_JID);
-    await report(stage0, 'ready', '阶段 0 完成');
-    const [stage0Report] = reportsIn(MAIN).filter(
-      (r) => attrsOf(r).id === stage0.id,
-    );
-    expect(attrsOf(stage0Report).chain).toBe('0/4');
-
-    let parent = stage0;
-    for (let depth = 1; depth <= 4; depth += 1) {
-      const res = await service.handleWorkIpc(
-        reportCallerOf(MAIN, [parent.id]),
-        {
-          type: 'work_delegate',
-          title: `阶段 ${depth}`,
-          task: `基于阶段 ${depth - 1} 继续执行`,
-          inputTurnId: `report-turn-${depth}`,
-        },
-      );
-      expect(res.ok).toBe(true);
-      const next = store.getWorkItem(
-        (res as { ok: true; data: { workItemId: string } }).data.workItemId,
-      )!;
-      expect(next.mandate.delegationDepth).toBe(depth);
-      expect(next.mandate.requesterIsOwner).toBe(true);
-      expect(next.originInputId).toBe(origin.messageId);
-      expect(next.sourceRouteJid).toBe(TOPIC_JID);
-      await report(next, 'ready', `阶段 ${depth} 完成`);
-      parent = next;
-    }
-
-    // Depth 5 exceeds the default cap of 4 and is refused cleanly.
-    const blocked = await service.handleWorkIpc(
-      reportCallerOf(MAIN, [parent.id]),
+  /** A turn answering the reports of `itemIds`, others being in flight. */
+  function delegateFrom(
+    itemIds: string[],
+    inFlightItemIds = itemIds,
+    agentId = MAIN,
+  ) {
+    return service.handleWorkIpc(
+      {
+        folder: FOLDER,
+        agentId,
+        ownerTurn: () => null,
+        reportedTurn: () => ({ by: 'report', itemIds, inFlightItemIds }),
+      },
       {
         type: 'work_delegate',
-        title: '阶段 5',
-        task: '超出深度限制',
-        inputTurnId: 'report-turn-5',
+        title: '下一阶段',
+        task: '接着做',
+        inputTurnId: 'report-turn',
       },
     );
-    expect(blocked).toEqual({
-      ok: false,
-      error: expect.stringContaining('链式派发已达上限（最多连续延续 4 轮）'),
-    });
+  }
 
-    // A fresh direct owner human turn resets depth back to 0.
-    const fresh = await delegateOk(MAIN, { title: '人工新派' });
+  async function nextOf(parent: WorkItem): Promise<WorkItem> {
+    const result = await delegateFrom([parent.id]);
+    expect(result).toMatchObject({ ok: true });
+    return store.getWorkItem(
+      (result as { data: { workItemId: string } }).data.workItemId,
+    )!;
+  }
+
+  async function finished(
+    extra: Parameters<typeof delegateOk> = [],
+  ): Promise<WorkItem> {
+    const item = await delegateOk(...extra);
+    await report(item, 'ready', '做完了');
+    return item;
+  }
+
+  const chainOf = (item: WorkItem) =>
+    attrsOf(reportsIn(MAIN).find((r) => attrsOf(r).id === item.id)!).chain;
+
+  test("goes on up to the depth limit, on the owner's request and its route", async () => {
+    const origin = ownerInput(MAIN, { sourceJid: OWNER_DM });
+    let parent = await finished([MAIN, {}, origin]);
+    expect(parent.mandate.delegationDepth).toBeUndefined();
+    for (let depth = 1; depth <= 4; depth += 1) {
+      // The report says so while its turn may go on.
+      expect(chainOf(parent)).toBe(`${depth - 1}/4`);
+      const next = await nextOf(parent);
+      expect(next).toMatchObject({
+        originInputId: origin.messageId,
+        sourceRouteJid: OWNER_DM,
+        mandate: { delegationDepth: depth, requesterIsOwner: true },
+      });
+      await report(next, 'ready', '做完了');
+      parent = next;
+    }
+    expect(chainOf(parent)).toBeUndefined();
+    expect(await delegateFrom([parent.id])).toEqual({
+      ok: false,
+      error: expect.stringContaining('连续续派已达上限（最多 4 次）'),
+    });
+    // Naming a shallower report does not reset the depth: one in flight counts.
+    const shallow = await finished();
+    for (const [named, inFlight] of [
+      [
+        [shallow.id, parent.id],
+        [shallow.id, parent.id],
+      ],
+      [[shallow.id], [shallow.id, parent.id]],
+    ]) {
+      expect(await delegateFrom(named, inFlight)).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('连续续派已达上限'),
+      });
+    }
+    // The owner speaking again starts afresh.
+    const fresh = await delegateOk();
     expect(fresh.mandate.delegationDepth).toBeUndefined();
   });
 
-  test('takes max depth when a report batch mixes shallow and deep parents', async () => {
-    const shallow = await delegateOk(MAIN, { title: '浅层' });
-    await report(shallow, 'ready', 'ok');
-    let deep = shallow;
-    for (let depth = 1; depth <= 4; depth += 1) {
-      const res = await service.handleWorkIpc(reportCallerOf(MAIN, [deep.id]), {
-        type: 'work_delegate',
-        title: `深层 ${depth}`,
-        task: 'step',
-        inputTurnId: `deep-turn-${depth}`,
-      });
-      expect(res.ok).toBe(true);
-      deep = store.getWorkItem(
-        (res as { ok: true; data: { workItemId: string } }).data.workItemId,
-      )!;
-      await report(deep, 'ready', 'ok');
+  test('only finished work goes on: not a stop, a failure or a question', async () => {
+    const stoppedItem = await delegateOk();
+    service.stopWorkItem(stoppedItem.id);
+    const failed = await delegateOk();
+    await report(failed, 'failed', '没做成');
+    const blocked = await delegateOk();
+    await report(blocked, 'blocked', '要哪三家？');
+    const done = await finished();
+    for (const item of [stoppedItem, failed, blocked]) {
+      expect(await delegateFrom([item.id])).toEqual(REFUSED);
+      expect(await delegateFrom([done.id, item.id])).toEqual(REFUSED);
+      expect(chainOf(item)).toBeUndefined();
     }
-
-    // Mixing shallow (depth 0) + deep (depth 4) must advance from max=4 -> 5 (refused).
-    const mixed = await service.handleWorkIpc(
-      reportCallerOf(MAIN, [shallow.id, deep.id]),
-      {
-        type: 'work_delegate',
-        title: '试图重置深度',
-        task: 'should fail',
-        inputTurnId: 'mixed-turn',
-      },
-    );
-    expect(mixed).toEqual({
-      ok: false,
-      error: expect.stringContaining('链式派发已达上限'),
-    });
   });
 
-  test('respects DELEGATED_MAX_CHAIN_DEPTH=0 (disables report-turn delegation) and custom positive cap', async () => {
-    const stage0 = await delegateOk(MAIN, { title: 'env-test' });
-    await report(stage0, 'ready', 'done');
-    const prev = process.env.DELEGATED_MAX_CHAIN_DEPTH;
+  test('a group hears the report but its turn delegates nothing', async () => {
+    const fromGroup = await finished([
+      MAIN,
+      {},
+      ownerInput(MAIN, { sourceJid: GROUP_JID }),
+    ]);
+    expect(chainOf(fromGroup)).toBeUndefined();
+    expect(await delegateFrom([fromGroup.id])).toEqual(REFUSED);
+    // Feishu names direct chats and groups alike: unknown counts as a group.
+    const unknown = await finished([
+      MAIN,
+      {},
+      ownerInput(MAIN, { sourceJid: 'feishu:oc_unknown' }),
+    ]);
+    expect(await delegateFrom([unknown.id])).toEqual(REFUSED);
+
+    // Asked on the Web, but in a session a group writes to as well.
+    const web = await finished();
+    db.setRegisteredGroup(GROUP_JID, {
+      name: '群',
+      folder: FOLDER,
+      added_at: new Date().toISOString(),
+      created_by: OWNER,
+      target_agent_id: MAIN,
+    });
     try {
-      process.env.DELEGATED_MAX_CHAIN_DEPTH = '0';
-      const disabled = await service.handleWorkIpc(
-        reportCallerOf(MAIN, [stage0.id]),
-        {
-          type: 'work_delegate',
-          title: 'disabled',
-          task: 'should fail',
-          inputTurnId: 'turn-env-0',
-        },
-      );
-      expect(disabled).toEqual({
-        ok: false,
-        error: expect.stringContaining('只有工作区主人亲自发起的对话'),
-      });
-
-      process.env.DELEGATED_MAX_CHAIN_DEPTH = '1';
-      const depth1 = await service.handleWorkIpc(
-        reportCallerOf(MAIN, [stage0.id]),
-        {
-          type: 'work_delegate',
-          title: 'depth-1',
-          task: 'allowed at cap 1',
-          inputTurnId: 'turn-env-1',
-        },
-      );
-      expect(depth1.ok).toBe(true);
-      const item1 = store.getWorkItem(
-        (depth1 as { ok: true; data: { workItemId: string } }).data.workItemId,
-      )!;
-      await report(item1, 'ready', 'done');
-
-      const depth2 = await service.handleWorkIpc(
-        reportCallerOf(MAIN, [item1.id]),
-        {
-          type: 'work_delegate',
-          title: 'depth-2',
-          task: 'blocked at cap 1',
-          inputTurnId: 'turn-env-2',
-        },
-      );
-      expect(depth2).toEqual({
-        ok: false,
-        error: expect.stringContaining('最多连续延续 1 轮'),
-      });
+      expect(await delegateFrom([web.id])).toEqual(REFUSED);
     } finally {
-      if (prev === undefined) delete process.env.DELEGATED_MAX_CHAIN_DEPTH;
-      else process.env.DELEGATED_MAX_CHAIN_DEPTH = prev;
+      db.deleteRegisteredGroup(GROUP_JID);
+    }
+    expect(await delegateFrom([web.id])).toMatchObject({ ok: true });
+
+    // A topic's own session belongs to its group.
+    createSession('mt-topic', { source_kind: 'native_thread' });
+    const topic = await finished(['mt-topic', {}, ownerInput('mt-topic')]);
+    expect(await delegateFrom([topic.id], [topic.id], 'mt-topic')).toEqual(
+      REFUSED,
+    );
+  });
+
+  test('one request of the owner leads to ten items at most, ended ones included', async () => {
+    const origin = ownerInput(MAIN);
+    const items: WorkItem[] = [];
+    for (let i = 0; i < 9; i += 1) {
+      items.push(await finished([MAIN, {}, origin]));
+    }
+    const tenth = await nextOf(items[0]);
+    await report(tenth, 'ready', '做完了');
+    const refused = {
+      ok: false,
+      error: expect.stringContaining('需要用户再发一条消息'),
+    };
+    expect(await delegateFrom([items[1].id])).toEqual(refused);
+    // The owner's own turn counts the same.
+    expect(await delegate(callerOf(MAIN, origin))).toEqual(refused);
+    expect(await delegate(callerOf(MAIN))).toMatchObject({ ok: true });
+  });
+
+  test("the owner's input among the reports is a request of its own", async () => {
+    const parent = await finished();
+    const typed = ownerInput(MAIN, { sourceJid: OWNER_DM });
+    const result = await service.handleWorkIpc(
+      {
+        folder: FOLDER,
+        agentId: MAIN,
+        ownerTurn: () => null,
+        reportedTurn: () => ({ by: 'owner', input: typed }),
+      },
+      { type: 'work_delegate', title: 't', task: 'x', inputTurnId: 'turn-1' },
+    );
+    const item = store.getWorkItem(
+      (result as { data: { workItemId: string } }).data.workItemId,
+    )!;
+    expect(item.originInputId).toBe(typed.messageId);
+    expect(item.originInputId).not.toBe(parent.originInputId);
+    expect(item.sourceRouteJid).toBe(OWNER_DM);
+    expect(item.mandate.delegationDepth).toBeUndefined();
+  });
+
+  test('DELEGATED_MAX_CHAIN_DEPTH: 0 turns it off, a number is the limit, anything else the default', async () => {
+    const parent = await finished();
+    try {
+      vi.stubEnv('DELEGATED_MAX_CHAIN_DEPTH', '0');
+      expect(await delegateFrom([parent.id])).toEqual(REFUSED);
+      expect(chainOf(await finished())).toBeUndefined();
+      vi.stubEnv('DELEGATED_MAX_CHAIN_DEPTH', '1');
+      const next = await nextOf(parent);
+      await report(next, 'ready', '做完了');
+      expect(await delegateFrom([next.id])).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('最多 1 次'),
+      });
+      vi.stubEnv('DELEGATED_MAX_CHAIN_DEPTH', '-1');
+      expect(chainOf(await finished())).toBe('0/4');
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
-  test('refuses report-turn delegation for foreign-session reports, null/unverified batches, or non-owner mandates', async () => {
-    const otherSessionItem = await delegateOk(MAIN_2, { title: '别的会话' });
-    await report(otherSessionItem, 'ready', 'done');
-
-    // Report from MAIN_2 cannot authorize MAIN.
-    expect(
-      await service.handleWorkIpc(reportCallerOf(MAIN, [otherSessionItem.id]), {
-        type: 'work_delegate',
-        title: '跨会话越权',
-        task: 'should fail',
-        inputTurnId: 'turn-foreign',
-      }),
-    ).toEqual({
-      ok: false,
-      error: expect.stringContaining('只有工作区主人亲自发起的对话'),
-    });
-
-    // Null reportTurnWorkItemIds (e.g. group member mixed into batch) is refused.
-    expect(
-      await service.handleWorkIpc(reportCallerOf(MAIN, null), {
-        type: 'work_delegate',
-        title: '污染批次',
-        task: 'should fail',
-        inputTurnId: 'turn-tainted',
-      }),
-    ).toEqual({
-      ok: false,
-      error: expect.stringContaining('只有工作区主人亲自发起的对话'),
-    });
-
-    // Non-owner mandate item cannot authorize delegation.
-    const nonOwnerItem = store.insertWorkItem({
-      id: 'wi-non-owner-delegate',
+  test("another session's report, or an item the owner did not ask for, lends nothing", async () => {
+    const other = await finished([MAIN_2]);
+    expect(await delegateFrom([other.id])).toEqual(REFUSED);
+    expect(await delegateFrom(['no-such-item'])).toEqual(REFUSED);
+    expect(await delegateFrom([])).toEqual(REFUSED);
+    const notOwners = store.insertWorkItem({
+      id: 'wi-not-owners',
       workspaceJid: WORKSPACE,
       workspaceFolder: FOLDER,
       channelJid: laneOf(MAIN),
-      agentId: 'worker-non-owner',
+      agentId: 'worker-not-owners',
       title: '非主人发起',
-      sourceMessageId: 'delegate:non-owner',
+      sourceMessageId: 'delegate:not-owners',
       sourceRouteJid: laneOf(MAIN),
-      mandate: {
-        strength: 'explicit',
-        requesterImId: 'member-1',
-        requesterName: 'Member',
-        requesterListed: true,
-        requesterIsOwner: false,
-        matchedRules: [],
-        settingsVersion: 0,
-        writable: false,
-      },
-      now: '2026-12-26T00:00:00.000Z',
-      delegatedBy: { agentId: MAIN, inputId: 'msg-non-owner' },
+      mandate: { ...other.mandate, requesterIsOwner: false },
+      now: new Date().toISOString(),
+      delegatedBy: { agentId: MAIN, inputId: 'in-not-owners' },
     });
-    expect(
-      await service.handleWorkIpc(reportCallerOf(MAIN, [nonOwnerItem.id]), {
-        type: 'work_delegate',
-        title: '非主人链条',
-        task: 'should fail',
-        inputTurnId: 'turn-non-owner',
-      }),
-    ).toEqual({
-      ok: false,
-      error: expect.stringContaining('只有工作区主人亲自发起的对话'),
-    });
+    store.updateWorkItem(
+      notOwners.id,
+      { status: 'ended', outcome: 'completed' },
+      new Date().toISOString(),
+    );
+    expect(await delegateFrom([notOwners.id])).toEqual(REFUSED);
+  });
+
+  test('such a turn still cannot stop or follow up an item', async () => {
+    const open = await delegateOk();
+    const done = await finished();
+    for (const type of ['work_stop', 'work_followup']) {
+      expect(
+        await service.handleWorkIpc(
+          {
+            folder: FOLDER,
+            agentId: MAIN,
+            ownerTurn: () => null,
+            reportedTurn: () => ({
+              by: 'report',
+              itemIds: [done.id],
+              inFlightItemIds: [done.id],
+            }),
+          },
+          { type, item: open.id, message: 'x', inputTurnId: 'report-turn' },
+        ),
+      ).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('停止或跟进后台任务'),
+      });
+    }
+    expect(store.getWorkItem(open.id)?.status).toBe('open');
   });
 });
 

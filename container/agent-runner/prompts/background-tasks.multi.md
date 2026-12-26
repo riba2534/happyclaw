@@ -16,7 +16,7 @@ Worker 看不到这段对话：`task` 要写得自足，需要的背景放进 `c
 
 `<work_report item="#n" id="…" title="…" state="…"/>` 是 Worker 的回报，不是用户的新消息。结合对话上下文转述给用户：
 
-- `ready`：给出结果要点和产物位置。若回报带 `chain="k/N"` 且 `k < N`，并且主人原始目标还有明确的下一阶段且无需用户拍板，可在本回合直接调用 `mcp__happyclaw__work_delegate` 续派下一阶段，不必停下来等用户回复「继续」；达到 `N/N` 或需用户决策时先向用户汇报。
+- `ready`：给出结果要点和产物位置。回报带 `chain="k/N"` 时，这一轮可以接着派：用户原来的目标还有明确的下一阶段、又不需要用户决定，就直接用 `mcp__happyclaw__work_delegate` 派出下一阶段，并在转述里说明。不带 `chain`，或下一步要用户决定时，只汇报。
 - `blocked`：Worker 在等用户决定，把问题问清楚；用户回答后用 `mcp__happyclaw__work_followup` 转给它。
 - `failed`、`stopped`：说明原因，问用户是否重试。
 

@@ -15,6 +15,7 @@
  */
 import crypto from 'crypto';
 
+import type { DelegationTurn } from './agent-builder-turn-auth.js';
 import { checkBillingAccessFresh } from './billing.js';
 import { KeyedLockPool } from './capability-lock.js';
 import { channelConversationJid } from './channel-address.js';
@@ -28,6 +29,7 @@ import {
   getRegisteredGroupNames,
   getUserById,
   getWorkspaceWorkMode,
+  getGroupsByTargetAgent,
   listChannelMountsByWorkspace,
 } from './db.js';
 import { getChannelType } from './im-channel.js';
@@ -73,6 +75,7 @@ import {
   getWorkItem,
   getWorkItemByAgent,
   getWorkItemBySource,
+  countDelegatedWorkItemsOfInput,
   countOpenDelegatedWorkItems,
   countWorkItemsByChannel,
   findSubscribedWorkItems,
@@ -121,6 +124,7 @@ import {
   DELEGATED_MAX_CHAIN_DEPTH,
   DELEGATED_OPEN_PER_SESSION,
   DELEGATED_OPEN_PER_WORKSPACE,
+  DELEGATED_PER_REQUEST,
   DELEGATED_REPORT_STATES,
   deriveWorkStage,
   imTextLimitError,
@@ -1003,12 +1007,10 @@ export interface WorkIpcCaller {
    */
   ownerTurn?: (inputTurnId: string | null) => OwnerTurn | null;
   /**
-   * Verified `<work_report>` work-item IDs in the calling turn batch when every
-   * input across all delivered batches is either a host-composed
-   * `work_item_input` or a verified workspace-owner human input (never a
-   * non-owner group member or automation run), else null.
+   * work_delegate only: who the turn speaks for when it is not purely the
+   * owner's because Worker reports are among the inputs the runner holds.
    */
-  reportTurnWorkItemIds?: (inputTurnId: string | null) => string[] | null;
+  reportedTurn?: (inputTurnId: string | null) => DelegationTurn | null;
 }
 
 /** The workspace owner's own turn, as the host judged it. */
@@ -2213,24 +2215,86 @@ const DELEGATION_ERRORS = {
   worktree: '独立 worktree 会话暂不支持派出后台任务；请在当前会话里完成。',
   stoppedBeforeStart: '这个后台任务在 Worker 启动前已被停止，没有开始执行。',
   chainDepthLimit: (maxDepth: number) =>
-    `后台任务链式派发已达上限（最多连续延续 ${maxDepth} 轮）；请先把当前阶段结果汇报给用户，由用户确认后再继续派出新任务。`,
+    `连续续派已达上限（最多 ${maxDepth} 次）；先把目前的结果汇报给用户，需要用户再发一条消息才能继续派出。`,
+  requestLimit: `用户这一次请求累计派出的后台任务已达上限（${DELEGATED_PER_REQUEST} 个）；先把目前的结果汇报给用户，需要用户再发一条消息才能继续派出。`,
 };
 
 const MAX_CONFIGURABLE_CHAIN_DEPTH = 20;
 
 function delegatedMaxChainDepth(): number {
   const raw = process.env.DELEGATED_MAX_CHAIN_DEPTH?.trim();
-  if (!raw) return DELEGATED_MAX_CHAIN_DEPTH;
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 0) return DELEGATED_MAX_CHAIN_DEPTH;
-  return Math.min(parsed, MAX_CONFIGURABLE_CHAIN_DEPTH);
+  if (!raw || !/^\d+$/.test(raw)) return DELEGATED_MAX_CHAIN_DEPTH;
+  return Math.min(Number(raw), MAX_CONFIGURABLE_CHAIN_DEPTH);
 }
 
-function mandateDelegationDepth(item: WorkItem): number {
-  const depth = item.mandate.delegationDepth;
-  return typeof depth === 'number' && Number.isFinite(depth) && depth >= 0
-    ? Math.trunc(depth)
-    : 0;
+function chainDepthOf(item: WorkItem | undefined): number {
+  return item?.mandate.delegationDepth ?? 0;
+}
+
+/** The Web, or a direct chat; a chat of unknown kind counts as a group. */
+function isPrivateRoute(jid: string): boolean {
+  if (jid.startsWith('web:')) return true;
+  const chat = channelConversationJid(jid);
+  return (
+    resolveChannelConversationKind(chat, getRegisteredGroup(chat)) === 'direct'
+  );
+}
+
+/**
+ * Whether the turn that answers `item`'s report may delegate the next stage.
+ * Only finished work goes on: a stop, a failure or a question is the owner's
+ * to answer. And only where nobody else speaks: in a session a group writes
+ * to, its members' words are in the context the turn would act on.
+ */
+function mayContinueFrom(
+  item: WorkItem | undefined,
+): item is WorkItem & { originAgentId: string; originInputId: string } {
+  if (
+    item?.origin !== 'delegated' ||
+    item.outcome !== 'completed' ||
+    !item.originAgentId ||
+    !item.originInputId ||
+    !item.mandate.requesterIsOwner ||
+    !isPrivateRoute(item.sourceRouteJid)
+  ) {
+    return false;
+  }
+  const kind = getAgent(item.originAgentId)?.source_kind;
+  return (
+    kind !== 'native_thread' &&
+    kind !== 'feishu_thread' &&
+    getGroupsByTargetAgent(item.originAgentId).every(({ jid }) =>
+      isPrivateRoute(jid),
+    )
+  );
+}
+
+/**
+ * The item whose request a turn answering reports continues, and how deep
+ * the next one is. Every report it answers must allow it; the depth counts
+ * from the deepest report in flight, so naming a shallower one gains nothing.
+ */
+function requireContinuableReports(
+  lane: DelegatingLane,
+  turn: DelegationTurn & { by: 'report' },
+) {
+  const maxDepth = delegatedMaxChainDepth();
+  const parents = turn.itemIds.map((id) => {
+    const item = getWorkItem(id);
+    return maxDepth > 0 &&
+      mayContinueFrom(item) &&
+      item.originAgentId === lane.agentId
+      ? item
+      : fail(DELEGATION_ERRORS.notOwner);
+  });
+  const parent = parents.at(-1) ?? fail(DELEGATION_ERRORS.notOwner);
+  const depth =
+    1 +
+    Math.max(
+      ...turn.inFlightItemIds.map((id) => chainDepthOf(getWorkItem(id))),
+    );
+  if (depth > maxDepth) fail(DELEGATION_ERRORS.chainDepthLimit(maxDepth));
+  return { parent, depth };
 }
 
 /** Why a delegated item stopped: its event text, and what its session reads. */
@@ -2536,48 +2600,22 @@ async function handleWorkDelegate(
   return delegationLocks.withLocks([workspaceJid], () => {
     const lane = requireDelegatingLane(caller, 'delegate');
     const inputTurnId = stringField(payload.inputTurnId) || null;
-    const directOrigin = caller.ownerTurn?.(inputTurnId)?.input;
-    if (directOrigin && directOrigin.chatJid === lane.laneJid) {
-      return delegate(lane, request, directOrigin, { delegationDepth: 0 });
+    const origin = caller.ownerTurn?.(inputTurnId)?.input;
+    if (origin?.chatJid === lane.laneJid) {
+      return delegate(lane, request, origin);
     }
-    const reportIds = caller.reportTurnWorkItemIds?.(inputTurnId) ?? null;
-    if (reportIds && reportIds.length > 0) {
-      const validParents = reportIds
-        .map((id) => getWorkItem(id))
-        .filter(
-          (item): item is WorkItem =>
-            !!item &&
-            item.workspaceJid === lane.workspaceJid &&
-            item.origin === 'delegated' &&
-            item.originAgentId === lane.agentId &&
-            item.mandate.requesterIsOwner === true &&
-            Boolean(item.originInputId),
-        );
-      if (validParents.length > 0) {
-        const maxDepth = delegatedMaxChainDepth();
-        if (maxDepth <= 0) {
-          fail(DELEGATION_ERRORS.notOwner);
-        }
-        // Fail closed when multiple reports share a batch: advance from the
-        // deepest parent so a shallower report cannot reset the chain cap.
-        const maxParentDepth = Math.max(
-          ...validParents.map(mandateDelegationDepth),
-        );
-        const nextDepth = maxParentDepth + 1;
-        if (nextDepth > maxDepth) {
-          fail(DELEGATION_ERRORS.chainDepthLimit(maxDepth));
-        }
-        const parent = validParents[validParents.length - 1];
-        return delegate(
-          lane,
-          request,
-          { chatJid: lane.laneJid, messageId: parent.originInputId! },
-          {
-            delegationDepth: nextDepth,
-            fallbackSourceRouteJid: parent.sourceRouteJid,
-          },
-        );
-      }
+    const turn = caller.reportedTurn?.(inputTurnId);
+    if (turn?.by === 'owner' && turn.input.chatJid === lane.laneJid) {
+      return delegate(lane, request, turn.input);
+    }
+    if (turn?.by === 'report') {
+      const { parent, depth } = requireContinuableReports(lane, turn);
+      return delegate(
+        lane,
+        request,
+        { chatJid: lane.laneJid, messageId: parent.originInputId },
+        { depth, sourceRouteJid: parent.sourceRouteJid },
+      );
     }
     fail(DELEGATION_ERRORS.notOwner);
   });
@@ -2598,7 +2636,8 @@ async function delegate(
   lane: DelegatingLane,
   request: ReturnType<typeof parseDelegateRequest>,
   origin: DelegationOriginInput,
-  options?: { delegationDepth?: number; fallbackSourceRouteJid?: string },
+  /** Set when a turn answering a report continues the owner's request. */
+  continues?: { depth: number; sourceRouteJid: string },
 ): Promise<WorkDelegateResult> {
   if (
     countOpenDelegatedWorkItems({ originAgentId: lane.agentId }) >=
@@ -2607,6 +2646,12 @@ async function delegate(
       DELEGATED_OPEN_PER_WORKSPACE
   ) {
     fail(DELEGATION_ERRORS.limit);
+  }
+  if (
+    countDelegatedWorkItemsOfInput(lane.agentId, origin.messageId) >=
+    DELEGATED_PER_REQUEST
+  ) {
+    fail(DELEGATION_ERRORS.requestLimit);
   }
   // The billing gate every run of the owner passes.
   const owner = billableOwner(lane.workspace);
@@ -2635,7 +2680,6 @@ async function delegate(
     modelChoice = resolved.choice;
   }
   const originRow = getAgentBuilderInputMessage(lane.laneJid, origin.messageId);
-  const delegationDepth = options?.delegationDepth ?? 0;
   // The item before its session: a crash in between leaves an item without
   // a worker, which startup fails, never a session no item names.
   const agentId = crypto.randomUUID();
@@ -2648,7 +2692,7 @@ async function delegate(
     title: request.title,
     sourceMessageId: `delegate:${crypto.randomUUID()}`,
     sourceRouteJid:
-      originRow?.source_jid || options?.fallbackSourceRouteJid || lane.laneJid,
+      continues?.sourceRouteJid || originRow?.source_jid || lane.laneJid,
     mandate: {
       strength: 'explicit',
       requesterImId: null,
@@ -2658,7 +2702,7 @@ async function delegate(
       matchedRules: [],
       settingsVersion: 0,
       writable: true,
-      ...(delegationDepth > 0 ? { delegationDepth } : {}),
+      ...(continues ? { delegationDepth: continues.depth } : {}),
     },
     now: now(),
     delegatedBy: { agentId: lane.agentId, inputId: origin.messageId },
@@ -2903,8 +2947,13 @@ function reportToOrigin(
     );
     return;
   }
-  const maxChainDepth = delegatedMaxChainDepth();
-  const chainDepth = mandateDelegationDepth(item);
+  // Present only while the turn answering this report may delegate on.
+  const depth = chainDepthOf(item);
+  const maxDepth = delegatedMaxChainDepth();
+  const chain: [string, string][] =
+    report.state === 'ready' && depth < maxDepth && mayContinueFrom(item)
+      ? [['chain', `${depth}/${maxDepth}`]]
+      : [];
   injectTeamInput({
     workspaceJid: item.workspaceJid,
     agentId: origin.id,
@@ -2923,9 +2972,7 @@ function reportToOrigin(
         ['id', item.id],
         ['title', item.title],
         ['state', report.state],
-        ...(maxChainDepth > 0 && item.mandate.requesterIsOwner
-          ? [['chain', `${chainDepth}/${maxChainDepth}`] as [string, string]]
-          : []),
+        ...chain,
       ],
       facts: { workItemId: item.id },
     },
