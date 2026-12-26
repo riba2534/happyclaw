@@ -22,17 +22,28 @@ import type { User } from './types.js';
 
 export const PAIR_CODE_TTL_MS = 120 * 1000;
 
-interface PairingCode {
-  digest: Buffer;
+/** What a code is bound to; see pairingBinding. */
+interface PairingBinding {
+  userId: string;
   /** The session that minted it. */
   sessionId: string;
-  /** credentialStamp of the user when it was minted. */
+  /** credentialStamp of the user. */
   credentials: string;
+  /** How often the user's codes had been dropped. */
+  drops: number;
+}
+
+interface PairingCode extends PairingBinding {
+  digest: Buffer;
   expiresAt: number;
 }
 
 /** By user: a new code replaces the previous one. */
 const pairingCodes = new Map<string, PairingCode>();
+
+/** By user: a drop also voids a code still being minted. */
+const dropCounts = new Map<string, number>();
+const dropsOf = (userId: string) => dropCounts.get(userId) ?? 0;
 
 const digestOf = (code: string) =>
   crypto.createHash('sha256').update(code).digest();
@@ -60,8 +71,21 @@ export interface IssuedPairingCode {
   expiresAt: string;
 }
 
+/**
+ * What a code of `user` minted now is bound to. Taken before anything the
+ * mint awaits, so that a change meanwhile voids the code.
+ */
+export function pairingBinding(user: User, sessionId: string): PairingBinding {
+  return {
+    userId: user.id,
+    sessionId,
+    credentials: credentialStamp(user.id, user.password_hash),
+    drops: dropsOf(user.id),
+  };
+}
+
 export async function issuePairingCode(
-  minted: { userId: string; sessionId: string; credentials: string },
+  binding: PairingBinding,
   serverUrl: string,
   now = Date.now(),
 ): Promise<IssuedPairingCode> {
@@ -70,10 +94,9 @@ export async function issuePairingCode(
   }
   const code = crypto.randomBytes(24).toString('base64url');
   const expiresAt = now + PAIR_CODE_TTL_MS;
-  pairingCodes.set(minted.userId, {
+  pairingCodes.set(binding.userId, {
+    ...binding,
     digest: digestOf(code),
-    sessionId: minted.sessionId,
-    credentials: minted.credentials,
     expiresAt,
   });
 
@@ -93,7 +116,8 @@ export async function issuePairingCode(
 /** `problem` is for the audit log; callers answer every one the same. */
 export type RedeemPairingResult =
   | { user: User }
-  | { problem: 'unknown' | 'expired' | 'stale'; username?: string };
+  | { problem: 'unknown' }
+  | { problem: 'expired' | 'stale'; username: string | undefined };
 
 /** Spend a code and return the user it signs in. */
 export function redeemPairingCode(
@@ -119,6 +143,7 @@ export function redeemPairingCode(
     !user ||
     user.status !== 'active' ||
     user.must_change_password ||
+    entry.drops !== dropsOf(userId) ||
     credentialStamp(user.id, user.password_hash) !== entry.credentials ||
     session?.user_id !== user.id ||
     isSessionExpired(session.expires_at)
@@ -128,12 +153,29 @@ export function redeemPairingCode(
   return { user };
 }
 
-/** End a user's unused code. */
+/** End a user's unused code, and one being minted right now. */
 export function dropPairingCodeForUser(userId: string): void {
-  pairingCodes.delete(userId);
+  dropCounts.set(userId, dropsOf(userId) + 1);
+}
+
+// Anyone can send codes that never existed; keep them from flooding the audit
+// log. In memory and shared by all clients, as the rows say little.
+const UNKNOWN_CODE_AUDIT_ROWS = 20;
+const UNKNOWN_CODE_AUDIT_WINDOW_MS = 60 * 60 * 1000;
+let unknownCodeAudits = { since: 0, rows: 0 };
+
+/** Whether another attempt with an unknown code still gets an audit row. */
+export function takeUnknownCodeAuditSlot(now = Date.now()): boolean {
+  if (now - unknownCodeAudits.since >= UNKNOWN_CODE_AUDIT_WINDOW_MS) {
+    unknownCodeAudits = { since: now, rows: 0 };
+  }
+  unknownCodeAudits.rows += 1;
+  return unknownCodeAudits.rows <= UNKNOWN_CODE_AUDIT_ROWS;
 }
 
 /** Test-only. */
 export function resetPairingCodesForTest(): void {
   pairingCodes.clear();
+  dropCounts.clear();
+  unknownCodeAudits = { since: 0, rows: 0 };
 }

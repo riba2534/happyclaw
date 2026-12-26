@@ -860,9 +860,10 @@ Channel Reliability 的 Inbox/Turn/Outbox/Card 表由
 - 扫码配对（`src/auth-pair-codes.ts`）：网页端生成 120 秒、单次使用的配对码，原生客户端兑换成自己的
   30 天会话。生成要经 `reauthenticate`（当前密码，开了二次验证还要验证码），访客不能生成。配对码绑定
   生成时的密码、二次验证设置和生成它的会话，兑换时对着数据库复核，任何一项变了或会话已结束就作废；
-  开启二次验证和退出登录另外显式清除。兑换按客户端限流，失败一律同一个 400，原因只进审计。二维码里的
-  地址只取经 `isAllowedPageOrigin`（与通行密钥同一规则）核对过的 `Origin`，不从 `Host` 或
-  `X-Forwarded-Host` 推导。没有 Apple 通行密钥桥接页：自定义 URL scheme 交接没有 PKCE，不要加回来。
+  开启二次验证和退出登录另外显式清除（生成到一半的也作废）。兑换失败一律同一个 400，不限流（坏请求不能
+  挡住有效的码），只限制不存在的码写审计的条数。二维码里的地址只取经 `isAllowedPageOrigin`（与通行
+  密钥同一规则）核对过的 `Origin`，不从 `Host` 或 `X-Forwarded-Host` 推导。没有 Apple 通行密钥桥接页：
+  自定义 URL scheme 交接没有 PKCE，不要加回来。
 - `canAccessGroup`、`canModifyGroup` 和 `canDeleteGroup` 不提供 admin 全局旁路；
   工作区和渠道资源按 `created_by` 隔离。
   唯一例外是额外挂载：`PATCH /api/groups/:jid` 的 `additional_mounts` 只有有效的 admin 能改，

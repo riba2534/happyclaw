@@ -391,30 +391,24 @@ describe('passkeys', () => {
     expect(list.passkeys[0].last_used_at).not.toBeNull();
   });
 
-  test('a native login gets its token in the body, a page never does', async () => {
+  test('a page script gets no token, even without Sec-Fetch-Site', async () => {
+    // As Safari 14 to 16.3 sends it: passkeys, but no Sec-Fetch headers.
     const authenticator = new SoftAuthenticator('alice');
     expect((await register(authenticator)).status).toBe(200);
-    const signIn = async (headers: Record<string, string>) => {
-      const options = await loginOptions();
-      return app.request('/api/auth/passkey/login', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-happyclaw-client': 'ios',
-          // Required of every passkey login, so it does not mean a browser.
-          origin: ORIGIN,
-          host: HOST,
-          ...headers,
-        },
-        body: JSON.stringify({ response: authenticator.get(options) }),
-      });
-    };
-    const native = await signIn({});
-    expect(native.status).toBe(200);
-    expect((await native.json()).session_token).toMatch(/^[0-9a-f]{64}\./);
-    const page = await signIn({ 'sec-fetch-site': 'same-origin' });
-    expect(page.status).toBe(200);
-    expect(await page.json()).not.toHaveProperty('session_token');
+    const options = await loginOptions();
+    const res = await app.request('/api/auth/passkey/login', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-happyclaw-client': 'ios',
+        origin: ORIGIN,
+        host: HOST,
+      },
+      body: JSON.stringify({ response: authenticator.get(options) }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).not.toHaveProperty('session_token');
+    expect(res.headers.getSetCookie()).toHaveLength(2);
   });
 
   test('a challenge is single use', async () => {
