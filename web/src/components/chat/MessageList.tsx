@@ -1271,10 +1271,7 @@ export const MessageList = memo(function MessageList({
 
   return (
     <div className="relative flex-1 overflow-hidden overflow-x-hidden">
-      <div
-        ref={parentRef}
-        className="h-full overflow-y-auto overflow-x-hidden"
-      >
+      <div ref={parentRef} className="h-full overflow-y-auto overflow-x-hidden">
         {/* Clips the follow glide's translation of the content, which would
             otherwise add scroll range below it. A clip, unlike hidden, is
             not a scroll container: sticky rows still stick to the scroller. */}
