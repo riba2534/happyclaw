@@ -630,6 +630,16 @@ describe.sequential('validateAdditionalMountsStrict', () => {
       expect(await decide(aliceRoot, { owner })).toMatch(/allowedUserIds/);
     });
 
+    test('takes a single directory name as the target', async () => {
+      writePolicy([listing(aliceRoot)]);
+      const { validateForOwner } = await loadStrictValidator();
+      const at = (target: string, owner: typeof alice | typeof admin) =>
+        validateForOwner([mount(aliceRoot, target)], workspace, owner);
+      expect(at('nas', alice)).toHaveLength(1);
+      expect(() => at('a/nas', alice)).toThrow(/single directory name/);
+      expect(at('a/nas', admin)).toHaveLength(1);
+    });
+
     test('refuses the whole set when one mount or a storage source is not allowed', async () => {
       writePolicy(
         [listing(aliceRoot), listing(path.join(members, 'bob'), true, ['bob'])],

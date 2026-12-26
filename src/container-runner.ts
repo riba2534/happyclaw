@@ -66,6 +66,7 @@ import {
 import {
   AdditionalMountValidationError,
   additionalMountVolumes,
+  assertMountTargetsNotLinked,
   loadMountAllowlist,
   parseContainerConfig,
   validateOwnerAdditionalMounts,
@@ -2828,11 +2829,15 @@ function prepareVolumeMounts(
   // Checked last: from here to the docker spawn nothing yields, so the checked
   // paths and the owner's rights have the least time to change.
   if (configuredAdditionalMounts && configuredAdditionalMounts.length > 0) {
+    const owner = ownerId ? getUserById(ownerId) : undefined;
     const validated = validateOwnerAdditionalMounts(
       configuredAdditionalMounts,
       group,
-      ownerId ? getUserById(ownerId) : undefined,
+      owner,
     );
+    if (owner?.role !== 'admin') {
+      assertMountTargetsNotLinked(extraDir, validated);
+    }
     mounts.push(...withHostNfsSources(additionalMountVolumes(validated)));
   }
 
