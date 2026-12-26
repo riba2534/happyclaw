@@ -149,10 +149,61 @@ export function redactAutomationRunForGuest(run: AutomationRun): AutomationRun {
     : run;
 }
 
-/** A message as guests see it: no token usage or cost. */
-export function withoutUsageForGuest<
-  T extends { token_usage?: unknown; cost_usd?: unknown },
+/**
+ * A `send_file` message whose file the file routes hide from guests, without
+ * the file's name (which is all its text says), path and size. The entry keeps
+ * its place: image originals are fetched by attachment index.
+ */
+function withoutHiddenFilesForGuest<
+  T extends { content?: string; attachments?: string | null },
 >(message: T): T {
+  if (!message.attachments?.includes('"file"')) return message;
+  let attachments: unknown;
+  try {
+    attachments = JSON.parse(message.attachments);
+  } catch {
+    return message;
+  }
+  if (!Array.isArray(attachments)) return message;
+  let hidden = false;
+  const visible = attachments.map((item) => {
+    if (
+      item?.type !== 'file' ||
+      ![item.path, item.name].some((value) =>
+        isGuestHiddenWorkspacePath(String(value ?? '')),
+      )
+    ) {
+      return item;
+    }
+    hidden = true;
+    return { type: 'file', hidden: true };
+  });
+  if (!hidden) return message;
+  return {
+    ...message,
+    content: '[文件: 已隐藏]',
+    attachments: JSON.stringify(visible),
+  };
+}
+
+/**
+ * A list preview as guests see it. Previews are read without attachments, so
+ * whether a sent file is hidden is unknown: none is named.
+ */
+export function previewForGuest(content: string): string {
+  return content.startsWith('[文件: ') ? '[文件]' : content;
+}
+
+/** A message as guests see it: no token usage or cost, no hidden file. */
+export function messageForGuest<
+  T extends {
+    content?: string;
+    attachments?: string | null;
+    token_usage?: unknown;
+    cost_usd?: unknown;
+  },
+>(input: T): T {
+  const message = withoutHiddenFilesForGuest(input);
   if (message.token_usage === undefined && message.cost_usd === undefined) {
     return message;
   }

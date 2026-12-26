@@ -192,6 +192,7 @@ export const WORK_EVENT_LABELS: Record<WorkEventKind, string> = {
   reply: '群里回复',
   handback: '交回路由',
   input: '新消息',
+  reminder: '提醒交回结果',
   stop: '停止',
   approve: '批准修改',
   resume: '恢复',

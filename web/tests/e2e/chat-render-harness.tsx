@@ -9,6 +9,7 @@
 //            | lazy-trace (a reply whose reasoning and trace the server kept;
 //              &mode=proactive&visibility=hidden|activity|full for a proactive one)
 //            | markdown | markdown-streaming (&cut=fence|list|table)
+//            | files (send_file attachment cards & inline workspace download links)
 //   &display=compact   &theme=dark   &scheme=default|neutral
 //   &layout=classic|timeline (the streaming layout; timeline by default)
 //   &steps=1 (history: the reply m4 also has the ordered steps it streamed)
@@ -556,6 +557,149 @@ const lazyTraceHistory: Message[] = [
   ),
 ];
 
+const filesHistory: Message[] = [
+  msg('fl-u1', 8, false, '帮我生成 Q4 复盘报告和原始数据表，直接发我下载。'),
+  msg('fl-a1', 7, true, '[文件: 2026-Q4-季度复盘报告.pdf]', {
+    source_kind: 'sdk_send_message',
+    attachments: JSON.stringify([
+      {
+        type: 'file',
+        path: 'outputs/2026-Q4-季度复盘报告.pdf',
+        name: '2026-Q4-季度复盘报告.pdf',
+        size: 1_842_176,
+      },
+    ]),
+  }),
+  msg('fl-a2', 6, true, '[文件: happyclaw-release-bundle-v2.zip]', {
+    source_kind: 'sdk_send_message',
+    attachments: JSON.stringify([
+      {
+        type: 'file',
+        path: 'dist/happyclaw-release-bundle-v2.zip',
+        name: 'happyclaw-release-bundle-v2.zip',
+        size: 14_889_984,
+      },
+    ]),
+  }),
+  msg(
+    'fl-a3',
+    5,
+    true,
+    [
+      '两份归档文件已通过 `send_file` 发在上面：可预览文件点左侧预览、点右侧按钮下载；压缩包整卡直连下载。',
+      '',
+      '正文中也可以直接点击文件名打开应用内预览，或点旁边的直连按钮直接下载：',
+      '',
+      '- Markdown 文档：[2026-Q4-复盘.md](outputs/2026-Q4-复盘.md)',
+      '- CSV 表格：[Q4-指标明细.csv](exports/Q4-指标明细.csv)',
+      '- JSON 配置：[metrics.json](outputs/metrics.json)',
+      '- 代码源码：[preview-sample.ts](src/preview-sample.ts)',
+      '- Office 表格：[Q4-指标汇总表.xlsx](outputs/Q4-指标汇总表.xlsx)',
+      '- 外部参考（不显示下载按钮）：[React 文档](https://react.dev)',
+    ].join('\n'),
+    {
+      token_usage: usage(3_100, 260, 6_400),
+    },
+  ),
+];
+
+if (scenario === 'files') {
+  const realFetch = window.fetch.bind(window);
+  const decodePathFromUrl = (rawUrl: string, marker: string): string => {
+    const idx = rawUrl.indexOf(marker);
+    if (idx < 0) return '';
+    const token = rawUrl.slice(idx + marker.length).split('?')[0];
+    try {
+      const base64 = token.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+      return new TextDecoder().decode(
+        Uint8Array.from(atob(padded), (ch) => ch.charCodeAt(0)),
+      );
+    } catch {
+      return '';
+    }
+  };
+  const mockTextFiles: Record<string, string> = {
+    'outputs/2026-Q4-复盘.md': [
+      '# 2026 Q4 核心指标复盘',
+      '',
+      '## 关键结论',
+      '',
+      '- **对话文件下载**：支持 `send_file` 卡片与正文直连下载',
+      '- **应用内预览**：支持 Markdown、CSV 表格、JSON 格式化、代码高亮与 PDF',
+      '',
+      '```ts',
+      'export const status = "ready";',
+      '```',
+    ].join('\n'),
+    'exports/Q4-指标明细.csv': [
+      '模块,首屏耗时(ms),测试覆盖率,状态',
+      '对话流,18,96.4%,已上线',
+      '文件预览,24,94.1%,已上线',
+      '附件直连下载,12,98.0%,已上线',
+    ].join('\n'),
+    'outputs/metrics.json':
+      '{"quarter":"2026-Q4","preview":{"markdown":true,"csvTable":true,"jsonPretty":true,"codeHighlight":true},"downloads":{"direct":true}}',
+    'src/preview-sample.ts': [
+      'export interface PreviewSummary {',
+      '  fileName: string;',
+      '  previewable: boolean;',
+      '}',
+      '',
+      'export function describe(fileName: string): PreviewSummary {',
+      '  return { fileName, previewable: !fileName.endsWith(".zip") };',
+      '}',
+    ].join('\n'),
+  };
+  window.fetch = async (input, init) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/files/content/')) {
+      const rel = decodePathFromUrl(url, '/files/content/');
+      const content = mockTextFiles[rel];
+      if (content !== undefined) {
+        return new Response(JSON.stringify({ content, size: content.length }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'File not found' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/files/download/')) {
+      return new Response(new Blob(['HappyClaw mock file payload\n']), {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      });
+    }
+    if (url.includes('/files/office-preview/')) {
+      return new Response(
+        JSON.stringify({ error: 'Office preview converter is not configured' }),
+        { status: 501, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('/files/preview/')) {
+      return new Response('# 2026 Q4 复盘\n\n模拟工作区文件预览内容。\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
+    if (url.includes('/api/')) {
+      return new Response(JSON.stringify({ error: 'mocked' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return realFetch(input, init);
+  };
+}
+
 const history: Message[] =
   scenario === 'markdown'
     ? markdownHistory
@@ -563,7 +707,9 @@ const history: Message[] =
       ? markdownHistory.slice(0, 1)
       : scenario === 'lazy-trace'
         ? lazyTraceHistory
-        : chatHistory;
+        : scenario === 'files'
+          ? filesHistory
+          : chatHistory;
 
 // Reasoning the way the models write it: a bold title, then short paragraphs.
 const thinkingA =

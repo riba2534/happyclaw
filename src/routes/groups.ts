@@ -55,7 +55,8 @@ import { listSessionWorktreesByFolder } from '../session-worktree-store.js';
 import {
   canViewGroup,
   canViewHostGroup,
-  withoutUsageForGuest,
+  messageForGuest,
+  previewForGuest,
 } from '../guest-access.js';
 import {
   getRegisteredGroup,
@@ -520,7 +521,10 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
       kind: isHome ? 'home' : isWeb ? 'web' : 'feishu',
       editable: isWeb && !isGuest,
       deletable: isWeb && !isHome && !isGuest,
-      lastMessage: latest.content,
+      lastMessage:
+        isGuest && latest.content
+          ? previewForGuest(latest.content)
+          : latest.content,
       // A workspace without a session yet is as recent as its creation.
       lastMessageTime: latest.timestamp || group.added_at,
       execution_mode: group.executionMode || 'container',
@@ -2907,7 +2911,7 @@ groupRoutes.post('/:jid/clear-history', authMiddleware, async (c) => {
 
 /**
  * Thumbnails, and automation inputs without their hidden run context; for a
- * guest also without token usage and cost.
+ * guest also without token usage and cost, and hidden files.
  */
 async function presentWebMessages<T extends NewMessage>(
   rows: T[],
@@ -2916,9 +2920,7 @@ async function presentWebMessages<T extends NewMessage>(
   const presented = await presentMessagesForWeb(
     rows.map(presentAutomationMessage),
   );
-  return viewer.role === 'guest'
-    ? presented.map(withoutUsageForGuest)
-    : presented;
+  return viewer.role === 'guest' ? presented.map(messageForGuest) : presented;
 }
 
 // GET /api/groups/:jid/messages - 获取消息历史

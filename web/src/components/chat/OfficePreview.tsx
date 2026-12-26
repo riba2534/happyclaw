@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, FileText, Loader2, X } from 'lucide-react';
+import { Download, ExternalLink, FileText, Loader2, X } from 'lucide-react';
 import { FileEntry, toBase64Url, workspaceFilesUrl } from '../../stores/files';
 import { withBasePath } from '../../utils/url';
+import { buildWorkspaceFileUrl } from '../../utils/markdownImageSrc';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/common/IconButton';
 import { OFFICE_EXTENSIONS } from '@/lib/office-extensions';
@@ -23,7 +24,15 @@ export function buildPreviewUrl(
   groupJid: string,
   filePath: string,
   route: 'preview' | 'office-preview' = 'preview',
+  agentId?: string,
 ): string {
+  if (agentId) {
+    if (route === 'preview') {
+      return buildWorkspaceFileUrl('preview', filePath, groupJid, agentId);
+    }
+    const base = `/api/groups/${encodeURIComponent(groupJid)}/files/${route}/${toBase64Url(filePath)}`;
+    return withBasePath(`${base}?agentId=${encodeURIComponent(agentId)}`);
+  }
   return withBasePath(
     workspaceFilesUrl(groupJid, `files/${route}/${toBase64Url(filePath)}`),
   );
@@ -144,6 +153,16 @@ export function PdfPreview({
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            <a
+              href={src}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="在新标签页打开"
+              title="在新标签页打开"
+              className="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none pointer-coarse:size-11"
+            >
+              <ExternalLink aria-hidden="true" className="size-4" />
+            </a>
             {onDownload && (
               <Button
                 type="button"
@@ -202,16 +221,18 @@ const OFFICE_PREVIEW_ERRORS: Record<number, string> = {
 export function OfficePreview({
   groupJid,
   file,
+  agentId,
   onClose,
   onDownload,
 }: {
   groupJid: string;
   file: FileEntry;
+  agentId?: string;
   onClose: () => void;
   onDownload: (file: FileEntry) => void;
 }) {
   const [state, setState] = useState<OfficePreviewLoad>({ status: 'loading' });
-  const url = buildPreviewUrl(groupJid, file.path, 'office-preview');
+  const url = buildPreviewUrl(groupJid, file.path, 'office-preview', agentId);
 
   useEffect(() => {
     // HEAD runs the conversion and reports how it went without sending the

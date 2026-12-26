@@ -77,6 +77,8 @@ import {
   OfficePreview,
   PdfPreview,
 } from './OfficePreview';
+import { WorkspaceFilePreview } from './WorkspaceFilePreview';
+import { isPreviewableFileName } from '../../lib/file-preview';
 import { OFFICE_EXTENSIONS } from '@/lib/office-extensions';
 import { ScrollEdgeAffordance } from '../common/ScrollEdgeAffordance';
 
@@ -634,78 +636,7 @@ function MarkdownFileViewer({
   );
 }
 
-// ─── Video Preview Overlay ─────────────────────────────────────
-
-function VideoPreview({
-  groupJid,
-  file,
-  onClose,
-}: {
-  groupJid: string;
-  file: FileEntry;
-  onClose: () => void;
-}) {
-  return (
-    <MediaOverlay onClose={onClose} fileName={file.name} bgOpacity="90">
-      <video
-        src={buildPreviewUrl(groupJid, file.path)}
-        controls
-        autoPlay
-        className="max-w-[90vw] max-h-[90vh] rounded-lg"
-        tabIndex={0}
-      />
-    </MediaOverlay>
-  );
-}
-
-// ─── Audio Preview Overlay ─────────────────────────────────────
-
-function AudioPreview({
-  groupJid,
-  file,
-  onClose,
-}: {
-  groupJid: string;
-  file: FileEntry;
-  onClose: () => void;
-}) {
-  return (
-    <PreviewDialog
-      title={`播放 ${file.name}`}
-      onClose={onClose}
-      className="left-1/2 top-1/2 w-[calc(100vw-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-xl bg-surface-raised p-4 shadow-floating ring-1 ring-foreground/10"
-    >
-      <div className="flex flex-col items-center gap-4">
-        <div className="flex w-full items-center gap-3">
-          <Music className="size-8 shrink-0 text-cyan-500" />
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-title-sm text-foreground">
-              {file.name}
-            </p>
-            <p className="text-caption text-muted-foreground tabular-nums">
-              {formatSize(file.size)}
-            </p>
-          </div>
-          <IconButton
-            label="关闭"
-            hideTooltip
-            icon={<X />}
-            size="icon"
-            onClick={onClose}
-            className="text-muted-foreground"
-          />
-        </div>
-        <audio
-          src={buildPreviewUrl(groupJid, file.path)}
-          controls
-          autoPlay
-          className="w-full"
-          tabIndex={0}
-        />
-      </div>
-    </PreviewDialog>
-  );
-}
+// Video and audio previews are rendered via the shared WorkspaceFilePreview.
 
 // ─── Generic File Preview (for hidden files like .gitignore) ──
 
@@ -1394,6 +1325,7 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
           src={buildPreviewUrl(groupJid, preview.file.path)}
           file={preview.file}
           onClose={() => setPreview(null)}
+          onDownload={handleDownload}
         />
       )}
       {preview?.kind === 'office' && (
@@ -1405,26 +1337,39 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
         />
       )}
       {preview?.kind === 'video' && (
-        <VideoPreview
+        <WorkspaceFilePreview
           groupJid={groupJid}
-          file={preview.file}
+          filePath={preview.file.path}
+          fileName={preview.file.name}
           onClose={() => setPreview(null)}
+          onDownload={() => handleDownload(preview.file)}
         />
       )}
       {preview?.kind === 'audio' && (
-        <AudioPreview
+        <WorkspaceFilePreview
           groupJid={groupJid}
-          file={preview.file}
+          filePath={preview.file.path}
+          fileName={preview.file.name}
           onClose={() => setPreview(null)}
+          onDownload={() => handleDownload(preview.file)}
         />
       )}
-      {preview?.kind === 'text' && (
-        <GenericTextPreview
-          groupJid={groupJid}
-          file={preview.file}
-          onClose={() => setPreview(null)}
-        />
-      )}
+      {preview?.kind === 'text' &&
+        (isPreviewableFileName(preview.file.name) ? (
+          <WorkspaceFilePreview
+            groupJid={groupJid}
+            filePath={preview.file.path}
+            fileName={preview.file.name}
+            onClose={() => setPreview(null)}
+            onDownload={() => handleDownload(preview.file)}
+          />
+        ) : (
+          <GenericTextPreview
+            groupJid={groupJid}
+            file={preview.file}
+            onClose={() => setPreview(null)}
+          />
+        ))}
     </div>
   );
 }

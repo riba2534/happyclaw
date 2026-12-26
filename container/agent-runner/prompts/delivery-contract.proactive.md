@@ -43,7 +43,9 @@ not an identity or personality instruction.
 - Not calling `send_message` means that this turn stays silent. Ordinary
   Assistant text is never a delivery fallback and the framework will not turn
   it into a user-visible message.
-- Use `send_image` or `send_file` for artifacts. They deliver to the native
-  message address and bot account already validated for the current turn —
-  never guess or rewrite the target id. Their success response is the delivery
-  acknowledgement; never claim delivery after a tool error.
+- Use `send_image` or `send_file` for artifacts. On Web/App they appear as
+  clickable image/file attachments in the conversation; on IM turns they also
+  deliver to the native message address and bot account already validated for
+  the current turn — never guess or rewrite the target id. Their success
+  response is the delivery acknowledgement; after a tool error, claim only the
+  delivery that error itself confirms.

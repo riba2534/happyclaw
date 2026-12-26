@@ -2,7 +2,12 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+
+import {
+  emulatePointer,
+  flushHistory,
+} from '@/components/ui/overlay-test-utils';
 
 const { PreviewDialog } = await import('./PreviewDialog');
 
@@ -41,6 +46,43 @@ function fireSelectAll(target: Element, init: KeyboardEventInit = {}): void {
     }),
   );
 }
+
+describe('PreviewDialog and system back', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test('back on a phone closes the preview and stays on the page', async () => {
+    emulatePointer('phone');
+    window.history.replaceState({ key: 'chat' }, '', '/chat');
+    const onClose = vi.fn(() => root?.render(null));
+    await act(async () => {
+      root?.render(
+        <PreviewDialog title="preview" onClose={onClose}>
+          <p>body</p>
+        </PreviewDialog>,
+      );
+    });
+    await act(async () => window.history.back());
+    await flushHistory(act);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(window.history.state).toEqual({ key: 'chat' });
+  });
+
+  test('a desktop preview adds no history entry', async () => {
+    emulatePointer('desktop');
+    const before = window.history.length;
+    await act(async () => {
+      root?.render(
+        <PreviewDialog title="preview" onClose={() => {}}>
+          <p>body</p>
+        </PreviewDialog>,
+      );
+    });
+    expect(window.history.length).toBe(before);
+  });
+});
 
 describe('PreviewDialog Ctrl/Cmd+A', () => {
   test('selects only the marked preview body', async () => {

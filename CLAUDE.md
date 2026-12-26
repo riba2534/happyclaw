@@ -74,17 +74,28 @@ Agent Profile（身份、四段 Prompt、能力策略）
   下，普通会话可以用 `work_delegate` 把较大的任务派给 Worker，这一轮随即结束，会话继续接下一条
   输入。派出的任务是派发型工作项（`work_items.origin='delegated'`），由它自己的执行会话
   （`source_kind='work_item'`，不建 worktree，与派出它的会话共用工作目录，复制派出会话当时的
-  模型选择）完成；Worker 只用
+  模型选择；派发时可用 `model`、`effort` 改选，只能选派出会话当前连接里的模型，校验同会话模型选择，
+  不通过时不建工作项；只给 `effort` 时用派出会话实际运行的模型）完成；Worker 只用
   `work_report`（progress、ready、blocked、failed）。ready、blocked、failed，以及并非派出会话自己
   `work_stop` 造成的停止（`state="stopped"`），以 `work_item_input` 注入派出它的会话，排在当前轮次
   之后、不 steer，回复沿用派出那一轮所回答输入的来源路由；派出的会话转述给用户，用
-  `work_followup` 把用户的回答转给 Worker。派发、停止和跟进都只接受工作区主人亲自发起的轮次
-  （与 `install_skill` 同一闸门；派发请求不带 `inputTurnId` 时按非主人拒绝），每个会话最多 3 个、
-  每个工作区最多 5 个未结束，并受计费闸门约束；处理回报的那一轮不算主人亲自发起。独立 worktree
+  `work_followup` 把用户的回答转给 Worker：默认排在 Worker 当前这一轮之后，`steer: true` 中断那一轮
+  先处理它。Worker 还没开始作答时（冷启动，或刚取走一条跟进）不立即中断，等模型对这一轮产出内容后再
+  中断，否则这一轮的输入会连同派活一起被消费掉而没进 SDK 会话；Worker 在等用量上限时跟进排到重置之后。
+  派发、停止和跟进都只接受工作区主人亲自发起的轮次（与 `install_skill` 同一闸门；派发请求不带 `inputTurnId` 时按非主人拒绝），每个会话最多 3 个、
+  每个工作区最多 5 个未结束，主人的一条输入累计最多派出 10 个（含已结束的，按 `originInputId` 统计），
+  并受计费闸门约束。处理回报的那一轮不算主人亲自发起，只对 `work_delegate` 有一个例外：`inputTurnId`
+  指明的那一批全是正常完成（`ready`）的回报、来源是 Web 或主人私聊、会话没有绑定群聊也不是话题会话，且
+  Runner 手里没有别人的输入时，可以接着派下一阶段（停止、失败、受阻的回报都不行），沿用原请求的来源；
+  连续续派的深度取全部在途回报的最大值加一，上限 `DELEGATED_MAX_CHAIN_DEPTH`，回报带 `chain="k/N"`
+  表示这一轮还能续派。那一批里有主人自己的输入时（例如插话打断回报轮），按主人亲自发起、以那条输入为准。
+  `install_skill`、记忆直写、自动化、`work_stop`、`work_followup` 等在这样的轮次里仍被拒绝。独立 worktree
   会话与自动化运行会话不能派发。Worker 的 summary 不超过 4000 字，更长的结果写进文件。Worker
-  一轮结束却没交回 ready、failed 或 blocked，或运行失败、被计费拒绝时，任务记为失败并告知派出的
-  会话；`/break` 与停止不会取消排队中的派发回报（会话没有在跑的查询时立即交出处理），`/clear`、
-  `/fresh` 把它们排到重置之后照常处理。删除派出的会话会停止它未结束的任务。切回
+  一轮结束却没交回 ready、failed 或 blocked 时，宿主提醒它一次（每个任务只一次，消息 id 固定，重启不
+  重复；计费闸门不放行时不提醒），再没交回就记为失败；运行失败、被计费拒绝时直接记为失败。失败通知告知
+  派出的会话，并带上 Worker 最后的文字和提醒之前那一轮最后的文字（各取末尾 500 字）；`/break` 与停止
+  不会取消排队中的派发回报（会话没有在跑的查询时立即交出处理），`/clear`、`/fresh` 把它们排到重置之后
+  照常处理。删除派出的会话会停止它未结束的任务。切回
   `single` 后，还有未结束派发项的会话仍按多任务运行到它们结束（只是不能再派），切换不中断运行，
   暖 Runner 在本轮结束后退役。团队模式的代码路径只处理 `origin='team'` 的工作项。
 
@@ -244,7 +255,10 @@ Web UI 约定：
   重启后会话续用 SDK 会话并收到「服务已重启」提示。终端按会话打开（`terminal_*` 的
   `chatJid` 是会话地址）。
 - 模型服务失败按类别处理（`provider-fallback.ts` 分类，`provider-failure.ts` 定处置与提示）：
-  额度、认证等账号类按用量上限等待或结束；529/5xx、无输出等暂时类用同一连接重放一次；请求本身被拒
+  额度、认证等账号类按用量上限等待或结束；529/5xx、无输出等暂时类用同一连接重放一次；宿主给 Claude
+  OAuth 连接续期后旧令牌立即失效，所以先把新凭据写进该连接正在运行的 Host Runner 的凭据文件和 macOS
+  Keychain 条目（`claude-oauth-live-runners.ts`，有这样的 Runner 时每 5 分钟检查一次是否该续期），
+  没赶上而认证失败的那一轮按暂时类重放一次；请求本身被拒
   （`invalid_request`、`model_not_found`，或 Claude Code 标为 `unknown`、上游为 400/404/413/422）
   直接结束，不重放。结束提示附上清洗过的上游原话（`upstreamErrorExcerpt`：只取 message，脱敏邮箱与
   密钥形状的串，截断），账号类只在没有 Runner 自带的限额文案时附上；Claude Code 自动压缩后仍溢出时
@@ -574,7 +588,7 @@ preset 的身份和默认风格，只低于平台的安全、权限、工具和�
 - Web 输入只回到 Web，不因 Session 同时绑定 IM 而自动发往 IM；不同来源的输入
   不合并成只有单一回复目标的批次。
 - 文件和图片投递必须使用当前 Turn 的 `ChannelTurnContext`，不能从“最近一条群消息”
-  猜测目标。
+  猜测目标。`send_image`、`send_file` 同时写进 Web 对话；没有 IM 路由时写入 Web 即为送达。
 - 主动模式下 Agent 用 `send_message(delivery_role=progress)` 发的进展，按这一轮输入自己的
   来源渠道路由：IM 来源作为独立消息发出（IM 无法折叠），没有可用路由时以
   `native_route_unavailable` 拒绝，绝不转进 Web；Web 来源进入过程视图，在
@@ -868,8 +882,9 @@ Channel Reliability 的 Inbox/Turn/Outbox/Card 表由
   路径单独使用 `canViewGroup`，全局 Guard（`src/middleware/guest-guard.ts`）按显式
   白名单放行访客的 GET，新路由默认拒绝；访客 WebSocket 只接收（`ping` 除外）。
   文件路由对访客隐藏所有点开头的条目、常见密钥文件和 `logs`/`conversations`，按
-  会话的文件根和真实路径判断。访客看到的思考和工具调用与 owner 相同，但看不到
-  git diff 与 worktree、模型选择、上下文用量、token 用量与费用和自动化的前置检查，
+  会话的文件根和真实路径判断，`send_file` 附件里也不给出这些文件的名字和路径。访客看到
+  的思考和工具调用与 owner 相同，但看不到 git diff 与 worktree、模型选择、上下文用量、
+  token 用量与费用和自动化的前置检查，
   REST 与 WebSocket 一致（广播用 `getGroupAudience` 区分 owner 与访客）。Host
   工作区的授权只在 owner 仍是 admin 时生效。访客没有 Home、Agent、记忆写入、钱包或
   订阅。
@@ -897,6 +912,7 @@ Web 持久设置 > 环境变量 > 代码默认值
 | `MAX_CONCURRENT_CONTAINERS`          | `20`                              | Docker 并发                                                           |
 | `CONTAINER_MEMORY_LIMIT`             | 不限制                            | 单个容器内存上限，须带单位，同设 swap                                 |
 | `MAX_FILE_SIZE_MB`                   | `50`                              | Web/IM 入站文件上限                                                   |
+| `DELEGATED_MAX_CHAIN_DEPTH`          | `4`                               | 多任务模式处理回报的轮次连续续派的上限；0 关闭，最大 20               |
 | `CORS_ALLOWED_ORIGINS`               | 仅 localhost                      | WebSocket Origin 白名单                                               |
 | `TRUST_PROXY`                        | `false`                           | 是否信任反向代理来源头                                                |
 | `TZ`                                 | 系统时区                          | 调度时区；无效值回退并告警                                            |

@@ -761,6 +761,28 @@ describe('delegation tools over IPC', () => {
     );
   });
 
+  test('work_delegate passes a named model and effort and names the model in its reply', async () => {
+    const env = await setup(undefined, 'multi');
+    env.ctx.currentInputTurnId = 'turn-3';
+    const { request, result } = await exchange(
+      env,
+      'work_delegate',
+      { title: 't', task: 'x', model: ' glm-5.3-air ', effort: 'low' },
+      { ok: true, data: { workItemId: 'item-9', seq: 3 } },
+    );
+    expect(body(request)).toEqual({
+      type: 'work_delegate',
+      title: 't',
+      task: 'x',
+      model: 'glm-5.3-air',
+      effort: 'low',
+      inputTurnId: 'turn-3',
+    });
+    expect(textOf(result)).toContain(
+      '（id: item-9，模型 glm-5.3-air，档位 low）',
+    );
+  });
+
   test('work_delegate leaves out empty context and files, and names no turn when there is none', async () => {
     const env = await setup(undefined, 'multi');
     env.ctx.currentInputTurnId = null;
@@ -881,7 +903,7 @@ describe('delegation tools over IPC', () => {
       env,
       'work_followup',
       { item: 'item-9', message: 'Skip it.' },
-      { ok: true, data: {} },
+      { ok: true, data: { delivery: 'queued' } },
     );
     expect(body(followup.request)).toEqual({
       type: 'work_followup',
@@ -889,8 +911,23 @@ describe('delegation tools over IPC', () => {
       message: 'Skip it.',
     });
     expect(textOf(followup.result)).toBe(
-      '已转给 item-9 的 Worker。它的回报会作为 <work_report> 输入回到本会话。',
+      '已转给 item-9 的 Worker，排在它当前这一轮之后。它的回报会作为 <work_report> 输入回到本会话。',
     );
+    // The reply says what the host did, not what was asked for.
+    for (const [delivery, said] of [
+      ['steered', '会中断它当前这一轮，让它先处理这条'],
+      ['started', '它现在就处理'],
+      ['waiting', '它在等模型用量上限重置，重置后处理'],
+    ]) {
+      const steered = await exchange(
+        env,
+        'work_followup',
+        { item: 'item-9', message: 'Skip it.', steer: true },
+        { ok: true, data: { delivery } },
+      );
+      expect(body(steered.request)).toMatchObject({ steer: true });
+      expect(textOf(steered.result)).toContain(said);
+    }
 
     const tooLong = await env.client.callTool({
       name: 'work_followup',
