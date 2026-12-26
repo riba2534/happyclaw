@@ -688,6 +688,8 @@ describe('a stop while a failed turn waits for its retry', () => {
       harness.install(name);
     }
     const cursor = { timestamp: '2026-11-02T00:00:02.000Z', id: 'retry-in-2' };
+    const endDelegatingRequests = vi.fn();
+    globals.endDelegatingRequests = endDelegatingRequests;
     globals.settleStoppedRetryBatch(lane, {
       coveredCursors: [
         { timestamp: '2026-11-02T00:00:01.000Z', id: 'retry-in-1' },
@@ -697,6 +699,10 @@ describe('a stop while a failed turn waits for its retry', () => {
     });
 
     expect(globals.advanceCursors).toHaveBeenCalledWith(lane, cursor);
+    expect(endDelegatingRequests).toHaveBeenCalledWith(lane, [
+      'retry-in-1',
+      'retry-in-2',
+    ]);
     expect(globals.cancelAutomationInputs).toHaveBeenCalledWith(
       [
         expect.objectContaining({ id: 'retry-in-1' }),

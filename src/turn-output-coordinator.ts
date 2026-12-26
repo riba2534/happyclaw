@@ -304,6 +304,11 @@ export interface ActiveTurnOutputCallbacks {
    * `web` when it has none. It decides where a proactive progress goes.
    */
   source?: 'web' | 'im';
+  /**
+   * The IM route a quiet automation run holds back (its `source` is `web`),
+   * and whether the run has been escalated, which opens it for media.
+   */
+  heldImRoute?: { routeJid: string; isOpen: () => boolean };
 }
 
 interface ActiveTurnOutputBinding {
@@ -385,6 +390,16 @@ export class ActiveTurnOutputRegistry {
   /** The channel the bound input came from, or undefined when unknown. */
   sourceOf(scopeKey: string, inputTurnId: string): 'web' | 'im' | undefined {
     return this.bindings.get(this.key(scopeKey, inputTurnId))?.callbacks.source;
+  }
+
+  /** The IM route the bound input's quiet run holds back, if it has one. */
+  heldImRouteOf(
+    scopeKey: string,
+    inputTurnId: string,
+  ): { routeJid: string; open: boolean } | undefined {
+    const held = this.bindings.get(this.key(scopeKey, inputTurnId))?.callbacks
+      .heldImRoute;
+    return held && { routeJid: held.routeJid, open: held.isOpen() };
   }
 
   stage(input: StageTurnMessageInput): StageTurnMessageResult {

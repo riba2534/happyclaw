@@ -1410,7 +1410,8 @@ describe("a turn answering a Worker's report delegates the next stage (#1029)", 
   const GROUP_JID = 'telegram:-1001#account:tg-a';
   const REFUSED = {
     ok: false,
-    error: '只有工作区主人亲自发起的对话可以派出后台任务；请在当前会话里完成。',
+    error:
+      '处理后台任务回报的这一轮不能再派出任务；先把结果汇报给用户，由用户决定下一步。',
   };
 
   /** A turn answering the reports of `itemIds`, others being in flight. */
@@ -1586,6 +1587,75 @@ describe("a turn answering a Worker's report delegates the next stage (#1029)", 
     expect(item.originInputId).not.toBe(parent.originInputId);
     expect(item.sourceRouteJid).toBe(OWNER_DM);
     expect(item.mandate.delegationDepth).toBeUndefined();
+  });
+
+  test('a request the owner stopped or recalled goes no further; its reports are still relayed', async () => {
+    const lane = laneOf(MAIN);
+    // Stopped, or recalled long after its turn: called off on the input.
+    const origin = ownerInput(MAIN);
+    const before = await finished([MAIN, {}, origin]);
+    const running = await delegateOk(MAIN, {}, origin);
+    expect(chainOf(before)).toBe('0/4');
+    service.endDelegatingRequests(lane, [origin.messageId]);
+    expect(await delegateFrom([before.id])).toEqual(REFUSED);
+    // The Worker already at work goes on, and its result is still news.
+    expect(store.getWorkItem(running.id)?.status).toBe('open');
+    await report(running, 'ready', '做完了');
+    const news = reportsIn(MAIN).find((r) => attrsOf(r).id === running.id)!;
+    expect(news.content).toBe('做完了');
+    expect(attrsOf(news).chain).toBeUndefined();
+    expect(await delegateFrom([running.id])).toEqual(REFUSED);
+    // A restart reads the same note.
+    db.closeDatabase();
+    db.initDatabase();
+    expect(await delegateFrom([running.id])).toEqual(REFUSED);
+
+    // Withdrawn from the queue while it waited for a usage limit.
+    const parked = ownerInput(MAIN);
+    const early = await finished([MAIN, {}, parked]);
+    db.setMessageFollowUp(lane, parked.messageId, {
+      mode: 'queue',
+      status: 'queued',
+      runId: 'usage-limit:x',
+    });
+    db.cancelQueuedFollowUp(lane, parked.messageId);
+    expect(await delegateFrom([early.id])).toEqual(REFUSED);
+
+    // Another request of the same session is not touched.
+    const other = await finished();
+    expect(chainOf(other)).toBe('0/4');
+    expect(await delegateFrom([other.id])).toMatchObject({ ok: true });
+  });
+
+  test("stopping a turn that answers a report calls off that report's request", async () => {
+    const origin = ownerInput(MAIN);
+    const first = await finished([MAIN, {}, origin]);
+    const second = await delegateOk(MAIN, {}, origin);
+    const reportId = reportsIn(MAIN).find(
+      (r) => attrsOf(r).id === first.id,
+    )!.id;
+    service.endDelegatingRequests(laneOf(MAIN), [reportId]);
+    await report(second, 'ready', '做完了');
+    expect(chainOf(second)).toBeUndefined();
+    expect(await delegateFrom([second.id])).toEqual(REFUSED);
+    expect(db.isInputStanding(laneOf(MAIN), origin.messageId)).toBe(false);
+  });
+
+  test('sessions that delegate nothing keep no such note', () => {
+    const lane = laneOf(SINGLE_MAIN, SINGLE_WORKSPACE);
+    db.ensureChatExists(lane);
+    db.storeMessageDirect(
+      'in-single',
+      lane,
+      OWNER,
+      '老板',
+      '你好',
+      new Date().toISOString(),
+      false,
+      {},
+    );
+    service.endDelegatingRequests(lane, ['in-single']);
+    expect(db.isInputStanding(lane, 'in-single')).toBe(true);
   });
 
   test('DELEGATED_MAX_CHAIN_DEPTH: 0 turns it off, a number is the limit, anything else the default', async () => {

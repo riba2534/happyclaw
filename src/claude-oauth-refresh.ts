@@ -12,12 +12,13 @@
  *   a stable per-provider jitter), well before Claude Code's own 5-minute
  *   threshold, so a runner started from fresh credentials does not refresh
  *   them itself while another runner holds the same token.
- * - A rotation is persisted with the provider credential CAS, handed to the
- *   live runners of the provider, then fanned out to the session credential
- *   files bound to the provider. A refresh retires the previous access token
- *   at once, so a runner mid-query gets a 401; Claude Code then re-reads its
- *   own store and adopts the rotation instead of spending the refresh token
- *   the host already rotated (see claude-oauth-live-runners.ts).
+ * - A rotation is persisted with the provider credential CAS, then written to
+ *   the credential files of the provider's live host runners and bound
+ *   sessions, and to the live runners' Keychain items on macOS. A refresh
+ *   retires the previous access token at once, so a runner mid-query gets a
+ *   401; Claude Code then re-reads its own store and adopts the rotation
+ *   instead of spending the refresh token the host already rotated (see
+ *   claude-oauth-live-runners.ts).
  * - While a runner holds a provider, the host checks it every
  *   LIVE_RUNNER_RENEWAL_CHECK_MS and renews it once due, so a long run never
  *   reaches Claude Code's own threshold even when nothing launches.
@@ -409,9 +410,22 @@ async function runRefresh(
   transientBackoff.delete(providerId);
   lastHostRotationAt.set(providerId, Date.now());
 
-  // The previous access token is already refused: live runners first, the
-  // synchronous fan-out to every bound session after.
+  // The previous access token is already refused, so every credentials file is
+  // written before anything is awaited: live host runners first, then every
+  // bound session. A container reads only its file and must not wait for the
+  // host runners' Keychain items.
   const handoffDone = handOffClaudeOAuthRotation(providerId);
+  const updated = getProviderById(providerId);
+  if (updated) {
+    try {
+      updateProviderSessionCredentials(providerId, providerToConfig(updated));
+    } catch (err) {
+      logger.warn(
+        { err, providerId },
+        'Failed to project refreshed OAuth credentials into sessions',
+      );
+    }
+  }
   let waitTimer: ReturnType<typeof setTimeout> | undefined;
   const handoff = await Promise.race([
     handoffDone,
@@ -425,17 +439,6 @@ async function runRefresh(
     void handoffDone.then((late) => logHostRotation(providerId, late, 'late'));
   }
 
-  const updated = getProviderById(providerId);
-  if (updated) {
-    try {
-      updateProviderSessionCredentials(providerId, providerToConfig(updated));
-    } catch (err) {
-      logger.warn(
-        { err, providerId },
-        'Failed to project refreshed OAuth credentials into sessions',
-      );
-    }
-  }
   for (const listener of rotationListeners) {
     try {
       listener(providerId);

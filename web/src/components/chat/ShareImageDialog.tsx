@@ -35,6 +35,8 @@ import { Spinner } from '@/components/ui/spinner';
 interface ShareImageDialogProps {
   onClose: () => void;
   message: Message;
+  /** The message's attached pictures, shown above its text. */
+  images?: string[];
   agentName?: string;
   agentAvatarUrl?: string | null;
   agentAvatarEmoji?: string | null;
@@ -468,6 +470,7 @@ interface ShareImage {
 export function ShareImageDialog({
   onClose,
   message,
+  images,
   agentName,
   agentAvatarUrl,
   agentAvatarEmoji,
@@ -725,6 +728,7 @@ export function ShareImageDialog({
           <ShareCardRenderer
             ref={cardRef}
             content={message.content}
+            images={images}
             senderName={senderName}
             timestamp={timestamp}
             groupJid={message.chat_jid}

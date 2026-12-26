@@ -1357,6 +1357,36 @@ describe('the progress a proactive turn sent, folded into its reply', () => {
     expect(text()).toContain('我先运行 npm test。');
   });
 
+  it.each([
+    ['timeline', '处理过程'],
+    ['classic', '执行详情'],
+  ] as const)(
+    'is all that loads of an expired trace, in the %s layout',
+    async (layout, row) => {
+      memory.set(LAYOUT_KEY, layout);
+      at('full');
+      useChatStore.setState({ stepsCache: {} });
+      apiGetMock.mockResolvedValue({
+        turn_id: 'turn-1',
+        thinking: '',
+        thinking_duration_ms: null,
+        trace: [],
+        steps: [PROGRESS_STEPS[0]],
+        steps_dropped: 0,
+        created_at: '2026-01-01T00:00:00.000Z',
+      });
+      await mount(reply({ source_kind: 'sdk_send_message' }));
+      await click(
+        [...container.querySelectorAll('button')].find((el) =>
+          el.textContent?.includes(row),
+        )!,
+      );
+      expect(text()).toContain('先跑一遍测试，稍等。');
+      expect(text()).not.toContain('执行详情');
+      expect(text()).not.toContain('加载');
+    },
+  );
+
   it('is in the card in the classic layout too, where no other row holds it', async () => {
     memory.set(LAYOUT_KEY, 'classic');
     at('activity');

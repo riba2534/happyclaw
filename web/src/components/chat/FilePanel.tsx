@@ -39,8 +39,10 @@ import {
 } from '../../stores/files';
 import { useChatStore } from '../../stores/chat';
 import { useAuthStore, useIsGuest } from '../../stores/auth';
+import { useMediaFailure } from '../../hooks/useMediaFailure';
 import { useScrollIsolation } from '../../hooks/useScrollIsolation';
 import { api } from '../../api/client';
+import { downloadErrorMessage, IMAGE_UNDECODABLE } from '../../lib/file-errors';
 import { downloadFromUrl } from '../../utils/download';
 import { showToast } from '../../utils/toast';
 import { copyToClipboard } from '../../utils/clipboard';
@@ -81,6 +83,7 @@ import {
   OfficePreview,
   PdfPreview,
 } from './OfficePreview';
+import { PreviewNotice } from './PreviewNotice';
 import { WorkspaceFilePreview } from './WorkspaceFilePreview';
 import { isPreviewableFileName } from '../../lib/file-preview';
 import { OFFICE_EXTENSIONS } from '@/lib/office-extensions';
@@ -304,19 +307,32 @@ function ImagePreview({
   groupJid,
   file,
   onClose,
+  onDownload,
 }: {
   groupJid: string;
   file: FileEntry;
   onClose: () => void;
+  onDownload: () => void;
 }) {
+  const src = buildPreviewUrl(groupJid, file.path);
+  const { failure, onError } = useMediaFailure(src, IMAGE_UNDECODABLE);
   return (
-    <MediaOverlay onClose={onClose} fileName={file.name}>
-      <img
-        src={buildPreviewUrl(groupJid, file.path)}
-        alt={file.name}
-        className="max-h-[calc(100dvh-2rem)] max-w-[calc(100vw-2rem)] touch-callout-default object-contain rounded-lg"
-        onClick={(e) => e.stopPropagation()}
-      />
+    <MediaOverlay onClose={onClose} fileName={file.name} card={!!failure}>
+      {failure ? (
+        <PreviewNotice
+          fileName={file.name}
+          message={failure}
+          onDownload={onDownload}
+        />
+      ) : (
+        <img
+          src={src}
+          alt={file.name}
+          onError={onError}
+          className="max-h-[calc(100dvh-2rem)] max-w-[calc(100vw-2rem)] touch-callout-default object-contain rounded-lg"
+          onClick={(e) => e.stopPropagation()}
+        />
+      )}
     </MediaOverlay>
   );
 }
@@ -862,10 +878,7 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
     const url = workspaceFilesUrl(groupJid, `files/download/${encoded}`);
     downloadFromUrl(url, item.name).catch((err) => {
       console.error('Download failed:', err);
-      showToast(
-        '下载失败',
-        err instanceof Error ? err.message : '文件下载出错，请重试',
-      );
+      showToast('下载失败', downloadErrorMessage(err));
     });
   };
 
@@ -1299,6 +1312,7 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
           groupJid={groupJid}
           file={preview.file}
           onClose={() => setPreview(null)}
+          onDownload={() => handleDownload(preview.file)}
         />
       )}
       {preview?.kind === 'edit' && !readOnly && (

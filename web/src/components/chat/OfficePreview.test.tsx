@@ -87,7 +87,7 @@ describe('OfficePreview', () => {
   test.each([
     [503, '正在转换的文件较多，请稍后再试'],
     [401, '登录已过期，请重新登录'],
-    [403, '没有权限预览这个文件'],
+    [403, '没有权限查看此文件'],
   ])(
     'a %i is worded for the user without loading the viewer',
     async (status, message) => {

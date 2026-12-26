@@ -284,7 +284,10 @@ export interface WorkReportInput {
 export type DelegationTurn =
   /** The owner's own input in the named batch, which the delegation answers. */
   | { by: 'owner'; input: { chatJid: string; messageId: string } }
-  /** The `ready` reports of the named batch, and every report in flight. */
+  /**
+   * The items the named batch reports finished, and those of every report in
+   * flight. No items: the turn answers reports but may not go on from them.
+   */
   | { by: 'report'; itemIds: string[]; inFlightItemIds: string[] };
 
 export class AgentBuilderTurnRegistry {
@@ -526,8 +529,8 @@ export class AgentBuilderTurnRegistry {
    * reports are among the inputs the runner holds. Only work_delegate asks:
    * for every other owner gate such a turn is not the owner's own.
    *
-   * Null when the runner holds any input that is neither the owner's own nor
-   * a report (a group member's, an automation's): it is in the turn's
+   * Nothing when the runner holds any input that is neither the owner's own
+   * nor a report (a group member's, an automation's): it is in the turn's
    * context.
    */
   delegationTurn(
@@ -546,25 +549,37 @@ export class AgentBuilderTurnRegistry {
     if (named < 0) return null;
     const reports: (WorkReportInput & { batch: number })[] = [];
     let ownerInput: AgentBuilderTurnContext | undefined;
+    let othersInput = false;
     for (const [batch, turns] of batches.entries()) {
       for (const turn of turns) {
         const input = loadPersistedInput(turn.chatJid, turn.messageId);
-        if (!input || input.is_from_me !== 0) return null;
         const report =
+          input?.is_from_me === 0 &&
           input.source_kind === 'work_item_input' &&
           !isAutomationTurnInput(turn, input)
             ? reportOf(input)
             : null;
         if (report) reports.push({ ...report, batch });
-        else if (isUnattendedTurnInput(turn, input) || !isOwnerInput(input)) {
-          return null;
+        else if (
+          input?.is_from_me !== 0 ||
+          isUnattendedTurnInput(turn, input) ||
+          !isOwnerInput(input)
+        ) {
+          othersInput = true;
         } else if (batch === named) ownerInput = turn;
       }
     }
+    // Each item's last report in the batch: a question may have been answered
+    // by the time the result came, and both are read together.
+    const answered = new Map(
+      reports
+        .filter((report) => report.batch === named)
+        .map((report) => [report.itemId, report.ready]),
+    );
     if (ownerInput) {
       // A report delivered behind it may be what the runner answers now: an
       // earlier owner turn does not lend it a fresh start.
-      return reports.some((report) => report.batch > named)
+      return othersInput || reports.some((report) => report.batch > named)
         ? null
         : {
             by: 'owner',
@@ -574,17 +589,15 @@ export class AgentBuilderTurnRegistry {
             },
           };
     }
+    if (answered.size === 0) return null;
     // A stopped turn delegates nothing more, and only finished work goes on.
-    const answered = reports.filter((report) => report.batch === named);
-    if (
-      named < (this.stopped.get(folder)?.length ?? 0) ||
-      !answered.every((report) => report.ready)
-    ) {
-      return null;
-    }
+    const mayGoOn =
+      !othersInput &&
+      named >= (this.stopped.get(folder)?.length ?? 0) &&
+      [...answered.values()].every((ready) => ready);
     return {
       by: 'report',
-      itemIds: answered.map((report) => report.itemId),
+      itemIds: mayGoOn ? [...answered.keys()] : [],
       inFlightItemIds: reports.map((report) => report.itemId),
     };
   }

@@ -378,6 +378,9 @@ export class GroupQueue {
         snapshot: MessageRetrySnapshot | null,
       ) => void | Promise<void>)
     | null = null;
+  private onQueryStoppedFn:
+    | ((groupJid: string, inputIds: readonly string[]) => void)
+    | null = null;
   private onRetryStoppedFn:
     | ((groupJid: string, snapshot: MessageRetrySnapshot | null) => void)
     | null = null;
@@ -872,6 +875,17 @@ export class GroupQueue {
     ) => void | Promise<void>,
   ): void {
     this.onMaxRetriesExceededFn = fn;
+  }
+
+  /**
+   * Called when an explicit stop interrupts a lane's query, never for a
+   * steer, with the inputs that query answers. A stop deferred until the
+   * runner registers calls it twice.
+   */
+  setOnQueryStopped(
+    fn: (groupJid: string, inputIds: readonly string[]) => void,
+  ): void {
+    this.onQueryStoppedFn = fn;
   }
 
   /**
@@ -2830,6 +2844,16 @@ export class GroupQueue {
     // 只取消等待中的 retry 定时器（如果有），不重置 retryCount —— 不让用户
     // 中断把已积累的 backoff 进度归零。
     this.cancelRetryTimer(state);
+
+    if (reason === 'stop') {
+      try {
+        this.onQueryStoppedFn?.(groupJid, [
+          ...state.currentQueryCoveredMessageIds,
+        ]);
+      } catch (err) {
+        logger.error({ groupJid, err }, 'onQueryStopped callback failed');
+      }
+    }
 
     if (!hasRunnerIpc(state)) {
       if (!state.queryId) return false;

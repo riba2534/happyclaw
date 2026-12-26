@@ -497,10 +497,6 @@ export const MessageBubble = memo(
           : null,
       [message.is_from_me, message.token_usage, completedWorkflowRuns],
     );
-    const presentedMessage =
-      presentedContent === message.content
-        ? message
-        : { ...message, content: presentedContent };
     const displayDate = new Date(getMessageDisplayTimestamp(message));
     const time = Number.isNaN(displayDate.getTime())
       ? 'Invalid Date'
@@ -546,10 +542,19 @@ export const MessageBubble = memo(
         : `data:${img.mimeType || 'image/png'};base64,${img.data}`,
     );
 
+    // `send_image` names its picture on the first line, for places that show
+    // no pictures (copy, search, previews). Next to the picture it is noise;
+    // a caption after it stays.
+    const bodyContent =
+      message.is_from_me && images.length > 0
+        ? presentedContent.replace(/^\[图片: .*\](?:\n|$)/, '')
+        : presentedContent;
     // Check if content is empty (or only the send_file fallback placeholder)
     const hasOnlyAttachments =
       (!presentedContent.trim() && allImages.length > 0) ||
       (files.length > 0 && isFilePlaceholderOnly(presentedContent, files));
+    const hasBody =
+      !hasOnlyAttachments && (images.length === 0 || !!bodyContent.trim());
     const executionTrace = processShown &&
       !settledSteps &&
       traceEvents &&
@@ -728,7 +733,8 @@ export const MessageBubble = memo(
           <Suspense>
             <ShareImageDialog
               onClose={() => setShowShareDialog(false)}
-              message={presentedMessage}
+              message={{ ...message, content: bodyContent }}
+              images={allImageSrcs}
               agentName={agentIdentity.name}
               agentAvatarUrl={agentAvatarUrl}
               agentAvatarEmoji={agentAvatarEmoji}
@@ -887,14 +893,14 @@ export const MessageBubble = memo(
           {renderFiles()}
 
           {/* Content — strip first-child top margin for consistent spacing */}
-          {!hasOnlyAttachments && (
+          {hasBody && (
             <div
               className="min-w-0 overflow-hidden [&>div>*:first-child]:!mt-0"
               {...pressToOpenMenu}
             >
               {isAI ? (
                 <FinalMarkdown
-                  content={presentedContent}
+                  content={bodyContent}
                   groupJid={workspaceJid}
                   variant="chat"
                 />
@@ -1047,10 +1053,10 @@ export const MessageBubble = memo(
           {renderImages('mb-3')}
           {renderFiles('mb-3')}
 
-          {!hasOnlyAttachments && (
+          {hasBody && (
             <div className={REPLY_BODY_CLASS} {...pressToOpenMenu}>
               <FinalMarkdown
-                content={presentedContent}
+                content={bodyContent}
                 groupJid={workspaceJid}
                 variant="chat"
               />

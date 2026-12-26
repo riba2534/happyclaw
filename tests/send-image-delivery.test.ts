@@ -12,7 +12,12 @@ import path from 'node:path';
 
 import { afterAll, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { resolveHostIpcLogicalChatJid } from '../src/host-ipc-output-router.js';
+import { resolveInputChannelReplySource } from '../src/channel-reply-source.js';
+import {
+  MEDIA_ROUTE_UNAVAILABLE_ERROR,
+  QUIET_RUN_MEDIA_HELD_ERROR,
+  resolveHostIpcLogicalChatJid,
+} from '../src/host-ipc-output-router.js';
 import { resolveScopedIpcRoots } from '../src/ipc-watcher-manager.js';
 import { createRuntimeSourceHarness } from './helpers/runtime-source.js';
 
@@ -31,6 +36,11 @@ const storeMessageDirect = vi.fn((id: string, ..._rest: unknown[]) => id);
 const broadcastNewMessage = vi.fn();
 const broadcastToWebClients = vi.fn();
 const recordDeliveredUtterance = vi.fn();
+const recordProjectedUtterance = vi.fn();
+/** How the input's turn was bound, and the source of its stored message. */
+let turnSource: 'im' | 'web' | undefined;
+let heldRoute: { routeJid: string; open: boolean } | undefined;
+let messageSource: string | null = null;
 let imRoute: string | null = null;
 let outboxRef: object | null = null;
 
@@ -58,8 +68,17 @@ const globals: Record<string, any> = {
   resolveIpcOutputWorkspaceJid: () => WORKSPACE,
   resolveImRoute: () => imRoute,
   channelTurnScope: () => 'scope',
-  channelOutboxRefForInput: () => outboxRef,
-  activeTurnOutputs: { recordDeliveredUtterance },
+  channelOutboxRefForInput: vi.fn(() => outboxRef),
+  resolveInputChannelReplySource,
+  getAgentBuilderInputMessage: () => ({ source_jid: messageSource }),
+  MEDIA_ROUTE_UNAVAILABLE_ERROR,
+  QUIET_RUN_MEDIA_HELD_ERROR,
+  activeTurnOutputs: {
+    recordDeliveredUtterance,
+    recordProjectedUtterance,
+    sourceOf: () => turnSource,
+    heldImRouteOf: () => heldRoute,
+  },
   sendTaskImageWithRetry,
   ensureChatExists: vi.fn(),
   storeMessageDirect,
@@ -72,6 +91,8 @@ harness.install('writeIpcMessageResult');
 harness.install('cleanupStaleIpcMessageResults');
 harness.install('recordTurnUtterance');
 harness.install('storeAgentAttachmentMessage');
+harness.install('inputCameFromIm');
+harness.install('resolveMediaTarget');
 harness.install('processGroupIpc', 'startIpcWatcher');
 
 /** Run one send_image request through the host and return the tool's result. */
@@ -113,6 +134,9 @@ beforeEach(() => {
   storeMessageDirect.mockImplementation((id) => id);
   imRoute = null;
   outboxRef = null;
+  turnSource = 'web';
+  heldRoute = undefined;
+  messageSource = null;
 });
 
 afterAll(() => {
@@ -132,6 +156,7 @@ describe('send_image', () => {
     expect(chatJid).toBe(SESSION_CHAT);
     expect(content).toBe('[图片: chart.png]');
     expect(JSON.parse(options.attachments)).toEqual(storedPicture);
+    expect(options.meta.turnId).toBe('turn-1');
     const [broadcastJid, message] = broadcastNewMessage.mock.calls[0];
     expect(broadcastJid).toBe(SESSION_CHAT);
     expect(JSON.parse(message.attachments)).toEqual(storedPicture);
@@ -176,8 +201,59 @@ describe('send_image', () => {
       expect(result.error).toMatch(message);
       expect(result.error).toContain('Do not send it again');
       expect(storeMessageDirect).toHaveBeenCalledTimes(1);
+      // The turn has said something (in the Web), so an automation run does
+      // not end as a quiet one; its chat has acknowledged nothing.
+      expect(recordProjectedUtterance).toHaveBeenCalledExactlyOnceWith({
+        scopeKey: 'scope',
+        inputTurnId: 'turn-1',
+      });
+      expect(recordDeliveredUtterance).not.toHaveBeenCalled();
     },
   );
+
+  test.each([
+    ['its bound turn', () => (turnSource = 'im')],
+    ['its stored message', () => (messageSource = IM_CHAT)],
+  ])(
+    'an IM input without a route (recalled) fails closed, told by %s',
+    async (_by, arrange) => {
+      arrange();
+      expect(await sendImage()).toEqual({
+        success: false,
+        error: MEDIA_ROUTE_UNAVAILABLE_ERROR,
+      });
+      expect(storeMessageDirect).not.toHaveBeenCalled();
+      expect(broadcastToWebClients).not.toHaveBeenCalled();
+      expect(recordDeliveredUtterance).not.toHaveBeenCalled();
+    },
+  );
+
+  test('a quiet run sends nothing until it escalates, then to the chat it held back', async () => {
+    messageSource = IM_CHAT;
+    heldRoute = { routeJid: IM_CHAT, open: false };
+    expect(await sendImage()).toEqual({
+      success: false,
+      error: QUIET_RUN_MEDIA_HELD_ERROR,
+    });
+    expect(sendTaskImageWithRetry).not.toHaveBeenCalled();
+    expect(storeMessageDirect).not.toHaveBeenCalled();
+
+    fs.rmSync(path.join(sessionIpc, 'message-results'), { recursive: true });
+    heldRoute = { routeJid: IM_CHAT, open: true };
+    // No channel Turn stands behind a held route: an Outbox reference would
+    // find no scope and refuse the send.
+    outboxRef = { scopeToken: 'missing:turn-1' };
+    expect(await sendImage()).toEqual({ success: true });
+    expect(sendTaskImageWithRetry).toHaveBeenCalledExactlyOnceWith(
+      IM_CHAT,
+      expect.any(Buffer),
+      'image/png',
+      undefined,
+      'chart.png',
+      undefined,
+    );
+    expect(recordDeliveredUtterance).toHaveBeenCalledTimes(1);
+  });
 
   test('a picture already in the IM chat is delivered even if the Web write fails', async () => {
     imRoute = IM_CHAT;

@@ -5,6 +5,8 @@ import { SHARE_CARD_DEFAULT_WIDTH } from './share-card-layout';
 
 interface ShareCardRendererProps {
   content: string;
+  /** Pictures above the content, each as wide as the card at most. */
+  images?: string[];
   senderName: string;
   timestamp: string;
   groupJid?: string;
@@ -56,6 +58,7 @@ export const ShareCardRenderer = forwardRef<
 >(function ShareCardRenderer(
   {
     content,
+    images = [],
     senderName,
     timestamp,
     groupJid,
@@ -137,6 +140,19 @@ export const ShareCardRenderer = forwardRef<
           position: 'relative',
         }}
       >
+        {images.map((src, index) => (
+          <img
+            key={index}
+            src={src}
+            alt=""
+            style={{
+              display: 'block',
+              maxWidth: '100%',
+              marginBottom: content ? 16 : 0,
+              borderRadius: 8,
+            }}
+          />
+        ))}
         <div className="share-card-content max-w-none">
           <MarkdownRenderer
             content={content}

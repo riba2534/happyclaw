@@ -29,6 +29,27 @@ function createMinimalPdf() {
 
 const MINIMAL_PDF = createMinimalPdf();
 
+/** A tenth of a second of silence, which both media elements play. */
+function createSilentWav(): Buffer {
+  const samples = 800;
+  const wav = Buffer.alloc(44 + samples, 128);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + samples, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20); // PCM
+  wav.writeUInt16LE(1, 22); // mono
+  wav.writeUInt32LE(8_000, 24);
+  wav.writeUInt32LE(8_000, 28);
+  wav.writeUInt16LE(1, 32);
+  wav.writeUInt16LE(8, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(samples, 40);
+  return wav;
+}
+
+const SILENT_WAV = createSilentWav();
+
 async function prepareHarness(
   page: Page,
   options: {
@@ -68,6 +89,10 @@ async function prepareHarness(
         contentType: 'image/svg+xml',
         body: '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="100%" height="100%" fill="#db2777"/></svg>',
       });
+      return;
+    }
+    if (route.request().resourceType() === 'media') {
+      await route.fulfill({ contentType: 'audio/wav', body: SILENT_WAV });
       return;
     }
     await route.fulfill({ status: 204 });
@@ -340,6 +365,27 @@ test('direct image preview opens, traps focus, and restores it on Escape', async
   await expect(preview).toBeHidden();
   await expect(sheet).toBeVisible();
   await expect(returnTarget).toBeFocused();
+});
+
+test('a picture deleted since the panel listed it says so', async ({
+  page,
+  browserName,
+}) => {
+  await prepareHarness(page);
+  await page.route('**/api/groups/**/files/preview/**', (route) =>
+    route.fulfill({ status: 404, json: { error: 'File not found' } }),
+  );
+  const sheet = await openContextSheet(page);
+  const row = sheet.getByRole('button', { name: /sample\.png/ });
+  await row.scrollIntoViewIfNeeded();
+  await openRow(row, browserName);
+
+  const preview = page.getByRole('dialog', { name: 'sample.png' });
+  await expect(preview).toContainText('文件不存在或已被移除');
+  await expect(preview.locator('img')).toHaveCount(0);
+  await expect(
+    preview.getByRole('button', { name: '下载原文件' }),
+  ).toBeVisible();
 });
 
 test('audio and video controls can take focus without escaping the sheet scope', async ({

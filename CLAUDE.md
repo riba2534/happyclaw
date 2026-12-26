@@ -85,9 +85,10 @@ Agent Profile（身份、四段 Prompt、能力策略）
   派发、停止和跟进都只接受工作区主人亲自发起的轮次（与 `install_skill` 同一闸门；派发请求不带
   `inputTurnId` 时按非主人拒绝），并受计费闸门约束；每个会话最多 3 个、每个工作区最多 5 个未结束，
   主人的一条输入（`originInputId`）累计最多派出 10 个。处理回报的那一轮不算主人亲自发起，只有
-  `work_delegate` 例外：回报全是正常完成（`ready`）、来源是 Web 或主人私聊、没有别人的输入时，可以
-  接着派下一阶段，沿用原请求的来源，最多连续 `DELEGATED_MAX_CHAIN_DEPTH` 次（回报带 `chain="k/N"`
-  表示还能续派）；完整条件见 `docs/ACL-MATRIX.md` §4。独立 worktree
+  `work_delegate` 例外：各任务的最后一条回报都是正常完成（`ready`）、来源是 Web 或主人私聊、没有别人的
+  输入、主人也没有停止那一轮或撤回原消息（`/steer` 与「发送」不算停止；记在原输入的
+  `messages.finalization_reason` 上，重启后仍有效）时，可以接着派下一阶段，沿用原请求的来源，最多连续
+  `DELEGATED_MAX_CHAIN_DEPTH` 次（回报带 `chain="k/N"` 表示还能续派）；完整条件见 `docs/ACL-MATRIX.md` §4。独立 worktree
   会话与自动化运行会话不能派发。Worker 的 summary 不超过 4000 字，更长的结果写进文件。Worker
   一轮结束却没交回 ready、failed 或 blocked 时，宿主提醒它一次（每个任务只一次，重启不重复；计费
   闸门不放行时不提醒），再没交回就记为失败；运行失败、被计费拒绝时直接记为失败。失败通知带上 Worker
@@ -261,9 +262,9 @@ Web UI 约定：
   直接结束，不重放。结束提示附上清洗过的上游原话（`upstreamErrorExcerpt`：只取 message，脱敏邮箱与
   密钥形状的串，截断），账号类只在没有 Runner 自带的限额文案时附上；Claude Code 自动压缩后仍溢出时
   提示缩短输入或 `/fresh`。
-- 宿主给 Claude OAuth 连接续期后旧令牌立即失效，所以先把新凭据写进该连接正在运行的 Host Runner 的
-  凭据文件和 macOS Keychain 条目（`claude-oauth-live-runners.ts`，有这样的 Runner 时每 5 分钟检查
-  一次是否该续期）；没赶上而认证失败的那一轮按暂时类重放一次。
+- 宿主给 Claude OAuth 连接续期后旧令牌立即失效，所以马上把新凭据写进该连接各会话的凭据文件，再写
+  正在运行的 Host Runner 的 macOS Keychain 条目（`claude-oauth-live-runners.ts`，有这样的 Runner 时
+  每 5 分钟检查一次是否该续期）；没赶上而认证失败的那一轮按暂时类重放一次。
 - 同一序列化键内的消息保持顺序。
 - 不同飞书话题、不同 Runtime Session 使用不同序列化键，可以并发。
 - Agent loop 运行期间到达的普通消息（Web 与全部 IM 渠道）逐条进入可见、可编辑和可排序的 durable 队列；
@@ -589,7 +590,9 @@ preset 的身份和默认风格，只低于平台的安全、权限、工具和�
 - Web 输入只回到 Web，不因 Session 同时绑定 IM 而自动发往 IM；不同来源的输入
   不合并成只有单一回复目标的批次。
 - 文件和图片投递必须使用当前 Turn 的 `ChannelTurnContext`，不能从“最近一条群消息”
-  猜测目标。`send_image`、`send_file` 同时写进 Web 对话；没有 IM 路由时写入 Web 即为送达。
+  猜测目标。`send_image`、`send_file` 同时写进 Web 对话；Web 来源的输入写入 Web 即为送达。
+  IM 来源没有可用路由时（例如已撤回）返回失败，不转进 Web；安静模式的自动化运行升级后发到
+  被扣住的路由，升级前同样返回失败。
 - 主动模式下 Agent 用 `send_message(delivery_role=progress)` 发的进展，按这一轮输入自己的
   来源渠道路由：IM 来源作为独立消息发出（IM 无法折叠），没有可用路由时以
   `native_route_unavailable` 拒绝，绝不转进 Web；Web 来源进入过程视图，在
@@ -800,7 +803,8 @@ data/
 没有被写入引用的文件由每日清理删除，不要在别处删。
 
 每日清理（`src/storage-retention.ts`，启动 10 分钟后第一次）按系统设置删除过期数据（默认天数见 §9，
-0 为永久保留）：`turnTraceRetentionDays` 删 `turn_traces`，消息保留、不再带 `has_trace`；
+0 为永久保留）：`turnTraceRetentionDays` 删 `turn_traces`，消息保留、不再带 `has_trace`；主动模式
+Web 回合的进展只存在轨迹的步骤里，含进展的行因此不删，只裁到进展步骤（与 `hidden` 级别存的一样）；
 `endedSessionRetentionDays` 删已归档的自动化会话和已结束工作项的会话在
 `data/sessions/{folder}/agents/{id}` 与 `data/ipc/{folder}/agents/{id}` 的目录，会话行、消息、
 `automation_runs` 和 `work_items` 保留（消息上的 Workflow 运行明细读自该目录，随之消失），

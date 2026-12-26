@@ -136,4 +136,78 @@ test.describe('file preview and direct download E2E', () => {
       await expect(page.locator('[data-hc-chat-view]')).toBeVisible();
     }
   });
+
+  test('a deleted file says so, whatever would have shown it', async ({
+    page,
+  }) => {
+    await page.goto(HARNESS);
+    for (const name of ['gone.png', 'gone.pdf', 'gone.mp4', 'gone.mp3']) {
+      await page.getByRole('link', { name, exact: true }).click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog).toContainText('文件不存在或已被移除');
+      await expect(
+        dialog.getByRole('button', { name: '下载原文件' }).first(),
+      ).toBeVisible();
+      await expect(dialog.locator('iframe, video, audio')).toHaveCount(0);
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+    }
+  });
+
+  test('a table keeps its header at the top while its rows scroll', async ({
+    page,
+  }) => {
+    await page.goto(HARNESS);
+    await page.getByRole('link', { name: 'wide.csv' }).click();
+    const pane = page.getByTestId('workspace-file-preview-scroll');
+    const header = pane.locator('thead');
+    await expect(header).toBeVisible();
+    await pane.evaluate((element) => element.scrollTo(300, 1500));
+    const paneBox = (await pane.boundingBox())!;
+    const headerBox = (await header.boundingBox())!;
+    expect(headerBox.y).toBeCloseTo(paneBox.y, 0);
+    // Not under the fade that marks more rows above.
+    await expect(page.getByTestId('scroll-edge-above')).toHaveAttribute(
+      'data-visible',
+      'true',
+    );
+    expect(
+      await header.evaluate((element) => {
+        document.querySelector<HTMLElement>(
+          '[data-testid="scroll-edge-affordance"]',
+        )!.style.pointerEvents = 'auto';
+        const { top, height } = element.getBoundingClientRect();
+        return element.contains(
+          document.elementFromPoint(window.innerWidth / 2, top + height / 2),
+        );
+      }),
+    ).toBe(true);
+    // One pane scrolls both ways, and the header goes sideways with its rows.
+    expect(await pane.evaluate((element) => element.scrollLeft)).toBe(300);
+    const left = (cell: string) =>
+      pane.locator(cell).evaluate((el) => el.getBoundingClientRect().left);
+    expect(await left('thead th:nth-child(5)')).toBeCloseTo(
+      await left('tbody tr:nth-child(60) td:nth-child(5)'),
+      0,
+    );
+  });
+
+  test('nothing covers the download button of a file that has no preview', async ({
+    page,
+  }) => {
+    await page.goto(HARNESS);
+    await page.getByRole('link', { name: 'bundle.zip', exact: true }).click();
+    const button = page
+      .getByRole('dialog')
+      .getByRole('button', { name: '下载原文件' });
+    await expect(button).toBeVisible();
+    const covered = await button.evaluate((element) => {
+      const { left, right, top, bottom } = element.getBoundingClientRect();
+      return [top + 2, (top + bottom) / 2, bottom - 2].filter(
+        (y) =>
+          !element.contains(document.elementFromPoint((left + right) / 2, y)),
+      );
+    });
+    expect(covered).toEqual([]);
+  });
 });

@@ -501,7 +501,7 @@ Outbox 发出并写入消息；IM 回合的回复路由已不可用（输入被�
 `{ "type": "message_trace", "chatJid", "messageChatJid", "messageId", "turnId", "agentId"? }`，
 告诉客户端哪条消息现在带轨迹（即回合最后一条 agent 消息），客户端据此补上
 `has_trace`，无需刷新。轨迹超过保留天数被清理后，消息不再带 `has_trace`，下面的路由返回
-404。`GET /api/groups/:jid/turn-traces/:turnId` 返回：
+404；含进展步骤的轨迹只裁剪不删除，消息仍带 `has_trace`，路由在任何级别都只返回进展步骤。`GET /api/groups/:jid/turn-traces/:turnId` 返回：
 
 ```json
 {
@@ -1531,7 +1531,7 @@ minimalClientVersion?, availableInPlans?, serviceTiers }`（字段取自官方
 
 - `GET|PUT /api/config/system`；`turnTraceRetentionDays`（默认 90）和
   `endedSessionRetentionDays`（默认 30）是 0–3650 的整数天数，0 表示永久保留：前者到期删除回合的
-  思考摘要与执行轨迹，后者到期删除已归档自动化会话和已结束工作项会话的运行目录，消息与记录都保留
+  思考摘要与执行轨迹（Agent 发过的进展保留），后者到期删除已归档自动化会话和已结束工作项会话的运行目录，消息与记录都保留
 - `GET|PUT /api/config/host-integration`，仅 admin；包含
   `adminHostOnlyMode`。从 `false` 切到 `true` 时会停稳管理员工作区运行器，并把
   active admin 拥有的工作区持久迁移为 Host；普通成员数据不变
