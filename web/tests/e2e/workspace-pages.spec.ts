@@ -210,6 +210,28 @@ test.describe('智能体', () => {
     await expect(list).toBeVisible();
   });
 
+  test('a finger marks a selected MCP optional without unselecting it', async ({
+    page,
+  }) => {
+    await open(page, '/agent-profiles?agent=billing');
+    const selected = page.getByRole('checkbox', { name: /user:phone$/ });
+    const optional = page.getByRole('checkbox', { name: /^phone .*设为可选$/ });
+    const area = page.locator('label', { has: optional });
+    await expectFingerSized(area);
+    await area.scrollIntoViewIfNeeded();
+    // The edges of the area answer too, not only the box in its middle.
+    const box = (await area.boundingBox())!;
+    for (const [y, checked] of [
+      [box.y + 2, true],
+      [box.y + box.height - 2, false],
+    ] as const) {
+      await page.touchscreen.tap(box.x + box.width - 4, y);
+      await expect(optional).toBeChecked({ checked });
+      await expect(selected).toBeChecked();
+    }
+    await expectNoSidewaysOverflow(page);
+  });
+
   test('the top bar back pops the step it pushed', async ({ page }) => {
     await open(page, '/agent-profiles');
     await page

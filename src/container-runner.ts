@@ -1288,6 +1288,7 @@ function resolveAgentProfileMcpPolicy(
   agentProfile?: RunnerAgentProfile,
 ): {
   servers: Record<string, Record<string, unknown>>;
+  skipped: string[];
   replaceMcpServers: boolean;
 } {
   const policy = agentProfile?.runtimePolicy?.mcp;
@@ -1302,8 +1303,15 @@ function resolveAgentProfileMcpPolicy(
       `agent_profile_unavailable: AgentProfile ${agentProfile?.id ?? 'unknown'} requires unavailable MCP server(s): ${resolved.missing.join(', ')}`,
     );
   }
+  if (resolved.skipped.length > 0) {
+    logger.warn(
+      { agentProfileId: agentProfile?.id, skippedMcp: resolved.skipped },
+      'Optional MCP servers are disabled or missing; running without them',
+    );
+  }
   return {
     servers: resolved.servers,
+    skipped: resolved.skipped,
     replaceMcpServers: policy?.mode !== 'inherit',
   };
 }
@@ -1313,7 +1321,11 @@ function resolveRuntimeMcpServers(
   agentProfile?: RunnerAgentProfile,
   /** The run's project root; see resolveWorkspaceProjectRoot. */
   workspaceDir = workspaceDirOf(group.folder),
-): Record<string, Record<string, unknown>> {
+): {
+  servers: Record<string, Record<string, unknown>>;
+  /** For the run's context audit, shown with the Agent's latest real run. */
+  warnings: string[];
+} {
   const managedLayers = group.created_by
     ? loadManagedMcpLayers(group.created_by, {
         allowAdminOnlySystemMcp: ownerCanUseAdminOnlySystemMcp(
@@ -1321,16 +1333,22 @@ function resolveRuntimeMcpServers(
         ),
       })
     : { system: {}, user: {}, restrictedSystemIds: [] };
-  const managed = resolveAgentProfileMcpPolicy(
+  const { servers: managed, skipped } = resolveAgentProfileMcpPolicy(
     managedLayers,
     agentProfile,
-  ).servers;
+  );
   const context = loadClaudeContextMcpServers({
     workspaceDir,
     externalClaudeDir: getEffectiveExternalDir(),
     includeHostClaudeContext: shouldIncludeHostClaudeContext(agentProfile),
   });
-  return mergeMcpServerLayers(context, managed);
+  return {
+    servers: mergeMcpServerLayers(context, managed),
+    warnings:
+      skipped.length > 0
+        ? [`可选 MCP 已停用或不存在，本次运行已跳过：${skipped.join('、')}`]
+        : [],
+  };
 }
 
 function buildRuntimeMcpManifest(
@@ -2393,7 +2411,8 @@ function prepareVolumeMounts(
     agentProfile,
   );
   const pluginSkills = ownerId ? prepareHostPlugins(ownerId) : [];
-  const runtimeMcpServers = resolveRuntimeMcpServers(group, agentProfile);
+  const { servers: runtimeMcpServers, warnings: mcpWarnings } =
+    resolveRuntimeMcpServers(group, agentProfile);
   const claudeContextPlan = buildClaudeContextPlan({
     executionMode: 'container',
     group,
@@ -2409,6 +2428,7 @@ function prepareVolumeMounts(
     managedSkillPolicy: agentProfile?.runtimePolicy?.skills,
     pluginSkillLayers: pluginSkillLayers(pluginSkills),
   });
+  claudeContextPlan.audit.warnings.push(...mcpWarnings);
   syncHostClaudeContext(claudeContextPlan, groupSessionsDir, {
     materializeLinks: false,
   });
@@ -4458,11 +4478,9 @@ export async function runHostAgent(
     hostClaudeContextSync.claudeMdStatus;
   hostClaudeContextPlan.audit.warnings = hostClaudeContextSync.warnings;
   const settingsFile = path.join(groupSessionsDir, 'settings.json');
-  const hostMcpServers = resolveRuntimeMcpServers(
-    group,
-    input.agentProfile,
-    groupDir,
-  );
+  const { servers: hostMcpServers, warnings: hostMcpWarnings } =
+    resolveRuntimeMcpServers(group, input.agentProfile, groupDir);
+  hostClaudeContextPlan.audit.warnings.push(...hostMcpWarnings);
   ensureSettingsJson(settingsFile, hostMcpServers, {
     replaceMcpServers: true,
     baseSettings: loadHostClaudeSettings(hostClaudeContextPlan),

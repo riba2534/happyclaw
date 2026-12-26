@@ -488,6 +488,7 @@ export const AgentProfileRuntimePolicySchema = z
       .object({
         mode: AgentProfileRuntimePolicyModeSchema.optional(),
         ids: z.array(McpPolicyReferenceSchema).max(100).optional(),
+        optional_ids: z.array(McpPolicyReferenceSchema).max(100).optional(),
       })
       .optional(),
     subagents: AgentSubagentPolicySchema.nullable().optional(),

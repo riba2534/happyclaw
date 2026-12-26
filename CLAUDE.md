@@ -517,7 +517,9 @@ preset 的身份和默认风格，只低于平台的安全、权限、工具和�
   可信身份（`configured`、`trusted_direct`、`auto_feishu`），与聊天绑定到哪个工作区无关。按
   provider 跨主人的各个渠道账号比较（企业微信、钉钉的 id 只在企业内唯一，按同一渠道账号比较），
   别的 provider 下相同的值不算。
-- 禁用、删除或缺失的精确选择能力必须让配置失败，不得静默替换。
+- 禁用、删除或缺失的精确选择能力必须让配置失败，不得静默替换。例外是用户在
+  `runtime_policy.mcp.optional_ids` 里标为可选的 MCP：运行时跳过，并记日志和本轮上下文审计
+  告警；这个标记不进身份 hash，只改它不重开 SDK 会话。
 - Prompt 或能力身份变化后必须失效旧的暖 Runner。
 
 内置 Skills 由 `scripts/install-host-tools.sh` 固定版本下载到

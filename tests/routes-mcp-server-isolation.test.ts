@@ -330,4 +330,36 @@ describe('MCP owner isolation and explicit host import', () => {
     });
     expect(remove.status).toBe(409);
   });
+
+  test('an MCP that is only optional for custom Agents can be disabled and deleted', async () => {
+    const headers = {
+      'content-type': 'application/json',
+      'x-test-user': 'optional-owner',
+    };
+    const create = await app.request('/api/mcp-servers', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'phone', command: 'node' }),
+    });
+    expect(create.status).toBe(200);
+    customProfiles.push({
+      name: 'Optional Agent',
+      runtime_policy: {
+        // A legacy bare id and its scoped form name the same server.
+        mcp: { mode: 'custom', ids: ['phone'], optional_ids: ['user:phone'] },
+      },
+    });
+
+    const disable = await app.request('/api/mcp-servers/phone', {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(disable.status).toBe(200);
+    const remove = await app.request('/api/mcp-servers/phone', {
+      method: 'DELETE',
+      headers,
+    });
+    expect(remove.status).toBe(200);
+  });
 });

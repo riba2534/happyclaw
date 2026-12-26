@@ -1518,7 +1518,12 @@ export function AgentProfilesPage() {
       <ImportAgentDialog
         open={importOpen}
         onOpenChange={setImportOpen}
-        onImported={({ profile, stripped, dropped }) => {
+        onImported={({
+          profile,
+          stripped,
+          dropped,
+          skipped_optional_mcp: skippedMcp,
+        }) => {
           setImportOpen(false);
           selectProfile(profile.id);
           toast.success(`已导入「${profile.name}」，模型配置跟随默认`);
@@ -1526,6 +1531,11 @@ export function AgentProfilesPage() {
           if (notice) toast.warning(notice);
           const droppedText = describeReferences(dropped);
           if (droppedText) toast.warning(`未导入：${droppedText}`);
+          if (skippedMcp.length > 0) {
+            toast.warning(
+              `当前账号没有或已停用这些可选 MCP，运行时会跳过：${skippedMcp.join('、')}。以后添加或启用同名 MCP，这个智能体会自动使用它`,
+            );
+          }
         }}
       />
 

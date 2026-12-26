@@ -2,8 +2,8 @@ import { afterEach, describe, expect, test } from 'vitest';
 import {
   clearRunContextSnapshots,
   classifyRunContextSnapshot,
-  getRunContextSnapshot,
   hashRuntimePolicy,
+  latestRunContextSnapshot,
   recordRunContextSnapshot,
 } from '../src/run-context-snapshot.js';
 
@@ -109,7 +109,7 @@ describe('run context explainability snapshot', () => {
       },
     });
 
-    const snapshot = getRunContextSnapshot('web:research');
+    const snapshot = latestRunContextSnapshot('web:research');
     expect(snapshot).toMatchObject({
       turnId: 'turn-1',
       agentProfile: {
@@ -144,7 +144,7 @@ describe('run context explainability snapshot', () => {
     expect(serialized).not.toContain('prompt text');
   });
 
-  test('keeps main and conversation-Agent observations independently', () => {
+  test('gives the latest run of any session of the Workspace', () => {
     const baseAudit = {
       executionMode: 'container' as const,
       claudeMd: { status: 'missing' as const },
@@ -153,17 +153,15 @@ describe('run context explainability snapshot', () => {
       happyclawPrompt: { totalBytes: 0, files: [] },
       warnings: [],
     };
-    recordRunContextSnapshot({ chatJid: 'web:a', audit: baseAudit });
-    recordRunContextSnapshot({
-      chatJid: 'web:a',
-      agentId: 'reviewer',
-      audit: baseAudit,
-    });
-
-    expect(getRunContextSnapshot('web:a')?.agentId).toBeNull();
-    expect(getRunContextSnapshot('web:a', 'reviewer')?.agentId).toBe(
-      'reviewer',
-    );
+    const run = (chatJid: string, agentId: string) =>
+      recordRunContextSnapshot({ chatJid, agentId, audit: baseAudit });
+    run('web:a', 'first');
+    run('web:a', 'second');
+    run('web:b', 'elsewhere');
+    expect(latestRunContextSnapshot('web:a')?.agentId).toBe('second');
+    run('web:a', 'first');
+    expect(latestRunContextSnapshot('web:a')?.agentId).toBe('first');
+    expect(latestRunContextSnapshot('web:none')).toBeNull();
   });
 
   test('does not attribute an Agent A run to Agent B or a changed manifest', () => {

@@ -940,7 +940,13 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 唯一性在数据库层的创建与改名里检查，Agent Builder 准备和发布草稿同样受约束。
 
 `runtime_policy.mcp.ids` 的引用可带 `system:`/`user:` 前缀，前缀不计入 id 的 128 字符
-上限。
+上限。`mcp.optional_ids`（可选）标出 `ids` 里可以缺少的服务器，不在 `ids` 里的标记会被
+丢弃，没有标记时响应不带这个字段。`custom` 模式下，必选服务器被停用或删除时运行以
+`agent_profile_unavailable` 失败；可选的会被跳过并记告警（也写进 `effective-capabilities` 的
+`run_context.warnings`），保存和导入时不算无效引用。停用或删除服务器时，只要还有智能体把它
+作为必选引用就返回 409，全部是可选引用时允许。这里只看是否配置并启用，不探测能否连上。
+PATCH 省略 `optional_ids` 时保留仍在 `ids` 里的标记，传 `[]` 清除；只改标记会停相关 Runner，
+但保留 SDK 会话。
 
 每个 profile 的 `runtime_policy.skills.host` 都是显式值（schema v84 起），宿主机
 Skills 不再随有效上下文来源隐式继承。
@@ -995,7 +1001,8 @@ Skills/MCP 时返回 409 `AGENT_IMPORT_MISSING_REFERENCES` 与 `missing`，带
 admin 导入时去掉宿主机上下文与宿主机 Skills；admin 导入会授予它们的文件时返回 409
 `AGENT_IMPORT_HOST_GRANTS` 与 `grants`，确认后带 `confirm_host_grants: true` 重发。
 成功返回 201
-`{profile, stripped, dropped}`。
+`{profile, stripped, dropped, skipped_optional_mcp}`；`skipped_optional_mcp` 是保留在智能体里、
+但本账号没有或已停用的可选 MCP，以后添加或启用同名 MCP 就会用上。
 
 `GET /api/agent-profiles` 的每个 profile 带 `model_config_id` 与 `model`（该配置内
 的模型，`null` 表示配置的默认模型）；`model_configs[]` 的每项带 `models[]`（`id`、

@@ -10,9 +10,11 @@ import { getAllUsers, listAgentProfilesForUser } from '../db.js';
 import { getEffectiveExternalDir } from '../runtime-config.js';
 import { loadHostClaudeMcpServers } from '../mcp-context.js';
 import {
+  canonicalMcpReference,
   getUserMcpSecretsFilePath,
   getUserMcpServersDir,
   getUserMcpServersFilePath,
+  isOptionalMcpReference,
   readStoredUserMcpServers,
   type StoredMcpServerDefinition,
   type StoredMcpServerSecrets,
@@ -268,6 +270,7 @@ function toMcpServerSummary(
   };
 }
 
+/** Agents that require the server: it cannot be disabled or deleted. */
 function referencedByCustomMcpProfiles(
   userId: string,
   id: string,
@@ -278,11 +281,13 @@ function referencedByCustomMcpProfiles(
   return userIds.flatMap((ownerId) =>
     listAgentProfilesForUser(ownerId)
       .filter((profile) => {
-        if (profile.runtime_policy.mcp.mode !== 'custom') return false;
-        return profile.runtime_policy.mcp.ids.some((reference) =>
-          scope === 'system'
-            ? reference === `system:${id}`
-            : reference === id || reference === `user:${id}`,
+        const policy = profile.runtime_policy.mcp;
+        if (policy.mode !== 'custom') return false;
+        // An Agent runs without its optional servers, so they never block.
+        return policy.ids.some(
+          (reference) =>
+            canonicalMcpReference(reference) === `${scope}:${id}` &&
+            !isOptionalMcpReference(policy, reference),
         );
       })
       .map((profile) => profile.name),
