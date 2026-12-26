@@ -52,11 +52,12 @@ vi.mock('../src/web.js', () => ({
 
 const db = await import('../src/db.js');
 const agentRoutes = (await import('../src/routes/agents.js')).default;
+const groupRoutes = (await import('../src/routes/groups.js')).default;
 const inboxRoutes = (await import('../src/routes/inbox.js')).default;
-const { encodeSessionCursor } = await import('../src/session-list-page.js');
 
 const app = new Hono();
 app.route('/api/inbox', inboxRoutes);
+app.route('/api/groups', groupRoutes);
 app.route('/api/groups', agentRoutes);
 
 const OWNER = 'alice';
@@ -252,5 +253,43 @@ describe('GET /api/inbox/pending-questions', () => {
     };
     expect(body.questions.map((q) => q.sessionId).sort()).toEqual(['s1', 's4']);
     db.replaceGuestWorkspaceGrants(GUEST, OWNER, []);
+  });
+});
+
+describe('GET /api/groups?include_sessions=1', () => {
+  test('is only added on request and lists the pinned session first', async () => {
+    const plain = (await (await app.request('/api/groups')).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(plain).not.toHaveProperty('sessions_by_group');
+    expect(plain).not.toHaveProperty('sessions_page_by_group');
+
+    const all = (await (
+      await app.request('/api/groups?include_sessions=1')
+    ).json()) as any;
+    expect(all.groups[WS]).toBeDefined();
+    expect(all.sessions_by_group[WS].map((s: any) => s.id)).toEqual([
+      's2',
+      's5',
+      's4',
+      's3',
+      's1',
+    ]);
+    expect(all.sessions_by_group[WS][0].pinned_at).toBeTruthy();
+    expect(all).not.toHaveProperty('sessions_page_by_group');
+
+    const paged = (await (
+      await app.request('/api/groups?include_sessions=1&sessions_limit=2')
+    ).json()) as any;
+    expect(paged.sessions_by_group[WS].map((s: any) => s.id)).toEqual([
+      's2',
+      's5',
+    ]);
+    expect(paged.sessions_page_by_group[WS]).toEqual({
+      total: 5,
+      limit: 2,
+      hasMore: true,
+    });
   });
 });

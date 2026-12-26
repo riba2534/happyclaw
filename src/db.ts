@@ -686,18 +686,6 @@ export function initDatabase(
   // the last instants of committed work, never corruption.
   db.exec('PRAGMA synchronous = NORMAL');
   db.exec('PRAGMA temp_store = MEMORY');
-  // Larger page cache (default 64 MiB) and read-only mmap (default 256 MiB)
-  // dramatically reduce page faults on multi-hundred-MB message/trace databases.
-  const cacheKbRaw = Number(process.env.SQLITE_CACHE_SIZE_KB ?? '64000');
-  if (Number.isFinite(cacheKbRaw) && cacheKbRaw > 0) {
-    db.exec(`PRAGMA cache_size = -${Math.trunc(cacheKbRaw)}`);
-  }
-  const mmapBytesRaw = Number(
-    process.env.SQLITE_MMAP_SIZE_BYTES ?? String(256 * 1024 * 1024),
-  );
-  if (Number.isFinite(mmapBytesRaw) && mmapBytesRaw >= 0) {
-    db.exec(`PRAGMA mmap_size = ${Math.trunc(mmapBytesRaw)}`);
-  }
   reportKnownForeignKeyOrphans();
   // Enable foreign-key enforcement. SQLite defaults to OFF for backward
   // compatibility, so all FK declarations on existing schemas are silent
