@@ -89,7 +89,8 @@ const deps = {
     ) => jids.forEach((jid) => gates.set(jid, gate(jid).add(source))),
     unblockGroupsForRuntimeSafety: (jids: string[], source = 'default') =>
       jids.forEach((jid) => gate(jid).delete(source)),
-    isGroupRuntimeSafetyBlocked: (jid: string) => gate(jid).size > 0,
+    isGroupRuntimeSafetyBlocked: (jid: string, source?: string) =>
+      source ? gate(jid).has(source) : gate(jid).size > 0,
   },
   getRegisteredGroups: () => live,
   sessions: {},
@@ -528,6 +529,58 @@ test('an administrator whose runtime survived is stopped again by a retry, or on
     expect(gate(JID).size).toBe(0);
   }
   db.updateUserFields('alice', { role: 'member' });
+});
+
+test('only the workspaces behind the revocation gate are stopped, whatever other gates are up', async () => {
+  const other = 'web:alice-other';
+  saveWorkspace(other);
+  const patch = (body: Record<string, unknown>) =>
+    send('PATCH', '/api/admin/users/alice', body);
+  try {
+    // An active member with a gate a failed Skill change left.
+    gates.set(JID, new Set(['default']));
+    failStops = 1;
+    expect((await patch({ role: 'admin' })).status).toBe(200);
+    expect(stops).toEqual([]);
+    expect([...gate(JID)]).toEqual(['default']);
+    expect(gate(other).size).toBe(0);
+
+    // Enabling stops the one workspace that did not stop when disabled.
+    db.updateUserFields('alice', { role: 'member', status: 'disabled' });
+    gate(JID).add('access-revoked');
+    gates.set(other, new Set(['default']));
+    failStops = 0;
+    expect((await patch({ status: 'active' })).status).toBe(200);
+    expect(stops.map(({ jid }) => jid)).toEqual([JID]);
+    expect([...gate(JID)]).toEqual(['default']);
+    expect([...gate(other)]).toEqual(['default']);
+  } finally {
+    db.updateUserFields('alice', { role: 'member' });
+    db.deleteRegisteredGroup(other);
+    delete live[other];
+  }
+});
+
+test('deleting an administrator who is already inactive takes effect first', async () => {
+  db.updateUserFields('alice', { role: 'admin', status: 'disabled' });
+  try {
+    // The second request finds the account deleted and says so.
+    for (const _attempt of [1, 2]) {
+      failStops = 1;
+      const stuck = await send('DELETE', '/api/admin/users/alice');
+      expect(stuck.status).toBe(503);
+      expect(stuck.body).toMatchObject({
+        error: '账号已删除，但容器还没停下，可重试',
+        persisted: true,
+      });
+      expect(db.getUserById('alice')?.status).toBe('deleted');
+    }
+    failStops = 0;
+    expect((await send('DELETE', '/api/admin/users/alice')).status).toBe(200);
+    expect(gate(JID).size).toBe(0);
+  } finally {
+    db.updateUserFields('alice', { role: 'member' });
+  }
 });
 
 test('an administrator is still stopped before losing the role', async () => {
