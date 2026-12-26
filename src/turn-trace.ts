@@ -516,6 +516,24 @@ function withoutResultDetails(rows: TraceEventRecord[]): TraceEventRecord[] {
   });
 }
 
+/** Stored steps cut down to the progress statements the Agent sent. */
+function progressSteps(stepsJson: string): StreamingStep[] {
+  return viewSteps(parseStoredSteps(stepsJson), {
+    includeThinking: false,
+    proactive: true,
+    progressOnly: true,
+  });
+}
+
+/**
+ * What an expired trace keeps of its steps, or null when it holds no progress:
+ * the same a turn stored at `hidden` has.
+ */
+export function progressStepsJson(stepsJson: string): string | null {
+  const steps = progressSteps(stepsJson);
+  return steps.length > 0 ? JSON.stringify(steps) : null;
+}
+
 /**
  * The stored trace as `exposure` lets it be read, or null when it shows
  * nothing (a turn without progress statements, read at `hidden`).
@@ -525,11 +543,7 @@ export function presentTurnTrace(
   exposure: TurnTraceExposure,
 ): PresentedTurnTrace | null {
   if (exposure.progressOnly) {
-    const steps = viewSteps(parseStoredSteps(record.steps_json), {
-      includeThinking: false,
-      proactive: true,
-      progressOnly: true,
-    });
+    const steps = progressSteps(record.steps_json);
     if (steps.length === 0) return null;
     return {
       turn_id: record.turn_id,

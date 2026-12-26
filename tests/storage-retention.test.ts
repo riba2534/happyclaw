@@ -33,8 +33,9 @@ vi.mock('../src/config.js', async (importOriginal) => {
     GROUPS_DIR: pathm.join(dirs.data, 'groups'),
   };
 });
+const info = vi.hoisted(() => vi.fn());
 vi.mock('../src/logger.js', () => ({
-  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  logger: { debug: vi.fn(), info, warn: vi.fn(), error: vi.fn() },
 }));
 const settings = vi.hoisted(() => ({
   turnTraceRetentionDays: 90,
@@ -52,6 +53,7 @@ const runtimeState = await import('../src/runtime-state-store.js');
 const { buildRecentConversationHistoryContext } =
   await import('../src/conversation-history.js');
 const { runStorageRetention } = await import('../src/storage-retention.js');
+const { presentTurnTrace } = await import('../src/turn-trace.js');
 
 const WS = 'web:retention';
 const FOLDER = 'retention';
@@ -78,6 +80,7 @@ beforeEach(() => {
   settings.endedSessionRetentionDays = 30;
   busy.clear();
   unread.clear();
+  info.mockClear();
 });
 
 afterAll(() => {
@@ -86,7 +89,7 @@ afterAll(() => {
 });
 
 describe('turn traces', () => {
-  function turn(id: string, days: number): void {
+  function turn(id: string, days: number, steps: object[] = []): void {
     const jid = laneOf('traces');
     db.ensureChatExists(jid);
     db.storeMessageDirect(id, jid, 'a', 'A', id, daysAgo(days), true, {
@@ -96,10 +99,38 @@ describe('turn traces', () => {
       chatJid: jid,
       turnId: id,
       thinking: 'why',
-      traceJson: '[]',
+      thinkingDurationMs: 1200,
+      traceJson: JSON.stringify([
+        { id: 't', kind: 'tool', title: '工具 Bash' },
+      ]),
+      stepsJson: JSON.stringify(steps),
+      stepsDropped: 2,
       createdAt: daysAgo(days),
     });
   }
+  // Keys in the order the reader writes them, as in a stored row.
+  const step = (
+    id: string,
+    { kind, ...rest }: { kind: string; [key: string]: unknown },
+  ) => ({
+    id,
+    kind,
+    at: 1000,
+    status: 'done',
+    endedAt: 2000,
+    ...rest,
+  });
+  const progress = (id: string, text: string) =>
+    step(id, { kind: 'text', commentary: true, progress: true, text });
+  /** A stopped proactive Web turn: no message holds what the Agent said. */
+  const WORK = [
+    step('think', { kind: 'thinking', title: '计划', text: '想一想' }),
+    progress('p1', '先跑测试'),
+    step('bash', { kind: 'tool', toolName: 'Bash', summary: 'npm test' }),
+    progress('p2', '快好了'),
+  ];
+  const stepsOf = (id: string) =>
+    JSON.parse(db.getTurnTrace(laneOf('traces'), id)!.steps_json);
   const traced = (...ids: string[]) => [
     ...db.listTurnIdsWithTrace(laneOf('traces'), ids),
   ];
@@ -112,6 +143,57 @@ describe('turn traces', () => {
     expect(traced(...old, 'recent')).toEqual(['recent']);
     expect(db.getTurnTrace(laneOf('traces'), 'old-0')).toBeUndefined();
     expect(db.getMessage(laneOf('traces'), 'old-0')).toBeTruthy();
+  });
+
+  test('what the Agent told the user during the turn is kept', async () => {
+    const said = Array.from({ length: 450 }, (_, i) => `said-${i}`);
+    for (const id of said) turn(id, 100, WORK);
+    // Behind them, so the walk has to get past the ones it keeps.
+    turn('silent', 95, [WORK[0], WORK[2]]);
+    turn('said-recently', 89, WORK);
+    turn('only-said', 95, [WORK[1]]);
+    await retain();
+
+    expect(traced(...said, 'silent')).toHaveLength(450);
+    expect(db.getTurnTrace(laneOf('traces'), 'silent')).toBeUndefined();
+    expect(stepsOf('said-recently')).toHaveLength(4);
+    expect(db.getTurnTrace(laneOf('traces'), 'only-said')).toMatchObject({
+      thinking: '',
+      trace_json: '[]',
+      steps_json: JSON.stringify([WORK[1]]),
+    });
+    const kept = db.getTurnTrace(laneOf('traces'), 'said-449')!;
+    expect(kept).toMatchObject({
+      thinking: '',
+      thinking_duration_ms: null,
+      trace_json: '[]',
+      steps_dropped: 0,
+    });
+    expect(JSON.parse(kept.steps_json)).toEqual([WORK[1], WORK[3]]);
+    // Read back the same at every level, the one that shows only progress too.
+    for (const exposure of [
+      { includeThinking: true, proactive: true },
+      { includeThinking: false, proactive: true },
+      { includeThinking: false, proactive: true, progressOnly: true },
+    ]) {
+      expect(presentTurnTrace(kept, exposure)).toMatchObject({
+        thinking: '',
+        thinking_duration_ms: null,
+        trace: [],
+        steps: [{ text: '先跑测试' }, { text: '快好了' }],
+        steps_dropped: 0,
+      });
+    }
+    expect(info).toHaveBeenCalledWith(
+      expect.objectContaining({ deleted: 1, trimmed: 451 }),
+      expect.any(String),
+    );
+
+    // The next days find nothing to do in them.
+    info.mockClear();
+    await retain();
+    expect(info).not.toHaveBeenCalled();
+    expect(db.getTurnTrace(laneOf('traces'), 'said-449')).toEqual(kept);
   });
 
   test('0 days keeps them, and a shutdown stops the pass', async () => {

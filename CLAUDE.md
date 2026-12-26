@@ -799,7 +799,8 @@ data/
 没有被写入引用的文件由每日清理删除，不要在别处删。
 
 每日清理（`src/storage-retention.ts`，启动 10 分钟后第一次）按系统设置删除过期数据（默认天数见 §9，
-0 为永久保留）：`turnTraceRetentionDays` 删 `turn_traces`，消息保留、不再带 `has_trace`；
+0 为永久保留）：`turnTraceRetentionDays` 删 `turn_traces`，消息保留、不再带 `has_trace`；主动模式
+Web 回合的进展只存在轨迹的步骤里，含进展的行因此不删，只裁到进展步骤（与 `hidden` 级别存的一样）；
 `endedSessionRetentionDays` 删已归档的自动化会话和已结束工作项的会话在
 `data/sessions/{folder}/agents/{id}` 与 `data/ipc/{folder}/agents/{id}` 的目录，会话行、消息、
 `automation_runs` 和 `work_items` 保留（消息上的 Workflow 运行明细读自该目录，随之消失），

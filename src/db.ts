@@ -5772,17 +5772,69 @@ export function deleteTurnTracesForChat(chatJid: string): number {
   ).changes;
 }
 
+/** Where a walk over expired traces stands: the last row it looked at. */
+export interface TurnTraceCursor {
+  createdAt: string;
+  rowId: number;
+}
+
 /**
- * Drop up to `limit` traces of turns older than `before`, oldest first, and
- * return how many went. Their messages stay and stop being flagged as having
- * a trace. Callers repeat until it returns less than `limit`.
+ * Expire the next `limit` traces of turns older than `before`, oldest first.
+ * `progressOf` cuts stored steps to what the Agent told the user, which no
+ * message holds: a trace with some keeps only that, any other is dropped.
+ * Messages stay; those of a dropped trace stop being flagged as having one.
+ * A trace already cut down is passed over without a write. Callers go on from
+ * `next` until it is null.
  */
-export function deleteTurnTracesBefore(before: string, limit: number): number {
-  return prepareCached(`DELETE FROM turn_traces
-     WHERE rowid IN (
-       SELECT rowid FROM turn_traces
-       WHERE created_at < ? ORDER BY created_at LIMIT ?
-     )`).run(before, limit).changes;
+export function expireTurnTraces(input: {
+  before: string;
+  after: TurnTraceCursor | null;
+  limit: number;
+  progressOf: (stepsJson: string) => string | null;
+}): { deleted: number; trimmed: number; next: TurnTraceCursor | null } {
+  return runImmediateTransaction(() => {
+    const rows = prepareCached(`SELECT rowid AS row_id, created_at,
+         CASE WHEN steps_json LIKE '%"progress":true%'
+           THEN steps_json END AS steps_json,
+         thinking = '' AND thinking_duration_ms IS NULL
+           AND trace_json = '[]' AND steps_dropped = 0 AS only_steps
+       FROM turn_traces
+       WHERE created_at < @before AND (created_at, rowid) > (@createdAt, @rowId)
+       ORDER BY created_at, rowid LIMIT @limit`).all({
+      before: input.before,
+      limit: input.limit,
+      createdAt: input.after?.createdAt ?? '',
+      rowId: input.after?.rowId ?? 0,
+    }) as Array<{
+      row_id: number;
+      created_at: string;
+      steps_json: string | null;
+      only_steps: number;
+    }>;
+    let deleted = 0;
+    let trimmed = 0;
+    for (const row of rows) {
+      const progress = row.steps_json ? input.progressOf(row.steps_json) : null;
+      if (!progress) {
+        prepareCached('DELETE FROM turn_traces WHERE rowid = ?').run(
+          row.row_id,
+        );
+        deleted += 1;
+      } else if (!row.only_steps || progress !== row.steps_json) {
+        prepareCached(`UPDATE turn_traces
+           SET thinking = '', thinking_duration_ms = NULL, trace_json = '[]',
+               steps_json = ?, steps_dropped = 0
+           WHERE rowid = ?`).run(progress, row.row_id);
+        trimmed += 1;
+      }
+    }
+    const last = rows.length === input.limit ? rows[rows.length - 1] : null;
+    return {
+      deleted,
+      trimmed,
+      next: last && { createdAt: last.created_at, rowId: last.row_id },
+    };
+  });
 }
 
 /**
