@@ -157,6 +157,11 @@ import {
   initRuntimeStateStore,
 } from './runtime-state-store.js';
 import { splitLegacyEmbeddedReferenceContent } from './message-prompt.js';
+import {
+  externalizeImages,
+  STORED_IMAGE_MARKER,
+  storedImagesInJson,
+} from './attachment-store.js';
 
 let db: InstanceType<typeof Database>;
 /**
@@ -3347,6 +3352,8 @@ export function ensureChatExists(chatJid: string): void {
 /**
  * Store a message with full content (channel-agnostic).
  * Only call this for registered groups where message history is needed.
+ * Inline images in `attachments` go to files (attachment-store.ts); the row,
+ * and what the readers below return, only names them.
  */
 export function storeMessageDirect(
   msgId: string,
@@ -3387,6 +3394,7 @@ export function storeMessageDirect(
           | undefined)
       : undefined;
   const effectiveMsgId = existingFinalRow?.id || msgId;
+  const storedAttachments = attachments ? externalizeImages(attachments) : null;
   const insert = () =>
     stmts().storeMessageInsert.run(
       effectiveMsgId,
@@ -3397,7 +3405,7 @@ export function storeMessageDirect(
       toUtf8String(content, 'messages.content'),
       timestamp,
       isFromMe ? 1 : 0,
-      attachments ?? null,
+      storedAttachments,
       tokenUsage ?? null,
       channelContext ? JSON.stringify(channelContext) : null,
       meta?.turnId ?? null,
@@ -3449,7 +3457,52 @@ export function updateMessageAttachments(
 ): void {
   prepareCached(
     `UPDATE messages SET attachments = ? WHERE id = ? AND chat_jid = ?`,
-  ).run(attachmentsJson, msgId, chatJid);
+  ).run(externalizeImages(attachmentsJson), msgId, chatJid);
+}
+
+/** How long the scan below may hold the event loop at a time. */
+const REFERENCED_IMAGE_SCAN_SLICE_MS = 15;
+
+/**
+ * The stored images any message names, for removing the others. No index
+ * holds this, so it walks the whole table, inline images of older rows
+ * included, a slice at a time. Rows written meanwhile may be missed: their
+ * files are new enough to be kept anyway (attachment-store.ts). Null when
+ * `shouldStop` ended the walk early.
+ */
+export async function collectReferencedImages(
+  shouldStop?: () => boolean,
+): Promise<Set<string> | null> {
+  const referenced = new Set<string>();
+  const rows = db.prepare(
+    `SELECT rowid AS row_id,
+            CASE WHEN instr(attachments, @marker) > 0
+              THEN attachments END AS attachments
+     FROM messages WHERE rowid > @after ORDER BY rowid`,
+  );
+  let after = 0;
+  for (;;) {
+    if (shouldStop?.()) return null;
+    const sliceEnd = Date.now() + REFERENCED_IMAGE_SCAN_SLICE_MS;
+    let finished = true;
+    for (const row of rows.iterate({
+      marker: STORED_IMAGE_MARKER,
+      after,
+    }) as Iterable<{ row_id: number; attachments: string | null }>) {
+      after = row.row_id;
+      if (row.attachments) {
+        for (const sha256 of storedImagesInJson(row.attachments)) {
+          referenced.add(sha256);
+        }
+      }
+      if (Date.now() >= sliceEnd) {
+        finished = false;
+        break;
+      }
+    }
+    if (finished) return referenced;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
 }
 
 /** Return the sanitized provider context bound to one exact persisted turn. */
@@ -5717,6 +5770,19 @@ export function deleteTurnTracesForChat(chatJid: string): number {
   return prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(
     chatJid,
   ).changes;
+}
+
+/**
+ * Drop up to `limit` traces of turns older than `before`, oldest first, and
+ * return how many went. Their messages stay and stop being flagged as having
+ * a trace. Callers repeat until it returns less than `limit`.
+ */
+export function deleteTurnTracesBefore(before: string, limit: number): number {
+  return prepareCached(`DELETE FROM turn_traces
+     WHERE rowid IN (
+       SELECT rowid FROM turn_traces
+       WHERE created_at < ? ORDER BY created_at LIMIT ?
+     )`).run(before, limit).changes;
 }
 
 /**
@@ -11948,6 +12014,27 @@ export function archiveInactiveConversationAgents(
       beforeTimestamp,
     );
   return result.changes;
+}
+
+/**
+ * Sessions made for one automation run or work item that are over and have
+ * not been active since `before`: the ones whose runtime directories may go
+ * (session-dir-reclaim.ts, which checks each again before it removes them).
+ */
+export function listEndedTemporarySessions(before: string): SubAgent[] {
+  return (
+    prepareCached(`SELECT a.* FROM agents a
+       WHERE a.kind = 'conversation'
+         AND COALESCE(a.last_active_at, a.created_at) < @before
+         AND ((a.source_kind = 'automation' AND a.status = 'completed')
+           OR (a.source_kind = 'work_item' AND a.status != 'running'
+             AND EXISTS (
+               SELECT 1 FROM work_items w
+               WHERE w.agent_id = a.id AND w.status = 'ended'
+                 AND COALESCE(w.ended_at, w.updated_at) < @before
+             )))
+       ORDER BY a.created_at`).all({ before }) as Array<Record<string, unknown>>
+  ).map(mapAgentRow);
 }
 
 export function getRunningTaskAgentsByChat(chatJid: string): SubAgent[] {

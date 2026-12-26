@@ -167,6 +167,7 @@ import { PLUGIN_EXPANSION_ATTACHMENT_TYPE } from './plugin-expander-sentinel.js'
 import { persistPluginExpansion } from './plugin-expander-store.js';
 import { presentAutomationMessage } from './automation-run-ledger.js';
 import { logger } from './logger.js';
+import { inlineStoredImages, STORED_IMAGE_MARKER } from './attachment-store.js';
 import { buildPresentedAttachments } from './attachment-thumbnails.js';
 import { createOrderedDispatcher } from './ordered-dispatch.js';
 import {
@@ -781,6 +782,16 @@ function requeueSafely(requeue: () => void, chatJid: string): void {
   }
 }
 
+/** The visible queue as the Web shows it, images included. */
+function presentQueuedFollowUps(chatJid: string) {
+  return listQueuedFollowUps(chatJid)
+    .map(presentAutomationMessage)
+    .map((item) => ({
+      ...item,
+      attachments: inlineStoredImages(item.attachments),
+    }));
+}
+
 app.get('/api/follow-ups', authMiddleware, async (c) => {
   if (!deps) return c.json({ error: 'Server not initialized' }, 500);
   const chatJid = c.req.query('chatJid')?.trim();
@@ -795,9 +806,7 @@ app.get('/api/follow-ups', authMiddleware, async (c) => {
       ? c.json({ error: 'Group not found' }, 404)
       : c.json({ error: 'Access denied' }, 403);
   }
-  return c.json({
-    items: listQueuedFollowUps(chatJid).map(presentAutomationMessage),
-  });
+  return c.json({ items: presentQueuedFollowUps(chatJid) });
 });
 
 app.post('/api/follow-ups/:messageId/action', authMiddleware, async (c) => {
@@ -2557,9 +2566,11 @@ export function broadcastNewMessage(
   agentId?: string,
   source?: string,
 ): void {
+  // A row read back from the database names its images instead of holding them.
   const needsThumbnail =
     typeof msg.attachments === 'string' &&
-    msg.attachments.length > BROADCAST_THUMBNAIL_MIN_ATTACHMENT_CHARS;
+    (msg.attachments.length > BROADCAST_THUMBNAIL_MIN_ATTACHMENT_CHARS ||
+      msg.attachments.includes(STORED_IMAGE_MARKER));
   dispatchMessageBroadcast(
     chatJid,
     msg,
@@ -2691,7 +2702,7 @@ export function broadcastFollowUpUpdate(
   }
   const jid = normalizeHomeJid(baseChatJid);
   const allowedUserIds = getGroupAllowedUserIds(baseChatJid);
-  const items = listQueuedFollowUps(chatJid).map(presentAutomationMessage);
+  const items = presentQueuedFollowUps(chatJid);
   const msg: WsMessageOut = {
     type: 'follow_up_update',
     chatJid: jid,

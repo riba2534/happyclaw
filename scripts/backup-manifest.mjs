@@ -14,6 +14,7 @@ export const MANAGED_BACKUP_COMPONENTS = [
   'avatars',
   'extra',
   'builtin-skills',
+  'attachments',
   'db',
 ];
 

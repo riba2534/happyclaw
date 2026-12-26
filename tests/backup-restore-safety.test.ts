@@ -687,6 +687,7 @@ fs.mkdtempSync = function (prefix, ...args) {
       ['memory', 'workspace-1', 'memory.md'],
       ['avatars', 'agent-1.txt'],
       ['builtin-skills', 'catalog.json'],
+      ['attachments', 'ab', 'ab'.repeat(32)],
     ];
     for (const parts of persistentMarkers) {
       const markerPath = path.join(sourceData, ...parts);
@@ -800,6 +801,52 @@ fs.mkdtempSync = function (prefix, ...args) {
         ),
       ).toBe(false);
       expect(fs.existsSync(path.join(restoreData, 'extra'))).toBe(false);
+      // An archive made before message images were files does not list them:
+      // it restores, and leaves the live ones alone.
+      const oldStage = path.join(tmp, 'old-archive');
+      fs.mkdirSync(oldStage);
+      await execFileAsync('tar', ['-xzf', archive, '-C', oldStage]);
+      const manifestPath = path.join(oldStage, 'data', 'backup-manifest.json');
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      expect(manifest.presentComponents).toContain('attachments');
+      for (const key of ['managedComponents', 'presentComponents']) {
+        manifest[key] = manifest[key].filter(
+          (component: string) => component !== 'attachments',
+        );
+      }
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+      fs.rmSync(path.join(oldStage, 'data', 'attachments'), {
+        recursive: true,
+      });
+      const oldArchive = path.join(tmp, 'old.tar.gz');
+      await execFileAsync('tar', ['-czf', oldArchive, '-C', oldStage, 'data']);
+      const restoreArchive = (file: string) =>
+        execFileAsync(
+          'node',
+          [
+            'scripts/restore-backup.mjs',
+            'restore',
+            file,
+            restoreData,
+            String(port),
+          ],
+          { cwd: root },
+        );
+      await restoreArchive(oldArchive);
+      expect(fs.existsSync(path.join(restoreData, 'attachments', 'ab'))).toBe(
+        true,
+      );
+
+      // Any other missing component is still a malformed manifest.
+      manifest.managedComponents = manifest.managedComponents.filter(
+        (component: string) => component !== 'plugins',
+      );
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+      await execFileAsync('tar', ['-czf', oldArchive, '-C', oldStage, 'data']);
+      await expect(restoreArchive(oldArchive)).rejects.toThrow(
+        /invalid components/,
+      );
+
       expect(fs.existsSync(`${restoredDbPath}-wal`)).toBe(false);
       expect(fs.existsSync(`${restoredDbPath}-shm`)).toBe(false);
       const restored = new Database(restoredDbPath, { readonly: true });

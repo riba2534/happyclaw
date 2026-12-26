@@ -629,6 +629,8 @@ import {
   stripVirtualJidSuffix,
 } from './utils.js';
 import { normalizeImageAttachment } from './message-attachments.js';
+import { inlineStoredImage } from './attachment-store.js';
+import { runStorageRetention } from './storage-retention.js';
 import {
   startWebServer,
   broadcastToWebClients,
@@ -7523,7 +7525,14 @@ export function collectMessageImages(
       );
       for (let index = 0; index < parsed.length; index++) {
         if (excludedIndexes.has(index)) continue;
-        const item = normalizeImageAttachment(parsed[index], {
+        const stored = inlineStoredImage(parsed[index]);
+        if (stored?.unavailable) {
+          logger.warn(
+            { chatJid, messageId: msg.id, index },
+            'Message image is no longer on disk, the agent goes without it',
+          );
+        }
+        const item = normalizeImageAttachment(stored, {
           onMimeMismatch: ({ declaredMime, detectedMime }) => {
             logger.warn(
               { chatJid, messageId: msg.id, declaredMime, detectedMime },
@@ -19849,6 +19858,29 @@ async function main(): Promise<void> {
   };
   setTimeout(runChannelReliabilityCleanup, 5 * 60 * 1000);
   setInterval(runChannelReliabilityCleanup, 24 * 60 * 60 * 1000);
+
+  // Old turn traces, directories of ended sessions, unreferenced images. The
+  // first pass waits like the one above, so it never delays a startup.
+  const runDailyStorageRetention = (): void => {
+    void runStorageRetention({
+      shouldStop: () => shuttingDown,
+      hasRunnerOrQueuedWork: (laneJid) => {
+        const status = queue.getStatus();
+        return (
+          status.waitingGroupJids.includes(laneJid) ||
+          status.groups.some(
+            (lane) =>
+              lane.jid === laneJid && (lane.active || lane.pendingTasks > 0),
+          )
+        );
+      },
+      hasUnprocessedInput: (laneJid) =>
+        getMessagesSince(laneJid, lastCommittedCursor[laneJid] || EMPTY_CURSOR)
+          .length > 0,
+    });
+  };
+  setTimeout(runDailyStorageRetention, 10 * 60 * 1000).unref?.();
+  setInterval(runDailyStorageRetention, 24 * 60 * 60 * 1000).unref?.();
 
   // A Turn in `retry_wait` is only reclaimed when the same input runs again
   // (GroupQueue retries finish within minutes). Rows older than the bound

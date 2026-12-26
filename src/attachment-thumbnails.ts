@@ -4,6 +4,12 @@ import path from 'path';
 
 import sharp from 'sharp';
 
+import {
+  inlineStoredImage,
+  readStoredImage,
+  storedImagePath,
+  storedImageRef,
+} from './attachment-store.js';
 import { DATA_DIR } from './config.js';
 import { logger } from './logger.js';
 
@@ -113,6 +119,8 @@ export type PresentedAttachment = StoredAttachment & {
   hasOriginal?: boolean;
   /** Byte size of the decoded original, for the viewer's loading affordance. */
   originalBytes?: number;
+  /** The stored file is gone: there is no `data` to show. */
+  unavailable?: boolean;
 };
 
 function isImageAttachment(att: StoredAttachment): boolean {
@@ -264,7 +272,9 @@ async function renderThumbnail(
 }
 
 /**
- * Replace image payloads with cached thumbnails for one message.
+ * Replace image payloads with cached thumbnails for one message. An image
+ * stored as a file is filled in (its thumbnail, or itself when small) and one
+ * whose file is gone is marked `unavailable`; the reference is not sent.
  *
  * Returns the attachments JSON unchanged whenever anything is off-script
  * (unparseable JSON, non-image attachments, sharp failure). Degrading to the
@@ -290,15 +300,22 @@ export async function buildPresentedAttachments(
   if (!Array.isArray(parsed)) return attachmentsJson;
 
   const attachments = parsed as StoredAttachment[];
-  if (!attachments.some(isImageAttachment)) return attachmentsJson;
-
   let replacedAny = false;
   const presented: PresentedAttachment[] = await Promise.all(
     attachments.map(async (att, index) => {
-      if (!isImageAttachment(att)) return att;
-      const base64 = att.data as string;
-      const originalBytes = decodedByteLength(base64);
-      if (originalBytes < THUMBNAIL_MIN_SOURCE_BYTES) return att;
+      const ref = storedImageRef(att);
+      if (!ref && !isImageAttachment(att)) return att;
+      if (ref) replacedAny = true;
+      const original = () => inlineStoredImage<PresentedAttachment>(att);
+      const originalBytes = ref
+        ? ref.bytes
+        : decodedByteLength(att.data as string);
+      if (
+        originalBytes < THUMBNAIL_MIN_SOURCE_BYTES ||
+        (ref && !fs.existsSync(storedImagePath(ref.sha256)))
+      ) {
+        return original();
+      }
 
       const cacheKey = `${sanitizeMessageId(messageId)}_${index}`;
       const cachePath = thumbnailPath(messageId, index);
@@ -308,19 +325,18 @@ export async function buildPresentedAttachments(
           thumb = (await fs.promises.readFile(cachePath)).toString('base64');
           if (generation === invalidations) memoryCache.set(cacheKey, thumb);
         } catch {
-          thumb = await renderThumbnail(
-            base64,
-            cachePath,
-            cacheKey,
-            generation,
-          );
+          const { data } = original();
+          thumb = data
+            ? await renderThumbnail(data, cachePath, cacheKey, generation)
+            : null;
         }
       }
-      if (!thumb) return att;
+      if (!thumb) return original();
 
       replacedAny = true;
       return {
         ...att,
+        ...(ref ? { sha256: undefined, bytes: undefined } : {}),
         data: thumb,
         mimeType: 'image/jpeg',
         hasOriginal: true,
@@ -366,9 +382,15 @@ export function readOriginalAttachment(
   }
   if (!Array.isArray(parsed)) return null;
   const att = (parsed as StoredAttachment[])[index];
-  if (!att || !isImageAttachment(att)) return null;
+  if (!att) return null;
+  const ref = storedImageRef(att);
+  if (!ref && !isImageAttachment(att)) return null;
+  const buffer = ref
+    ? readStoredImage(ref)
+    : Buffer.from(att.data as string, 'base64');
+  if (!buffer) return null;
   return {
-    buffer: Buffer.from(att.data as string, 'base64'),
+    buffer,
     mimeType: typeof att.mimeType === 'string' ? att.mimeType : 'image/png',
   };
 }

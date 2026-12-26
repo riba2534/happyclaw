@@ -12,6 +12,7 @@ import {
   Check,
   Ellipsis,
   ImageDown,
+  ImageOff,
   OctagonAlert,
   TriangleAlert,
 } from 'lucide-react';
@@ -125,13 +126,15 @@ interface ImageMessageAttachment {
    * base64. For stored history this is a downscaled thumbnail — a page of
    * full-resolution photos reached tens of MB and the browser failed the whole
    * request, blanking the history. `hasOriginal` marks the ones whose full
-   * image must be fetched separately.
+   * image must be fetched separately. Absent when `unavailable`.
    */
-  data: string;
+  data?: string;
   mimeType?: string;
   name?: string;
   hasOriginal?: boolean;
   originalBytes?: number;
+  /** The server no longer has the file. */
+  unavailable?: boolean;
 }
 
 type MessageAttachment = ImageMessageAttachment | FileAttachmentItem;
@@ -522,12 +525,14 @@ export const MessageBubble = memo(
     // Carry each attachment's position in the stored array: the original-image
     // endpoint indexes the full list, so filtering to images first would point
     // a mixed-attachment message at the wrong entry.
-    const images = attachments
+    const allImages = attachments
       .map((att, attachmentIndex) => ({ ...att, attachmentIndex }))
       .filter(
         (att): att is ImageMessageAttachment & { attachmentIndex: number } =>
           att.type === 'image',
       );
+    const images = allImages.filter((att) => !att.unavailable);
+    const unavailableImages = allImages.length - images.length;
     const files = attachments.filter(
       (att): att is FileAttachmentItem =>
         att.type === 'file' &&
@@ -547,7 +552,7 @@ export const MessageBubble = memo(
 
     // Check if content is empty (or only the send_file fallback placeholder)
     const hasOnlyAttachments =
-      (!presentedContent.trim() && images.length > 0) ||
+      (!presentedContent.trim() && allImages.length > 0) ||
       (files.length > 0 && isFilePlaceholderOnly(presentedContent, files));
     const executionTrace = processShown &&
       !settledSteps &&
@@ -739,7 +744,7 @@ export const MessageBubble = memo(
     );
 
     const renderImages = (className?: string) =>
-      images.length > 0 && (
+      allImages.length > 0 && (
         <div className={cn('mb-2 flex flex-wrap gap-2', className)}>
           {images.map((img, i) => (
             <button
@@ -755,6 +760,14 @@ export const MessageBubble = memo(
               />
             </button>
           ))}
+          {unavailableImages > 0 && (
+            <span className="flex items-center gap-1.5 rounded-xl border border-dashed border-surface-border px-3 py-2 text-caption text-muted-foreground">
+              <ImageOff className="size-4 shrink-0" aria-hidden="true" />
+              {unavailableImages === 1
+                ? '图片不可用'
+                : `${unavailableImages} 张图片不可用`}
+            </span>
+          )}
         </div>
       );
 

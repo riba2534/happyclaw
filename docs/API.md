@@ -368,7 +368,8 @@ Web 客户端每次发送带一个 `clientMessageId`（UUID）；超时或网关
 `hasOriginal` 标记；原图由
 `GET /api/groups/:jid/messages/:messageId/attachments/:index/original`
 按需返回，`:index` 是附件在存储数组中的下标。存储的附件本身不变，Agent 仍然
-接收原分辨率图片。两个路由共用同一套工作区访问与 Host 执行权限检查，Runtime
+接收原分辨率图片。图片文件已丢失时，该附件没有 `data`，带 `"unavailable": true`，原图
+路由返回 404。两个路由共用同一套工作区访问与 Host 执行权限检查，Runtime
 Session 消息使用 `{workspaceJid}#agent:{sessionId}` 作为 `:jid`。
 
 Agent 用 `send_file` 发的文件是消息上的 `file` 附件，只存引用，不存内容（消息正文为
@@ -460,7 +461,8 @@ Outbox 发出并写入消息；IM 回合的回复路由已不可用（输入被�
 还没有写入，所以回合结算写入轨迹之后，宿主再广播一条
 `{ "type": "message_trace", "chatJid", "messageChatJid", "messageId", "turnId", "agentId"? }`，
 告诉客户端哪条消息现在带轨迹（即回合最后一条 agent 消息），客户端据此补上
-`has_trace`，无需刷新。`GET /api/groups/:jid/turn-traces/:turnId` 返回：
+`has_trace`，无需刷新。轨迹超过保留天数被清理后，消息不再带 `has_trace`，下面的路由返回
+404。`GET /api/groups/:jid/turn-traces/:turnId` 返回：
 
 ```json
 {
@@ -1356,7 +1358,9 @@ minimalClientVersion?, availableInPlans?, serviceTiers }`（字段取自官方
 
 系统：
 
-- `GET|PUT /api/config/system`
+- `GET|PUT /api/config/system`；`turnTraceRetentionDays`（默认 90）和
+  `endedSessionRetentionDays`（默认 30）是 0–3650 的整数天数，0 表示永久保留：前者到期删除回合的
+  思考摘要与执行轨迹，后者到期删除已归档自动化会话和已结束工作项会话的运行目录，消息与记录都保留
 - `GET|PUT /api/config/host-integration`，仅 admin；包含
   `adminHostOnlyMode`。从 `false` 切到 `true` 时会停稳管理员工作区运行器，并把
   active admin 拥有的工作区持久迁移为 Host；普通成员数据不变
