@@ -89,6 +89,9 @@ describe('summarizeToolInput names what the call is about', () => {
       'name: tool-a',
     );
     expect(summarizeToolInput({ path: '/only/path' })).toBe('path: /only/path');
+    expect(
+      summarizeToolInput({ subject: 'Fix bug', description: 'details' }),
+    ).toBe('subject: Fix bug');
     expect(summarizeToolInput({ taskId: '1', status: 'in_progress' })).toBe(
       '{"taskId":"1","status":"in_progress"}',
     );
