@@ -38,9 +38,12 @@ export function calculateStaticStartupTokens(
 /**
  * Applies the model-aware startup-context policy. min() keeps the policy useful
  * for small context windows instead of assuming every model has 200K+ tokens.
+ * An `estimated` usage can only warn: the hard limit stops the turn, and a
+ * local estimate is not evidence enough for that.
  */
 export function assessContextBudget(
   usage?: SDKControlGetContextUsageResponse,
+  estimated = false,
 ): ContextBudgetAssessment {
   if (
     !usage ||
@@ -65,7 +68,7 @@ export function assessContextBudget(
     hardThreshold,
   };
 
-  if (startupTokens >= hardThreshold) {
+  if (startupTokens >= hardThreshold && !estimated) {
     return {
       ...common,
       status: 'hard_exceeded',
@@ -80,4 +83,48 @@ export function assessContextBudget(
     };
   }
   return { ...common, status: 'ok' };
+}
+
+/**
+ * How close to the warning limit an estimate may come before it is counted.
+ * Against cl100k, Claude Code 2.1.354 estimates 1.05x (Chinese) to 1.8x (code)
+ * of the real count, never less. The margin covers a tokenizer that needs more
+ * tokens than that: an estimate has to be 30% short to hide a warning, and
+ * less than half of the real count to hide the hard limit.
+ */
+const ESTIMATE_RECHECK_RATIO = 0.7;
+
+export interface StartupContextUsage {
+  usage: SDKControlGetContextUsageResponse;
+  /** The numbers are Claude Code's local estimate, not the upstream's count. */
+  estimated: boolean;
+  /** Why an estimate near the limits could not be counted. */
+  recheckError?: unknown;
+}
+
+/**
+ * Reads the context usage without asking the upstream to count it. The `full`
+ * detail sends a count_tokens request per system prompt section, memory file
+ * and tool group on every query, so it is only asked for when the estimate
+ * comes near a limit; its counts then replace the estimate.
+ */
+export async function readStartupContextUsage(
+  read: (
+    detail: 'summary' | 'full',
+  ) => Promise<SDKControlGetContextUsageResponse>,
+): Promise<StartupContextUsage> {
+  const summary = await read('summary');
+  const { startupTokens, warningThreshold } = assessContextBudget(summary);
+  if (
+    startupTokens === undefined ||
+    warningThreshold === undefined ||
+    startupTokens < warningThreshold * ESTIMATE_RECHECK_RATIO
+  ) {
+    return { usage: summary, estimated: true };
+  }
+  try {
+    return { usage: await read('full'), estimated: false };
+  } catch (recheckError) {
+    return { usage: summary, estimated: true, recheckError };
+  }
 }

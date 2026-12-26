@@ -365,7 +365,8 @@ preset 的身份和默认风格，只低于平台的安全、权限、工具和�
 3. Container 模式逐个只读挂载选中的 Skill。
 4. Host 模式也使用同步后的 Session `.claude` 目录和相同能力清单。
 5. Plugin 使用用户版本化 runtime snapshot，通过 SDK `options.plugins` 注入。
-6. PromptPlan 和 ContextBudget 记录最终上下文来源与预算。
+6. PromptPlan 和 ContextBudget 记录最终上下文来源与预算。用量取 Claude Code 的本地估算，不发
+   `count_tokens`；估算达到告警线的 70% 才逐项计数复核一次，硬限制只凭复核结果中断运行。
 
 规则：
 
