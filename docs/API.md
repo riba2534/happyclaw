@@ -817,11 +817,12 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 `null`），按「置顶的在前，再按最近活跃」排序（`shared/session-order.ts`）。
 
 - `GET /api/groups/:jid/sessions` 与 `GET /api/groups/:jid/agents` 接受可选的分页参数
-  `limit` 与 `offset`。两个都不传时与旧调用一样返回全部会话（Web 客户端就这样调用）；
+  `limit`、`offset` 与 `cursor`。都不传时与旧调用一样返回全部会话（Web 客户端就这样调用）；
   只传 `offset` 时返回从它开始的全部剩余项。`limit` 取 1–200 的整数，超出范围按边界
   夹紧，不是整数时按 `50`；`offset` 是非负整数，负数或不是整数时按 `0`。响应在原有的
   `sessions` / `agents` 数组之外多出 `total`（总条数）、`offset`、`limit`（没传时为
-  `null`）与 `hasMore`（`offset + 本页条数 < total`）。`/agents` 的分页包含排在会话之后的
+  `null`）与 `hasMore`（`offset + 本页条数 < total`）；带 `limit` 或 `cursor` 时再多一个
+  `nextCursor`（最后一页为 `null`）。`/agents` 的分页包含排在会话之后的
   `/sw` 任务行。服务端先排序再切片，最新消息摘要、绑定渠道与 worktree 状态只为当前页
   查询，自动化名称只在当前页有自动化会话时才查。
 - 分页按偏移量切片，而排序随活跃时间变化，两次翻页之间列表变了就可能错位：有会话变得
@@ -829,6 +830,12 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   移到前面的会话落在已经取过的页里，不会再出现；有会话被删除或取消置顶时，后面的行上移，
   下一页会跳过一行。客户端应按 `id` 去重合并，收到会话变化（例如 WebSocket 的
   `new_message`、`agent_status`）后从第一页重新翻；需要一次拿到完整列表时不传分页参数。
+- `cursor` 传上一页的 `nextCursor`，优先于 `offset`：它记的是上一页最后一行在排序里的位置，
+  本页从排在它后面的第一行开始，因此前面的行增减、移动，或那一行自己被删除，都不会让剩下的
+  行重复或被跳过（响应里的 `offset` 是本页实际的起点）。还没取到的会话若在翻页期间变得活跃，
+  会移到前面已经取过的部分，仍要靠会话变化事件补上。`cursor` 是不透明字符串，不是服务端
+  发出的返回 400 `{ "error": "Invalid cursor" }`。
+- `view=list` 省略每行的 `prompt` 与 `result_summary`，其余字段不变。
 
 - `PATCH /api/groups/:jid/sessions/:sessionId` 接受 `{ "pinned": true | false }`，返回
   `{ "success": true, "pinned_at": … }`；置顶按用户记录，访客不能置顶。
@@ -841,9 +848,12 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   worktree 的 409 确认。
 - `GET /api/groups/:jid/agents` 的 spawn 行带 `spawned_from_jid`（发起它的会话地址）。
 
-首屏打包：`GET /api/groups?include_sessions=1&sessions_limit=<n>` 每个工作区只带前 n 个会话
-（按上面的共享排序），另返回 `sessions_page_by_group[jid] = { total, limit, hasMore }`，后续页用
-`GET /api/groups/:jid/agents?limit=&offset=` 继续取。不带 `sessions_limit` 时与以前一致。
+首屏打包：`GET /api/groups?include_sessions=1` 在原有响应之外多返回
+`sessions_by_group[jid]`（按上面的共享排序，每行 `id`、`name`、`status`、`kind`、`created_at`、
+`last_active_at`、`pinned_at`、`source_kind`、`latest_message`）。再带 `sessions_limit=<n>`
+（取值规则同 `limit`）时每个工作区只带前 n 个会话，并返回
+`sessions_page_by_group[jid] = { total, limit, hasMore, nextCursor }`，后续页把 `nextCursor` 交给
+`GET /api/groups/:jid/sessions?cursor=`。不带 `include_sessions` 时响应不变。
 
 约束：
 

@@ -2,166 +2,164 @@
  * Paging of a workspace's session list (`GET /api/groups/:jid/agents|sessions`
  * and the `include_sessions` bundle of `GET /api/groups`).
  *
- * The order is the shared list order of `session-order.ts`: pinned first, then
- * the most recent activity, then the id. A page continues either from an
- * opaque keyset `cursor` (the order key of the last row it returned, so rows
- * moving between requests never repeat or vanish from what is left) or, for
- * older clients, from an `offset`. Without `limit`, `cursor` or `offset` the
- * whole list is one page, as before paging existed.
+ * The list is in the shared order of `session-order.ts`: pinned first, then
+ * the most recent activity, then the id; `/agents` appends its `/sw` tasks,
+ * newest first. A page starts at an `offset`, or right after the row an opaque
+ * `cursor` names by its place in that order, so rows that move or go away
+ * between two requests do not shift what is left to read.
  */
 
-import { sessionActivityAt, type OrderableSession } from './session-order.js';
+import {
+  compareSessionsForList,
+  sessionActivityAt,
+  type OrderableSession,
+} from './session-order.js';
 
-export const SESSION_PAGE_MAX_LIMIT = 200;
+const DEFAULT_SESSIONS_PAGE_LIMIT = 50;
+const MAX_SESSIONS_PAGE_LIMIT = 200;
 
-export interface SessionPageRequest {
+/** A row of the list; only `/agents` has `spawn` rows. */
+export interface SessionListRow extends OrderableSession {
+  kind: string;
+}
+
+export interface SessionListPagination {
   /** Rows per page; null means the whole remaining list. */
   limit: number | null;
-  /** Rows to skip (legacy paging); ignored when a cursor is given. */
   offset: number;
-  /** Order key of the last row of the previous page. */
-  after: SessionOrderKey | null;
-  /** True when the caller asked for any paging at all. */
-  paged: boolean;
-  /** `view=list`: leave out the large per-session fields. */
-  listView: boolean;
+  /** Place of the last row of the previous page; wins over `offset`. */
+  after: SessionListRow | null;
 }
 
-export interface SessionOrderKey {
-  /** 1 when pinned by the viewer. */
-  p: 0 | 1;
-  /** Activity time in ms (see `sessionActivityAt`). */
-  t: number;
-  id: string;
-}
-
-export interface SessionPage<T> {
+export interface SessionListPage<T> {
   items: T[];
   total: number;
+  offset: number;
+  limit: number | null;
   hasMore: boolean;
-  /** Cursor for the next page; null when this page is the last. */
-  nextCursor: string | null;
+  /** Only for a request with `limit` or `cursor`; null on the last page. */
+  nextCursor?: string | null;
 }
 
-function timeOf(value: string): number {
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : 0;
+function parseClampedInt(
+  raw: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (!/^[+-]?\d+$/.test(raw)) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(n, min), max);
 }
 
-export function sessionOrderKey(session: OrderableSession): SessionOrderKey {
+/** The page size a query asks for; null (the whole list) when it names none. */
+export function parseSessionPageLimit(raw: string | undefined): number | null {
+  const value = raw?.trim();
+  return value
+    ? parseClampedInt(
+        value,
+        DEFAULT_SESSIONS_PAGE_LIMIT,
+        1,
+        MAX_SESSIONS_PAGE_LIMIT,
+      )
+    : null;
+}
+
+/**
+ * Read the optional `limit`, `offset` and `cursor` parameters. Omitting
+ * `limit` keeps the full-list response. Returns null for a cursor this server
+ * did not issue: reading it as "no cursor" would hand out the first page again.
+ */
+export function parseSessionListPagination(query: {
+  limit?: string;
+  offset?: string;
+  cursor?: string;
+}): SessionListPagination | null {
+  const offset = query.offset?.trim();
+  const after = query.cursor ? decodeCursor(query.cursor) : null;
+  if (query.cursor && !after) return null;
   return {
-    p: session.pinned_at ? 1 : 0,
-    t: timeOf(sessionActivityAt(session)),
-    id: session.id,
+    limit: parseSessionPageLimit(query.limit),
+    offset: offset ? parseClampedInt(offset, 0, 0, Number.MAX_SAFE_INTEGER) : 0,
+    after,
   };
 }
 
-/** Negative when `a` is listed before `b` (same order as `compareSessionsForList`). */
-export function compareSessionOrderKeys(
-  a: SessionOrderKey,
-  b: SessionOrderKey,
+/** The list order: conversations as everywhere else, then tasks, newest first. */
+export function compareSessionListRows(
+  a: SessionListRow,
+  b: SessionListRow,
 ): number {
-  if (a.p !== b.p) return b.p - a.p;
-  if (a.t !== b.t) return b.t - a.t;
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  const taskA = a.kind === 'spawn';
+  const taskB = b.kind === 'spawn';
+  if (taskA !== taskB) return taskA ? 1 : -1;
+  return compareSessionsForList(placeOf(a), placeOf(b));
 }
 
-export function encodeSessionCursor(key: SessionOrderKey): string {
-  return Buffer.from(JSON.stringify({ v: 1, ...key }), 'utf8').toString(
-    'base64url',
-  );
+/** A row reduced to its place: a task counts from when it was started. */
+function placeOf(row: SessionListRow): SessionListRow {
+  const task = row.kind === 'spawn';
+  return {
+    id: row.id,
+    kind: row.kind,
+    created_at: task ? row.created_at : sessionActivityAt(row),
+    pinned_at: task ? null : (row.pinned_at ?? null),
+  };
 }
 
-export function decodeSessionCursor(raw: string): SessionOrderKey | null {
+function encodeCursor(row: SessionListRow): string {
+  const { kind, pinned_at, created_at, id } = placeOf(row);
+  return Buffer.from(
+    JSON.stringify([kind, pinned_at ? 1 : 0, created_at, id]),
+  ).toString('base64url');
+}
+
+function decodeCursor(raw: string): SessionListRow | null {
+  let value: unknown;
   try {
-    const value = JSON.parse(
-      Buffer.from(raw, 'base64url').toString('utf8'),
-    ) as Record<string, unknown>;
-    if (
-      value?.v !== 1 ||
-      (value.p !== 0 && value.p !== 1) ||
-      typeof value.t !== 'number' ||
-      !Number.isFinite(value.t) ||
-      typeof value.id !== 'string' ||
-      !value.id
-    ) {
-      return null;
-    }
-    return { p: value.p, t: value.t, id: value.id };
+    value = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
   } catch {
     return null;
   }
+  if (!Array.isArray(value) || value.length !== 4) return null;
+  const [kind, pinned, at, id] = value as unknown[];
+  if (
+    typeof kind !== 'string' ||
+    typeof at !== 'string' ||
+    !Number.isFinite(Date.parse(at)) ||
+    typeof id !== 'string'
+  ) {
+    return null;
+  }
+  return { id, kind, created_at: at, pinned_at: pinned === 1 ? at : null };
 }
 
-function parseNonNegativeInt(raw: string | undefined): number | null {
-  if (raw === undefined || raw === '') return null;
-  if (!/^\d+$/.test(raw)) return Number.NaN;
-  const value = Number(raw);
-  return Number.isSafeInteger(value) ? value : Number.NaN;
-}
-
-/** Read `limit`, `cursor`, `offset` and `view` from a query string. */
-export function parseSessionPageQuery(query: {
-  limit?: string;
-  cursor?: string;
-  offset?: string;
-  view?: string;
-}): { ok: true; value: SessionPageRequest } | { ok: false; error: string } {
-  const limit = parseNonNegativeInt(query.limit);
-  if (limit !== null && (Number.isNaN(limit) || limit < 1)) {
-    return { ok: false, error: 'limit must be a positive integer' };
-  }
-  const offset = parseNonNegativeInt(query.offset);
-  if (offset !== null && Number.isNaN(offset)) {
-    return { ok: false, error: 'offset must be a non-negative integer' };
-  }
-  let after: SessionOrderKey | null = null;
-  if (query.cursor) {
-    after = decodeSessionCursor(query.cursor);
-    if (!after) return { ok: false, error: 'Invalid cursor' };
-  }
-  if (query.view && query.view !== 'list' && query.view !== 'full') {
-    return { ok: false, error: 'view must be list or full' };
-  }
-  return {
-    ok: true,
-    value: {
-      limit: limit === null ? null : Math.min(limit, SESSION_PAGE_MAX_LIMIT),
-      offset: offset ?? 0,
-      after,
-      paged: limit !== null || offset !== null || after !== null,
-      listView: query.view === 'list',
-    },
-  };
-}
-
-/** One page of `ordered` (already in the shared list order). */
-export function pageSessions<T extends OrderableSession>(
-  ordered: readonly T[],
-  request: Pick<SessionPageRequest, 'limit' | 'offset' | 'after'>,
-): SessionPage<T> {
-  const after = request.after;
-  let start: number;
+/** One page of `rows`, which are already in the order above. */
+export function sliceSessionPage<T extends SessionListRow>(
+  rows: T[],
+  { limit, offset, after }: SessionListPagination,
+): SessionListPage<T> {
+  const total = rows.length;
+  let start = offset;
   if (after) {
-    start = ordered.findIndex(
-      (session) => compareSessionOrderKeys(sessionOrderKey(session), after) > 0,
+    const next = rows.findIndex(
+      (row) => compareSessionListRows(row, after) > 0,
     );
-    if (start < 0) start = ordered.length;
-  } else {
-    start = Math.min(request.offset, ordered.length);
+    start = next < 0 ? total : next;
   }
-  const end =
-    request.limit === null
-      ? ordered.length
-      : Math.min(ordered.length, start + request.limit);
-  const items = ordered.slice(start, end);
-  const hasMore = end < ordered.length;
-  const last = items[items.length - 1];
+  const items = rows.slice(start, limit === null ? undefined : start + limit);
+  const hasMore = start + items.length < total;
   return {
     items,
-    total: ordered.length,
+    total,
+    offset: start,
+    limit,
     hasMore,
-    nextCursor:
-      hasMore && last ? encodeSessionCursor(sessionOrderKey(last)) : null,
+    ...(limit !== null || after
+      ? {
+          nextCursor: hasMore ? encodeCursor(items[items.length - 1]) : null,
+        }
+      : {}),
   };
 }

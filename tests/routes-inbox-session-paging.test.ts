@@ -1,7 +1,9 @@
 /**
  * Client-facing reads for the iOS app:
  *   - GET /api/inbox/pending-questions (one SQL read across sessions, guest scoping)
- *   - keyset/offset paging of GET /api/groups/:jid/agents and /sessions
+ *   - cursor paging of GET /api/groups/:jid/agents and /sessions, `view=list`,
+ *     and the session bundle of GET /api/groups (offset paging has its own
+ *     file, routes-sessions-pagination.test.ts)
  */
 import fs from 'fs';
 import os from 'os';
@@ -290,6 +292,156 @@ describe('GET /api/groups?include_sessions=1', () => {
       total: 5,
       limit: 2,
       hasMore: true,
+      nextCursor: expect.any(String),
     });
+    const rest = await listPage('sessions', {
+      cursor: paged.sessions_page_by_group[WS].nextCursor,
+    });
+    expect(rest.ids).toEqual(['s4', 's3', 's1']);
+    expect(rest.body.nextCursor).toBeNull();
+  });
+});
+
+async function listPage(
+  list: 'agents' | 'sessions',
+  query: Record<string, string>,
+  jid = WS,
+): Promise<{ status: number; body: any; ids: string[] }> {
+  const qs = new URLSearchParams(query).toString();
+  const res = await app.request(
+    `/api/groups/${encodeURIComponent(jid)}/${list}${qs ? `?${qs}` : ''}`,
+  );
+  const body = (await res.json()) as any;
+  return {
+    status: res.status,
+    body,
+    ids: (body[list] ?? []).map((row: any) => row.id),
+  };
+}
+
+describe('cursor paging of the session list', () => {
+  const PAGED = 'web:cursor-ws';
+
+  beforeEach(() => {
+    db.setRegisteredGroup(PAGED, {
+      name: 'Cursor WS',
+      folder: 'cursor-ws',
+      added_at: '2026-01-01T00:00:00.000Z',
+      executionMode: 'container',
+      created_by: OWNER,
+      is_home: false,
+    } as any);
+    for (const row of db.listAgentsByJid(PAGED)) db.deleteAgent(row.id);
+    const add = (id: string, kind: 'conversation' | 'spawn', at: string) =>
+      db.createAgent({
+        id,
+        group_folder: 'cursor-ws',
+        chat_jid: PAGED,
+        name: id,
+        prompt: `prompt ${id}`,
+        status: 'idle',
+        kind,
+        created_by: OWNER,
+        created_at: at,
+        completed_at: null,
+        result_summary: `summary ${id}`,
+        last_im_jid: null,
+        spawned_from_jid: null,
+        last_active_at: at,
+      } as any);
+    for (let i = 1; i <= 5; i += 1) {
+      add(`c${i}`, 'conversation', `2026-02-0${i}T00:00:00.000Z`);
+    }
+    // Tasks are listed after every session, whatever their time.
+    add('t1', 'spawn', '2026-02-08T00:00:00.000Z');
+    add('t2', 'spawn', '2026-02-09T00:00:00.000Z');
+    db.pinSession(OWNER, 'c2');
+  });
+
+  const AGENTS = ['c2', 'c5', 'c4', 'c3', 'c1', 't2', 't1'];
+
+  test('without parameters nothing is added to the response', async () => {
+    for (const list of ['agents', 'sessions'] as const) {
+      const { body, ids } = await listPage(list, {}, PAGED);
+      expect(ids).toEqual(list === 'agents' ? AGENTS : AGENTS.slice(0, 5));
+      expect(Object.keys(body)).toEqual([
+        list,
+        'total',
+        'offset',
+        'limit',
+        'hasMore',
+      ]);
+      expect(body[list][0]).toMatchObject({
+        prompt: 'prompt c2',
+        result_summary: 'summary c2',
+      });
+    }
+  });
+
+  test('walks sessions, then tasks, and leaves out the long fields for view=list', async () => {
+    const seen: string[] = [];
+    const offsets: number[] = [];
+    let cursor: string | null = null;
+    do {
+      const { status, body, ids } = await listPage(
+        'agents',
+        { limit: '3', view: 'list', ...(cursor ? { cursor } : {}) },
+        PAGED,
+      );
+      expect(status).toBe(200);
+      expect(body.total).toBe(7);
+      expect(body.hasMore).toBe(body.nextCursor !== null);
+      for (const row of body.agents) {
+        expect(row).not.toHaveProperty('prompt');
+        expect(row).not.toHaveProperty('result_summary');
+      }
+      seen.push(...ids);
+      offsets.push(body.offset);
+      cursor = body.nextCursor;
+    } while (cursor && offsets.length < 10);
+    expect(seen).toEqual(AGENTS);
+    expect(offsets).toEqual([0, 3, 6]);
+  });
+
+  test('rows that move or go away do not shift what is left', async () => {
+    const first = await listPage('sessions', { limit: '3' }, PAGED);
+    expect(first.ids).toEqual(['c2', 'c5', 'c4']);
+    const { nextCursor } = first.body;
+
+    const rest = () =>
+      listPage('sessions', { limit: '3', cursor: nextCursor }, PAGED);
+
+    // c1 becomes the newest and moves up: offset 3 would now repeat c4.
+    const move = (at: string) =>
+      db.updateAgentContextInfo('c1', { last_active_at: at });
+    move('2026-02-20T00:00:00.000Z');
+    expect((await rest()).ids).toEqual(['c3']);
+    move('2026-02-01T00:00:00.000Z');
+
+    // The row the cursor names is gone: offset 3 would now skip c3.
+    db.deleteAgent('c4');
+    const afterDelete = await rest();
+    expect(afterDelete.ids).toEqual(['c3', 'c1']);
+    expect(afterDelete.body).toMatchObject({
+      total: 4,
+      offset: 2,
+      hasMore: false,
+      nextCursor: null,
+    });
+  });
+
+  test('a cursor this server did not issue is refused, not read as page one', async () => {
+    const forged = [
+      'bogus',
+      Buffer.from('{}').toString('base64url'),
+      Buffer.from('["conversation",0,"no time","c1"]').toString('base64url'),
+    ];
+    for (const cursor of forged) {
+      for (const list of ['agents', 'sessions'] as const) {
+        const { status, body } = await listPage(list, { cursor }, PAGED);
+        expect(status).toBe(400);
+        expect(body).toEqual({ error: 'Invalid cursor' });
+      }
+    }
   });
 });

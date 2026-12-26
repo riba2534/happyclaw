@@ -45,6 +45,11 @@ import {
   unpinSession,
 } from '../db.js';
 import { sortSessionsForList } from '../session-order.js';
+import {
+  compareSessionListRows,
+  parseSessionListPagination,
+  sliceSessionPage,
+} from '../session-list-page.js';
 import { SessionCreateModelChoiceSchema } from '../schemas.js';
 import {
   checkSessionModelChoice,
@@ -263,78 +268,6 @@ function automationFields(
   };
 }
 
-const DEFAULT_SESSIONS_PAGE_LIMIT = 50;
-const MAX_SESSIONS_PAGE_LIMIT = 200;
-
-interface SessionListPagination {
-  limit: number | null;
-  offset: number;
-}
-
-function parseClampedInt(
-  raw: string,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  if (!/^[+-]?\d+$/.test(raw)) return fallback;
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(Math.max(n, min), max);
-}
-
-/**
- * Parse optional `limit` and `offset` query parameters for session listing.
- * Omitting `limit` preserves the legacy full-list response (`limit: null`).
- */
-function parseSessionListPagination(
-  c: Context<{ Variables: Variables }>,
-): SessionListPagination {
-  const limitRaw = c.req.query('limit')?.trim();
-  const offsetRaw = c.req.query('offset')?.trim();
-  const limit =
-    limitRaw === undefined || limitRaw === ''
-      ? null
-      : parseClampedInt(
-          limitRaw,
-          DEFAULT_SESSIONS_PAGE_LIMIT,
-          1,
-          MAX_SESSIONS_PAGE_LIMIT,
-        );
-  const offset =
-    offsetRaw === undefined || offsetRaw === ''
-      ? 0
-      : parseClampedInt(offsetRaw, 0, 0, Number.MAX_SAFE_INTEGER);
-  return { limit, offset };
-}
-
-function sliceSessionPage<T>(
-  items: T[],
-  pagination: SessionListPagination,
-): {
-  items: T[];
-  total: number;
-  offset: number;
-  limit: number | null;
-  hasMore: boolean;
-} {
-  const total = items.length;
-  const { limit, offset } = pagination;
-  const page =
-    limit === null
-      ? offset === 0
-        ? items
-        : items.slice(offset)
-      : items.slice(offset, offset + limit);
-  return {
-    items: page,
-    total,
-    offset,
-    limit,
-    hasMore: offset + page.length < total,
-  };
-}
-
 router.get('/:jid/agents', authMiddleware, async (c) => {
   const jid = decodeURIComponent(c.req.param('jid'));
   const user = c.get('user');
@@ -348,7 +281,10 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
     return guestAwareForbidden(c, user);
   }
 
-  const pagination = parseSessionListPagination(c);
+  const pagination = parseSessionListPagination(c.req.query());
+  if (!pagination) return c.json({ error: 'Invalid cursor' }, 400);
+  // `view=list` leaves out the long text fields a list does not show.
+  const listView = c.req.query('view') === 'list';
   const all = listAgentsByJid(jid);
   const conversations = orderSessions(
     all.filter((a) => a.kind === 'conversation'),
@@ -358,15 +294,12 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
   // Rows of the retired `task` kind stay in the database but are not listed.
   const orderedAgents: Array<SubAgent & { pinned_at?: string | null }> = [
     ...conversations,
-    ...all.filter((a) => a.kind === 'spawn'),
+    ...all.filter((a) => a.kind === 'spawn').sort(compareSessionListRows),
   ];
-  const {
-    items: pageAgents,
-    total,
-    offset,
-    limit,
-    hasMore,
-  } = sliceSessionPage(orderedAgents, pagination);
+  const { items: pageAgents, ...page } = sliceSessionPage(
+    orderedAgents,
+    pagination,
+  );
   const pageConversations = pageAgents.filter((a) => a.kind === 'conversation');
   const pageConversationIds = pageConversations.map((a) => a.id);
   const automationNames = automationNamesFor(user, jid, pageAgents);
@@ -390,12 +323,12 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
       const base = {
         id: a.id,
         name: a.name,
-        prompt: a.prompt,
+        prompt: listView ? undefined : a.prompt,
         status: a.status,
         kind: a.kind,
         created_at: a.created_at,
         completed_at: a.completed_at,
-        result_summary: a.result_summary,
+        result_summary: listView ? undefined : a.result_summary,
         source_kind: a.source_kind ?? null,
         thread_id: a.thread_id ?? null,
         root_message_id: a.root_message_id ?? null,
@@ -427,10 +360,7 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
       }
       return base;
     }),
-    total,
-    offset,
-    limit,
-    hasMore,
+    ...page,
   });
 });
 
@@ -447,18 +377,18 @@ router.get('/:jid/sessions', authMiddleware, async (c) => {
     return guestAwareForbidden(c, user);
   }
 
-  const pagination = parseSessionListPagination(c);
+  const pagination = parseSessionListPagination(c.req.query());
+  if (!pagination) return c.json({ error: 'Invalid cursor' }, 400);
+  // `view=list` leaves out the long text fields a list does not show.
+  const listView = c.req.query('view') === 'list';
   const orderedSessions = orderSessions(
     listAgentsByJid(jid).filter((a) => a.kind === 'conversation'),
     getUserPinnedSessions(user.id),
   );
-  const {
-    items: pageSessions,
-    total,
-    offset,
-    limit,
-    hasMore,
-  } = sliceSessionPage(orderedSessions, pagination);
+  const { items: pageSessions, ...page } = sliceSessionPage(
+    orderedSessions,
+    pagination,
+  );
   const pageSessionIds = pageSessions.map((a) => a.id);
   const automationNames = automationNamesFor(user, jid, pageSessions);
   const latestByChatJid: ReturnType<typeof getLatestMessagePreviewPerChat> =
@@ -493,13 +423,13 @@ router.get('/:jid/sessions', authMiddleware, async (c) => {
         return {
           id: a.id,
           name: a.name,
-          prompt: a.prompt,
+          prompt: listView ? undefined : a.prompt,
           status: a.status,
           kind: 'conversation',
           chat_jid: jid,
           created_at: a.created_at,
           completed_at: a.completed_at,
-          result_summary: a.result_summary,
+          result_summary: listView ? undefined : a.result_summary,
           source_kind: a.source_kind ?? null,
           thread_id: a.thread_id ?? null,
           root_message_id: a.root_message_id ?? null,
@@ -521,10 +451,7 @@ router.get('/:jid/sessions', authMiddleware, async (c) => {
         };
       }),
     ],
-    total,
-    offset,
-    limit,
-    hasMore,
+    ...page,
   });
 });
 

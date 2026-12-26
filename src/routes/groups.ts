@@ -1,4 +1,3 @@
-import { pageSessions, parseSessionPageQuery } from '../session-list-page.js';
 import { Hono, type Context } from 'hono';
 import type { Variables } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
@@ -39,6 +38,10 @@ import {
 } from '../group-acl.js';
 import { MAX_GROUP_NAME_LEN } from '../group-constants.js';
 import { sessionActivityAt, sortSessionsForList } from '../session-order.js';
+import {
+  parseSessionPageLimit,
+  sliceSessionPage,
+} from '../session-list-page.js';
 import {
   dirtyWorktreesConflict,
   findDirtySessionWorktrees,
@@ -475,6 +478,8 @@ interface GroupSessionsPageInfo {
   total: number;
   limit: number;
   hasMore: boolean;
+  /** Continues the list on `GET /api/groups/:jid/sessions`; null on the last page. */
+  nextCursor: string | null;
 }
 
 function buildGroupsPayload(
@@ -592,16 +597,17 @@ function buildGroupsPayload(
           pinned_at: sessionPins[session.id] ?? null,
         })),
       );
-      const page = pageSessions(ordered, {
+      const page = sliceSessionPage(ordered, {
         limit: sessionsLimit,
         offset: 0,
         after: null,
       });
-      if (sessionsPageByGroup) {
+      if (sessionsPageByGroup && sessionsLimit !== null) {
         sessionsPageByGroup[jid] = {
           total: page.total,
-          limit: sessionsLimit as number,
+          limit: sessionsLimit,
           hasMore: page.hasMore,
+          nextCursor: page.nextCursor ?? null,
         };
       }
       sessionsByGroup[jid] = page.items.map((session) => {
@@ -918,13 +924,9 @@ groupRoutes.get('/', authMiddleware, (c) => {
   const includeSessionsParam = c.req.query('include_sessions');
   const includeSessions =
     includeSessionsParam === '1' || includeSessionsParam === 'true';
-  let sessionsLimit: number | null = null;
-  const sessionsLimitParam = c.req.query('sessions_limit');
-  if (includeSessions && sessionsLimitParam) {
-    const parsed = parseSessionPageQuery({ limit: sessionsLimitParam });
-    if (!parsed.ok) return c.json({ error: 'Invalid sessions_limit' }, 400);
-    sessionsLimit = parsed.value.limit;
-  }
+  const sessionsLimit = includeSessions
+    ? parseSessionPageLimit(c.req.query('sessions_limit'))
+    : null;
   const { groups, sessionsByGroup, sessionsPageByGroup } = buildGroupsPayload(
     user,
     { includeSessions, sessionsLimit },
