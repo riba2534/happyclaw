@@ -6,12 +6,14 @@
  * checkout.
  */
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
+import { resolveHostIpcLogicalChatJid } from '../src/host-ipc-output-router.js';
 import { createRuntimeSourceHarness } from './helpers/runtime-source.js';
 
 const ROOT =
@@ -59,17 +61,27 @@ const SESSION_CHAT = 'feishu:oc_bound_to_session';
 
 const sendResults: Array<Record<string, unknown>> = [];
 const sendTaskFileWithRetry = vi.fn(async () => true);
+const broadcastNewMessage = vi.fn();
+const recordDeliveredUtterance = vi.fn();
+let currentImRoute: string | null = SESSION_CHAT;
 const globals: Record<string, any> = {
+  crypto,
   fs,
   path,
   GROUPS_DIR,
+  ASSISTANT_NAME: 'HappyClaw',
   registeredGroups: {},
   getRegisteredGroup: db.getRegisteredGroup,
   getJidsByFolder: db.getJidsByFolder,
+  getAgent: db.getAgent,
+  ensureChatExists: db.ensureChatExists,
+  storeMessageDirect: db.storeMessageDirect,
   resolveWorkspaceProjectRoot,
+  resolveHostIpcLogicalChatJid,
+  resolveIpcOutputWorkspaceJid: (jid: string) => jid,
   isRealpathInside,
   agentIdOfJid,
-  // processTaskIpc's send_file path up to the IM delivery.
+  // processTaskIpc's send_file path up to IM delivery and message persistence.
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   getUserHomeGroup: () => undefined,
   resolveBroadcastFolder: () => FOLDER,
@@ -79,11 +91,13 @@ const globals: Record<string, any> = {
   canSendCrossGroupMessage: () => true,
   resolveTaskRoutingDecision: () => ({ mode: 'none' }),
   getChannelType: () => 'feishu',
-  resolveImRoute: () => SESSION_CHAT,
+  resolveImRoute: () => currentImRoute,
   canDeliverTurnUtterance: () => true,
   channelTurnScope: () => 'scope',
   channelOutboxRefForInput: () => null,
+  activeTurnOutputs: { recordDeliveredUtterance },
   findFileInSubdirs: () => null,
+  broadcastNewMessage,
   broadcastToWebClients: vi.fn(),
   sendTaskFileWithRetry,
   writeTaskResult: (
@@ -198,7 +212,9 @@ describe('IM files of a worktree session', () => {
     expect(globals.extractLocalImImagePaths(text, FOLDER, null)).toEqual([]);
   });
 
-  test('send_file from the session reads the file from its worktree', async () => {
+  test('send_file from the session reads the file from its worktree and persists file attachment', async () => {
+    currentImRoute = SESSION_CHAT;
+    broadcastNewMessage.mockClear();
     fs.mkdirSync(path.join(worktreePath, 'out'), { recursive: true });
     fs.writeFileSync(path.join(worktreePath, 'out', 'report.pdf'), 'pdf');
     const sendFile = (agentId: string | null) =>
@@ -227,6 +243,21 @@ describe('IM files of a worktree session', () => {
       'report.pdf',
       null,
     );
+    expect(broadcastNewMessage).toHaveBeenCalledTimes(1);
+    const persisted = broadcastNewMessage.mock.calls[0][1] as {
+      content: string;
+      attachments: string;
+    };
+    expect(persisted.content).toBe('[文件: report.pdf]');
+    expect(JSON.parse(persisted.attachments)).toEqual([
+      {
+        type: 'file',
+        path: 'out/report.pdf',
+        name: 'report.pdf',
+        size: 3,
+        agentId: SESSION_ID,
+      },
+    ]);
 
     // The main session's cwd is the main checkout, which has no such file.
     sendTaskFileWithRetry.mockClear();
@@ -236,5 +267,56 @@ describe('IM files of a worktree session', () => {
       error: 'File not found.',
     });
     expect(sendTaskFileWithRetry).not.toHaveBeenCalled();
+  });
+
+  test('send_file without IM route succeeds for Web/App and persists file attachment', async () => {
+    currentImRoute = null;
+    sendTaskFileWithRetry.mockClear();
+    broadcastNewMessage.mockClear();
+    recordDeliveredUtterance.mockClear();
+    fs.mkdirSync(path.join(REPO, 'exports'), { recursive: true });
+    fs.writeFileSync(path.join(REPO, 'exports', 'summary.csv'), 'a,b\n1,2\n');
+
+    await globals.processTaskIpc(
+      {
+        type: 'send_file',
+        chatJid: WORKSPACE_JID,
+        filePath: 'exports/summary.csv',
+        fileName: 'summary.csv',
+        requestId: 'req-web-1',
+        inputTurnId: 'turn-web-1',
+      },
+      FOLDER,
+      false,
+      false,
+      db.getRegisteredGroup(WORKSPACE_JID),
+      path.join(ROOT, 'tasks'),
+      null,
+      null,
+    );
+
+    expect(sendResults.at(-1)).toEqual({ success: true });
+    expect(sendTaskFileWithRetry).not.toHaveBeenCalled();
+    expect(recordDeliveredUtterance).toHaveBeenCalledWith({
+      scopeKey: 'scope',
+      inputTurnId: 'turn-web-1',
+    });
+    expect(broadcastNewMessage).toHaveBeenCalledTimes(1);
+    const persisted = broadcastNewMessage.mock.calls[0][1] as {
+      content: string;
+      attachments: string;
+    };
+    expect(persisted.content).toBe('[文件: summary.csv]');
+    expect(JSON.parse(persisted.attachments)).toEqual([
+      {
+        type: 'file',
+        path: 'exports/summary.csv',
+        name: 'summary.csv',
+        size: 8,
+      },
+    ]);
+
+    fs.rmSync(path.join(REPO, 'exports'), { recursive: true, force: true });
+    currentImRoute = SESSION_CHAT;
   });
 });
