@@ -6,7 +6,7 @@ import {
   loginFactorSummary,
 } from '../auth-factor-store.js';
 import path from 'path';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import type { Variables } from '../web-context.js';
 import {
   authMiddleware,
@@ -79,7 +79,9 @@ import {
 import { getClientIp, escapeCsvField } from '../utils.js';
 import { DATA_DIR } from '../config.js';
 import {
+  collectWorkspaceRuntimeJids,
   quiesceWorkspaceRunnersAroundCommit,
+  stopRuntimesAfterRevocation,
   WorkspaceRuntimeQuiesceError,
 } from '../agent-profile-runtime.js';
 import {
@@ -127,11 +129,39 @@ function getUserWorkspaceRuntimeTargets(userId: string) {
 }
 
 /**
- * Commit an account change that ends what the user's runtimes may reach, with
- * every one of them stopped around it: an administrator losing Host rights,
- * or a member being disabled or deleted, whose containers would otherwise
- * keep their mounts until they exit.
+ * Stop a member's containers after the account was disabled or deleted; they
+ * would otherwise keep their mounts until they exit. The account change is
+ * already committed, so a runtime that will not stop never keeps someone
+ * signed in. Returns the 503 to answer with, or null.
  */
+async function stopDeactivatedMember(
+  c: Context,
+  userId: string,
+  committed: '停用' | '删除',
+): Promise<Response | null> {
+  const deps = getWebDeps();
+  if (!deps) return null;
+  try {
+    const liftGate = await stopRuntimesAfterRevocation(
+      deps,
+      getUserWorkspaceRuntimeTargets(userId),
+      `Member ${userId} was disabled or deleted`,
+    );
+    liftGate();
+    return null;
+  } catch (err) {
+    if (!(err instanceof WorkspaceRuntimeQuiesceError)) throw err;
+    return c.json(
+      {
+        error: `账号已${committed}，但容器还没停下，可重试`,
+        persisted: true,
+        retryable: true,
+      },
+      503,
+    );
+  }
+}
+
 async function commitHostPrivilegeRevocation<T>(
   userId: string,
   reason: string,
@@ -150,22 +180,22 @@ async function commitHostPrivilegeRevocation<T>(
     await terminateScriptsForOwner(userId);
     let value: T;
     if (deps && targets.length > 0) {
-      const result = await quiesceWorkspaceRunnersAroundCommit(
-        deps,
-        targets,
-        {
-          reason,
-          onPostCommitFailure: (runtimeJids) =>
-            deps.queue.blockGroupsForRuntimeSafety(
-              runtimeJids,
-              `${reason}: post-commit runtime cleanup failed`,
-            ),
-        },
-        commit,
-      );
-      value = result.value;
-      // Everything is stopped: a gate an earlier failed attempt left can go.
-      deps.queue.unblockGroupsForRuntimeSafety(result.runtimeJids);
+      value = (
+        await quiesceWorkspaceRunnersAroundCommit(
+          deps,
+          targets,
+          {
+            reason,
+            revokesAccess: true,
+            onPostCommitFailure: (runtimeJids) =>
+              deps.queue.blockGroupsForRuntimeSafety(
+                runtimeJids,
+                `${reason}: post-commit runtime cleanup failed`,
+              ),
+          },
+          commit,
+        )
+      ).value;
     } else {
       value = commit();
     }
@@ -836,6 +866,38 @@ adminRoutes.patch(
           targetRemainsActiveAdmin &&
           isAdminHostOnlyEffective() &&
           (!targetIsActiveAdmin || hasPendingHostOnlyCleanup);
+        // A gate still up from disabling the account means a runtime survived
+        // it: stop that before the account is usable again, then lift the gate.
+        let liftGate: (() => void) | undefined;
+        const deps = getWebDeps();
+        const leftoverTargets = getUserWorkspaceRuntimeTargets(id);
+        if (
+          deps &&
+          target.status !== 'active' &&
+          nextStatus === 'active' &&
+          collectWorkspaceRuntimeJids(deps, leftoverTargets).some((jid) =>
+            deps.queue.isGroupRuntimeSafetyBlocked(jid),
+          )
+        ) {
+          try {
+            liftGate = await stopRuntimesAfterRevocation(
+              deps,
+              leftoverTargets,
+              `Member ${id} is being enabled again`,
+            );
+          } catch (err) {
+            if (!(err instanceof WorkspaceRuntimeQuiesceError)) throw err;
+            return c.json(
+              {
+                error: '停用时没停下的容器还在运行，账号未启用，可重试',
+                persisted: false,
+                retryable: true,
+              },
+              503,
+            );
+          }
+          if (refusedBySingleUserHost()) return singleUserHostRefusal(c);
+        }
         if (grantsHostOnlyAdminRuntime) {
           try {
             await commitActiveAdminHostOnlyGrant(
@@ -872,13 +934,11 @@ adminRoutes.patch(
               503,
             );
           }
-        } else if (revokesHostPrivilege || deactivatesMember) {
+        } else if (revokesHostPrivilege) {
           try {
             await commitHostPrivilegeRevocation(
               id,
-              deactivatesMember
-                ? `Member ${id} was disabled or deleted`
-                : `Administrator ${id} lost active host privileges`,
+              `Administrator ${id} lost active host privileges`,
               () => updateUserFields(id, updates),
             );
             updateAlreadyCommitted = true;
@@ -886,7 +946,7 @@ adminRoutes.patch(
             if (!(err instanceof WorkspaceRuntimeQuiesceError)) throw err;
             logger.error(
               { err, userId: id, persisted: err.persisted },
-              'Failed to stop the runtimes of a revoked account',
+              'Failed to revoke active administrator host privileges',
             );
             if (err.persisted) runPostCommitActions();
             // No cookie goes out: end the session it would have been.
@@ -894,7 +954,7 @@ adminRoutes.patch(
             return c.json(
               {
                 error: err.persisted
-                  ? 'Account changed, but one or more runtimes could not be stopped'
+                  ? 'Account changed, but one or more host runtimes could not be stopped'
                   : 'Could not stop active runtimes; account was not changed',
                 persisted: err.persisted,
                 retryable: true,
@@ -905,6 +965,15 @@ adminRoutes.patch(
         }
         if (!updateAlreadyCommitted) updateUserFields(id, updates);
         runPostCommitActions();
+        liftGate?.();
+        if (deactivatesMember) {
+          const failed = await stopDeactivatedMember(
+            c,
+            id,
+            nextStatus === 'deleted' ? '删除' : '停用',
+          );
+          if (failed) return failed;
+        }
         const updated = getUserById(id)!;
 
         // When admin resets their own password, hand over the new session
@@ -950,13 +1019,10 @@ adminRoutes.delete(
       return c.json({ error: 'Cannot delete the last active admin' }, 400);
     }
     try {
-      if (
-        target.role === 'member' ||
-        (target.role === 'admin' && target.status === 'active')
-      ) {
+      if (target.role === 'admin' && target.status === 'active') {
         await commitHostPrivilegeRevocation(
           id,
-          `${target.role === 'admin' ? 'Administrator' : 'Member'} ${id} was deleted`,
+          `Administrator ${id} was deleted`,
           () => deleteUser(id),
         );
       } else if (target.role === 'guest') {
@@ -1017,6 +1083,11 @@ adminRoutes.delete(
       ip_address: getClientIp(c),
       details: { action: 'deleted' },
     });
+
+    if (target.role === 'member') {
+      const failed = await stopDeactivatedMember(c, id, '删除');
+      if (failed) return failed;
+    }
 
     return c.json({ success: true });
   },

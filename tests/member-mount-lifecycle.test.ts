@@ -41,14 +41,22 @@ const JID = 'web:alice-workspace';
 const aliceRoot = path.join(tmp, 'nas', 'alice');
 const bobRoot = path.join(tmp, 'nas', 'bob');
 const live: Record<string, any> = {};
-/** Each stop, with what the database said while it ran. */
-const stops: Array<{ jid: string; owner?: string; mounts?: number }> = [];
+/** Each stop, with what the database and the gate said while it ran. */
+const stops: Array<{
+  jid: string;
+  owner?: string;
+  mounts?: number;
+  gated: boolean;
+  revokesAccess: boolean;
+}> = [];
 let failStops = 0;
-const blocked = new Set<string>();
+/** The safety gates up per JID, by source. */
+const gates = new Map<string, Set<string>>();
+const gate = (jid: string) => gates.get(jid) ?? new Set<string>();
 
 const app = web.createAppForTest({
   queue: {
-    stopGroup: vi.fn(async (jid: string) => {
+    stopGroup: vi.fn(async (jid: string, options: any) => {
       if (failStops > 0 && stops.length + 1 >= failStops) {
         throw new Error('docker did not answer');
       }
@@ -57,17 +65,22 @@ const app = web.createAppForTest({
         owner: db.getUserById('alice')?.status,
         mounts:
           db.getRegisteredGroup(JID)?.containerConfig?.additionalMounts?.length,
+        gated: gate(jid).has('mount-access'),
+        revokesAccess: options?.revokesAccess === true,
       });
     }),
     listDescendantJids: (jid: string) =>
       jid === JID ? [`${JID}#agent:s1`] : [],
     pauseGroupsForMutation: () => ({ id: 'pause' }),
     resumeGroupsAfterMutation: vi.fn(),
-    blockGroupsForRuntimeSafety: (jids: string[]) =>
-      jids.forEach((jid) => blocked.add(jid)),
-    unblockGroupsForRuntimeSafety: (jids: string[]) =>
-      jids.forEach((jid) => blocked.delete(jid)),
-    isGroupRuntimeSafetyBlocked: (jid: string) => blocked.has(jid),
+    blockGroupsForRuntimeSafety: (
+      jids: string[],
+      _reason: string,
+      source = 'default',
+    ) => jids.forEach((jid) => gates.set(jid, gate(jid).add(source))),
+    unblockGroupsForRuntimeSafety: (jids: string[], source = 'default') =>
+      jids.forEach((jid) => gate(jid).delete(source)),
+    isGroupRuntimeSafetyBlocked: (jid: string) => gate(jid).size > 0,
   },
   getRegisteredGroups: () => live,
   sessions: {},
@@ -112,15 +125,19 @@ const storedMounts = () =>
   db.getRegisteredGroup(JID)?.containerConfig?.additionalMounts;
 
 function saveWorkspace(jid: string, extra: Record<string, unknown> = {}) {
-  db.setRegisteredGroup(jid, {
-    name: jid,
-    folder: jid.slice('web:'.length),
-    added_at: '2026-12-26T00:00:00.000Z',
-    created_by: 'alice',
-    executionMode: 'container',
-    is_home: false,
-    ...extra,
-  } as any);
+  db.setRegisteredGroup(
+    jid,
+    {
+      name: jid,
+      folder: jid.slice(jid.indexOf(':') + 1),
+      added_at: '2026-12-26T00:00:00.000Z',
+      created_by: 'alice',
+      executionMode: 'container',
+      is_home: false,
+      ...extra,
+    } as any,
+    { replaceContainerConfig: true },
+  );
   live[jid] = db.getRegisteredGroup(jid);
 }
 
@@ -170,7 +187,7 @@ beforeEach(() => {
   saveWorkspace(JID);
   stops.length = 0;
   failStops = 0;
-  blocked.clear();
+  gates.clear();
 });
 
 afterAll(() => {
@@ -271,48 +288,194 @@ test('a runtime that cannot be stopped keeps the old mounts, or blocks the works
   expect(after.status).toBe(503);
   expect(after.body.persisted).toBe(true);
   expect(storedMounts()).toHaveLength(1);
-  expect(blocked.has(JID)).toBe(true);
+  expect(gate(JID)).toContain('mount-access');
 
+  // Its own gate only: one a failed Skill change left stays up.
+  gate(JID).add('default');
   failStops = 0;
   expect((await setMounts([aliceMount])).status).toBe(200);
-  expect(blocked.size).toBe(0);
+  expect([...gate(JID)]).toEqual(['default']);
+  expect(stops.every((stop) => stop.revokesAccess)).toBe(true);
+});
+
+/** A PUT whose body arrives only after `meanwhile` has run. */
+async function putWithLateBody(
+  url: string,
+  body: unknown,
+  meanwhile: () => Promise<void> | void,
+) {
+  let started!: () => void;
+  const reading = new Promise<void>((resolve) => (started = resolve));
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const response = app.request(url, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', 'x-test-user': 'alice' },
+    body: new ReadableStream({
+      async pull(controller) {
+        started();
+        await held;
+        controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+        controller.close();
+      },
+    }),
+    duplex: 'half',
+  } as RequestInit);
+  await reading;
+  await meanwhile();
+  release();
+  return response;
+}
+
+test('a request a member left open cannot bring removed mounts back', async () => {
+  expect((await setMounts([aliceMount])).status).toBe(200);
+  const response = await putWithLateBody(
+    `/api/groups/${encodeURIComponent(JID)}/mcp`,
+    { mcp_mode: 'inherit' },
+    async () => {
+      expect((await setMounts([])).status).toBe(200);
+      db.setRegisteredGroup(JID, {
+        ...db.getRegisteredGroup(JID)!,
+        name: 'renamed meanwhile',
+      });
+    },
+  );
+  expect(response.status).toBe(200);
+  expect(storedMounts()).toEqual([]);
+  expect(live[JID].containerConfig.additionalMounts).toEqual([]);
+  // Nor any other column.
+  expect(db.getRegisteredGroup(JID)?.name).toBe('renamed meanwhile');
+});
+
+test('a chat rename left open keeps what changed meanwhile', async () => {
+  const chat = 'qq:c2c:late-rename';
+  saveWorkspace(chat);
+  const response = await putWithLateBody(
+    `/api/config/user-im/qq/paired-chats/${encodeURIComponent(chat)}`,
+    { name: 'New name' },
+    () => {
+      const next = { ...db.getRegisteredGroup(chat)!, owner_im_id: 'owner-1' };
+      db.setRegisteredGroup(chat, next);
+      live[chat] = next;
+    },
+  );
+  expect(response.status).toBe(200);
+  expect(db.getRegisteredGroup(chat)).toMatchObject({
+    name: 'New name',
+    owner_im_id: 'owner-1',
+  });
+  expect(live[chat]).toMatchObject({
+    name: 'New name',
+    owner_im_id: 'owner-1',
+  });
+  db.deleteRegisteredGroup(chat);
+  delete live[chat];
+});
+
+test('writing back an old row never changes the stored mounts', async () => {
+  const before = db.getRegisteredGroup(JID)!;
+  expect((await setMounts([aliceMount])).status).toBe(200);
+  const mounted = db.getRegisteredGroup(JID)!;
+  db.setRegisteredGroup(JID, { ...before, name: 'x' });
+  expect(storedMounts()).toHaveLength(1);
+  expect((await setMounts([])).status).toBe(200);
+  db.setRegisteredGroup(JID, { ...mounted, name: 'y' });
+  expect(storedMounts()).toEqual([]);
+  expect(db.getRegisteredGroup(JID)?.name).toBe('y');
 });
 
 test.each([
-  ['disabling', 'PATCH', { status: 'disabled' }, 'disabled'],
-  ['deleting by status', 'PATCH', { status: 'deleted' }, 'deleted'],
-  ['deleting', 'DELETE', undefined, 'deleted'],
+  ['disabling', 'PATCH', { status: 'disabled' }, 'disabled', '停用'],
+  ['deleting by status', 'PATCH', { status: 'deleted' }, 'deleted', '删除'],
+  ['deleting', 'DELETE', undefined, 'deleted', '删除'],
 ])(
-  '%s a member stops every running session before and after the write',
-  async (_label, method, body, status) => {
-    const response = await send(method, '/api/admin/users/alice', body);
-    expect(response.status).toBe(200);
-    expect(stops.map(({ jid, owner }) => [jid, owner])).toEqual([
-      [JID, 'active'],
-      [`${JID}#agent:s1`, 'active'],
-      [JID, status],
-      [`${JID}#agent:s1`, status],
+  '%s a member takes effect before the containers stop',
+  async (_label, method, body, status, word) => {
+    const session = (id: string) =>
+      db.createUserSession({
+        id,
+        user_id: 'alice',
+        ip_address: null,
+        user_agent: null,
+        created_at: '2026-12-26T00:00:00.000Z',
+        expires_at: '2099-01-01T00:00:00.000Z',
+        last_active_at: '2026-12-26T00:00:00.000Z',
+      });
+    session(`s-${status}-${method}`);
+    failStops = 1;
+    const stuck = await send(method, '/api/admin/users/alice', body);
+    expect(stuck.status).toBe(503);
+    expect(stuck.body).toEqual({
+      error: `账号已${word}，但容器还没停下，可重试`,
+      persisted: true,
+      retryable: true,
+    });
+    expect(db.getUserById('alice')?.status).toBe(status);
+    expect(db.getUserSessions('alice')).toEqual([]);
+    expect(gate(JID)).toContain('mount-access');
+    expect(gate(`${JID}#agent:s1`)).toContain('mount-access');
+
+    // The retry stops them behind the gate, then lifts its own gate only.
+    gate(JID).add('default');
+    failStops = 0;
+    expect((await send(method, '/api/admin/users/alice', body)).status).toBe(
+      200,
+    );
+    expect(stops).toEqual([
+      expect.objectContaining({
+        jid: JID,
+        owner: status,
+        gated: true,
+        revokesAccess: true,
+      }),
     ]);
+    expect([...gate(JID)]).toEqual(['default']);
+    expect(gate(`${JID}#agent:s1`).size).toBe(0);
   },
 );
 
-test('a member whose runtime survives the write is stopped by the retry', async () => {
-  failStops = 3;
-  const first = await send('PATCH', '/api/admin/users/alice', {
-    status: 'disabled',
-  });
-  expect(first.status).toBe(503);
-  expect(first.body.persisted).toBe(true);
-  expect(blocked.has(JID)).toBe(true);
+test('enabling an account again first stops what survived, then lifts the gate', async () => {
+  const setStatus = (status: string) =>
+    send('PATCH', '/api/admin/users/alice', { status });
+  failStops = 1;
+  expect((await setStatus('disabled')).status).toBe(503);
+
+  const refused = await setStatus('active');
+  expect(refused.status).toBe(503);
+  expect(refused.body.persisted).toBe(false);
+  expect(db.getUserById('alice')?.status).toBe('disabled');
+  expect(gate(JID)).toContain('mount-access');
 
   failStops = 0;
+  expect((await setStatus('active')).status).toBe(200);
+  expect(stops.map(({ jid, owner }) => [jid, owner])).toEqual([
+    [JID, 'disabled'],
+  ]);
+  expect(gate(JID).size).toBe(0);
+
+  // With no gate left over, enabling stops nothing.
+  await setStatus('disabled');
   stops.length = 0;
-  const retry = await send('PATCH', '/api/admin/users/alice', {
-    status: 'disabled',
-  });
-  expect(retry.status).toBe(200);
-  expect(stops.length).toBeGreaterThan(0);
-  expect(blocked.size).toBe(0);
+  expect((await setStatus('active')).status).toBe(200);
+  expect(stops).toEqual([]);
+});
+
+test('an administrator is still stopped before losing the role', async () => {
+  db.updateUserFields('alice', { role: 'admin' });
+  try {
+    failStops = 1;
+    const stuck = await send('PATCH', '/api/admin/users/alice', {
+      status: 'disabled',
+    });
+    expect(stuck.status).toBe(503);
+    expect(stuck.body.persisted).toBe(false);
+    expect(db.getUserById('alice')?.status).toBe('active');
+    failStops = 0;
+    await send('PATCH', '/api/admin/users/alice', { status: 'disabled' });
+    expect(stops[0]).toMatchObject({ owner: 'active', revokesAccess: true });
+  } finally {
+    db.updateUserFields('alice', { role: 'member' });
+  }
 });
 
 test('other changes to a member stop nothing', async () => {

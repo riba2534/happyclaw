@@ -298,6 +298,28 @@ describe('deferring a mutation stop to the end of the current query', () => {
     expect(queue.getStatus().activeContainerCount).toBe(0);
   });
 
+  test('a stop that revokes access does not wait for the query to end', async () => {
+    const { queue, closed, exits, enqueue } = harness();
+    enqueue('web:self#agent:s');
+    await tick();
+    const token = queue.pauseGroupsForMutation(['web:self#agent:s']);
+    await queue.deferStopsToQueryEnd(
+      'web:self#agent:s',
+      () => {},
+      async () => {
+        await queue.stopGroup('web:self', {
+          force: true,
+          preserveQueuedWork: true,
+          revokesAccess: true,
+        });
+      },
+    );
+    expect(closed).toHaveBeenCalledWith('web:self#agent:s');
+    expect(exits.has('web:self#agent:s')).toBe(true);
+    expect(queue.getStatus().activeContainerCount).toBe(0);
+    queue.resumeGroupsAfterMutation(token);
+  });
+
   test('outside the deferral, a mutation stop still stops the runner', async () => {
     const { queue, started, closed, enqueue } = harness();
     enqueue('web:other#agent:s');

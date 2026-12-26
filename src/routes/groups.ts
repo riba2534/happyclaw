@@ -116,6 +116,7 @@ import { releaseOwner, persistGroupUpdate } from '../group-owner.js';
 import { logger } from '../logger.js';
 import {
   getWorkspaceRuntimeJids,
+  MOUNT_ACCESS_SAFETY_SOURCE,
   quiesceWorkspaceRunnersAroundCommit,
   withAgentProfileLocks,
   WorkspaceRuntimeQuiesceError,
@@ -1639,10 +1640,12 @@ async function patchAdditionalMounts(
         [{ folder: existing.folder, primaryJid: jid }],
         {
           reason,
+          revokesAccess: true,
           onPostCommitFailure: (failedRuntimeJids) =>
             deps.queue.blockGroupsForRuntimeSafety(
               failedRuntimeJids,
               `${reason}: post-commit runtime cleanup failed`,
+              MOUNT_ACCESS_SAFETY_SOURCE,
             ),
         },
         () => {
@@ -1663,12 +1666,15 @@ async function patchAdditionalMounts(
             // Replacing the mounts also repairs an unreadable stored config.
             containerConfigError: undefined,
           };
-          setRegisteredGroup(jid, updated);
+          setRegisteredGroup(jid, updated, { replaceContainerConfig: true });
           deps.getRegisteredGroups()[jid] = updated;
           return additionalMounts;
         },
       );
-    deps.queue.unblockGroupsForRuntimeSafety(runtimeJids);
+    deps.queue.unblockGroupsForRuntimeSafety(
+      runtimeJids,
+      MOUNT_ACCESS_SAFETY_SOURCE,
+    );
     logger.info(
       { jid, actor: authUser.id, owner: existing.created_by, mounts },
       'Workspace additional mounts changed by an administrator',
@@ -3469,12 +3475,17 @@ groupRoutes.put('/:jid/mcp', authMiddleware, async (c) => {
     }
   }
 
-  // Update the group
+  // Reading the body yielded: write over the row as it is now, for whoever
+  // may still change it.
+  const fresh = getRegisteredGroup(jid);
+  if (!fresh || !canAccessGroup(authUser, fresh)) {
+    return c.json({ error: 'Group not found' }, 404);
+  }
   const updatedGroup: RegisteredGroup = {
-    ...group,
-    mcp_mode: mcp_mode ?? group.mcp_mode ?? 'inherit',
+    ...fresh,
+    mcp_mode: mcp_mode ?? fresh.mcp_mode ?? 'inherit',
     selected_mcps:
-      selected_mcps !== undefined ? selected_mcps : group.selected_mcps,
+      selected_mcps !== undefined ? selected_mcps : fresh.selected_mcps,
   };
 
   setRegisteredGroup(jid, updatedGroup);

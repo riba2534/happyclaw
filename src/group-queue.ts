@@ -2890,10 +2890,16 @@ export class GroupQueue {
    * Force-stop a group's active container and clear queued work.
    * Returns a promise that resolves when the container has fully exited
    * (state.active becomes false), not just when docker stop completes.
+   * `revokesAccess` marks a stop that takes something away from the runner:
+   * it never waits for the current query (deferStopsToQueryEnd).
    */
   async stopGroup(
     groupJid: string,
-    options?: { force?: boolean; preserveQueuedWork?: boolean },
+    options?: {
+      force?: boolean;
+      preserveQueuedWork?: boolean;
+      revokesAccess?: boolean;
+    },
   ): Promise<void> {
     if (!agentIdOfJid(groupJid)) {
       // A workspace runs nothing itself: stopping it stops every session. Its
@@ -2913,9 +2919,10 @@ export class GroupQueue {
     }
     // A runner whose own tool call is committing this mutation finishes and
     // delivers its turn first; it closes afterwards (deferStopsToQueryEnd).
-    const deferral = preserveQueuedWork
-      ? this.queryEndStopDeferrals.get(this.getSerializationKey(groupJid))
-      : undefined;
+    const deferral =
+      preserveQueuedWork && !options?.revokesAccess
+        ? this.queryEndStopDeferrals.get(this.getSerializationKey(groupJid))
+        : undefined;
     const deferredRunner = deferral ? this.findActiveRunnerFor(groupJid) : null;
     if (deferral && deferredRunner) {
       this.closeAfterQuery(deferredRunner, deferral.onRunnerExit);

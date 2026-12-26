@@ -903,6 +903,18 @@ export function validateAdditionalMountsStrict(
     }
   });
 
+  if (memberId !== undefined) {
+    normalizedTargets.forEach((target, index) => {
+      // Only the last component is checked for a link before a launch
+      // (assertMountTargetsNotLinked), so there may be no other.
+      if (target?.includes('/')) {
+        issues.push(
+          `additionalMounts[${index}]: containerPath of a member workspace must be a single directory name`,
+        );
+      }
+    });
+  }
+
   // Resolving the protected paths resolves the workspace roots: once.
   const protectedPaths = parsedMounts.length > 0 ? getProtectedHostPaths() : [];
   for (let index = 0; index < parsedMounts.length; index += 1) {
@@ -1045,6 +1057,37 @@ export function additionalMountVolumes(
       ...(nfsDirectMountRoot ? { nfsDirectMountRoot } : {}),
     }),
   );
+}
+
+/**
+ * Refuse a member workspace whose mount target is a symbolic link. The
+ * directory mounted at /workspace/extra is the member's to write, and Docker
+ * follows a link there inside the container: a link to /app would put the
+ * mounted files over the image's own, which the entrypoint runs as root.
+ *
+ * What is left: another session of the same workspace can plant the link
+ * between this check and Docker's mount. It would have to hit that moment,
+ * and reaches the inside of that workspace's own container, not a host path.
+ */
+export function assertMountTargetsNotLinked(
+  extraDir: string,
+  mounts: readonly ValidatedAdditionalMount[],
+): void {
+  const linked = mounts
+    .map((mount) => mount.persisted.containerPath)
+    .filter((target) =>
+      fs
+        .lstatSync(path.join(extraDir, target), { throwIfNoEntry: false })
+        ?.isSymbolicLink(),
+    );
+  if (linked.length > 0) {
+    throw new AdditionalMountValidationError(
+      linked.map(
+        (target) =>
+          `Mount target /workspace/extra/${target} is a symbolic link; use another containerPath or remove the link`,
+      ),
+    );
+  }
 }
 
 export const ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR =

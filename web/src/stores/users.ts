@@ -131,6 +131,18 @@ function toQueryString(
   return text ? `?${text}` : '';
 }
 
+/**
+ * Disabling, deleting or demoting an account answers only once its runtimes
+ * have stopped. One that will not die takes the server about 40 seconds.
+ */
+const ACCOUNT_STOP_TIMEOUT_MS = 60_000;
+
+/** The account may have changed although the request failed. */
+export function accountMayHaveChanged(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status;
+  return status === 408 || status === 503;
+}
+
 export const useUsersStore = create<UsersState>((set) => ({
   users: [],
   invites: [],
@@ -189,7 +201,7 @@ export const useUsersStore = create<UsersState>((set) => ({
   },
 
   updateUser: async (id, data) => {
-    await api.patch(`/api/admin/users/${id}`, data);
+    await api.patch(`/api/admin/users/${id}`, data, ACCOUNT_STOP_TIMEOUT_MS);
   },
 
   restoreUser: async (id) => {
@@ -197,7 +209,7 @@ export const useUsersStore = create<UsersState>((set) => ({
   },
 
   deleteUser: async (id) => {
-    await api.delete(`/api/admin/users/${id}`);
+    await api.delete(`/api/admin/users/${id}`, ACCOUNT_STOP_TIMEOUT_MS);
   },
 
   revokeUserSessions: async (id) => {

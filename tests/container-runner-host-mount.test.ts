@@ -227,6 +227,35 @@ describe.sequential(
       }
     });
 
+    it('refuses a member workspace whose mount target is a planted link', () => {
+      const extra = path.join(
+        SHARED_TMP,
+        'data',
+        'extra',
+        'runtime-mount-workspace',
+      );
+      fs.mkdirSync(extra, { recursive: true });
+      // Dangling on the host: it is resolved inside the container.
+      fs.symlinkSync('/app', path.join(extra, 'planted'));
+      const launch = () =>
+        runtimeAdditionalMounts([
+          {
+            hostPath: fs.realpathSync(ALLOWED_ROOT),
+            containerPath: 'planted',
+            readonly: true,
+          },
+        ]);
+      writePolicy(ALLOWED_ROOT, [OWNER_ID]);
+      try {
+        expect(launch).not.toThrow();
+        db.updateUserFields(OWNER_ID, { role: 'member' });
+        expect(launch).toThrow(/extra\/planted is a symbolic link/);
+      } finally {
+        fs.unlinkSync(path.join(extra, 'planted'));
+      }
+      expect(launch).not.toThrow();
+    });
+
     it('refuses a directory below the root once its administrator owner is a member', () => {
       const hostPath = source('below-root');
       const launch = () =>
