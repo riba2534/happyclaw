@@ -132,6 +132,7 @@ Agent Profile（身份、四段 Prompt、能力策略）
 | `src/deployment-mode.ts`           | 部署方式（多人 / 单人宿主机）的解析与生效开关          |
 | `src/single-user-host-guard.ts`    | 单人宿主机模式只留一个启用账号的路由守卫               |
 | `src/web-push.ts`                  | Web Push：端点校验、推送判定与投递（VAPID、限时请求）  |
+| `src/ws-resume-buffer.ts`          | WebSocket 断线续传的帧缓冲，只为声明 `resume` 的客户端 |
 
 渠道实现位于：
 
@@ -857,6 +858,10 @@ Channel Reliability 的 Inbox/Turn/Outbox/Card 表由
 ## 8. 认证与权限
 
 - Cookie 会话使用 HMAC 签名，密钥来自环境变量、持久文件或首次自动生成。
+- 原生客户端可用 `Authorization: Bearer` 带同一种签名 token。一个请求只用一个身份：Bearer 签名有效
+  时用它，否则用 Cookie；HTTP、`/ws` 与访客 Guard 都经 `verifySessionFromHeaders`
+  （`src/middleware/auth.ts`），不要另写解析。token 只在响应体里给原生客户端：带 `Sec-Fetch-Site` 或
+  `Origin` 的请求视为浏览器，不返回。以 Bearer 认证的请求不设置也不清除 Cookie（它可能属于另一个用户）。
 - 二次验证（TOTP，`src/totp.ts`、`src/auth-mfa.ts`）：开启后密码正确只换来一个内存中的
   challenge（5 分钟、5 次、单次使用），`POST /api/auth/login/2fa` 交验证码或恢复码后才下发会话，
   失败与密码失败共用登录限流；发 challenge 时不清除已有的失败计数，第二步成功才清除。challenge
@@ -875,8 +880,17 @@ Channel Reliability 的 Inbox/Turn/Outbox/Card 表由
   换了主机名的凭据不被接受。登录与注册 challenge 分开存放，登录 challenge 每个客户端最多 50 个
   （分不出客户端的共用一个名额）。改密码和管理员重置二次验证都不删除通行密钥，管理员用
   `DELETE /api/admin/users/:id/passkeys` 撤销（连同进行中的注册）；本人删除需要当前密码。
+- 扫码配对（`src/auth-pair-codes.ts`）：网页端生成 120 秒、单次使用的配对码，原生客户端兑换成自己的
+  30 天会话。生成要经 `reauthenticate`（当前密码，开了二次验证还要验证码），访客不能生成。配对码绑定
+  生成时的密码、二次验证设置和生成它的会话，兑换时对着数据库复核，任何一项变了或会话已结束就作废；
+  开启二次验证和退出登录另外显式清除（生成到一半的也作废）。兑换失败一律同一个 400，不限流（坏请求不能
+  挡住有效的码），只限制不存在的码写审计的条数。二维码里的地址只取经 `isAllowedPageOrigin`（与通行
+  密钥同一规则）核对过的 `Origin`，不从 `Host` 或 `X-Forwarded-Host` 推导。没有 Apple 通行密钥桥接页：
+  自定义 URL scheme 交接没有 PKCE，不要加回来。
 - `canAccessGroup`、`canModifyGroup` 和 `canDeleteGroup` 不提供 admin 全局旁路；
   工作区和渠道资源按 `created_by` 隔离。
+  唯一例外是额外挂载：`PATCH /api/groups/:jid` 的 `additional_mounts` 只有有效的 admin 能改，
+  可以改别人的容器工作区，须单独提交；能挂什么仍按工作区所有者判定（`docs/ACL-MATRIX.md` §4.2.1）。
 - Host 工作区额外要求 admin 角色。
 - 配对（或绑定后学习到）的私聊发送者在机器人里等同账号主人本人：可以 `/list`、`/bind` 到主人的
   全部工作区（包括 Host 工作区）；配对登记在 Home，配对私聊的发送者在任意工作区按主人轮次判定。
@@ -929,6 +943,7 @@ Web 持久设置 > 环境变量 > 代码默认值
 | `TZ`                                 | 系统时区                          | 调度时区；无效值回退并告警                                            |
 | `HAPPYCLAW_DEPLOYMENT_MODE`          | `multi_user`                      | 部署方式；Web 设置保存过的值优先（逐键）                              |
 | `HAPPYCLAW_WORKSPACE_ROOT`           | `~/happyclaw`                     | 新建 Host 工作区的根目录；Web 设置保存过的值优先（逐键）              |
+| `MOUNT_ALLOWLIST_PATH`               | `config/mount-allowlist.json`     | 挂载白名单文件，须为绝对路径；相对路径告警并忽略                      |
 | `OFFICE_PREVIEW_STIRLING_URL`        | 未设置                            | Office 预览转换服务（Stirling-PDF 兼容），设置后优先使用              |
 | `OFFICE_PREVIEW_SOFFICE_BIN`         | 未设置                            | 本机 soffice 绝对路径；只有显式设置才启用，在宿主机以服务身份解析文档 |
 | `WEB_PUSH_SUBJECT`                   | 本项目 GitHub 地址                | Web Push 的 VAPID 联系地址（`mailto:` 或 `https://`）                 |

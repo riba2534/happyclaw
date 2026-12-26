@@ -36,7 +36,11 @@ import {
 import { cn } from '@/lib/utils';
 import { confirmDialog } from '@/stores/confirm';
 import type { UserPublic } from '../../stores/auth';
-import { useUsersStore, type UserQuery } from '../../stores/users';
+import {
+  accountMayHaveChanged,
+  useUsersStore,
+  type UserQuery,
+} from '../../stores/users';
 import {
   CreateUserDialog,
   EditUserDialog,
@@ -131,6 +135,8 @@ export function UserListTab({
   });
   const [showCreate, setShowCreate] = useState(false);
   const [editingUser, setEditingUser] = useState<UserPublic | null>(null);
+  /** Disabled users whose containers may still run: the request failed. */
+  const [stopUnconfirmed, setStopUnconfirmed] = useState<string[]>([]);
   const [passwordUser, setPasswordUser] = useState<UserPublic | null>(null);
   const isAdmin = currentUser?.role === 'admin';
   const ownPermissions = useMemo(
@@ -178,10 +184,17 @@ export function UserListTab({
             ? user.disable_reason || 'disabled_by_admin'
             : null,
       });
+      setStopUnconfirmed((ids) => ids.filter((id) => id !== user.id));
       setNotice(`用户 ${user.username} 状态已更新`);
       await fetchUsers(query);
     } catch (err) {
       setError(errorMessageOr(err, '更新状态失败'));
+      if (accountMayHaveChanged(err)) {
+        if (status === 'disabled') {
+          setStopUnconfirmed((ids) => [...ids, user.id]);
+        }
+        await fetchUsers(query);
+      }
     }
   };
 
@@ -199,6 +212,7 @@ export function UserListTab({
       await fetchUsers(query);
     } catch (err) {
       setError(errorMessageOr(err, '删除失败'));
+      if (accountMayHaveChanged(err)) await fetchUsers(query);
     }
   };
 
@@ -310,6 +324,16 @@ export function UserListTab({
                     icon: Edit3,
                     onSelect: () => startEdit(user),
                   },
+                  ...(user.status === 'disabled' &&
+                  stopUnconfirmed.includes(user.id)
+                    ? [
+                        {
+                          label: '重试停用',
+                          icon: ShieldOff,
+                          onSelect: () => void changeStatus(user, 'disabled'),
+                        },
+                      ]
+                    : []),
                   statusAction,
                 ]),
           ],
@@ -548,6 +572,7 @@ export function UserListTab({
           setNotice(message);
           if (refresh) await fetchUsers(query);
         }}
+        onMayHaveChanged={() => fetchUsers(query)}
       />
       <ResetPasswordDialog
         user={passwordUser}

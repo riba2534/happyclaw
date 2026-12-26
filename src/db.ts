@@ -157,6 +157,9 @@ import {
   initRuntimeStateStore,
 } from './runtime-state-store.js';
 import { splitLegacyEmbeddedReferenceContent } from './message-prompt.js';
+// Whoever deletes a chat's messages or cancels an input goes through here, so
+// this is where the frames that showed them are dropped as well.
+import { wsResumeBuffer } from './ws-resume-buffer.js';
 import {
   externalizeImages,
   STORED_IMAGE_MARKER,
@@ -4042,7 +4045,9 @@ function transitionFollowUp(
       messageId,
       ...from,
     );
-    return result.changes === 1 ? normalizeQueuedFollowUpRow(current) : null;
+    if (result.changes !== 1) return null;
+    if (to === 'cancelled') wsResumeBuffer.forget(chatJid);
+    return normalizeQueuedFollowUpRow(current);
   })();
 }
 
@@ -4271,6 +4276,7 @@ export function cancelQueuedFollowUpsAtCutoff(
       }
       cancelCoveredRoot.run(updatedAt, chatJid, item.id);
     }
+    wsResumeBuffer.forget(chatJid);
     return items;
   })();
 }
@@ -8992,7 +8998,18 @@ export function deleteChannelAccount(id: string, ownerUserId: string): boolean {
   })();
 }
 
-export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
+/**
+ * Insert a workspace or chat row, or overwrite every column of it except
+ * `container_config`. That one grants host directories, and most callers
+ * write back a row they read earlier (or the live cache's copy), which must
+ * not restore mounts an administrator has removed since. Whoever means to
+ * change it on an existing row passes `replaceContainerConfig`.
+ */
+export function setRegisteredGroup(
+  jid: string,
+  group: RegisteredGroup,
+  options: { replaceContainerConfig?: boolean } = {},
+): void {
   if (group.containerConfigError) {
     throw new Error(
       `Refusing to persist group with invalid container config: ${group.containerConfigError}`,
@@ -9014,7 +9031,8 @@ export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
          folder = excluded.folder,
          added_at = excluded.added_at,
          avatar_url = COALESCE(excluded.avatar_url, registered_groups.avatar_url),
-         container_config = excluded.container_config,
+         container_config = CASE WHEN ? THEN excluded.container_config
+           ELSE registered_groups.container_config END,
          execution_mode = excluded.execution_mode,
          custom_cwd = excluded.custom_cwd,
          init_source_path = excluded.init_source_path,
@@ -9075,6 +9093,7 @@ export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
       group.sender_allowlist != null
         ? JSON.stringify(group.sender_allowlist)
         : null,
+      options.replaceContainerConfig ? 1 : 0,
     );
     syncWorkspaceFromRegisteredGroup(jid, group);
     syncChannelMountFromRegisteredGroup(jid, group);
@@ -10127,6 +10146,7 @@ export function deleteImGroupRecord(jid: string): void {
     );
   });
   tx();
+  wsResumeBuffer.forget(jid);
 }
 
 export function deleteGroupData(
@@ -10249,6 +10269,7 @@ export function deleteGroupData(
     ).run(jid);
   });
   tx();
+  wsResumeBuffer.forget(jid);
 }
 
 // --- User pinned groups ---
@@ -12348,6 +12369,7 @@ export function deleteMessagesForChatJid(chatJid: string): void {
   );
   prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(chatJid);
   prepareCached('DELETE FROM chats WHERE jid = ?').run(chatJid);
+  wsResumeBuffer.forget(chatJid);
 }
 
 export function getMessage(
@@ -12421,7 +12443,9 @@ export function cancelPendingInboundMessage(
        AND COALESCE(delivery_status, '') NOT IN
          ('cancelled', 'subsumed', 'queued', 'promoting')`,
   ).run(updatedAt, chatJid, messageId);
-  return result.changes === 1;
+  if (result.changes !== 1) return false;
+  wsResumeBuffer.forget(chatJid);
+  return true;
 }
 
 /**
@@ -12519,6 +12543,7 @@ export function deleteMessage(chatJid: string, messageId: string): boolean {
   // provider sends the message again, it is history, not new input.
   // The turn's trace outlives a single message, not the turn itself.
   if (result.changes > 0 && turnId) deleteTurnTraceIfOrphan(chatJid, turnId);
+  if (result.changes > 0) wsResumeBuffer.forget(chatJid);
   return result.changes > 0;
 }
 
@@ -13889,4 +13914,47 @@ export function closeDatabase(): void {
   if (db) {
     db.close();
   }
+}
+
+/** One message as the search for a session's open question reads it. */
+export interface QuestionHistoryRow {
+  sender: string;
+  timestamp: string;
+  is_from_me: number;
+  turn_id: string | null;
+  source_kind: string | null;
+  finalization_reason: string | null;
+  delivery_status: string | null;
+  delivery_updated_at: string | null;
+  /** 1 for the divider of `/clear`, `/fresh` or an automatic reset. */
+  is_reset: number;
+  /** Steps of an agent message's turn, only when they mention the tool. */
+  steps_json: string | null;
+}
+
+/**
+ * A chat's messages, newest first, at most `limit`. Read row by row: the
+ * caller stops at the message that settles the matter, usually the second or
+ * third, and neither older rows nor their steps are loaded.
+ */
+export function iterateQuestionHistory(
+  chatJid: string,
+  limit: number,
+): IterableIterator<QuestionHistoryRow> {
+  return prepareCached(
+    `SELECT m.sender, m.timestamp, m.is_from_me, m.turn_id, m.source_kind,
+            m.finalization_reason, m.delivery_status, m.delivery_updated_at,
+            (m.sender = '__system__'
+             AND (m.content = 'context_fresh_window'
+                  OR m.content GLOB 'context_reset*')) AS is_reset,
+            (SELECT t.steps_json FROM turn_traces t
+             WHERE m.is_from_me = 1
+               AND t.chat_jid = m.chat_jid AND t.turn_id = m.turn_id
+               AND instr(t.steps_json, 'AskUserQuestion') > 0) AS steps_json
+     FROM message_ingest_sequences seq
+     JOIN messages m ON m.chat_jid = seq.chat_jid AND m.id = seq.message_id
+     WHERE seq.chat_jid = ?
+     ORDER BY seq.sequence DESC
+     LIMIT ?`,
+  ).iterate(chatJid, limit) as IterableIterator<QuestionHistoryRow>;
 }

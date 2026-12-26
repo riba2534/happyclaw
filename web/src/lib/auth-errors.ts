@@ -1,7 +1,7 @@
 import { apiErrorBody, errorMessageOr } from '../utils/error';
 
 /**
- * What the password, two-factor and passkey routes mean by their error
+ * What the password, two-factor, passkey and pairing routes mean by their error
  * `code`s, in the user's words. The English `error` text is a fallback only.
  */
 const AUTH_ERROR_MESSAGES: Record<string, string> = {
@@ -20,6 +20,8 @@ const AUTH_ERROR_MESSAGES: Record<string, string> = {
     '通行密钥不能在 IP 地址下使用，请用 localhost 或域名访问本站。',
   PASSKEY_INSECURE: '通行密钥只能在 HTTPS 域名（或 localhost）下使用。',
   PASSKEY_NOT_ALLOWED: '当前地址未允许使用通行密钥，请联系管理员',
+  PAIR_ORIGIN_NOT_ALLOWED:
+    '当前地址不能用于配对。经反向代理访问时，请管理员把公网地址加入 CORS_ALLOWED_ORIGINS。',
 };
 
 /** The error code of a failed auth request, if it had one. */
@@ -28,7 +30,7 @@ export function authErrorCode(err: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
-/** A failed password, two-factor or passkey request, in the user's words. */
+/** A failed password, two-factor, passkey or pairing request, in the user's words. */
 export function authErrorMessage(err: unknown, fallback: string): string {
   const body = apiErrorBody(err);
   const code = authErrorCode(err);

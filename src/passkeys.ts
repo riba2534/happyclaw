@@ -73,6 +73,22 @@ function listedOrigins(): string[] {
     .filter((item) => item && item !== '*');
 }
 
+/**
+ * Whether a request's Origin names a page of this site: the same host as the
+ * request, localhost, or an address listed in CORS_ALLOWED_ORIGINS.
+ */
+export function isAllowedPageOrigin(
+  url: URL,
+  hostHeader: string | undefined,
+): boolean {
+  const allowLocalhost = process.env.CORS_ALLOW_LOCALHOST !== 'false';
+  return (
+    (!!hostHeader && url.host === hostHeader) ||
+    (url.hostname === 'localhost' && allowLocalhost) ||
+    listedOrigins().includes(url.origin)
+  );
+}
+
 /** The origin a ceremony on this request belongs to, or why there is none. */
 export function resolvePasskeyOrigin(
   originHeader: string | undefined,
@@ -95,15 +111,7 @@ export function resolvePasskeyOrigin(
   if (url.protocol !== 'https:' && !(localhost && url.protocol === 'http:')) {
     return { problem: 'insecure' };
   }
-  const sameOrigin = !!hostHeader && url.host === hostHeader;
-  const allowLocalhost = process.env.CORS_ALLOW_LOCALHOST !== 'false';
-  if (
-    !sameOrigin &&
-    !(localhost && allowLocalhost) &&
-    !listedOrigins().includes(origin)
-  ) {
-    return { problem: 'not_allowed' };
-  }
+  if (!isAllowedPageOrigin(url, hostHeader)) return { problem: 'not_allowed' };
   return { origin, rpId: url.hostname };
 }
 

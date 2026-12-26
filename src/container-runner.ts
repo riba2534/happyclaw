@@ -28,6 +28,7 @@ import {
   CONTAINER_MEMORY_LIMIT,
   CONTAINER_NO_PROXY,
   DATA_DIR,
+  MOUNT_ALLOWLIST_PATH,
   TIMEZONE,
   type ContainerProxyConfig,
 } from './config.js';
@@ -64,11 +65,13 @@ import {
 } from './agent-runner-build.js';
 import {
   AdditionalMountValidationError,
+  additionalMountVolumes,
+  assertMountTargetsNotLinked,
   loadMountAllowlist,
   parseContainerConfig,
-  validateAdditionalMounts,
+  validateOwnerAdditionalMounts,
+  type ValidatedAdditionalMount,
 } from './mount-security.js';
-import { canExecuteOnHost } from './host-execution-policy.js';
 import {
   buildContainerEnvLines,
   clearInheritedClaudeProviderEnv,
@@ -2392,21 +2395,6 @@ function prepareVolumeMounts(
   }
   const configuredAdditionalMounts =
     parsedContainerConfig.config?.additionalMounts;
-  if (configuredAdditionalMounts && configuredAdditionalMounts.length > 0) {
-    let currentOwner;
-    try {
-      currentOwner = group.created_by
-        ? getUserById(group.created_by)
-        : undefined;
-    } catch {
-      currentOwner = undefined;
-    }
-    if (!canExecuteOnHost(currentOwner)) {
-      throw new Error(
-        'Host directory mounts require a currently active administrator owner',
-      );
-    }
-  }
 
   const mounts: VolumeMount[] = [];
   let feishuCliBinding: FeishuCliRuntimeBinding | null = null;
@@ -2837,14 +2825,20 @@ function prepareVolumeMounts(
     readonly: false,
   });
 
-  // Additional mounts validated against external allowlist (tamper-proof from containers)
+  // Additional mounts validated against external allowlist (tamper-proof from containers).
+  // Checked last: from here to the docker spawn nothing yields, so the checked
+  // paths and the owner's rights have the least time to change.
   if (configuredAdditionalMounts && configuredAdditionalMounts.length > 0) {
-    const validatedMounts = validateAdditionalMounts(
+    const owner = ownerId ? getUserById(ownerId) : undefined;
+    const validated = validateOwnerAdditionalMounts(
       configuredAdditionalMounts,
-      group.name,
-      group.is_home === true,
+      group,
+      owner,
     );
-    mounts.push(...withHostNfsSources(validatedMounts));
+    if (owner?.role !== 'admin') {
+      assertMountTargetsNotLinked(extraDir, validated);
+    }
+    mounts.push(...withHostNfsSources(additionalMountVolumes(validated)));
   }
 
   return {
@@ -2929,12 +2923,12 @@ export async function ensureGroupStorageVolumes(
   const configured = parseContainerConfig(group.containerConfig).config
     ?.additionalMounts;
   if (!configured?.some(isStorageSourceMount)) return names;
-  let validated: VolumeMount[];
+  let validated: ValidatedAdditionalMount[];
   try {
-    validated = validateAdditionalMounts(
+    validated = validateOwnerAdditionalMounts(
       configured,
-      group.name,
-      group.is_home === true,
+      group,
+      group.created_by ? getUserById(group.created_by) : undefined,
     );
   } catch {
     return names;
@@ -4455,7 +4449,7 @@ export async function runHostAgent(
 
       if (!allowed) {
         return hostModeSetupError(
-          `工作目录 ${allowlistTarget} 不在允许的根目录下，请检查 mount-allowlist.json`,
+          `工作目录 ${allowlistTarget} 不在允许的根目录下，请检查 ${MOUNT_ALLOWLIST_PATH}`,
         );
       }
     }

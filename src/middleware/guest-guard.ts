@@ -14,14 +14,10 @@
 import type { Context, Next } from 'hono';
 
 import { isSessionExpired } from '../auth.js';
-import {
-  SESSION_COOKIE_NAME_PLAIN,
-  SESSION_COOKIE_NAME_SECURE,
-} from '../config.js';
 import { GUEST_READ_ONLY_ERROR } from '../guest-access.js';
 import { getGuestAccountState } from '../guest-accounts.js';
 import { getCachedSessionWithUser } from '../web-context.js';
-import { getAllCookieValues, tryVerifyAny } from './auth.js';
+import { verifySessionFromHeaders } from './auth.js';
 
 type Method = 'GET' | 'POST' | 'PUT' | 'DELETE';
 
@@ -53,6 +49,11 @@ export const GUEST_ROUTE_ALLOWLIST: ReadonlyArray<{
     method: 'POST',
     pattern: /^\/api\/auth\/passkey\/login(\/options)?$/,
     note: 'log in again (passkey)',
+  },
+  {
+    method: 'POST',
+    pattern: /^\/api\/auth\/pair-codes\/redeem$/,
+    note: 'log in again (pairing code)',
   },
   {
     method: 'GET',
@@ -112,6 +113,11 @@ export const GUEST_ROUTE_ALLOWLIST: ReadonlyArray<{
     note: 'stored turn trace',
   },
   { method: 'GET', pattern: /^\/api\/follow-ups$/, note: 'visible queue' },
+  {
+    method: 'GET',
+    pattern: /^\/api\/inbox\/pending-questions$/,
+    note: 'pending questions of granted workspaces',
+  },
   { method: 'GET', pattern: /^\/api\/workspaces\/?$/, note: 'workspaces' },
   {
     method: 'GET',
@@ -191,21 +197,18 @@ export function isGuestRouteAllowed(method: string, path: string): boolean {
   );
 }
 
-/** Session behind the request's cookie, or null when there is none. */
-function resolveCookieSession(cookieHeader: string | undefined) {
-  for (const name of [SESSION_COOKIE_NAME_SECURE, SESSION_COOKIE_NAME_PLAIN]) {
-    const values = getAllCookieValues(cookieHeader, name);
-    if (values.length === 0) continue;
-    const verified = tryVerifyAny(values);
-    if (!verified) continue;
-    const session = getCachedSessionWithUser(verified.token);
-    if (session && !isSessionExpired(session.expires_at)) return session;
-  }
-  return null;
+/** The live session a request acts as (Bearer or cookie), or null. */
+function resolveRequestSession(c: Context) {
+  const verified = verifySessionFromHeaders(
+    c.req.header('cookie'),
+    c.req.header('authorization'),
+  );
+  const session = verified && getCachedSessionWithUser(verified.token);
+  return session && !isSessionExpired(session.expires_at) ? session : null;
 }
 
 export const guestGuardMiddleware = async (c: Context, next: Next) => {
-  const session = resolveCookieSession(c.req.header('cookie'));
+  const session = resolveRequestSession(c);
   if (!session || session.role !== 'guest') return next();
   const denial = guestRequestDenial(session.user_id, c.req.method, c.req.path);
   if (denial) return c.json({ error: denial }, 403);

@@ -23,11 +23,22 @@ import {
   RegisterSchema,
   ProfileUpdateSchema,
   ChangePasswordSchema,
+  PairCodeCreateSchema,
+  PairCodeRedeemSchema,
   TwoFactorCodeSchema,
   TwoFactorDisableSchema,
   TwoFactorEnableSchema,
 } from '../schemas.js';
 import { isTotpEnabled } from '../auth-factor-store.js';
+import {
+  dropPairingCodeForUser,
+  issuePairingCode,
+  PAIR_CODE_TTL_MS,
+  pairingBinding,
+  redeemPairingCode,
+  resolvePairingOrigin,
+  takeUnknownCodeAuditSlot,
+} from '../auth-pair-codes.js';
 import {
   confirmTotpEnrolment,
   createMfaChallenge,
@@ -68,6 +79,7 @@ import {
   verifyPassword,
   hashPassword,
   generateSessionToken,
+  signSessionToken,
   sessionCookieHeaders,
   clearedSessionCookieHeaders,
   sessionExpiresAt,
@@ -85,6 +97,7 @@ import {
 } from '../password-hash-busy.js';
 import type { AuthUser, User, UserPublic } from '../types.js';
 import { logger } from '../logger.js';
+import { GUEST_READ_ONLY_ERROR } from '../guest-access.js';
 import { getGuestAccountState } from '../guest-accounts.js';
 import {
   invalidateSessionCache,
@@ -153,6 +166,74 @@ function tooManyAttemptsResponse(
       retry_after_seconds: retryAfterSeconds,
     },
     429,
+  );
+}
+
+const NATIVE_CLIENT_VALUES = new Set(['native', 'ios', 'macos', 'android']);
+
+/**
+ * Whether a browser sent the request, by headers a page's script can neither
+ * set nor remove. Safari before 16.4, and every browser on a plain HTTP
+ * address, leave Sec-Fetch-Site out but still name the Origin of every POST
+ * and PUT. (Not Sec-Fetch-Mode: Node's fetch sends it.)
+ */
+function isBrowserRequest(c: Context<{ Variables: Variables }>): boolean {
+  return !!(c.req.header('sec-fetch-site') || c.req.header('origin'));
+}
+
+/**
+ * Native clients (iOS / macOS / Android) opt in to receiving the HMAC-signed
+ * session token in the JSON response body so they can persist it in Keychain
+ * and authenticate HTTP + WebSocket requests with `Authorization: Bearer`; a
+ * request that already did so needs no opt-in. A browser never gets it, even
+ * when a page's script asks: its session stays in HttpOnly cookies.
+ */
+function wantsNativeSessionToken(
+  c: Context<{ Variables: Variables }>,
+): boolean {
+  if (isBrowserRequest(c)) return false;
+  if (c.get('sessionSource') === 'bearer') return true;
+  const client = c.req.header('x-happyclaw-client')?.trim().toLowerCase();
+  return !!client && NATIVE_CLIENT_VALUES.has(client);
+}
+
+function sessionTokenField(
+  c: Context<{ Variables: Variables }>,
+  token: string,
+): { session_token?: string } {
+  return wantsNativeSessionToken(c)
+    ? { session_token: signSessionToken(token) }
+    : {};
+}
+
+/**
+ * The answer to a user changing their own password: every session ended, so
+ * it hands over the one that replaces this request's. A Bearer request gets
+ * it in the body only; cookies it may also carry can be another user's and
+ * are left alone.
+ */
+export function replacedSessionResponse(
+  c: Context<{ Variables: Variables }>,
+  user: User,
+  token: string,
+): Response {
+  const headers = {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'private, no-store',
+  };
+  return new Response(
+    JSON.stringify({
+      success: true,
+      user: toUserPublic(user),
+      ...sessionTokenField(c, token),
+    }),
+    {
+      status: 200,
+      headers:
+        c.get('sessionSource') === 'bearer'
+          ? headers
+          : sessionCookieHeaders(c, token, headers),
+    },
   );
 }
 
@@ -331,11 +412,13 @@ authRoutes.post('/setup', authJsonBodyLimit, async (c) => {
       success: true,
       user: toUserPublic(newUser),
       setupStatus: buildSetupStatus(),
+      ...sessionTokenField(c, token),
     }),
     {
       status: 201,
       headers: sessionCookieHeaders(c, token, {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store',
       }),
     },
   );
@@ -507,16 +590,14 @@ authRoutes.post('/login/2fa', authJsonBodyLimit, async (c) => {
   });
 });
 
-/** Create the session of a completed login and answer with the user. */
-export function issueLoginSession(
-  c: Context<{ Variables: Variables }>,
+/** Create the session of a completed login; returns it with the user. */
+function startLoginSession(
   user: User,
   username: string,
   ip: string,
   ua: string | null,
   details?: Record<string, unknown>,
-): Response {
-  // Success — create session
+): { token: string; user: User } {
   const token = generateSessionToken();
   const now = new Date().toISOString();
   createUserSession({
@@ -552,7 +633,25 @@ export function issueLoginSession(
     user_agent: ua,
     ...(details ? { details } : {}),
   });
-  const updatedUser = getUserById(user.id) ?? user;
+  return { token, user: getUserById(user.id) ?? user };
+}
+
+/** Create the session of a completed login and answer with the user. */
+export function issueLoginSession(
+  c: Context<{ Variables: Variables }>,
+  user: User,
+  username: string,
+  ip: string,
+  ua: string | null,
+  details?: Record<string, unknown>,
+): Response {
+  const { token, user: updatedUser } = startLoginSession(
+    user,
+    username,
+    ip,
+    ua,
+    details,
+  );
   const setupStatus =
     updatedUser.role === 'admin' ? buildSetupStatus() : undefined;
 
@@ -561,11 +660,13 @@ export function issueLoginSession(
       success: true,
       user: toUserPublic(updatedUser),
       setupStatus,
+      ...sessionTokenField(c, token),
     }),
     {
       status: 200,
       headers: sessionCookieHeaders(c, token, {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store',
       }),
     },
   );
@@ -767,11 +868,16 @@ authRoutes.post('/register', authJsonBodyLimit, async (c) => {
 
   const newUser = getUserById(userId)!;
   return new Response(
-    JSON.stringify({ success: true, user: toUserPublic(newUser) }),
+    JSON.stringify({
+      success: true,
+      user: toUserPublic(newUser),
+      ...sessionTokenField(c, token),
+    }),
     {
       status: 201,
       headers: sessionCookieHeaders(c, token, {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store',
       }),
     },
   );
@@ -781,22 +887,29 @@ authRoutes.post('/logout', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
   // A browser that moved between HTTP and HTTPS can still send a live session
   // under the other cookie name. Expiring the cookies alone would leave that
-  // session valid server-side, so end every signed session this browser
+  // session valid server-side, so end every signed session this client
   // presents for the same user. Sessions on other devices are untouched.
   const sessionIds = new Set<string>([c.get('sessionId')]);
-  for (const token of getVerifiedSessionTokens(c.req.header('cookie'))) {
+  for (const token of getVerifiedSessionTokens(
+    c.req.header('cookie'),
+    c.req.header('authorization'),
+  )) {
     if (getSessionWithUser(token)?.user_id === user.id) sessionIds.add(token);
   }
   for (const sessionId of sessionIds) {
     deleteUserSession(sessionId);
     invalidateSessionCache(sessionId);
   }
+  // Also one minted in another session of theirs.
+  dropPairingCodeForUser(user.id);
   logAuthEvent({
     event_type: 'logout',
     username: user.username,
     ip_address: getClientIp(c),
   });
 
+  // Cookies next to a Bearer token can be another user's: leave them.
+  if (c.get('sessionSource') === 'bearer') return c.json({ success: true });
   return new Response(JSON.stringify({ success: true }), {
     status: 200,
     headers: clearedSessionCookieHeaders({
@@ -971,16 +1084,7 @@ authRoutes.put('/password', authMiddleware, async (c) => {
     details: { cleared_force_change: true, sessions_revoked: true },
   });
 
-  const updated = getUserById(user.id)!;
-  return new Response(
-    JSON.stringify({ success: true, user: toUserPublic(updated) }),
-    {
-      status: 200,
-      headers: sessionCookieHeaders(c, newToken, {
-        'Content-Type': 'application/json',
-      }),
-    },
-  );
+  return replacedSessionResponse(c, getUserById(user.id)!, newToken);
 });
 
 // --- Re-authentication of a signed-in user ---
@@ -1166,6 +1270,9 @@ authRoutes.post('/2fa/enable', authMiddleware, authJsonBodyLimit, async (c) => {
   if (!codes) return c.json(MFA_INVALID, 400);
   settleLoginAttempt(attempt.username, attempt.ip, 'verified');
   const sessionsRevoked = revokeOtherSessions(user.id, c.get('sessionId'));
+  // Dropped here, not only outdated: turning two-factor off again would bring
+  // back the credentials a code from before was minted under.
+  dropPairingCodeForUser(user.id);
   logAuthEvent({
     event_type: 'mfa_enabled',
     username: user.username,
@@ -1412,6 +1519,118 @@ authRoutes.get('/avatars/:filename', async (c) => {
       'Content-Type': contentType,
       'Cache-Control': 'public, max-age=31536000, immutable',
     },
+  });
+});
+
+// --- QR pairing of native clients ---
+
+const PAIR_CODE_INVALID = {
+  error: '配对码无效或已过期，请在网页端重新生成二维码',
+  code: 'PAIR_CODE_INVALID',
+};
+
+/**
+ * Mint a pairing code. Whoever redeems it gets a session of their own, so
+ * minting takes what adding a passkey takes: a stolen session alone must not
+ * be able to turn itself into one that outlives it.
+ */
+authRoutes.post('/pair-codes', authMiddleware, authJsonBodyLimit, async (c) => {
+  const user = c.get('user') as AuthUser;
+  // Not on the guest allowlist either.
+  if (user.role === 'guest') {
+    return c.json({ error: GUEST_READ_ONLY_ERROR }, 403);
+  }
+  const origin = resolvePairingOrigin(
+    c.req.header('origin'),
+    c.req.header('host'),
+  );
+  if (!origin) {
+    return c.json(
+      {
+        error:
+          'This address is not allowed for pairing; add it to CORS_ALLOWED_ORIGINS',
+        code: 'PAIR_ORIGIN_NOT_ALLOWED',
+      },
+      400,
+    );
+  }
+  const validation = PairCodeCreateSchema.safeParse(
+    await c.req.json().catch(() => ({})),
+  );
+  if (!validation.success) return c.json(INVALID_REQUEST, 400);
+  const { password, code, base_path: basePath = '' } = validation.data;
+  const fullUser = getUserById(user.id);
+  if (!fullUser) return c.json({ error: 'User not found' }, 404);
+  // Taken before the awaited check: a password or two-factor change or a
+  // logout that lands during it leaves the new code already void.
+  const binding = pairingBinding(fullUser, c.get('sessionId'));
+  const denied = await reauthenticate(c, user, password, code);
+  if (denied) return denied;
+
+  const issued = await issuePairingCode(binding, `${origin}${basePath}`);
+  logAuthEvent({
+    event_type: 'pair_code_issued',
+    username: user.username,
+    ip_address: getClientIp(c),
+    user_agent: c.req.header('user-agent') || null,
+  });
+  c.header('Cache-Control', 'private, no-store');
+  return c.json({
+    code: issued.code,
+    pair_url: issued.pairUrl,
+    qr_data_url: issued.qrDataUrl,
+    expires_at: issued.expiresAt,
+    ttl_seconds: PAIR_CODE_TTL_MS / 1000,
+  });
+});
+
+/**
+ * Exchange a pairing code for a session (public). Every refusal reads the
+ * same, so nothing tells whether a code existed; the audit log has the
+ * reason. Attempts are not limited: 192 random bits cannot be guessed, and a
+ * limit would let bad requests lock out a good code.
+ */
+authRoutes.post('/pair-codes/redeem', authJsonBodyLimit, async (c) => {
+  const validation = PairCodeRedeemSchema.safeParse(
+    await c.req.json().catch(() => ({})),
+  );
+  const ip = getClientIp(c);
+  const deviceName = validation.data?.device_name || undefined;
+  const userAgent = c.req.header('user-agent') || null;
+  const ua = deviceName
+    ? `${deviceName}${userAgent ? ` (${userAgent})` : ''}`
+    : userAgent;
+  // The token goes out in the body, so a browser gets none here either.
+  const redeemed =
+    validation.success && !isBrowserRequest(c)
+      ? redeemPairingCode(validation.data.code)
+      : ({ problem: 'malformed' } as const);
+  if ('problem' in redeemed) {
+    // A code that did exist is always worth a row.
+    if ('username' in redeemed || takeUnknownCodeAuditSlot()) {
+      logAuthEvent({
+        event_type: 'login_failed',
+        username: ('username' in redeemed && redeemed.username) || '',
+        ip_address: ip,
+        user_agent: ua,
+        details: { method: 'qr_pair_code', reason: redeemed.problem },
+      });
+    }
+    return c.json(PAIR_CODE_INVALID, 400);
+  }
+  const { user } = redeemed;
+  const { token, user: updated } = startLoginSession(
+    user,
+    user.username,
+    ip,
+    ua,
+    { method: 'qr_pair_code', device_name: deviceName },
+  );
+  c.header('Cache-Control', 'private, no-store');
+  return c.json({
+    success: true,
+    session_token: signSessionToken(token),
+    user: toUserPublic(updated),
   });
 });
 

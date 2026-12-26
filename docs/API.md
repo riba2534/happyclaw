@@ -6,7 +6,8 @@
 ## 约定
 
 - API 默认前缀为 `/api`，WebSocket 为 `/ws`。
-- 除明确标记 Public 的接口外，均需要有效的 HappyClaw Cookie Session。
+- 除明确标记 Public 的接口外，均需要有效的 HappyClaw 会话：Cookie，或原生客户端的
+  `Authorization: Bearer`（见「认证」末尾）。
 - 资源接口还会执行 owner、角色、Permission、Host 执行权限等检查，见
   [ACL 权限矩阵](ACL-MATRIX.md)。
 - 其他用户的资源通常以 `404` 返回，避免泄漏资源是否存在。
@@ -20,6 +21,7 @@
 | `/api/groups`                      | `src/routes/groups.ts`           | 工作区兼容模型、消息和环境    |
 | `/api/groups`                      | `src/routes/files.ts`            | 工作区文件                    |
 | `/api/groups`                      | `src/routes/agents.ts`           | Runtime Session 与渠道绑定    |
+| `/api/inbox`                       | `src/routes/inbox.ts`            | 跨工作区的待处理事项          |
 | `/api/groups`                      | `src/routes/turn-traces.ts`      | 回合的思考摘要与执行轨迹      |
 | `/api/groups`                      | `src/routes/workspace-config.ts` | 项目 Skills/MCP               |
 | `/api/groups`                      | `src/routes/git-review.ts`       | 代码改动与会话 worktree       |
@@ -130,6 +132,29 @@ unavailable_reason, two_factor_enabled }`，`unavailable_reason` 说明当前页
 都不删除通行密钥，撤销用 `DELETE /api/admin/users/:id/passkeys`；删除用户时一并删除。访客没有
 通行密钥：管理接口返回 403，访客的凭据不能登录。
 
+扫码配对（`src/auth-pair-codes.ts`）让原生客户端不输密码登录：网页端生成二维码，客户端兑换成自己的
+会话。
+
+- `POST /api/auth/pair-codes`：`{ password, code?, base_path? }`，与添加通行密钥一样先核对当前密码，
+  开了二次验证还要验证码（可以是恢复码），失败计入登录限流（错误码见上文）。返回
+  `{ code, pair_url, qr_data_url, expires_at, ttl_seconds }`，`pair_url` 为
+  `happyclaw://pair?server=<地址>&code=<配对码>`；写审计 `pair_code_issued`。访客返回 403
+- `POST /api/auth/pair-codes/redeem`（Public）：`{ code, device_name? }`，返回
+  `{ success, session_token, user }`，不设置 Cookie；写审计 `login_success`
+  （`details.method` 为 `qr_pair_code`）
+
+配对码 192 位随机，120 秒过期，只能用一次，每个用户同时只有一个（新的顶掉旧的），内存里只存摘要。
+它绑定生成时的密码、二次验证设置和生成它的会话：之后改了密码（本人、管理员或 `reset:admin`）、开启、
+关闭或重置二次验证、退出登录（任一设备）、生成它的会话被撤销、账号停用（即使再启用）或删除，都立即
+作废。兑换失败不分原因，一律返回 400 `PAIR_CODE_INVALID`，原因只写进审计；浏览器发出的兑换请求
+（判断同下文的 `session_token`）也这样拒绝，且不消耗配对码。兑换不限次数：192 位随机码猜不中，而限流
+会让别人的坏请求挡住有效的码；只限制审计，不存在的码每小时最多记 20 条（全站合计）。二维码显示在页面
+上，能在页面里执行脚本的人（XSS）在有效期内也能读到它。
+
+二维码里的地址取请求的 `Origin` 头，只在它与 `Host` 同源、是 localhost（`CORS_ALLOW_LOCALHOST=false`
+时除外）或列在 `CORS_ALLOWED_ORIGINS`（`*` 不算）时接受，否则返回 400 `PAIR_ORIGIN_NOT_ALLOWED`；
+`X-Forwarded-Host` 不参与。HTTP 和 IP 地址可以用。站点部署在子路径下时由 `base_path` 补上路径。
+
 `POST /api/auth/login` 的失败次数按三个桶计数，任一超限返回 429（与 `/login/2fa` 及上面的复核
 接口同形：`{ error, code: "TOO_MANY_ATTEMPTS", retry_after_seconds }`，带 `Retry-After` 头）：用户名+IP
 （`maxLoginAttempts`/`loginLockoutMinutes`）、用户名（4 倍/1 小时）、客户端 IP
@@ -144,8 +169,22 @@ unavailable_reason, two_factor_enabled }`，`unavailable_reason` 说明当前页
 
 会话 Cookie 在 HTTPS 下名为 `__Host-happyclaw_session`，HTTP 下名为
 `happyclaw_session`；每次下发会话都会同时让另一个名称过期。`POST /api/auth/logout`
-让两个名称都过期，并删除该请求在两个名称下携带、且属于同一用户的全部会话；
-其他设备的会话不受影响。
+让两个名称都过期，并删除该请求在两个名称下及 `Authorization: Bearer` 中携带、且属于
+同一用户的全部会话；其他设备的会话不受影响。以 Bearer 认证的退出不改动 Cookie。
+
+原生客户端（iOS / macOS / Android）在调用 `/api/auth/setup`、`/api/auth/login`、
+`/api/auth/login/2fa` 或 `/api/auth/register` 时携带请求头
+`X-HappyClaw-Client: ios`（也接受 `native`、`macos`、`android`），响应体将附带
+HMAC 签名的 `session_token`（响应带 `Cache-Control: private, no-store`）。浏览器发出的请求
+一律不返回它，会话只在 HttpOnly Cookie 里：带 `Sec-Fetch-Site` 或 `Origin` 就视为浏览器，原生
+客户端不要带这两个头。`/api/auth/passkey/login` 本身要求 `Origin`，所以从不返回 `session_token`。
+
+后续 HTTP 请求和 `/ws` 握手可使用 `Authorization: Bearer <session_token>` 认证；Bearer 方式只
+接受有效签名的 token，不接受未签名的历史 token。请求同时带 Bearer 和 Cookie 时，Bearer 签名有效
+就只用 Bearer（会话已结束时返回 401，不改用 Cookie），否则（包括重复的 `Authorization` 头）用 Cookie；HTTP、`/ws` 和访客 Guard
+用同一个判断。会话过期、吊销、停用账号、强制改密和登录限流与 Cookie 会话相同。以 Bearer 认证的
+改密码（`PUT /api/auth/password`，以及管理员用 `PATCH /api/admin/users/:id` 改自己的密码）在响应体
+返回替换后的 `session_token`，旧 token 随即失效，且不设置 Cookie。
 
 ## 访客账号
 
@@ -574,12 +613,91 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
 
 `host_path` 是 HappyClaw/Docker 守护进程所在服务器上的绝对目录，不是浏览器
 所在设备的目录；`container_path` 是 `/workspace/extra/` 下的相对路径。来源目录
-必须通过 `config/mount-allowlist.json`，目标不能重复、嵌套、穿越或覆盖运行时
-保留目录。普通用户、停用管理员和 host 模式请求都会被拒绝。权限、allowlist、
+必须通过挂载白名单（allowlist，默认 `config/mount-allowlist.json`），目标不能重复、
+嵌套、穿越或覆盖运行时保留目录。普通用户、停用管理员和 host 模式请求都会被拒绝。权限、allowlist、
 真实路径与目录类型会在每次容器启动前重新校验，因此管理员被降权、目录被删除、
 符号链接被替换或策略收紧后，旧配置不会继续生效。管理界面使用
 `GET /api/browse/directories?purpose=mount` 浏览服务器目录；未配置有效 allowlist
 时该入口 fail-closed。
+
+环境变量 `MOUNT_ALLOWLIST_PATH` 把 allowlist 换到别的位置，例如仓库外的
+`/etc/happyclaw/mount-allowlist.json`，本机的授权就不会混进 Git 工作树。改动后重启服务生效。
+
+- 只接受绝对路径。相对路径会在启动时告警并忽略，仍用默认文件：相对哪个目录并不明确，
+  猜错就等于换了一份授权。
+- 指向的文件不存在或无法解析时，宿主机目录一律不能挂，不会退回默认文件。管理员的
+  `custom_cwd` 和 `init_source_path` 则相反：没有可用的 allowlist 就不限制根目录。
+- 文件不能放在任何成员可写的授权根里，否则成员可以给自己授权。
+- `make backup` 只备份 `data/`，不含默认位置的 `config/mount-allowlist.json`，也不含
+  `data/` 以外的自定义位置，需要单独备份；放在 `data/config/` 下则会一起备份。
+
+普通成员的工作区默认不能挂宿主机目录。allowlist 的根目录列出成员的用户 ID
+（`allowedUserIds`）后，该成员拥有的容器工作区可以挂这个根：
+
+```json
+{
+  "allowedRoots": [
+    {
+      "path": "/srv/nas/members/alice",
+      "allowReadWrite": true,
+      "allowedUserIds": ["<alice 的用户 ID>"]
+    }
+  ],
+  "blockedPatterns": [],
+  "nonMainReadOnly": false
+}
+```
+
+成员工作区比管理员工作区多这些限制，任何一项不满足，整次启动失败：
+
+- 只能挂根本身，不能挂根下的子目录。成员能在一个容器里把子目录换成符号链接，另一个容器
+  启动时 Docker 就会挂到链接指向的任意目录；要分开授权就给每个目录单独写一个根。
+- 根必须按真实路径填写：`path` 自身或上级是符号链接时，成员挂不上（管理员不受影响）。
+- 根的上级目录对成员不可写，这一条由管理员保证：成员经 SMB、SSH 等途径能改上级目录时，
+  可以在校验之后把根换掉。服务只能检查 allowlist 里的部分：根的上级是另一个可读写、且
+  列了成员的根时拒绝。
+- 挂载路径下还有别的根时，每个都要列出该成员；读写挂载还要求它们都是
+  `allowReadWrite: true`。同一目录写了多个条目时同样按最严的算。
+- `nonMainReadOnly: true` 时只能只读挂载，成员的 Home 也一样：只有所有者是管理员的
+  Home 才算主工作区。
+- 不能用存储源。
+- `container_path` 只能是单级目录名（`nas`，不能是 `a/nas`）。`/workspace/extra` 对成员可写，
+  Docker 会跟随那里的符号链接：成员把 `nas` 换成指向 `/app` 的链接，下次启动文件就会盖在
+  镜像自己的文件上。每次启动前该位置已是符号链接时拒绝启动，管理员换一个 `container_path`
+  或在服务器的 `data/extra/<folder>/` 下删掉链接后恢复。
+
+成员工作区的挂载由管理员设置，成员自己不能设置。管理员用
+`PATCH /api/groups/:jid` 整体替换某个容器工作区的额外挂载，自己的和别人的工作区都可以，
+空数组表示清空：
+
+```bash
+curl -X PATCH "$BASE/api/groups/web%3A<工作区 id>" \
+  -H 'Content-Type: application/json' -b "$ADMIN_COOKIE" \
+  -d '{"additional_mounts":[{"host_path":"/srv/nas/members/alice","container_path":"nas","readonly":false}]}'
+```
+
+- 字段格式与创建时相同，并且必须是请求里唯一的字段。工作区 JID 是成员自己
+  `GET /api/groups` 返回的键，用户 ID 见 `GET /api/admin/users`。
+- 按工作区所有者的规则校验，不按发请求的管理员。写入前后各停一次该工作区的全部 Runner，
+  排队的消息保留，会话上下文不变。
+- 成员提交这个字段返回 403（`HOST_MOUNT_ADMIN_REQUIRED`），别人的工作区返回 404；host
+  模式或非 `web:` 工作区返回 400（`HOST_MOUNT_CONTAINER_ONLY`）；校验不通过返回 400
+  （`INVALID_ADDITIONAL_MOUNTS`）或 409（`HOST_MOUNT_TARGET_CONFLICT`）；Runner 停不下来
+  返回 503，`persisted` 表示是否已写入，可以重试同一请求。
+
+授权在每次容器启动时按当前的 allowlist 和所有者重新校验，之后的启动按新身份判定：
+
+- 停用或删除成员立即生效：先写入并注销会话，再停掉其全部运行中的容器。停不下来返回 503，
+  `persisted: true`，账号已经停用或删除，这些工作区在容器停下之前不会再启动；重试同一请求会
+  再停一次。重新启用账号时如果还有没停下的容器，先停下它们再启用。停用时正在执行、
+  还没回答的输入作废；仍在排队的消息，以及容器名额已满时交回队列的输入不作废，停用期间不执行，
+  重新启用后在该会话下次空闲时执行。
+- 有效的管理员被降级、停用或删除时顺序相反：先停容器再写入，停不下来时账号可能没有改动，
+  看 `persisted`；已写入但没停干净时，重试同一请求或重新启用账号都会再停一次。
+- 只改 allowlist 不会停掉运行中的容器，要立即收回，就再用上面的接口清空该工作区的挂载。
+- 从 allowlist 删掉一个父根、改为授权它下面的子目录之前，先清空仍挂着父根的工作区，并确认
+  接口返回 200（容器已停）。还挂着父根的容器能把子目录换成符号链接，而删掉父根后服务已经
+  看不出子目录在它的可写范围内。
 
 位于宿主机 NFS 挂载之下的目录默认仍按普通绑定挂进容器。allowlist 的根目录设置
 `nfsDirectMount: true` 后，该根下位于 NFS 上的目录改由 Docker 直接挂同一个导出
@@ -683,7 +801,7 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
   `/api/config/storage-sources`），新建 Container 工作区时在挂载编辑器里选择。Web 添加的
   存储源存在 `data/config/storage-sources.json`，密码在 `data/config/secrets/`，都在
   `data/` 下，不进 Git 工作树、随 `make backup` 备份；服务从不改写
-  `config/mount-allowlist.json`。运行时把两份列表合并：allowlist 文件里的来源排在前面，
+  allowlist 文件。运行时把两份列表合并：allowlist 文件里的来源排在前面，
   同一个 `id` 以 allowlist 文件为准，Web 那份被忽略并记一条告警；下次经 Web 保存或
   删除任意存储源时，这份旧条目从 `storage-sources.json` 删除，连同它在
   `data/config/secrets/` 下的密码文件（allowlist 文件里的来源正用着这个文件时保留）。
@@ -842,11 +960,12 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 `null`），按「置顶的在前，再按最近活跃」排序（`shared/session-order.ts`）。
 
 - `GET /api/groups/:jid/sessions` 与 `GET /api/groups/:jid/agents` 接受可选的分页参数
-  `limit` 与 `offset`。两个都不传时与旧调用一样返回全部会话（Web 客户端就这样调用）；
+  `limit`、`offset` 与 `cursor`。都不传时与旧调用一样返回全部会话（Web 客户端就这样调用）；
   只传 `offset` 时返回从它开始的全部剩余项。`limit` 取 1–200 的整数，超出范围按边界
   夹紧，不是整数时按 `50`；`offset` 是非负整数，负数或不是整数时按 `0`。响应在原有的
   `sessions` / `agents` 数组之外多出 `total`（总条数）、`offset`、`limit`（没传时为
-  `null`）与 `hasMore`（`offset + 本页条数 < total`）。`/agents` 的分页包含排在会话之后的
+  `null`）与 `hasMore`（`offset + 本页条数 < total`）；带 `limit` 或 `cursor` 时再多一个
+  `nextCursor`（最后一页为 `null`）。`/agents` 的分页包含排在会话之后的
   `/sw` 任务行。服务端先排序再切片，最新消息摘要、绑定渠道与 worktree 状态只为当前页
   查询，自动化名称只在当前页有自动化会话时才查。
 - 分页按偏移量切片，而排序随活跃时间变化，两次翻页之间列表变了就可能错位：有会话变得
@@ -854,6 +973,12 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   移到前面的会话落在已经取过的页里，不会再出现；有会话被删除或取消置顶时，后面的行上移，
   下一页会跳过一行。客户端应按 `id` 去重合并，收到会话变化（例如 WebSocket 的
   `new_message`、`agent_status`）后从第一页重新翻；需要一次拿到完整列表时不传分页参数。
+- `cursor` 传上一页的 `nextCursor`，优先于 `offset`：它记的是上一页最后一行在排序里的位置，
+  本页从排在它后面的第一行开始，因此前面的行增减、移动，或那一行自己被删除，都不会让剩下的
+  行重复或被跳过（响应里的 `offset` 是本页实际的起点）。还没取到的会话若在翻页期间变得活跃，
+  会移到前面已经取过的部分，仍要靠会话变化事件补上。`cursor` 是不透明字符串，不是服务端
+  发出的返回 400 `{ "error": "Invalid cursor" }`。
+- `view=list` 省略每行的 `prompt` 与 `result_summary`，其余字段不变。
 
 - `PATCH /api/groups/:jid/sessions/:sessionId` 接受 `{ "pinned": true | false }`，返回
   `{ "success": true, "pinned_at": … }`；置顶按用户记录，访客不能置顶。
@@ -865,6 +990,13 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   绑定随会话删除，该话题下一条消息新建会话；绑定该会话的自动化暂停。有 worktree 时另走
   worktree 的 409 确认。
 - `GET /api/groups/:jid/agents` 的 spawn 行带 `spawned_from_jid`（发起它的会话地址）。
+
+首屏打包：`GET /api/groups?include_sessions=1` 在原有响应之外多返回
+`sessions_by_group[jid]`（按上面的共享排序，每行 `id`、`name`、`status`、`kind`、`created_at`、
+`last_active_at`、`pinned_at`、`source_kind`、`latest_message`）。再带 `sessions_limit=<n>`
+（取值规则同 `limit`）时每个工作区只带前 n 个会话，并返回
+`sessions_page_by_group[jid] = { total, limit, hasMore, nextCursor }`，后续页把 `nextCursor` 交给
+`GET /api/groups/:jid/sessions?cursor=`。不带 `include_sessions` 时响应不变。
 
 约束：
 
@@ -926,6 +1058,47 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 - 绑定管理 `PUT /api/config/user-im/bindings/:imJid` 用 `target_session_id` 选择会话；
   仅指定 `target_main_jid` 表示话题群的 Workspace 绑定（只接受原生话题群）。
 - 请求必须携带或解析出正确的 `channel_account_id`，不能跨机器人账号绑定。
+
+## 跨工作区收件箱
+
+- `GET /api/inbox/pending-questions`：当前用户能看到的全部会话里还没回答的
+  AskUserQuestion，按提问时间从新到旧：
+
+```json
+{
+  "questions": [
+    {
+      "chatJid": "web:ws#agent:s1",
+      "workspaceJid": "web:ws",
+      "sessionId": "s1",
+      "turnId": "turn-1",
+      "toolUseId": "toolu_…",
+      "questions": [
+        {
+          "question": "选哪个？",
+          "multiSelect": false,
+          "options": [{ "label": "A", "description": "说明或 null" }]
+        }
+      ],
+      "askedAt": "2026-12-12T08:00:00.000Z"
+    }
+  ]
+}
+```
+
+AskUserQuestion 没有单独的作答通道，人发来的下一条消息就是回答，所以每个会话最多列一个问题：最近
+一个提问的回合里最后一次提问，且满足下面全部条件。
+
+- 提问之后没有人发过消息。还在队列里等待的消息也算已回答；被撤回或从队列里取消的不算，问题
+  重新列出。宿主写进会话的输入不是回答：派出任务的回报（`work_item_input`）、自动化的提示词
+  （`automation_prompt`）和 `/sw` 的回显（`user_command`）。
+- 提问之后会话没有重置过（`/clear`、`/fresh`、自动重置）。
+- 提问的那一轮没有在答复完成前被停止。
+- 工作区当前允许在过程里看到提问（与 `turn-traces` 相同）：主动模式的工作区不发送提问的内容，
+  不列出。
+
+问题在提问的那一轮结束、回复入库之后才会列出；每个会话只往回找最近 20 个 Agent 回合、200 条消息。`toolUseId` 缺失时为
+`null`，`askedAt` 是提问的时间。访客只看到已授权的工作区，Host 工作区的规则同 `turn-traces`。
 
 ## Agent Profiles
 
@@ -1379,7 +1552,8 @@ minimalClientVersion?, availableInPlans?, serviceTiers }`（字段取自官方
 - `GET /api/config/storage-sources`、`POST|PUT|DELETE /api/config/storage-sources/:id`，
   仅 admin；列出合并后的全部存储源，写入只针对 `data/config/storage-sources.json`
   （POST 新建、PUT 替换），写入前用运行时同一个解析器校验合并后的整份列表，不通过时
-  文件不变。`config/mount-allowlist.json` 声明的来源 `origin` 为 `allowlist`，对它的
+  文件不变。allowlist 文件（默认 `config/mount-allowlist.json`，可用
+  `MOUNT_ALLOWLIST_PATH` 换位置）声明的来源 `origin` 为 `allowlist`，对它的
   POST/PUT/DELETE 返回 409（`code: STORAGE_SOURCE_READ_ONLY`），只能在服务器上改该文件；
   Web 添加的为 `web`。allowlist 文件无法解析时列表为空并带 `allowlistError`，写入返回
   409；`storage-sources.json` 无法解析时带 `managedError`。返回值还带 `hasPassword`、
@@ -1811,7 +1985,7 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 
 ## WebSocket
 
-`/ws` 在 Upgrade 时校验 Cookie Session 和 Origin。
+`/ws` 在 Upgrade 时校验 Origin 和会话（Cookie 或 Bearer，规则与 HTTP 相同）。
 
 客户端主要操作：
 
@@ -1849,3 +2023,57 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 - `docker_pull_complete`
 
 精确联合类型和字段以 `src/web.ts`、`src/types.ts` 与 `shared/stream-event.ts` 为准。
+
+### 断线恢复
+
+客户端在查询串里带 `resume=1`（或带 `afterSeq`）声明支持续传。没有声明的连接（包括本项目的 Web）
+与没有这项功能时完全一样：帧里没有 `seq`，没有 `ws_resume_ack`，不协商压缩，服务端也不为它
+缓冲任何东西。声明了的连接协商 `permessage-deflate`（1 KiB 以下的帧不压缩，两端都不保留上下文）。
+
+用户的第一个续传连接建立时，服务端给该用户开一条帧流：此后每一条发给该用户的广播都带
+单调递增的 `seq`，断线期间也照常编号和保留；同一用户的多个续传连接拿到同一个 `seq`。只有该
+用户真正会收到的帧才占号，客户端把跳号当作缺口处理。连接建立时直接发送的快照、`pong` 和终端帧
+不属于帧流，没有 `seq`。帧流有自己的 `streamId`；该用户没有续传连接超过约 5 分钟后帧流结束，
+下次连接换一条新流、`seq` 从 1 重新计数，服务重启也是如此。
+
+保留的上限：每个用户最近 4096 帧、5 分钟、4 MiB，全部用户合计 64 MiB（按字符串在内存里可能占用的
+大小计，每个 UTF-16 单元 2 字节），超出时丢掉最旧的帧；单帧超过 128 KiB 的只占号不保留。
+
+首次连接用 `/ws?resume=1`，重连用
+`/ws?resume=1&afterSeq=<最后处理的 seq>&streamId=<上次 ack 的 streamId>`。每个续传连接建立后都会
+收到恰好一条 `ws_resume_ack`，排在补发的帧之后：
+
+```json
+{
+  "type": "ws_resume_ack",
+  "streamId": "0d4c6c2e-6a51-4f0e-9a0b-7f5d8f2b9c11",
+  "afterSeq": 42,
+  "latestSeq": 45,
+  "replayed": 3,
+  "gap": false
+}
+```
+
+- `streamId`：当前帧流的标识，只做相等比较，客户端保存下来供下次连接带上；`seq` 只在它所属的
+  帧流里有意义，广播帧本身不带 `streamId`。
+- `afterSeq`：客户端带来的位置；没带时等于 `latestSeq`。
+- `latestSeq`：当前帧流里发给该用户的最大 `seq`，还没有帧时为 0。
+- `replayed`：在 ack 之前补发的帧数，这些帧与实时帧格式相同。
+- `gap`：为 `true` 时 `afterSeq` 之后有帧没能补上，客户端应经 REST 重新拉取，然后以
+  `latestSeq` 和 `streamId` 作为位置。服务端不会静默缺帧。
+
+`gap` 的判定：
+
+| 情形                                                            | 补发                         | `gap`   |
+| --------------------------------------------------------------- | ---------------------------- | ------- |
+| 没带 `afterSeq`                                                 | 不补发                       | `false` |
+| `streamId` 没带或与当前不同（服务重启、帧流已结束）             | 不补发                       | `true`  |
+| `afterSeq` 大于 `latestSeq`，或不是非负整数                     | 不补发，或补发仍保留的帧     | `true`  |
+| `afterSeq` 之后有帧因数量、时间、大小上限没有保留               | 补发仍保留的帧               | `true`  |
+| `afterSeq` 之后有帧按当前权限不能再给该用户看（见 ACL 矩阵 §7） | 补发其余的帧                 | `true`  |
+| `afterSeq` 之后有帧的内容已撤下（见下）                         | 补发其余的帧                 | `true`  |
+| 其余                                                            | 补发 `afterSeq` 之后的全部帧 | `false` |
+
+内容撤下之后不再补发：删除消息、`/clear`、`/fresh`、删除会话或工作区、重建工作区、撤回或取消输入（包括
+`/break` 取消的排队输入），以及改变工作区的回复模式或过程可见性时，服务端丢掉所有用户缓冲里这个
+工作区的帧。

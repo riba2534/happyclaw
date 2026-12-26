@@ -6,7 +6,7 @@ import {
   loginFactorSummary,
 } from '../auth-factor-store.js';
 import path from 'path';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import type { Variables } from '../web-context.js';
 import {
   authMiddleware,
@@ -22,6 +22,7 @@ import {
 import {
   checkCurrentPassword,
   isUsernameConflictError,
+  replacedSessionResponse,
   toUserPublic,
 } from './auth.js';
 import type {
@@ -66,7 +67,6 @@ import {
   hashPassword,
   generateInviteCode,
   generateSessionToken,
-  sessionCookieHeaders,
   sessionExpiresAt,
 } from '../auth.js';
 import {
@@ -79,7 +79,10 @@ import {
 import { getClientIp, escapeCsvField } from '../utils.js';
 import { DATA_DIR } from '../config.js';
 import {
+  ACCESS_REVOKED_SAFETY_SOURCE,
+  collectWorkspaceRuntimeJids,
   quiesceWorkspaceRunnersAroundCommit,
+  stopRuntimesAfterRevocation,
   WorkspaceRuntimeQuiesceError,
 } from '../agent-profile-runtime.js';
 import {
@@ -126,6 +129,40 @@ function getUserWorkspaceRuntimeTargets(userId: string) {
     .map(([jid, group]) => ({ folder: group.folder, primaryJid: jid }));
 }
 
+/**
+ * Stop a member's containers, or what an administrator without Host rights
+ * left running, after the account was disabled or deleted; they
+ * would otherwise keep their mounts until they exit. The account change is
+ * already committed, so a runtime that will not stop never keeps someone
+ * signed in. Returns the 503 to answer with, or null.
+ */
+async function stopDeactivatedAccount(
+  c: Context,
+  userId: string,
+  committed: '停用' | '删除',
+): Promise<Response | null> {
+  const deps = getWebDeps();
+  if (!deps) return null;
+  try {
+    await stopRuntimesAfterRevocation(
+      deps,
+      getUserWorkspaceRuntimeTargets(userId),
+      `Account ${userId} was disabled or deleted`,
+    );
+    return null;
+  } catch (err) {
+    if (!(err instanceof WorkspaceRuntimeQuiesceError)) throw err;
+    return c.json(
+      {
+        error: `账号已${committed}，但容器还没停下，可重试`,
+        persisted: true,
+        retryable: true,
+      },
+      503,
+    );
+  }
+}
+
 async function commitHostPrivilegeRevocation<T>(
   userId: string,
   reason: string,
@@ -144,21 +181,27 @@ async function commitHostPrivilegeRevocation<T>(
     await terminateScriptsForOwner(userId);
     let value: T;
     if (deps && targets.length > 0) {
-      value = (
-        await quiesceWorkspaceRunnersAroundCommit(
-          deps,
-          targets,
-          {
-            reason,
-            onPostCommitFailure: (runtimeJids) =>
-              deps.queue.blockGroupsForRuntimeSafety(
-                runtimeJids,
-                `${reason}: post-commit runtime cleanup failed`,
-              ),
-          },
-          commit,
-        )
-      ).value;
+      const result = await quiesceWorkspaceRunnersAroundCommit(
+        deps,
+        targets,
+        {
+          reason,
+          revokesAccess: true,
+          onPostCommitFailure: (runtimeJids) =>
+            deps.queue.blockGroupsForRuntimeSafety(
+              runtimeJids,
+              `${reason}: post-commit runtime cleanup failed`,
+              ACCESS_REVOKED_SAFETY_SOURCE,
+            ),
+        },
+        commit,
+      );
+      value = result.value;
+      // Left by an earlier attempt whose runtimes have now stopped.
+      deps.queue.unblockGroupsForRuntimeSafety(
+        result.runtimeJids,
+        ACCESS_REVOKED_SAFETY_SOURCE,
+      );
     } else {
       value = commit();
     }
@@ -813,6 +856,11 @@ adminRoutes.patch(
         let updateAlreadyCommitted = false;
         const revokesHostPrivilege =
           targetIsActiveAdmin && !targetRemainsActiveAdmin;
+        // Also when already inactive, so retrying after a 503 stops the rest.
+        const deactivatesMember =
+          target.role === 'member' &&
+          validation.data.status !== undefined &&
+          nextStatus !== 'active';
         const userRuntimeFolders = new Set(
           getUserWorkspaceRuntimeTargets(id).map((item) => item.folder),
         );
@@ -824,6 +872,46 @@ adminRoutes.patch(
           targetRemainsActiveAdmin &&
           isAdminHostOnlyEffective() &&
           (!targetIsActiveAdmin || hasPendingHostOnlyCleanup);
+        // The revocation gate still up means a runtime survived disabling or
+        // demoting the account: stop that before the account is usable again,
+        // and when an administrator's change is retried. Only the workspaces
+        // behind it; another source's gate says nothing about the account.
+        const deps = getWebDeps();
+        const leftoverTargets =
+          deps &&
+          !targetIsActiveAdmin &&
+          !deactivatesMember &&
+          (validation.data.status !== undefined ||
+            validation.data.role !== undefined)
+            ? getUserWorkspaceRuntimeTargets(id).filter((item) =>
+                collectWorkspaceRuntimeJids(deps, [item]).some((jid) =>
+                  deps.queue.isGroupRuntimeSafetyBlocked(
+                    jid,
+                    ACCESS_REVOKED_SAFETY_SOURCE,
+                  ),
+                ),
+              )
+            : [];
+        if (deps && leftoverTargets.length > 0) {
+          try {
+            await stopRuntimesAfterRevocation(
+              deps,
+              leftoverTargets,
+              `Account ${id} still had runtimes from before`,
+            );
+          } catch (err) {
+            if (!(err instanceof WorkspaceRuntimeQuiesceError)) throw err;
+            return c.json(
+              {
+                error: '之前没停下的容器还在运行，这次修改没有保存，可重试',
+                persisted: false,
+                retryable: true,
+              },
+              503,
+            );
+          }
+          if (refusedBySingleUserHost()) return singleUserHostRefusal(c);
+        }
         if (grantsHostOnlyAdminRuntime) {
           try {
             await commitActiveAdminHostOnlyGrant(
@@ -891,19 +979,19 @@ adminRoutes.patch(
         }
         if (!updateAlreadyCommitted) updateUserFields(id, updates);
         runPostCommitActions();
+        if (deactivatesMember) {
+          const failed = await stopDeactivatedAccount(
+            c,
+            id,
+            nextStatus === 'deleted' ? '删除' : '停用',
+          );
+          if (failed) return failed;
+        }
         const updated = getUserById(id)!;
 
         // When admin resets their own password, hand over the new session
         if (selfSession) {
-          return new Response(
-            JSON.stringify({ success: true, user: toUserPublic(updated) }),
-            {
-              status: 200,
-              headers: sessionCookieHeaders(c, selfSession.id, {
-                'Content-Type': 'application/json',
-              }),
-            },
-          );
+          return replacedSessionResponse(c, updated, selfSession.id);
         }
 
         return c.json({ success: true, user: toUserPublic(updated) });
@@ -943,8 +1031,10 @@ adminRoutes.delete(
     ) {
       return c.json({ error: 'Cannot delete the last active admin' }, 400);
     }
+    const losesHostPrivilege =
+      target.role === 'admin' && target.status === 'active';
     try {
-      if (target.role === 'admin' && target.status === 'active') {
+      if (losesHostPrivilege) {
         await commitHostPrivilegeRevocation(
           id,
           `Administrator ${id} was deleted`,
@@ -1008,6 +1098,11 @@ adminRoutes.delete(
       ip_address: getClientIp(c),
       details: { action: 'deleted' },
     });
+
+    if (target.role !== 'guest' && !losesHostPrivilege) {
+      const failed = await stopDeactivatedAccount(c, id, '删除');
+      if (failed) return failed;
+    }
 
     return c.json({ success: true });
   },

@@ -40,6 +40,8 @@ export interface WsClientInfo {
   userId: string;
   role: UserRole;
   presence?: WsClientPresence;
+  /** Connected with `/ws?resume=1`: gets numbered frames (see ws-resume-buffer). */
+  resumable?: boolean;
 }
 
 export interface WebDeps {
@@ -267,6 +269,8 @@ export interface WebDeps {
 export type Variables = {
   user: AuthUser;
   sessionId: string;
+  /** Which header authenticated the request. */
+  sessionSource: 'cookie' | 'bearer';
 };
 
 let deps: WebDeps | null = null;

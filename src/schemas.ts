@@ -852,6 +852,8 @@ export const GroupPatchSchema = z.object({
   interaction_mode: InteractionModeSchema.optional(),
   process_visibility: ProcessVisibilitySchema.optional(),
   work_mode: WorkModeSchema.optional(),
+  /** Administrators only, for any owner's container workspace; sent alone. */
+  additional_mounts: z.array(AdditionalMountCreateSchema).max(8).optional(),
 });
 
 export const LoginSchema = z.object({
@@ -994,6 +996,26 @@ export const TwoFactorEnableSchema = TwoFactorDisableSchema;
 export const PasskeyReauthSchema = z.object({
   password: z.string().min(1).max(256),
   code: SecondFactorCodeSchema.optional(),
+});
+
+/**
+ * Minting a pairing code: the same proof as adding a passkey. `base_path` is
+ * where the page is served from when the site lives under a sub-path.
+ */
+export const PairCodeCreateSchema = PasskeyReauthSchema.extend({
+  base_path: z
+    .string()
+    .max(256)
+    .regex(/^\/[\w.~/-]*$/)
+    .optional(),
+});
+
+export const PairCodeRedeemSchema = z.object({
+  code: z.string().trim().min(16).max(128),
+  device_name: z
+    .string()
+    .transform((name) => name.trim().slice(0, 80))
+    .nullish(),
 });
 
 export const ChangePasswordSchema = z.object({

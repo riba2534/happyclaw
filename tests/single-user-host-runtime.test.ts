@@ -103,8 +103,11 @@ describe('IM auto-registration', () => {
       isValidWorkspaceFolderName,
       parseContainerConfig: () => ({ config: undefined }),
       validateAdditionalMountsStrict: () => [],
-      setRegisteredGroup: (jid: string, group: Record<string, unknown>) =>
-        saved.push({ jid, group }),
+      setRegisteredGroup: (
+        jid: string,
+        group: Record<string, unknown>,
+        options?: Record<string, unknown>,
+      ) => saved.push({ jid, group, ...(options ? { options } : {}) }),
       assignWorkspaceRootDirIfNew: vi.fn(),
       ensureWorkspaceDirs: vi.fn(),
       resolveImGroupDefaults: () => ({ requireMention: false }),
@@ -129,6 +132,8 @@ describe('IM auto-registration', () => {
     expect(saved[0]).toMatchObject({
       jid: 'feishu:oc_chat',
       group: { folder: 'main', executionMode: 'host' },
+      // Registering is what may set or replace the container config.
+      options: { replaceContainerConfig: true },
     });
     expect(globals.ensureWorkspaceDirs).toHaveBeenCalledWith('main');
   });

@@ -1,4 +1,5 @@
 import type { StreamEvent, WorkflowRunSnapshot } from './stream-event.types.js';
+import type { WsResumeAck } from './ws-resume-buffer.js';
 
 /** A host directory, bound into the container (or mounted from its NFS export). */
 export interface HostDirectoryMount {
@@ -48,7 +49,8 @@ export type StorageSource = NfsStorageSource | CifsStorageSource;
 
 /**
  * Mount Allowlist - Security configuration for additional mounts
- * Stored at config/mount-allowlist.json in the project root.
+ * Stored at config/mount-allowlist.json in the project root, or at
+ * MOUNT_ALLOWLIST_PATH.
  */
 export interface MountAllowlist {
   // Directories that can be mounted into containers
@@ -71,6 +73,9 @@ export interface AllowedRoot {
   // Host directories under this root that sit on an NFS mount are mounted by
   // Docker straight from the export instead of bound (default false)
   nfsDirectMount?: boolean;
+  // Members (non-admin users) whose container workspaces may mount this root
+  // itself, not a directory below it. Administrators can mount any allowed root.
+  allowedUserIds?: string[];
 }
 
 export interface ContainerConfig {
@@ -848,7 +853,8 @@ export type AuthEventType =
   | 'mfa_recovery_codes_regenerated'
   | 'passkey_added'
   | 'passkey_removed'
-  | 'passkeys_revoked';
+  | 'passkeys_revoked'
+  | 'pair_code_issued';
 
 export interface AuthAuditLog {
   id: number;
@@ -1074,6 +1080,7 @@ export type WsMessageOut =
       finishedAt: string;
       reason: RunFinishReason;
     }
+  | WsResumeAck
   | {
       type: 'active_run_snapshot';
       runs: ActiveRunSnapshot[];

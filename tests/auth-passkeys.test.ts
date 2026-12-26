@@ -391,6 +391,26 @@ describe('passkeys', () => {
     expect(list.passkeys[0].last_used_at).not.toBeNull();
   });
 
+  test('a page script gets no token, even without Sec-Fetch-Site', async () => {
+    // As Safari 14 to 16.3 sends it: passkeys, but no Sec-Fetch headers.
+    const authenticator = new SoftAuthenticator('alice');
+    expect((await register(authenticator)).status).toBe(200);
+    const options = await loginOptions();
+    const res = await app.request('/api/auth/passkey/login', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-happyclaw-client': 'ios',
+        origin: ORIGIN,
+        host: HOST,
+      },
+      body: JSON.stringify({ response: authenticator.get(options) }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).not.toHaveProperty('session_token');
+    expect(res.headers.getSetCookie()).toHaveLength(2);
+  });
+
   test('a challenge is single use', async () => {
     const options = await loginOptions();
     const first = await request('/api/auth/passkey/login', {

@@ -5335,8 +5335,13 @@ configRoutes.put('/user-im/qq/paired-chats/:jid', authMiddleware, async (c) => {
     return c.json({ error: 'Name too long (max 256 chars)' }, 400);
   }
 
-  group.name = name;
-  setRegisteredGroup(jid, group);
+  // Reading the body yielded: rename the row as it is now.
+  const fresh = getRegisteredGroup(jid);
+  if (!fresh) return c.json({ error: 'Chat not found' }, 404);
+  if (fresh.created_by !== user.id) {
+    return c.json({ error: 'Not authorized to rename this chat' }, 403);
+  }
+  applyRegisteredGroupUpdate(jid, { ...fresh, name });
   updateChatName(jid, name);
   logger.info({ jid, name, userId: user.id }, 'QQ chat renamed');
   return c.json({ success: true });

@@ -618,7 +618,7 @@ import {
 } from './host-execution-policy.js';
 import {
   parseContainerConfig,
-  validateAdditionalMountsStrict,
+  validateOwnerAdditionalMounts,
 } from './mount-security.js';
 import {
   agentIdOfJid,
@@ -7373,18 +7373,10 @@ function registerGroup(jid: string, group: RegisteredGroup): void {
         'registerGroup: additional mounts require container execution mode',
       );
     }
-    const currentOwner = group.created_by
-      ? getUserById(group.created_by)
-      : undefined;
-    if (!canExecuteOnHost(currentOwner)) {
-      throw new Error(
-        'registerGroup: host directory mounts require a currently active administrator owner',
-      );
-    }
-    const validated = validateAdditionalMountsStrict(
+    const validated = validateOwnerAdditionalMounts(
       additionalMounts,
-      group.name,
-      group.is_home === true,
+      group,
+      group.created_by ? getUserById(group.created_by) : undefined,
     );
     group = {
       ...group,
@@ -7399,7 +7391,7 @@ function registerGroup(jid: string, group: RegisteredGroup): void {
   }
 
   registeredGroups[jid] = group;
-  setRegisteredGroup(jid, group);
+  setRegisteredGroup(jid, group, { replaceContainerConfig: true });
 
   // A new Host workspace without a custom directory lives in the workspace
   // root; everything else (Container workspaces, IM chat rows sharing a

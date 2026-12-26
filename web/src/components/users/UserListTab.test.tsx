@@ -26,7 +26,8 @@ const mocks = vi.hoisted(() => ({
   },
   confirmDialog: vi.fn(async () => true),
 }));
-vi.mock('../../stores/users', () => ({
+vi.mock('../../stores/users', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../stores/users')>()),
   useUsersStore: (select?: (store: typeof mocks.store) => unknown) =>
     select ? select(mocks.store) : mocks.store,
 }));
@@ -130,6 +131,92 @@ describe('UserListTab login factors', () => {
     expect(mocks.store.revokeUserPasskeys).toHaveBeenCalledWith('bob');
     expect(setNotice).toHaveBeenCalledWith('已撤销 bob 的通行密钥');
   });
+});
+
+describe('an account change that fails', () => {
+  test.each([
+    ['禁用', 503, true],
+    ['禁用', 408, true],
+    ['禁用', 400, false],
+    ['删除', 503, true],
+    ['删除', 403, false],
+  ])('%s answering %i reloads the list: %s', async (label, status, reloads) => {
+    const failure = { status, message: '账号已停用，但容器还没停下，可重试' };
+    mocks.store.updateUser.mockRejectedValueOnce(failure);
+    mocks.store.deleteUser.mockRejectedValueOnce(failure);
+    mocks.store.fetchUsers.mockClear();
+    setError.mockClear();
+    await openMenu('Bob 的操作');
+    const item = [
+      ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+    ].find((element) => element.textContent === label)!;
+    await act(async () => item.click());
+    expect(setError).toHaveBeenCalledWith(failure.message);
+    expect(mocks.store.fetchUsers).toHaveBeenCalledTimes(reloads ? 1 : 0);
+    mocks.store.updateUser.mockReset();
+    mocks.store.deleteUser.mockReset();
+  });
+});
+
+describe('retrying after a runtime did not stop', () => {
+  const menuItem = (label: string) =>
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (element) => element.textContent === label,
+    );
+
+  test('a disabled user whose stop failed can be disabled again', async () => {
+    mocks.store.updateUser.mockRejectedValueOnce({ status: 503, message: '' });
+    mocks.store.fetchUsers.mockImplementationOnce(async () => {
+      mocks.store.users = [{ ...bob, status: 'disabled' }];
+      return undefined;
+    });
+    await openMenu('Bob 的操作');
+    await act(async () => menuItem('禁用')!.click());
+
+    mocks.store.updateUser.mockReset();
+    await openMenu('Bob 的操作');
+    expect(menuItem('启用')).toBeDefined();
+    await act(async () => menuItem('重试停用')!.click());
+    expect(mocks.store.updateUser).toHaveBeenCalledWith(
+      'bob',
+      expect.objectContaining({ status: 'disabled' }),
+    );
+
+    // It worked: nothing left to retry.
+    await openMenu('Bob 的操作');
+    expect(menuItem('启用')).toBeDefined();
+    expect(menuItem('重试停用')).toBeUndefined();
+  });
+
+  test.each([
+    [503, 1],
+    [408, 1],
+    [400, 0],
+  ])(
+    'an edit answering %i reloads the list %i times',
+    async (status, times) => {
+      await openMenu('Bob 的操作');
+      await act(async () => menuItem('编辑')!.click());
+      const name = [...document.querySelectorAll('input')].find(
+        (input) => input.value === 'Bob',
+      )!;
+      await type(name, 'Bobby');
+      mocks.store.updateUser.mockRejectedValueOnce({ status, message: '' });
+      mocks.store.fetchUsers.mockClear();
+      await act(async () =>
+        document
+          .querySelector('form')!
+          .dispatchEvent(
+            new Event('submit', { bubbles: true, cancelable: true }),
+          ),
+      );
+      expect(mocks.store.updateUser).toHaveBeenCalledWith('bob', {
+        display_name: 'Bobby',
+      });
+      expect(mocks.store.fetchUsers).toHaveBeenCalledTimes(times);
+      mocks.store.updateUser.mockReset();
+    },
+  );
 });
 
 describe('changing your own password from user management', () => {

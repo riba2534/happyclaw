@@ -1,11 +1,13 @@
 import { Hono, type Context } from 'hono';
-import type { Variables } from '../web-context.js';
+import type { z } from 'zod';
+import type { Variables, WebDeps } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
 import {
   hasBoundWorkspaceReference,
   resolveBoundWorkspaceJid,
 } from '../workspace-attribution.js';
 import {
+  type AdditionalMountCreateSchema,
   GroupAgentProfilePatchSchema,
   GroupCreateSchema,
   GroupPatchSchema,
@@ -13,6 +15,7 @@ import {
   SessionModelSelectionSchema,
 } from '../schemas.js';
 import type {
+  AdditionalMount,
   AuthUser,
   ConversationSource,
   RegisteredGroup,
@@ -23,7 +26,11 @@ import type {
 } from '../types.js';
 import { DEFAULT_WORK_MODE, type WorkMode } from '../work-items.js';
 import { checkGroupLimit } from '../billing.js';
-import { DATA_DIR, isDockerAvailable } from '../config.js';
+import {
+  DATA_DIR,
+  isDockerAvailable,
+  MOUNT_ALLOWLIST_PATH,
+} from '../config.js';
 import {
   isHostExecutionGroup,
   hasHostExecutionPermission,
@@ -37,7 +44,12 @@ import {
   canDeleteGroup,
 } from '../group-acl.js';
 import { MAX_GROUP_NAME_LEN } from '../group-constants.js';
-import { sessionActivityAt } from '../session-order.js';
+import { sessionActivityAt, sortSessionsForList } from '../session-order.js';
+import {
+  parseSessionPageLimit,
+  sliceSessionPage,
+} from '../session-list-page.js';
+import { wsResumeBuffer } from '../ws-resume-buffer.js';
 import {
   dirtyWorktreesConflict,
   findDirtySessionWorktrees,
@@ -81,6 +93,7 @@ import {
   getMessageAttachments,
   deleteMessage,
   getUserPinnedGroups,
+  getUserPinnedSessions,
   pinGroup,
   unpinGroup,
   assignWorkspaceAgentProfile,
@@ -90,6 +103,7 @@ import {
   getOrCreateDefaultAgentProfile,
   getWorkspaceAgentProfileId,
   getWorkspaceInteractionMode,
+  getWorkspaceProcessVisibility,
   setWorkspaceInteractionMode,
   setWorkspaceProcessVisibility,
   getWorkspaceModes,
@@ -102,6 +116,7 @@ import { releaseOwner, persistGroupUpdate } from '../group-owner.js';
 import { logger } from '../logger.js';
 import {
   getWorkspaceRuntimeJids,
+  ACCESS_REVOKED_SAFETY_SOURCE,
   quiesceWorkspaceRunnersAroundCommit,
   withAgentProfileLocks,
   WorkspaceRuntimeQuiesceError,
@@ -128,6 +143,7 @@ import {
   findAllowedRoot,
   matchesBlockedPattern,
   validateAdditionalMountsStrict,
+  validateOwnerAdditionalMounts,
 } from '../mount-security.js';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -401,9 +417,27 @@ interface GroupPayloadItem {
   agent_profile_avatar_url?: string | null;
 }
 
-function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
-  const groups = getAllRegisteredGroups();
-  const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
+interface GroupSessionSummaryItem {
+  id: string;
+  name: string;
+  status: string;
+  kind: 'conversation';
+  created_at: string;
+  last_active_at: string | null;
+  pinned_at: string | null;
+  source_kind: string | null;
+  latest_message: { content: string; timestamp: string } | null;
+}
+
+/**
+ * The registered groups a user sees in the workspace list, in registry order:
+ * a guest's granted workspaces, otherwise the user's own workspaces and the
+ * IM rows not folded under a home folder. Shared with the inbox routes.
+ */
+export function listVisibleGroupEntries(
+  user: AuthUser,
+  groups: ReturnType<typeof getAllRegisteredGroups> = getAllRegisteredGroups(),
+): Array<[string, ReturnType<typeof getAllRegisteredGroups>[string]]> {
   const isAdmin = hasHostExecutionPermission(user);
   const homeFolders = new Set(
     Object.entries(groups)
@@ -411,7 +445,6 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
       .map(([_, group]) => group.folder),
   );
 
-  const result: Record<string, GroupPayloadItem> = {};
   const isGuest = user.role === 'guest';
   const guestGrants = isGuest
     ? new Set(listActiveGuestGrantJids(user.id))
@@ -449,6 +482,32 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
 
     visibleEntries.push([jid, group]);
   }
+
+  return visibleEntries;
+}
+
+interface GroupSessionsPageInfo {
+  total: number;
+  limit: number;
+  hasMore: boolean;
+  /** Continues the list on `GET /api/groups/:jid/sessions`; null on the last page. */
+  nextCursor: string | null;
+}
+
+function buildGroupsPayload(
+  user: AuthUser,
+  options?: { includeSessions?: boolean; sessionsLimit?: number | null },
+): {
+  groups: Record<string, GroupPayloadItem>;
+  sessionsByGroup?: Record<string, GroupSessionSummaryItem[]>;
+  sessionsPageByGroup?: Record<string, GroupSessionsPageInfo>;
+} {
+  const groups = getAllRegisteredGroups();
+  const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
+  const isAdmin = hasHostExecutionPermission(user);
+  const result: Record<string, GroupPayloadItem> = {};
+  const isGuest = user.role === 'guest';
+  const visibleEntries = listVisibleGroupEntries(user, groups);
 
   // A workspace is as recent as its most recent session: the latest message
   // over its sessions and their own activity. An IM row has its own chat.
@@ -494,6 +553,14 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
 
   // Fetch user's pinned groups
   const pins = getUserPinnedGroups(user.id);
+  const sessionPins = options?.includeSessions
+    ? getUserPinnedSessions(user.id)
+    : null;
+  const sessionsByGroup: Record<string, GroupSessionSummaryItem[]> | undefined =
+    options?.includeSessions ? {} : undefined;
+  const sessionsLimit = options?.sessionsLimit ?? null;
+  const sessionsPageByGroup: Record<string, GroupSessionsPageInfo> | undefined =
+    sessionsByGroup && sessionsLimit !== null ? {} : undefined;
 
   for (const [jid, group] of visibleEntries) {
     const isHome = !!group.is_home;
@@ -537,9 +604,52 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
       agent_profile_avatar_color: agentProfile?.avatar_color,
       agent_profile_avatar_url: agentProfile?.avatar_url,
     };
+
+    if (sessionsByGroup && sessionPins && isWeb) {
+      const ordered = sortSessionsForList(
+        sessionsOf(jid).map((session) => ({
+          ...session,
+          pinned_at: sessionPins[session.id] ?? null,
+        })),
+      );
+      const page = sliceSessionPage(ordered, {
+        limit: sessionsLimit,
+        offset: 0,
+        after: null,
+      });
+      if (sessionsPageByGroup && sessionsLimit !== null) {
+        sessionsPageByGroup[jid] = {
+          total: page.total,
+          limit: sessionsLimit,
+          hasMore: page.hasMore,
+          nextCursor: page.nextCursor ?? null,
+        };
+      }
+      sessionsByGroup[jid] = page.items.map((session) => {
+        const preview = previewByJid.get(`${jid}#agent:${session.id}`);
+        return {
+          id: session.id,
+          name: session.name,
+          status: session.status,
+          kind: 'conversation',
+          created_at: session.created_at,
+          last_active_at: session.last_active_at ?? null,
+          pinned_at: session.pinned_at ?? null,
+          source_kind: session.source_kind ?? null,
+          latest_message: preview
+            ? {
+                content: isGuest
+                  ? previewForGuest(preview.content)
+                  : preview.content,
+                timestamp: preview.timestamp,
+              }
+            : null,
+        };
+      });
+    }
   }
 
-  return result;
+  return { groups: result, sessionsByGroup, sessionsPageByGroup };
 }
 
 import { removeFlowArtifacts } from '../file-manager.js';
@@ -828,9 +938,22 @@ function toPublicContainerEnvForUser(
 // GET /api/groups - 获取群组列表
 groupRoutes.get('/', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
-  const groups = buildGroupsPayload(user);
+  const includeSessionsParam = c.req.query('include_sessions');
+  const includeSessions =
+    includeSessionsParam === '1' || includeSessionsParam === 'true';
+  const sessionsLimit = includeSessions
+    ? parseSessionPageLimit(c.req.query('sessions_limit'))
+    : null;
+  const { groups, sessionsByGroup, sessionsPageByGroup } = buildGroupsPayload(
+    user,
+    { includeSessions, sessionsLimit },
+  );
   return c.json({
     groups,
+    ...(sessionsByGroup ? { sessions_by_group: sessionsByGroup } : {}),
+    ...(sessionsPageByGroup
+      ? { sessions_page_by_group: sessionsPageByGroup }
+      : {}),
     admin_host_only_mode: user.role === 'admin' && isAdminHostOnlyEffective(),
     // Where a new Host workspace without a custom directory is created;
     // null also when no root is usable (it goes to data/groups/<folder>).
@@ -951,38 +1074,13 @@ groupRoutes.post('/', authMiddleware, async (c) => {
   if (requestedAdditionalMounts.length > 0) {
     try {
       validatedAdditionalMounts = validateAdditionalMountsStrict(
-        requestedAdditionalMounts.map((mount) =>
-          'source' in mount
-            ? {
-                source: mount.source,
-                ...(mount.sub_path ? { subPath: mount.sub_path } : {}),
-                containerPath: mount.container_path,
-                readonly: mount.readonly,
-              }
-            : {
-                hostPath: mount.host_path,
-                containerPath: mount.container_path,
-                readonly: mount.readonly,
-              },
-        ),
+        toAdditionalMounts(requestedAdditionalMounts),
         name,
         false,
       );
     } catch (err) {
       if (err instanceof AdditionalMountValidationError) {
-        const conflict = err.conflict;
-        return c.json(
-          {
-            error: conflict
-              ? 'Additional mount targets conflict'
-              : 'Invalid additional mount configuration',
-            code: conflict ? 'HOST_MOUNT_TARGET_CONFLICT' : err.code,
-            field_errors: {
-              additional_mounts: err.issues.join('; '),
-            },
-          },
-          conflict ? 409 : 400,
-        );
+        return additionalMountsInvalid(c, err);
       }
       throw err;
     }
@@ -1061,7 +1159,7 @@ groupRoutes.post('/', authMiddleware, async (c) => {
             .join(', ');
           return c.json(
             {
-              error: `custom_cwd must be under an allowed root. Allowed roots: ${allowedPaths}. Check config/mount-allowlist.json`,
+              error: `custom_cwd must be under an allowed root. Allowed roots: ${allowedPaths}. Check ${MOUNT_ALLOWLIST_PATH}`,
             },
             403,
           );
@@ -1140,7 +1238,7 @@ groupRoutes.post('/', authMiddleware, async (c) => {
           .join(', ');
         return c.json(
           {
-            error: `init_source_path must be under an allowed root. Allowed roots: ${allowedPaths}. Check config/mount-allowlist.json`,
+            error: `init_source_path must be under an allowed root. Allowed roots: ${allowedPaths}. Check ${MOUNT_ALLOWLIST_PATH}`,
           },
           403,
         );
@@ -1443,6 +1541,163 @@ groupRoutes.post('/', authMiddleware, async (c) => {
   });
 });
 
+function toAdditionalMounts(
+  mounts: z.infer<typeof AdditionalMountCreateSchema>[],
+): AdditionalMount[] {
+  return mounts.map((mount) =>
+    'source' in mount
+      ? {
+          source: mount.source,
+          ...(mount.sub_path ? { subPath: mount.sub_path } : {}),
+          containerPath: mount.container_path,
+          readonly: mount.readonly,
+        }
+      : {
+          hostPath: mount.host_path,
+          containerPath: mount.container_path,
+          readonly: mount.readonly,
+        },
+  );
+}
+
+function additionalMountsInvalid(
+  c: Context,
+  err: AdditionalMountValidationError,
+) {
+  return c.json(
+    {
+      error: err.conflict
+        ? 'Additional mount targets conflict'
+        : 'Invalid additional mount configuration',
+      code: err.conflict ? 'HOST_MOUNT_TARGET_CONFLICT' : err.code,
+      field_errors: { additional_mounts: err.issues.join('; ') },
+    },
+    err.conflict ? 409 : 400,
+  );
+}
+
+/**
+ * PATCH `additional_mounts`: replaces a container workspace's additional
+ * mounts. The one workspace setting an administrator may change on someone
+ * else's workspace, because its owner may not: a member is only ever given
+ * mounts. It is sent alone, so no owner-only field rides along.
+ */
+async function patchAdditionalMounts(
+  c: Context<{ Variables: Variables }>,
+  deps: WebDeps,
+  jid: string,
+  existing: RegisteredGroup,
+  body: z.infer<typeof GroupPatchSchema>,
+) {
+  const authUser = c.get('user') as AuthUser;
+  if (authUser.role !== 'admin' || authUser.status !== 'active') {
+    // Someone else's workspace stays indistinguishable from a missing one.
+    if (!canAccessGroup(authUser, { ...existing, jid })) {
+      return c.json({ error: 'Group not found' }, 404);
+    }
+    return c.json(
+      {
+        error:
+          'Only an active administrator can change the additional mounts of a workspace',
+        code: 'HOST_MOUNT_ADMIN_REQUIRED',
+      },
+      403,
+    );
+  }
+  if (Object.values(body).filter((value) => value !== undefined).length > 1) {
+    return c.json(
+      { error: 'additional_mounts must be the only field in the request' },
+      400,
+    );
+  }
+  if (!jid.startsWith('web:') || isHostExecutionGroup(existing)) {
+    return c.json(
+      {
+        error: 'Additional mounts are only valid for container workspaces',
+        code: 'HOST_MOUNT_CONTAINER_ONLY',
+      },
+      400,
+    );
+  }
+
+  const requested = toAdditionalMounts(body.additional_mounts ?? []);
+  // The owner's rules apply, not the caller's: they are what every launch
+  // checks. Run before anything is stopped, and again on the row being written.
+  const validateFor = (group: RegisteredGroup) =>
+    requested.length > 0
+      ? validateOwnerAdditionalMounts(
+          requested,
+          group,
+          group.created_by ? getUserById(group.created_by) : undefined,
+        ).map((mount) => mount.persisted)
+      : [];
+  const reason = `Workspace ${jid} additional mounts changed`;
+  try {
+    validateFor(existing);
+    const { value: mounts, runtimeJids } =
+      await quiesceWorkspaceRunnersAroundCommit(
+        deps,
+        [{ folder: existing.folder, primaryJid: jid }],
+        {
+          reason,
+          revokesAccess: true,
+          onPostCommitFailure: (failedRuntimeJids) =>
+            deps.queue.blockGroupsForRuntimeSafety(
+              failedRuntimeJids,
+              `${reason}: post-commit runtime cleanup failed`,
+              ACCESS_REVOKED_SAFETY_SOURCE,
+            ),
+        },
+        () => {
+          const fresh = getRegisteredGroup(jid);
+          if (!fresh || isHostExecutionGroup(fresh)) {
+            throw new AdditionalMountValidationError([
+              'The workspace was deleted or switched to host mode meanwhile',
+            ]);
+          }
+          const additionalMounts = validateFor(fresh);
+          const updated: RegisteredGroup = {
+            ...fresh,
+            containerConfig: {
+              ...fresh.containerConfig,
+              version: 1,
+              additionalMounts,
+            },
+            // Replacing the mounts also repairs an unreadable stored config.
+            containerConfigError: undefined,
+          };
+          setRegisteredGroup(jid, updated, { replaceContainerConfig: true });
+          deps.getRegisteredGroups()[jid] = updated;
+          return additionalMounts;
+        },
+      );
+    deps.queue.unblockGroupsForRuntimeSafety(
+      runtimeJids,
+      ACCESS_REVOKED_SAFETY_SOURCE,
+    );
+    logger.info(
+      { jid, actor: authUser.id, owner: existing.created_by, mounts },
+      'Workspace additional mounts changed by an administrator',
+    );
+    return c.json({ success: true });
+  } catch (err) {
+    if (err instanceof AdditionalMountValidationError) {
+      return additionalMountsInvalid(c, err);
+    }
+    if (!(err instanceof WorkspaceRuntimeQuiesceError)) throw err;
+    return c.json(
+      {
+        error: err.persisted
+          ? 'Additional mounts changed, but runtime cleanup failed; retry the request'
+          : 'Failed to stop the active workspace; additional mounts were not changed',
+        persisted: err.persisted,
+        retryable: true,
+      },
+      503,
+    );
+  }
+}
+
 // PATCH /api/groups/:jid - 重命名群组
 groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   const deps = getWebDeps();
@@ -1458,6 +1713,10 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   const validation = GroupPatchSchema.safeParse(body);
   if (!validation.success) {
     return c.json({ error: 'Invalid request body' }, 400);
+  }
+
+  if (validation.data.additional_mounts !== undefined) {
+    return patchAdditionalMounts(c, deps, jid, existing, validation.data);
   }
 
   const {
@@ -1679,6 +1938,8 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
           `Workspace ${jid} has no AgentProfile binding for interaction mode update`,
         );
       }
+      // What an assistant showed of its process, a proactive workspace may not.
+      if (interactionModeChanged) wsResumeBuffer.forget(jid);
       if (executionModeChanged || interactionModeChanged) {
         // SDK resume state is environment-bound. Never carry a host session
         // into a container, or an assistant/proactive transcript across output
@@ -1774,11 +2035,13 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   // changes nothing the Agent does, so it neither waits for the runtime to
   // quiesce nor restarts it. A running turn follows the new value on its next
   // event.
-  if (
-    process_visibility !== undefined &&
-    !setWorkspaceProcessVisibility(existing.folder, process_visibility)
-  ) {
-    return agentProfileMissing(c, '过程可见性');
+  if (process_visibility !== undefined) {
+    const changed =
+      process_visibility !== getWorkspaceProcessVisibility(existing.folder);
+    if (!setWorkspaceProcessVisibility(existing.folder, process_visibility)) {
+      return agentProfileMissing(c, '过程可见性');
+    }
+    if (changed) wsResumeBuffer.forget(jid);
   }
 
   // The work mode decides the tools and prompt a session's runner starts
@@ -3212,12 +3475,17 @@ groupRoutes.put('/:jid/mcp', authMiddleware, async (c) => {
     }
   }
 
-  // Update the group
+  // Reading the body yielded: write over the row as it is now, for whoever
+  // may still change it.
+  const fresh = getRegisteredGroup(jid);
+  if (!fresh || !canAccessGroup(authUser, fresh)) {
+    return c.json({ error: 'Group not found' }, 404);
+  }
   const updatedGroup: RegisteredGroup = {
-    ...group,
-    mcp_mode: mcp_mode ?? group.mcp_mode ?? 'inherit',
+    ...fresh,
+    mcp_mode: mcp_mode ?? fresh.mcp_mode ?? 'inherit',
     selected_mcps:
-      selected_mcps !== undefined ? selected_mcps : group.selected_mcps,
+      selected_mcps !== undefined ? selected_mcps : fresh.selected_mcps,
   };
 
   setRegisteredGroup(jid, updatedGroup);
