@@ -112,6 +112,30 @@ export function explicitImDeliveryPhase(
   return undefined;
 }
 
+/** Errnos that only occur before a connection to the provider exists. */
+const CONNECT_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+/**
+ * The connection to the provider was never established (name lookup, a
+ * refused connection, an unfinished TLS handshake), so no part of the request
+ * was sent. Resets, timeouts and unreachable routes are left out: they also
+ * happen on a connection the request already went out on.
+ */
+export function isConnectFailure(error: unknown): boolean {
+  return errorChain(error).some(
+    (item) =>
+      CONNECT_FAILURE_CODES.has(String(item.code ?? '')) ||
+      /disconnected before secure TLS connection was established/i.test(
+        String(item.message ?? ''),
+      ),
+  );
+}
+
 function numericBodyCode(value: unknown): boolean {
   const code = (value as { code?: unknown } | undefined)?.code;
   return (
@@ -195,16 +219,9 @@ export function classifyImSendFailure(error: unknown): ImSendFailureOutcome {
   const feishuRefusal = classifyFeishuRefusal(chain);
   if (feishuRefusal) return feishuRefusal;
 
-  const codes = new Set(chain.map((item) => String(item.code ?? '')));
   const message = chain.map((item) => String(item.message ?? '')).join(' ');
   if (
-    codes.has('ENOTFOUND') ||
-    codes.has('EAI_AGAIN') ||
-    codes.has('ECONNREFUSED') ||
-    codes.has('UND_ERR_CONNECT_TIMEOUT') ||
-    /disconnected before secure TLS connection was established/i.test(
-      message,
-    ) ||
+    isConnectFailure(error) ||
     /^(?:Unknown channel type|No IM channel available|Invalid .*chat ID|.* channel is not connected)/i.test(
       message,
     ) ||

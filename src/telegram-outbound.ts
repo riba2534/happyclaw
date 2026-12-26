@@ -7,6 +7,7 @@ import type { Transformer } from 'grammy';
 
 import { DefinitiveChannelDeliveryError } from './channel-outbox-delivery.js';
 import { PartialChannelDeliveryError } from './im-delivery-progress.js';
+import { isConnectFailure } from './im-send-retry-policy.js';
 import { splitMarkdownWithCodeFences } from './markdown-fence-split.js';
 
 /** Bot API cap for the text of one message. */
@@ -246,8 +247,8 @@ export function isTelegramHtmlParseError(err: unknown): boolean {
  * A Bot API rejection carries a numeric `error_code` because Telegram itself
  * answered `ok=false`: the request was received, refused, and no message
  * became visible. grammY transport failures (HttpError, timeouts) have no
- * `error_code` and must stay untyped — the provider may already have
- * accepted those.
+ * `error_code` and are not rejections — the provider may already have
+ * accepted those, unless it was never reached (classifyTelegramSendError).
  */
 export function telegramApiRejection(
   err: unknown,
@@ -296,6 +297,11 @@ export function telegramRateLimitWaitMs(err: unknown): number | null {
  * the mutation before its internal failure, and 408 is commonly synthesized
  * by an intermediary after the upstream may already have accepted it.
  *
+ * A connection that was never established is definitive too. grammY's
+ * HttpError keeps the transport error on `.error`, where classifiers that
+ * follow `cause` do not see it. Only its errno is quoted: the message holds
+ * the request URL, which contains the bot token.
+ *
  * 429 is a terminal failure as well. Telegram did not deliver the message,
  * and production has no worker that reclaims a `retry_wait` row, so a
  * `retryAt` would strand it; the description keeps `retry after N`.
@@ -303,6 +309,13 @@ export function telegramRateLimitWaitMs(err: unknown): number | null {
 export function classifyTelegramSendError(err: unknown): unknown {
   if (err instanceof DefinitiveChannelDeliveryError) return err;
   if (err instanceof PartialChannelDeliveryError) return err;
+  const transport = (err as { error?: { code?: unknown } } | null)?.error;
+  if (isConnectFailure(transport)) {
+    return new DefinitiveChannelDeliveryError(
+      `Telegram could not be reached, nothing was sent (${String(transport?.code)})`,
+      { cause: err },
+    );
+  }
   const rejection = telegramApiRejection(err);
   if (
     !rejection ||
