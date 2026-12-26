@@ -227,7 +227,69 @@ describe('resuming', () => {
   });
 });
 
+describe('forgetting a chat', () => {
+  const about = (chatJid: string, sourceJid?: string) => ({
+    adminOnly: false,
+    scope: { chatJid, ...(sourceJid ? { sourceJid } : {}) },
+  });
+
+  test('drops its frames for every user, frees them, and reports a gap', () => {
+    const { buf, streamId } = bufferWith(0);
+    const b = buf.resume('user-b', FRESH, all, 1000).ack.streamId;
+    buf.record('user-a', frame('one'), about('web:x'), 1000);
+    buf.record('user-a', frame('two'), about('web:x#agent:s1'), 1000);
+    buf.record('user-a', frame('three'), about('web:xy'), 1000);
+    buf.record('user-a', frame('four'), ABOUT, 1000);
+    buf.record('user-b', frame('one'), about('web:x'), 1000);
+    buf.forget('web:x#agent:s2');
+
+    const at = (user: string, id: string, afterSeq: number) => {
+      const { frames, ack } = buf.resume(
+        user,
+        { afterSeq, streamId: id },
+        all,
+        2000,
+      );
+      return [seqs(frames), ack.gap];
+    };
+    expect(at('user-a', streamId, 0)).toEqual([[3, 4], true]);
+    // This client had already seen what was dropped.
+    expect(at('user-a', streamId, 2)).toEqual([[3, 4], false]);
+    expect(at('user-b', b, 0)).toEqual([[], true]);
+
+    buf.forget('web:xy');
+    const left = JSON.stringify({ ...frame('four'), seq: 4 }).length * 2;
+    expect(buf.bytes).toBe(left);
+  });
+
+  test('finds the frames of an IM chat shown in a workspace', () => {
+    const { buf, streamId } = bufferWith(0);
+    buf.record('user-a', frame('im'), about('web:x', 'telegram:1'), 1000);
+    buf.record('user-a', frame('web'), about('web:x'), 1000);
+    buf.forget('telegram:1');
+    const { frames, ack } = buf.resume(
+      'user-a',
+      { afterSeq: 0, streamId },
+      all,
+      2000,
+    );
+    expect(seqs(frames)).toEqual([2]);
+    expect(ack.gap).toBe(true);
+  });
+});
+
 describe('memory limits', () => {
+  test('by default minutes of small streaming frames are kept', () => {
+    const buf = new WsResumeBuffer();
+    const { streamId } = buf.resume('user-a', FRESH, all).ack;
+    for (let i = 0; i < 4096; i += 1) buf.record('user-a', frame('d'), ABOUT);
+    const caughtUp = () =>
+      buf.resume('user-a', { afterSeq: 0, streamId }, all).ack;
+    expect(caughtUp()).toMatchObject({ replayed: 4096, gap: false });
+    buf.record('user-a', frame('d'), ABOUT);
+    expect(caughtUp()).toMatchObject({ replayed: 4096, gap: true });
+  });
+
   // Two bytes per UTF-16 unit, which is what a CJK string occupies.
   const text = '汉'.repeat(500);
   const size = JSON.stringify({ ...frame(text), seq: 1 }).length * 2;

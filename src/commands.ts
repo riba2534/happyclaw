@@ -14,6 +14,7 @@ import { cancelAutomationRunsOfLanes } from './automation-run-ledger.js';
 import { logger } from './logger.js';
 import { notifyConversationContextCleared } from './context-usage-events.js';
 import { clearSessionFiles } from './session-files.js';
+import { wsResumeBuffer } from './ws-resume-buffer.js';
 import type { NewMessage, MessageCursor } from './types.js';
 
 // ─── Types ──────────────────────────────────────────────────────
@@ -149,6 +150,9 @@ export async function executeSessionReset(
   deleteSession(folder, agentId);
   clearSessionChannelOwner(folder, agentId);
   notifyConversationContextCleared(folder, agentId);
+
+  // What the session showed until now is not replayed to a resuming client.
+  wsResumeBuffer.forget(targetJid);
 
   // 4. Insert a divider and advance the session's cursor past it.
   const dividerDate = new Date();

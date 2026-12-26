@@ -46,6 +46,7 @@ const db = await import('../src/db.js');
 const auth = await import('../src/auth.js');
 const { SESSION_COOKIE_NAME_PLAIN } = await import('../src/config.js');
 const { invalidateUserSessions } = await import('../src/web-context.js');
+const { executeSessionReset } = await import('../src/commands.js');
 
 const OWNER = 'resume-owner';
 const NEXT_OWNER = 'resume-next-owner';
@@ -390,6 +391,131 @@ test('the heartbeat releases what nobody came back for', async () => {
   await client.close();
   expect(ack.streamId).not.toBe(streamId);
   expect(ack).toMatchObject({ latestSeq: 0, gap: true });
+});
+
+describe('what was taken down is not replayed', () => {
+  const LANE = `${WS}#agent:s1`;
+  const store = (id: string, chatJid: string, deliveryStatus?: string) => {
+    db.ensureChatExists(chatJid);
+    db.storeMessageDirect(
+      id,
+      chatJid,
+      OWNER,
+      'owner',
+      'stored',
+      new Date().toISOString(),
+      false,
+      deliveryStatus ? { meta: { deliveryStatus: deliveryStatus as any } } : {},
+    );
+  };
+  const reset = (mode: 'clear' | 'fresh') =>
+    executeSessionReset(
+      WS,
+      'resume-ws',
+      {
+        queue: { stopGroup: async () => {} },
+        broadcast: web.broadcastNewMessage,
+        setLastAgentTimestamp: () => {},
+      },
+      's1',
+      { mode },
+    );
+
+  test.each<[string, () => unknown]>([
+    ['a deleted message', () => db.deleteMessage(LANE, 'taken-down')],
+    [
+      'a recalled input',
+      () => db.cancelPendingInboundMessage(LANE, 'taken-down'),
+    ],
+    ['a recalled queued input', () => db.cancelQueuedFollowUp(LANE, 'queued')],
+    [
+      'inputs cancelled by /break',
+      () => db.cancelQueuedFollowUpsAtCutoff(LANE),
+    ],
+    ['a deleted session', () => db.deleteMessagesForChatJid(LANE)],
+    ['a deleted history', () => db.deleteChatHistory(LANE)],
+    ['a session after /clear', () => reset('clear')],
+    ['a session after /fresh', () => reset('fresh')],
+    [
+      'a rebuilt workspace',
+      () => {
+        db.createAgent({
+          id: 's1',
+          group_folder: 'resume-ws',
+          chat_jid: WS,
+          name: 's1',
+          prompt: '',
+          status: 'idle',
+          kind: 'conversation',
+          created_by: OWNER,
+          created_at: '2026-12-01T00:00:00.000Z',
+        } as Parameters<typeof db.createAgent>[0]);
+        db.rebuildWorkspacePersistentState({
+          groupFolder: 'resume-ws',
+          workspaceJids: [],
+          siblingJids: [],
+        });
+      },
+    ],
+    ['a deleted workspace', () => db.deleteGroupData(WS, 'resume-ws')],
+  ])('%s', async (_name, takeDown) => {
+    store('taken-down', LANE);
+    store('queued', LANE, 'queued');
+    const owner = await startStream(OWNER);
+    const guest = await startStream(GUEST);
+    message(WS, 'taken down');
+    message(OTHER_WS, 'elsewhere');
+    await takeDown();
+    // Not only because nobody may see a deleted workspace: it is back.
+    workspace(WS, OWNER);
+    db.replaceGuestWorkspaceGrants(GUEST, OWNER, [WS, OTHER_WS]);
+    for (const [user, streamId] of [
+      [OWNER, owner],
+      [GUEST, guest],
+    ]) {
+      const { replayed, ack, client } = await resume(user, {
+        afterSeq: 0,
+        streamId,
+      });
+      await client.close();
+      expect(contents(replayed)).not.toContain('taken down');
+      expect(contents(replayed)).toContain('elsewhere');
+      expect(ack.gap).toBe(true);
+    }
+  });
+
+  const IM = 'telegram:resume-chat';
+  test.each<[string, () => unknown]>([
+    ['deleted', () => db.deleteImGroupRecord(IM)],
+    [
+      'rebuilt with its workspace',
+      () =>
+        db.rebuildWorkspacePersistentState({
+          groupFolder: 'resume-ws',
+          workspaceJids: [],
+          siblingJids: [IM],
+        }),
+    ],
+  ])('an IM chat shown in a workspace, %s', async (_name, takeDown) => {
+    workspace(IM, OWNER);
+    db.setRegisteredGroup(IM, {
+      ...db.getRegisteredGroup(IM)!,
+      folder: 'resume-ws',
+    });
+    const streamId = await startStream(OWNER);
+    web.broadcastToWebClients(IM, 'from the chat');
+    web.broadcastToWebClients(WS, 'from the workspace');
+    takeDown();
+    const { replayed, ack, client } = await resume(OWNER, {
+      afterSeq: 0,
+      streamId,
+    });
+    await client.close();
+    expect(replayed.map((f) => [f.chatJid, f.text])).toEqual([
+      [WS, 'from the workspace'],
+    ]);
+    expect(ack.gap).toBe(true);
+  });
 });
 
 describe('a replay goes through the permissions of now', () => {

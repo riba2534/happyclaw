@@ -11,19 +11,24 @@
  * restarted, the stream ended) is answered with a gap.
  *
  * Whatever a resuming client cannot get back — dropped for age or size, or no
- * longer allowed for this user — is reported as a gap, never left out silently:
- * on a gap the client reloads over REST.
+ * longer allowed for this user, or about a chat whose content was taken down —
+ * is reported as a gap, never left out silently: on a gap the client reloads
+ * over REST.
  */
 
 import { randomUUID } from 'node:crypto';
 
+import { stripVirtualJidSuffix } from './utils.js';
+
 /** What a frame is about, so a replay can ask again who may see it. */
 export interface WsFrameScope {
   /**
-   * The workspace chat it shows up in, not the IM chat it came through: that
-   * one can be bound to another workspace later.
+   * The workspace chat it shows up in, which decides who may see it: the IM
+   * chat it came through can be bound to another workspace later.
    */
   chatJid: string;
+  /** That IM chat, when there is one: its history can be deleted by itself. */
+  sourceJid?: string;
   /** Sent to the workspace owner alone; guests got a trimmed copy or nothing. */
   ownerOnly?: boolean;
 }
@@ -81,7 +86,8 @@ export interface WsResumeLimits {
 }
 
 const DEFAULT_LIMITS: WsResumeLimits = {
-  maxFramesPerUser: 256,
+  // Minutes of a streaming reply, at about ten frames a second.
+  maxFramesPerUser: 4096,
   maxFrameBytes: 128 * 1024,
   maxBytesPerUser: 4 * 1024 * 1024,
   maxTotalBytes: 64 * 1024 * 1024,
@@ -209,6 +215,25 @@ export class WsResumeBuffer {
   }
 
   /**
+   * Drop every frame about a chat, for all users: what it showed was deleted,
+   * recalled or hidden. The whole workspace of a session goes, as not every
+   * frame names its session; a client that missed any of it reloads.
+   */
+  forget(chatJid: string): void {
+    const base = stripVirtualJidSuffix(chatJid);
+    const isAbout = ({ scope }: BufferedWsFrame) =>
+      !!scope &&
+      (stripVirtualJidSuffix(scope.chatJid) === base ||
+        (!!scope.sourceJid && stripVirtualJidSuffix(scope.sourceJid) === base));
+    for (const stream of this.streams.values()) {
+      const dropped = stream.frames.filter(isAbout);
+      if (dropped.length === 0) continue;
+      stream.frames = stream.frames.filter((frame) => !isAbout(frame));
+      for (const frame of dropped) this.release(stream, frame);
+    }
+  }
+
+  /**
    * Free what nobody can ask for any more: expired frames, and the streams of
    * users without a resumable client for longer than a frame is kept.
    */
@@ -233,7 +258,11 @@ export class WsResumeBuffer {
 
   private dropOldest(stream: UserStream): void {
     const frame = stream.frames.shift();
-    if (!frame) return;
+    if (frame) this.release(stream, frame);
+  }
+
+  /** Account for a frame that is no longer in the stream. */
+  private release(stream: UserStream, frame: BufferedWsFrame): void {
     stream.bytes -= heapBytes(frame.json);
     this.totalBytes -= heapBytes(frame.json);
     stream.lostSeq = Math.max(stream.lostSeq, frame.seq);
@@ -249,3 +278,6 @@ export class WsResumeBuffer {
     return oldest!;
   }
 }
+
+/** What resumable clients may have missed; empty while there are none. */
+export const wsResumeBuffer = new WsResumeBuffer();

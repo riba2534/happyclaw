@@ -302,6 +302,19 @@ describe('GET /api/inbox/pending-questions', () => {
     expect(await open()).toEqual([]);
   });
 
+  test('looks at the last 20 agent turns, however many messages they have', async () => {
+    const later = (i: number) => {
+      userMessage(S1, { sourceKind: 'automation_prompt' });
+      for (let part = 0; part < 2; part += 1) {
+        storeMessage(S1, { fromMe: true, meta: { turnId: `run-${i}` } });
+      }
+    };
+    for (let i = 1; i <= 19; i += 1) later(i);
+    expect(await open()).toEqual(['turn-1']);
+    later(20);
+    expect(await open()).toEqual([]);
+  });
+
   test('stopping the turn that asked drops its question', async () => {
     botQuestion(S2, 'turn-2', 'Stopped?', {
       sourceKind: 'interrupt_partial',
@@ -415,6 +428,37 @@ describe('GET /api/groups?include_sessions=1', () => {
     expect(rest.ids).toEqual(['s4', 's3', 's1']);
     expect(rest.body.nextCursor).toBeNull();
   });
+});
+
+test('the session bundle shows a guest what the session list does', async () => {
+  const lane = `${WS}#agent:s1`;
+  storeMessage(lane, { fromMe: true, content: '[文件: .env.production]' });
+  db.replaceGuestWorkspaceGrants(GUEST, OWNER, [WS]);
+  const bundled = async () => {
+    const { sessions_by_group } = (await (
+      await app.request('/api/groups?include_sessions=1')
+    ).json()) as any;
+    return sessions_by_group[WS] as any[];
+  };
+  try {
+    for (const [user, role, preview] of [
+      [OWNER, 'member', '[文件: .env.production]'],
+      [GUEST, 'guest', '[文件]'],
+    ] as const) {
+      asUser(user, role);
+      const rows = await bundled();
+      const { body } = await listPage('sessions', {});
+      expect(rows.find((s) => s.id === 's1').latest_message.content).toBe(
+        preview,
+      );
+      // Every field of the bundle is one of the list, with the same value.
+      expect(body.sessions).toEqual(
+        rows.map((row) => expect.objectContaining(row)),
+      );
+    }
+  } finally {
+    db.replaceGuestWorkspaceGrants(GUEST, OWNER, []);
+  }
 });
 
 async function listPage(
