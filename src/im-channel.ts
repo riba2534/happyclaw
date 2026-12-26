@@ -126,6 +126,28 @@ export function appendStreamingSessionAnswer(
   return true;
 }
 
+/**
+ * Close the live presentation of a turn that ends without an answer. The
+ * streamed draft is dropped, so no controller sends it as the answer; a
+ * message already in the chat settles into its provider's empty final, and
+ * nothing new is sent. A streamed QQ message can only be extended: its draft
+ * stays as it is.
+ */
+export async function closeStreamingSessionWithoutAnswer(
+  session: StreamingSession,
+  provider: string | null,
+): Promise<void> {
+  try {
+    // A Feishu card still `idle` is inactive: append() would create it.
+    if (session.isActive()) {
+      if (provider !== 'qq') session.append('');
+      await session.complete('');
+    }
+  } finally {
+    session.dispose();
+  }
+}
+
 // ─── Unified Interface ──────────────────────────────────────────
 
 /** Feishu account credentials and the brand (Feishu or Lark) they belong to. */

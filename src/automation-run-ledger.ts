@@ -275,6 +275,7 @@ export class AutomationTurnTracker {
   private readonly settledTurns = new Set<string>();
   private readonly heldRoutes = new Map<string, string>();
   private readonly resultTexts = new Map<string, string>();
+  private readonly silentTurns = new Set<string>();
 
   /** Remember the run among the inputs of `inputTurnId` and report it started. */
   remember(
@@ -333,11 +334,20 @@ export class AutomationTurnTracker {
     }
   }
 
+  /**
+   * The turn's final was nothing but `<internal>` blocks: the agent chose to
+   * say nothing, so its run succeeds as a quiet one.
+   */
+  markSilent(inputTurnId: string): void {
+    if (this.runOfTurn.has(inputTurnId)) this.silentTurns.add(inputTurnId);
+  }
+
   /** The input went back to the queue (usage-limit wait): not settled here. */
   forget(inputTurnId: string): void {
     this.runOfTurn.delete(inputTurnId);
     this.heldRoutes.delete(inputTurnId);
     this.resultTexts.delete(inputTurnId);
+    this.silentTurns.delete(inputTurnId);
   }
 
   settle(inputTurnId: string, outcome: AutomationRunOutcome): void {
@@ -356,10 +366,13 @@ export class AutomationTurnTracker {
 
   /** The turn completed healthily: its run succeeds with the recorded text. */
   settleSuccess(inputTurnId: string): void {
-    this.settle(inputTurnId, {
-      status: 'success',
-      resultText: this.resultTexts.get(inputTurnId) ?? null,
-    });
+    const resultText = this.resultTexts.get(inputTurnId) ?? null;
+    this.settle(
+      inputTurnId,
+      this.silentTurns.has(inputTurnId)
+        ? { status: 'success', resultText, silent: true }
+        : { status: 'success', resultText },
+    );
   }
 
   /**

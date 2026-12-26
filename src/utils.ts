@@ -27,6 +27,9 @@ export function isInternalOnlyAgentOutput(
   text: string | null | undefined,
 ): boolean {
   if (!text?.trim() || stripAgentInternalTags(text) !== '') return false;
+  // A block that opens again before it closes was never closed the first
+  // time: the text in between may be an answer the tags swallowed.
+  if (/<(internal|process)>(?:(?!<\/\1>)[\s\S])*?<\1>/.test(text)) return false;
   // Nothing outside the blocks survived, so any non-tag text left is block
   // content. Empty or nested-empty blocks leave only whitespace.
   return text.replace(/<\/?(?:internal|process)>/g, '').trim() !== '';

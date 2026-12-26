@@ -505,6 +505,25 @@ export function listAutomationRuns(
   ).map(toRun);
 }
 
+/**
+ * Claim the one reminder of the usage-limit wait that ends at `resetAt` for a
+ * live run; false when it was claimed before. The reset, not the resume time,
+ * names the wait: every new attempt draws the latter anew. It is kept in
+ * `lease_until`, which nothing else has ever written.
+ */
+export function claimUsageLimitReminder(
+  runId: string,
+  resetAt: string,
+): boolean {
+  return (
+    stmt(
+      `UPDATE automation_runs SET lease_until = @resetAt
+       WHERE id = @runId AND status IN ('queued', 'running')
+         AND lease_until IS NOT @resetAt`,
+    ).run({ runId, resetAt }).changes > 0
+  );
+}
+
 export function listRunsInSession(sessionJid: string): AutomationRun[] {
   return (
     stmt(
