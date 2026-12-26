@@ -116,7 +116,7 @@ import { releaseOwner, persistGroupUpdate } from '../group-owner.js';
 import { logger } from '../logger.js';
 import {
   getWorkspaceRuntimeJids,
-  MOUNT_ACCESS_SAFETY_SOURCE,
+  ACCESS_REVOKED_SAFETY_SOURCE,
   quiesceWorkspaceRunnersAroundCommit,
   withAgentProfileLocks,
   WorkspaceRuntimeQuiesceError,
@@ -1645,7 +1645,7 @@ async function patchAdditionalMounts(
             deps.queue.blockGroupsForRuntimeSafety(
               failedRuntimeJids,
               `${reason}: post-commit runtime cleanup failed`,
-              MOUNT_ACCESS_SAFETY_SOURCE,
+              ACCESS_REVOKED_SAFETY_SOURCE,
             ),
         },
         () => {
@@ -1673,7 +1673,7 @@ async function patchAdditionalMounts(
       );
     deps.queue.unblockGroupsForRuntimeSafety(
       runtimeJids,
-      MOUNT_ACCESS_SAFETY_SOURCE,
+      ACCESS_REVOKED_SAFETY_SOURCE,
     );
     logger.info(
       { jid, actor: authUser.id, owner: existing.created_by, mounts },

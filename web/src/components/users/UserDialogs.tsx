@@ -23,7 +23,11 @@ import {
 } from '@/components/ui/select';
 import { SettingsField } from '@/components/settings/SettingsLayout';
 import type { Permission, UserPublic } from '../../stores/auth';
-import { useUsersStore, type PermissionTemplate } from '../../stores/users';
+import {
+  accountMayHaveChanged,
+  useUsersStore,
+  type PermissionTemplate,
+} from '../../stores/users';
 import { authErrorMessage } from '../../lib/auth-errors';
 import { errorMessageOr } from '../../utils/error';
 import { PERMISSION_LABELS, samePermissions } from './utils';
@@ -288,6 +292,8 @@ interface EditUserDialogProps {
   ownPermissions: Permission[];
   assignablePermissions: Permission[];
   onDone: (message: string, refresh: boolean) => Promise<void>;
+  /** The save failed, but the account may have changed all the same. */
+  onMayHaveChanged: () => Promise<void>;
 }
 
 /** Keeps the last target while a dialog animates closed. */
@@ -306,6 +312,7 @@ export function EditUserDialog({
   ownPermissions,
   assignablePermissions,
   onDone,
+  onMayHaveChanged,
 }: EditUserDialogProps) {
   const updateUser = useUsersStore((s) => s.updateUser);
   const user = useLastUser(target);
@@ -372,6 +379,7 @@ export function EditUserDialog({
       await onDone(`用户 ${user.username} 已更新`, true);
     } catch (err) {
       setError(errorMessageOr(err, '更新用户失败'));
+      if (accountMayHaveChanged(err)) await onMayHaveChanged();
     } finally {
       setSaving(false);
     }

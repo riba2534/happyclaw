@@ -34,7 +34,16 @@ vi.mock('../src/middleware/auth.ts', async (importOriginal) => ({
   },
 }));
 
+const hostOnly = vi.hoisted(() => vi.fn(() => false));
+vi.mock('../src/deployment-mode.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/deployment-mode.js')>()),
+  isAdminHostOnlyEffective: hostOnly,
+}));
+
 const web = await import('../src/web.js');
+const { GroupQueue } = await import('../src/group-queue.js');
+const { clearAdminHostOnlyCleanupPending } =
+  await import('../src/admin-host-only-runtime.js');
 const db = await import('../src/db.js');
 
 const JID = 'web:alice-workspace';
@@ -54,7 +63,7 @@ let failStops = 0;
 const gates = new Map<string, Set<string>>();
 const gate = (jid: string) => gates.get(jid) ?? new Set<string>();
 
-const app = web.createAppForTest({
+const deps = {
   queue: {
     stopGroup: vi.fn(async (jid: string, options: any) => {
       if (failStops > 0 && stops.length + 1 >= failStops) {
@@ -65,7 +74,7 @@ const app = web.createAppForTest({
         owner: db.getUserById('alice')?.status,
         mounts:
           db.getRegisteredGroup(JID)?.containerConfig?.additionalMounts?.length,
-        gated: gate(jid).has('mount-access'),
+        gated: gate(jid).has('access-revoked'),
         revokesAccess: options?.revokesAccess === true,
       });
     }),
@@ -86,7 +95,8 @@ const app = web.createAppForTest({
   sessions: {},
   ensureTerminalContainerStarted: vi.fn(() => true),
   reconnectUserIMChannels: vi.fn(async () => {}),
-} as any);
+} as any;
+const app = web.createAppForTest(deps);
 
 async function send(
   method: string,
@@ -288,7 +298,7 @@ test('a runtime that cannot be stopped keeps the old mounts, or blocks the works
   expect(after.status).toBe(503);
   expect(after.body.persisted).toBe(true);
   expect(storedMounts()).toHaveLength(1);
-  expect(gate(JID)).toContain('mount-access');
+  expect(gate(JID)).toContain('access-revoked');
 
   // Its own gate only: one a failed Skill change left stays up.
   gate(JID).add('default');
@@ -412,8 +422,8 @@ test.each([
     });
     expect(db.getUserById('alice')?.status).toBe(status);
     expect(db.getUserSessions('alice')).toEqual([]);
-    expect(gate(JID)).toContain('mount-access');
-    expect(gate(`${JID}#agent:s1`)).toContain('mount-access');
+    expect(gate(JID)).toContain('access-revoked');
+    expect(gate(`${JID}#agent:s1`)).toContain('access-revoked');
 
     // The retry stops them behind the gate, then lifts its own gate only.
     gate(JID).add('default');
@@ -444,7 +454,7 @@ test('enabling an account again first stops what survived, then lifts the gate',
   expect(refused.status).toBe(503);
   expect(refused.body.persisted).toBe(false);
   expect(db.getUserById('alice')?.status).toBe('disabled');
-  expect(gate(JID)).toContain('mount-access');
+  expect(gate(JID)).toContain('access-revoked');
 
   failStops = 0;
   expect((await setStatus('active')).status).toBe(200);
@@ -458,6 +468,66 @@ test('enabling an account again first stops what survived, then lifts the gate',
   stops.length = 0;
   expect((await setStatus('active')).status).toBe(200);
   expect(stops).toEqual([]);
+});
+
+test('a failed host-only grant on enabling leaves no revocation gate behind', async () => {
+  db.updateUserFields('alice', { role: 'admin', status: 'disabled' });
+  gates.set(JID, new Set(['access-revoked']));
+  hostOnly.mockReturnValue(true);
+  try {
+    // The leftovers stop; the grant's own second pass then fails.
+    failStops = 4;
+    const response = await send('PATCH', '/api/admin/users/alice', {
+      status: 'active',
+    });
+    expect(response.status).toBe(503);
+    expect(response.body.persisted).toBe(true);
+    expect(db.getUserById('alice')?.status).toBe('active');
+    expect([...gate(JID)]).toEqual(['admin-host-only-policy']);
+  } finally {
+    hostOnly.mockReturnValue(false);
+    clearAdminHostOnlyCleanupPending([db.getRegisteredGroup(JID)!.folder]);
+    db.updateUserFields('alice', { role: 'member' });
+  }
+});
+
+test('an administrator whose runtime survived is stopped again by a retry, or on enabling', async () => {
+  /** null deletes the account. */
+  const patch = (body: Record<string, unknown> | null) =>
+    send(
+      body ? 'PATCH' : 'DELETE',
+      '/api/admin/users/alice',
+      body ?? undefined,
+    );
+  for (const [first, retry] of [
+    [null, null],
+    [{ status: 'disabled' }, { status: 'disabled' }],
+    [{ status: 'disabled' }, { status: 'active' }],
+    [{ role: 'member' }, { role: 'member' }],
+  ]) {
+    db.updateUserFields('alice', { role: 'admin', status: 'active' });
+    saveWorkspace(JID);
+    gates.clear();
+    stops.length = 0;
+    // The first pass stops both lanes, the one after the write fails.
+    failStops = 3;
+    const stuck = await patch(first);
+    expect(stuck.status).toBe(503);
+    expect(stuck.body.persisted).toBe(true);
+    expect([...gate(JID)]).toEqual(['access-revoked']);
+
+    // Still stuck: nothing is reported as done, and the gate stays.
+    failStops = 1;
+    stops.length = 0;
+    expect((await patch(retry)).status).toBe(503);
+    expect(gate(JID)).toContain('access-revoked');
+
+    failStops = 0;
+    expect((await patch(retry)).status).toBe(200);
+    expect(stops.length).toBeGreaterThan(0);
+    expect(gate(JID).size).toBe(0);
+  }
+  db.updateUserFields('alice', { role: 'member' });
 });
 
 test('an administrator is still stopped before losing the role', async () => {
@@ -476,6 +546,135 @@ test('an administrator is still stopped before losing the role', async () => {
   } finally {
     db.updateUserFields('alice', { role: 'member' });
   }
+});
+
+/**
+ * The same routes on a real queue. A session start takes the whole backlog
+ * and, like the owner gate in src/index.ts, drops it when the owner is not
+ * active at that moment. The runner is mid-turn on 'first' and has taken
+ * 'second' without acknowledging it.
+ */
+async function withWarmRunner(
+  scenario: (h: {
+    queue: InstanceType<typeof GroupQueue>;
+    lane: string;
+    executed: string[];
+    dropped: string[];
+    /** Whether the runner ignores being told to close. */
+    setStuck: (stuck: boolean) => void;
+    exit: () => void;
+    settle: () => Promise<void>;
+  }) => Promise<void>,
+) {
+  const lane = `${JID}#agent:s1`;
+  const queue = new GroupQueue();
+  queue.setSerializationKeyResolver((jid: string) =>
+    jid.startsWith(JID) ? jid.replace(JID, 'alice-workspace') : jid,
+  );
+  queue.setHostModeChecker(() => true);
+  queue.setIpcDeliveryCommitEligibilityChecker(() => true);
+  const backlog = ['first'];
+  const executed: string[] = [];
+  const dropped: string[] = [];
+  let exit = () => {};
+  let stuck = false;
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  };
+  const start = async () => {
+    const batch = backlog.splice(0);
+    if (batch.length === 0) return true;
+    if (db.getUserById('alice')?.status !== 'active') {
+      dropped.push(...batch);
+      return true;
+    }
+    executed.push(...batch);
+    queue.registerProcess(lane, {} as never, {
+      containerName: null,
+      groupFolder: 'alice-workspace',
+      agentId: 's1',
+    });
+    await new Promise<void>((resolve) => (exit = resolve));
+    // Stopped before it answered: still uncommitted.
+    backlog.unshift(...batch);
+    return true;
+  };
+  queue.setOnUnacknowledgedIpcDeliveries((jid, receipts) => {
+    backlog.push(...receipts.map((receipt) => receipt.cursor.id));
+    queue.enqueueTask(jid, 'replay', start);
+  });
+  vi.spyOn(queue, 'closeStdin').mockImplementation(() => {
+    if (!stuck) exit();
+  });
+  const original = deps.queue;
+  deps.queue = queue;
+  try {
+    queue.enqueueTask(lane, 'turn', start);
+    await settle();
+    const cursor = { timestamp: '2026-12-26T00:00:00.000Z', id: 'second' };
+    expect(
+      queue.sendMessage(lane, 'second', undefined, undefined, lane, {
+        chatJid: lane,
+        coveredCursors: [cursor],
+        cursor,
+      }),
+    ).toBe('sent');
+    await scenario({
+      queue,
+      lane,
+      executed,
+      dropped,
+      setStuck: (value) => (stuck = value),
+      exit: () => exit(),
+      settle,
+    });
+  } finally {
+    exit();
+    await settle();
+    deps.queue = original;
+  }
+}
+
+test('input a stopped runner had taken is dropped with the account, not kept for later', async () => {
+  await withWarmRunner(async ({ queue, lane, executed, dropped, settle }) => {
+    const setStatus = (status: string) =>
+      send('PATCH', '/api/admin/users/alice', { status });
+    expect((await setStatus('disabled')).status).toBe(200);
+    await settle();
+    expect(dropped).toEqual(['first', 'second']);
+    expect(queue.isGroupMutationPaused(lane)).toBe(false);
+    expect(queue.getRecentStopDisposition(lane)).toBe('none');
+
+    expect((await setStatus('active')).status).toBe(200);
+    await settle();
+    expect(executed).toEqual(['first']);
+  });
+});
+
+test('input of a runner that outlived disabling is dropped before the account is enabled', async () => {
+  await withWarmRunner(async ({ queue, lane, executed, dropped, ...h }) => {
+    const setStatus = (status: string) =>
+      send('PATCH', '/api/admin/users/alice', { status });
+    // Not waiting out the 15-second teardown timeout.
+    const teardown = vi
+      .spyOn(queue as any, 'waitForRunnerTeardown')
+      .mockResolvedValue(false);
+    h.setStuck(true);
+    expect((await setStatus('disabled')).status).toBe(503);
+    teardown.mockRestore();
+
+    // It exits by itself; its input waits behind the gate.
+    h.exit();
+    await h.settle();
+    expect(dropped).toEqual([]);
+    expect(queue.isGroupRuntimeSafetyBlocked(lane)).toBe(true);
+
+    expect((await setStatus('active')).status).toBe(200);
+    await h.settle();
+    expect(dropped).toEqual(['first', 'second']);
+    expect(executed).toEqual(['first']);
+    expect(queue.isGroupMutationPaused(lane)).toBe(false);
+  });
 });
 
 test('other changes to a member stop nothing', async () => {
