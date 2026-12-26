@@ -27,7 +27,10 @@ import {
   TelegramStreamingController,
   TELEGRAM_STREAM_UPDATE_INTERVAL_MS,
 } from '../src/telegram-streaming.js';
-import { TurnOutputCoordinator } from '../src/turn-output-coordinator.js';
+import {
+  ActiveTurnOutputRegistry,
+  TurnOutputCoordinator,
+} from '../src/turn-output-coordinator.js';
 import * as interactionRuntime from '../src/workspace-interaction-runtime.js';
 import { createRuntimeSourceHarness } from './helpers/runtime-source.js';
 
@@ -465,6 +468,71 @@ describe('a run answering on an IM route that ends with only <internal> blocks',
     });
     await turn.emit(finalOutput(NOTHING_TO_REPORT));
     expect(turn.commitCursor).not.toHaveBeenCalled();
+  });
+});
+
+describe('what a proactive run records as its result', () => {
+  test('never the <internal> part of its final: notices send the result on', async () => {
+    const turn = sessionTurn({ interactionMode: 'proactive' });
+    await turn.emit(
+      finalOutput('<internal>名单里有张三</internal>通过 1 条改名申请'),
+    );
+    expect(turn.settled).toEqual([
+      [turn.runId, { status: 'success', resultText: '通过 1 条改名申请' }],
+    ]);
+  });
+});
+
+describe('the route a quiet run holds back', () => {
+  test('is known to the media tools, and open only while the escalated run is unsettled', () => {
+    const silenced = { value: true };
+    ledger.setAutomationRuntimeService({
+      runSink: {
+        onRunInputStarted: () => {},
+        onRunInputSettled: () => {},
+        isRunSilenced: () => silenced.value,
+        isRunLive: () => true,
+      },
+    } as unknown as Parameters<typeof ledger.setAutomationRuntimeService>[0]);
+    const automationTurns = new ledger.AutomationTurnTracker();
+    const inputs = [
+      {
+        source_kind: 'automation_prompt',
+        automation_run_id: `run-${crypto.randomUUID()}`,
+      },
+    ];
+    automationTurns.remember(INPUT, inputs);
+    expect(automationTurns.holdReplyRoute(INPUT, inputs, IM)).toBeNull();
+
+    const registry = new ActiveTurnOutputRegistry();
+    const globals: Record<string, unknown> = {
+      ...replySource,
+      automationTurns,
+      activeTurnOutputs: registry,
+      agentAdmissionKey: 'scope',
+      agentTurnOutputCoordinators: new Map(),
+      admittedWarmAgentInputs: new Map(),
+      lastProcessed: { id: INPUT },
+      initialAgentReplySourceImJid: null,
+      interactionMode: 'assistant',
+    };
+    const harness = createRuntimeSourceHarness(globals);
+    harness.install(
+      'bindAgentTurnOutputCoordinator',
+      'processAgentConversation',
+    );
+    const bind = globals.bindAgentTurnOutputCoordinator as (id: string) => void;
+    bind(INPUT);
+    bind('another-input');
+
+    const held = () => registry.heldImRouteOf('scope', INPUT);
+    expect(held()).toEqual({ routeJid: IM, open: false });
+    silenced.value = false;
+    expect(held()).toEqual({ routeJid: IM, open: true });
+    // A file that comes after the run settled does not reach the chat.
+    automationTurns.settleSuccess(INPUT);
+    expect(held()).toEqual({ routeJid: IM, open: false });
+    expect(registry.heldImRouteOf('scope', 'another-input')).toBeUndefined();
   });
 });
 
