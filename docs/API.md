@@ -549,12 +549,23 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
 
 `host_path` 是 HappyClaw/Docker 守护进程所在服务器上的绝对目录，不是浏览器
 所在设备的目录；`container_path` 是 `/workspace/extra/` 下的相对路径。来源目录
-必须通过 `config/mount-allowlist.json`，目标不能重复、嵌套、穿越或覆盖运行时
-保留目录。普通用户、停用管理员和 host 模式请求都会被拒绝。权限、allowlist、
+必须通过挂载白名单（allowlist，默认 `config/mount-allowlist.json`），目标不能重复、
+嵌套、穿越或覆盖运行时保留目录。普通用户、停用管理员和 host 模式请求都会被拒绝。权限、allowlist、
 真实路径与目录类型会在每次容器启动前重新校验，因此管理员被降权、目录被删除、
 符号链接被替换或策略收紧后，旧配置不会继续生效。管理界面使用
 `GET /api/browse/directories?purpose=mount` 浏览服务器目录；未配置有效 allowlist
 时该入口 fail-closed。
+
+环境变量 `MOUNT_ALLOWLIST_PATH` 把 allowlist 换到别的位置，例如仓库外的
+`/etc/happyclaw/mount-allowlist.json`，本机的授权就不会混进 Git 工作树。改动后重启服务生效。
+
+- 只接受绝对路径。相对路径会在启动时告警并忽略，仍用默认文件：相对哪个目录并不明确，
+  猜错就等于换了一份授权。
+- 指向的文件不存在或无法解析时，宿主机目录一律不能挂，不会退回默认文件。管理员的
+  `custom_cwd` 和 `init_source_path` 则相反：没有可用的 allowlist 就不限制根目录。
+- 文件不能放在任何成员可写的授权根里，否则成员可以给自己授权。
+- `make backup` 只备份 `data/`，不含默认位置的 `config/mount-allowlist.json`，也不含
+  `data/` 以外的自定义位置，需要单独备份；放在 `data/config/` 下则会一起备份。
 
 普通成员的工作区默认不能挂宿主机目录。allowlist 的根目录列出成员的用户 ID
 （`allowedUserIds`）后，该成员拥有的容器工作区可以挂这个根：
@@ -712,7 +723,7 @@ curl -X PATCH "$BASE/api/groups/web%3A<工作区 id>" \
   `/api/config/storage-sources`），新建 Container 工作区时在挂载编辑器里选择。Web 添加的
   存储源存在 `data/config/storage-sources.json`，密码在 `data/config/secrets/`，都在
   `data/` 下，不进 Git 工作树、随 `make backup` 备份；服务从不改写
-  `config/mount-allowlist.json`。运行时把两份列表合并：allowlist 文件里的来源排在前面，
+  allowlist 文件。运行时把两份列表合并：allowlist 文件里的来源排在前面，
   同一个 `id` 以 allowlist 文件为准，Web 那份被忽略并记一条告警；下次经 Web 保存或
   删除任意存储源时，这份旧条目从 `storage-sources.json` 删除，连同它在
   `data/config/secrets/` 下的密码文件（allowlist 文件里的来源正用着这个文件时保留）。
@@ -1398,7 +1409,8 @@ minimalClientVersion?, availableInPlans?, serviceTiers }`（字段取自官方
 - `GET /api/config/storage-sources`、`POST|PUT|DELETE /api/config/storage-sources/:id`，
   仅 admin；列出合并后的全部存储源，写入只针对 `data/config/storage-sources.json`
   （POST 新建、PUT 替换），写入前用运行时同一个解析器校验合并后的整份列表，不通过时
-  文件不变。`config/mount-allowlist.json` 声明的来源 `origin` 为 `allowlist`，对它的
+  文件不变。allowlist 文件（默认 `config/mount-allowlist.json`，可用
+  `MOUNT_ALLOWLIST_PATH` 换位置）声明的来源 `origin` 为 `allowlist`，对它的
   POST/PUT/DELETE 返回 409（`code: STORAGE_SOURCE_READ_ONLY`），只能在服务器上改该文件；
   Web 添加的为 `web`。allowlist 文件无法解析时列表为空并带 `allowlistError`，写入返回
   409；`storage-sources.json` 无法解析时带 `managedError`。返回值还带 `hasPassword`、

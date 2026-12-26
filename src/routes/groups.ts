@@ -26,7 +26,11 @@ import type {
 } from '../types.js';
 import { DEFAULT_WORK_MODE, type WorkMode } from '../work-items.js';
 import { checkGroupLimit } from '../billing.js';
-import { DATA_DIR, isDockerAvailable } from '../config.js';
+import {
+  DATA_DIR,
+  isDockerAvailable,
+  MOUNT_ALLOWLIST_PATH,
+} from '../config.js';
 import {
   isHostExecutionGroup,
   hasHostExecutionPermission,
@@ -1036,7 +1040,7 @@ groupRoutes.post('/', authMiddleware, async (c) => {
             .join(', ');
           return c.json(
             {
-              error: `custom_cwd must be under an allowed root. Allowed roots: ${allowedPaths}. Check config/mount-allowlist.json`,
+              error: `custom_cwd must be under an allowed root. Allowed roots: ${allowedPaths}. Check ${MOUNT_ALLOWLIST_PATH}`,
             },
             403,
           );
@@ -1115,7 +1119,7 @@ groupRoutes.post('/', authMiddleware, async (c) => {
           .join(', ');
         return c.json(
           {
-            error: `init_source_path must be under an allowed root. Allowed roots: ${allowedPaths}. Check config/mount-allowlist.json`,
+            error: `init_source_path must be under an allowed root. Allowed roots: ${allowedPaths}. Check ${MOUNT_ALLOWLIST_PATH}`,
           },
           403,
         );

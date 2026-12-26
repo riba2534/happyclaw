@@ -874,6 +874,7 @@ Web 持久设置 > 环境变量 > 代码默认值
 | `TZ`                                 | 系统时区                          | 调度时区；无效值回退并告警                                            |
 | `HAPPYCLAW_DEPLOYMENT_MODE`          | `multi_user`                      | 部署方式；Web 设置保存过的值优先（逐键）                              |
 | `HAPPYCLAW_WORKSPACE_ROOT`           | `~/happyclaw`                     | 新建 Host 工作区的根目录；Web 设置保存过的值优先（逐键）              |
+| `MOUNT_ALLOWLIST_PATH`               | `config/mount-allowlist.json`     | 挂载白名单文件，须为绝对路径；相对路径告警并忽略                      |
 | `OFFICE_PREVIEW_STIRLING_URL`        | 未设置                            | Office 预览转换服务（Stirling-PDF 兼容），设置后优先使用              |
 | `OFFICE_PREVIEW_SOFFICE_BIN`         | 未设置                            | 本机 soffice 绝对路径；只有显式设置才启用，在宿主机以服务身份解析文档 |
 | `WEB_PUSH_SUBJECT`                   | 本项目 GitHub 地址                | Web Push 的 VAPID 联系地址（`mailto:` 或 `https://`）                 |

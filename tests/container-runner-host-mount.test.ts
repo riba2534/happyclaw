@@ -50,6 +50,7 @@ const db = await import('../src/db.js');
 const {
   buildVolumeMounts,
   clearSessionClaudeOAuthFiles,
+  runHostAgent,
   workspaceRuntimeCredentialOwnerId,
 } = await import('../src/container-runner.js');
 
@@ -364,6 +365,26 @@ describe.sequential(
           { hostPath, containerPath: 'hot-reload', readonly: true },
         ]),
       ).toThrow();
+    });
+
+    it('names the allowlist in effect when a host directory is outside it', async () => {
+      const result = await runHostAgent(
+        {
+          ...group([]),
+          folder: 'host-outside-allowlist',
+          executionMode: 'host',
+          customCwd: OTHER_ROOT,
+        } as any,
+        {
+          prompt: 'hello',
+          groupFolder: 'host-outside-allowlist',
+          chatJid: `web:host-outside-allowlist#agent:${SESSION}`,
+          agentId: SESSION,
+        } as any,
+        () => {},
+      );
+      expect(result.status).toBe('error');
+      expect(result.error).toContain(POLICY_PATH);
     });
 
     it('revalidates source existence before every container launch', () => {

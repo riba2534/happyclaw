@@ -48,7 +48,8 @@ export type StorageSource = NfsStorageSource | CifsStorageSource;
 
 /**
  * Mount Allowlist - Security configuration for additional mounts
- * Stored at config/mount-allowlist.json in the project root.
+ * Stored at config/mount-allowlist.json in the project root, or at
+ * MOUNT_ALLOWLIST_PATH.
  */
 export interface MountAllowlist {
   // Directories that can be mounted into containers

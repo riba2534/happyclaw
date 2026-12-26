@@ -28,6 +28,7 @@ import {
   CONTAINER_MEMORY_LIMIT,
   CONTAINER_NO_PROXY,
   DATA_DIR,
+  MOUNT_ALLOWLIST_PATH,
   TIMEZONE,
   type ContainerProxyConfig,
 } from './config.js';
@@ -4389,7 +4390,7 @@ export async function runHostAgent(
 
       if (!allowed) {
         return hostModeSetupError(
-          `工作目录 ${allowlistTarget} 不在允许的根目录下，请检查 mount-allowlist.json`,
+          `工作目录 ${allowlistTarget} 不在允许的根目录下，请检查 ${MOUNT_ALLOWLIST_PATH}`,
         );
       }
     }

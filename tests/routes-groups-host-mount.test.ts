@@ -198,6 +198,21 @@ describe('POST /api/groups additional_mounts authorization', () => {
   });
 });
 
+describe('POST /api/groups directories outside the allowlist', () => {
+  test.each([
+    ['custom_cwd', 'host'],
+    ['init_source_path', 'container'],
+  ])('%s names the allowlist file in effect', async (field, mode) => {
+    const { response, body } = await createWorkspace({
+      name: uniqueName('outside-root'),
+      execution_mode: mode,
+      [field]: outsideRoot,
+    });
+    expect(response.status).toBe(403);
+    expect(body.error).toContain(path.join(SHARED_TMP, 'mount-allowlist.json'));
+  });
+});
+
 describe('POST /api/groups additional_mounts persistence', () => {
   test('persists the canonical source and explicit safe defaults', async () => {
     const source = path.join(allowedRoot, uniqueName('canonical-source'));
