@@ -3328,7 +3328,7 @@ export function createDingTalkConnection(
           : `dingtalk:group:${parsed.conversationId}`;
 
       logger.info(
-        { chatId, textLen: text.length, text: text.slice(0, 200), jidKey },
+        { chatId, textLen: text.length, jidKey },
         'DingTalk sendMessage called',
       );
 

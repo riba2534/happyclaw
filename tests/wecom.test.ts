@@ -733,6 +733,31 @@ describe('WeCom connection security and delivery', () => {
     );
   });
 
+  test('a failed command is logged without its text', async () => {
+    const onCommand = vi.fn(async () => {
+      throw new Error('command store unavailable');
+    });
+    const connected = await connect({ onCommand });
+    connected.client.emit(
+      'message.text',
+      frame({
+        reqId: 'command-private',
+        msgId: 'command-private-event',
+        content: '/张三的工资是多少',
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(connected.client.replyStream).toHaveBeenCalled(),
+    );
+
+    const failed = vi
+      .mocked(logger.error)
+      .mock.calls.filter((call) => call[1] === 'WeCom slash command failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]![0]).toMatchObject({ commandLen: 8 });
+    expect(JSON.stringify(failed)).not.toContain('张三');
+  });
+
   test('treats a WeCom group callback as provider mention evidence', async () => {
     const shouldProcessGroupMessage = vi.fn(() => false);
     let activationMode = 'when_mentioned';
