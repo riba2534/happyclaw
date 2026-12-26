@@ -18,6 +18,7 @@ import {
   summarizeToolInput,
   summarizeToolResult,
 } from './utils.js';
+import { TaskPlan } from './task-plan.js';
 import { extractToolResultFacts } from './tool-result-facts.js';
 import {
   workflowRunFromOutputFile,
@@ -120,6 +121,8 @@ type ToolCallRecord = {
   isNested: boolean;
   /** The input summary last sent for the call. */
   summary?: string;
+  /** A TaskUpdate's input: its result does not repeat the new subject. */
+  taskUpdate?: unknown;
 };
 
 /** SDK `tool_progress` heartbeats are forwarded at most once per interval. */
@@ -356,7 +359,12 @@ export class StreamEventProcessor {
   >();
   private readonly TOOL_PROGRESS_MIN_INTERVAL_MS = 1_000;
 
-  constructor(emit: EmitFn, log: LogFn) {
+  constructor(
+    emit: EmitFn,
+    log: LogFn,
+    /** Shared by the queries of one session; see TaskPlan. */
+    private readonly taskPlan = new TaskPlan(),
+  ) {
     // Every outgoing frame passes through here, so a finished tool drops its
     // throttled heartbeat whichever of the many code paths ended it.
     this.emit = (output) => {
@@ -2169,11 +2177,11 @@ export class StreamEventProcessor {
       if (!block.tool_use_id) continue;
       const resultText = summarizeToolResult(block.content);
       const isError = block.is_error === true;
-      const facts = extractToolResultFacts(
-        this.toolCalls.get(block.tool_use_id)?.name,
-        structured,
-        { isError, content: block.content },
-      );
+      const call = this.toolCalls.get(block.tool_use_id);
+      const facts = extractToolResultFacts(call?.name, structured, {
+        isError,
+        content: block.content,
+      });
       // A failure is reported even when the tool printed nothing.
       if (resultText || isError || facts) {
         // is_error marks a failed tool call — prefix so failures stand out.
@@ -2188,6 +2196,16 @@ export class StreamEventProcessor {
             toolIsError: isError,
             ...(facts ? { toolResultFacts: facts } : {}),
           },
+        });
+      }
+      const todos = isError
+        ? null
+        : this.taskPlan.applyResult(call?.name, call?.taskUpdate, structured);
+      if (todos) {
+        this.emit({
+          status: 'stream',
+          result: null,
+          streamEvent: { eventType: 'todo_update', todos },
         });
       }
       this.toolCalls.delete(block.tool_use_id);
@@ -2247,6 +2265,7 @@ export class StreamEventProcessor {
   ): void {
     for (const block of content) {
       if (block?.type !== 'tool_use' || !block.id || !block.name) continue;
+      const taskUpdate = block.name === 'TaskUpdate' ? block.input : undefined;
       const call = this.toolCalls.get(block.id);
       if (!call) {
         this.rememberToolCall(block.id, {
@@ -2254,9 +2273,11 @@ export class StreamEventProcessor {
           announced: false,
           parentToolUseId: null,
           isNested: false,
+          taskUpdate,
         });
         continue;
       }
+      call.taskUpdate = taskUpdate;
       if (!call.announced || SPECIAL_TOOLS.includes(block.name)) continue;
       const summary = summarizeToolInput(block.input);
       if (summary && summary !== call.summary) {

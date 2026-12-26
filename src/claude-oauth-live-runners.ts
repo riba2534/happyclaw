@@ -55,17 +55,11 @@ export type LiveRunnerHandoffOutcome =
   | 'kept'
   | 'failed';
 
-export interface ClaudeOAuthHandoffSummary {
-  /** Live runners of the provider when the rotation was persisted. */
-  liveRunners: number;
-  handedOff: number;
-  kept: number;
-  failed: number;
-  runners: Array<{
-    folder: string;
-    agentId: string | null;
-    outcome: LiveRunnerHandoffOutcome;
-  }>;
+/** What one live runner of the provider got of a rotation. */
+export interface LiveRunnerHandoff {
+  folder: string;
+  agentId: string | null;
+  outcome: LiveRunnerHandoffOutcome;
 }
 
 const liveRunners = new Map<number, LiveClaudeOAuthRunner>();
@@ -80,14 +74,6 @@ export function registerLiveClaudeOAuthRunner(
   return () => {
     liveRunners.delete(id);
   };
-}
-
-export function liveClaudeOAuthRunners(
-  providerId?: string,
-): LiveClaudeOAuthRunner[] {
-  return [...liveRunners.values()].filter(
-    (runner) => providerId === undefined || runner.providerId === providerId,
-  );
 }
 
 export function liveClaudeOAuthProviderIds(): string[] {
@@ -199,32 +185,16 @@ export async function handOffClaudeOAuthToRunner(
  */
 export async function handOffClaudeOAuthRotation(
   providerId: string,
-): Promise<ClaudeOAuthHandoffSummary> {
-  const runners = liveClaudeOAuthRunners(providerId);
-  const outcomes = await Promise.all(
-    runners.map((runner) =>
-      handOffClaudeOAuthToRunner(runner).catch(
-        (): LiveRunnerHandoffOutcome => 'failed',
-      ),
-    ),
+): Promise<LiveRunnerHandoff[]> {
+  return Promise.all(
+    [...liveRunners.values()]
+      .filter((runner) => runner.providerId === providerId)
+      .map(async (runner) => ({
+        folder: runner.folder,
+        agentId: runner.agentId,
+        outcome: await handOffClaudeOAuthToRunner(runner).catch(
+          (): LiveRunnerHandoffOutcome => 'failed',
+        ),
+      })),
   );
-  const summary: ClaudeOAuthHandoffSummary = {
-    liveRunners: runners.length,
-    handedOff: 0,
-    kept: 0,
-    failed: 0,
-    runners: [],
-  };
-  runners.forEach((runner, index) => {
-    const outcome = outcomes[index];
-    if (outcome === 'handed_off') summary.handedOff++;
-    else if (outcome === 'kept') summary.kept++;
-    else summary.failed++;
-    summary.runners.push({
-      folder: runner.folder,
-      agentId: runner.agentId,
-      outcome,
-    });
-  });
-  return summary;
 }

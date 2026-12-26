@@ -73,27 +73,25 @@ Agent Profile（身份、四段 Prompt、能力策略）
   一条输入处理完再处理下一条，长任务在会话内完成，行为与没有这个设置时一致；`multi`（多任务）
   下，普通会话可以用 `work_delegate` 把较大的任务派给 Worker，这一轮随即结束，会话继续接下一条
   输入。派出的任务是派发型工作项（`work_items.origin='delegated'`），由它自己的执行会话
-  （`source_kind='work_item'`，不建 worktree，与派出它的会话共用工作目录，复制派出会话当时的
-  模型选择；派发时可用 `model`、`effort` 改选，只能选派出会话当前连接里的模型，校验同会话模型选择，
-  不通过时不建工作项；只给 `effort` 时用派出会话实际运行的模型）完成；Worker 只用
+  （`source_kind='work_item'`，不建 worktree，与派出它的会话共用工作目录）完成。Worker 复制派出会话
+  当时的模型选择；派发时可用 `model`、`effort` 改选，只限派出会话当前连接里的模型，校验不通过时不建
+  工作项（取值规则见 `docs/API.md`）。Worker 只用
   `work_report`（progress、ready、blocked、failed）。ready、blocked、failed，以及并非派出会话自己
   `work_stop` 造成的停止（`state="stopped"`），以 `work_item_input` 注入派出它的会话，排在当前轮次
   之后、不 steer，回复沿用派出那一轮所回答输入的来源路由；派出的会话转述给用户，用
   `work_followup` 把用户的回答转给 Worker：默认排在 Worker 当前这一轮之后，`steer: true` 中断那一轮
-  先处理它。Worker 还没开始作答时（冷启动，或刚取走一条跟进）不立即中断，等模型对这一轮产出内容后再
-  中断，否则这一轮的输入会连同派活一起被消费掉而没进 SDK 会话；Worker 在等用量上限时跟进排到重置之后。
-  派发、停止和跟进都只接受工作区主人亲自发起的轮次（与 `install_skill` 同一闸门；派发请求不带 `inputTurnId` 时按非主人拒绝），每个会话最多 3 个、
-  每个工作区最多 5 个未结束，主人的一条输入累计最多派出 10 个（含已结束的，按 `originInputId` 统计），
-  并受计费闸门约束。处理回报的那一轮不算主人亲自发起，只对 `work_delegate` 有一个例外：`inputTurnId`
-  指明的那一批全是正常完成（`ready`）的回报、来源是 Web 或主人私聊、会话没有绑定群聊也不是话题会话，且
-  Runner 手里没有别人的输入时，可以接着派下一阶段（停止、失败、受阻的回报都不行），沿用原请求的来源；
-  连续续派的深度取全部在途回报的最大值加一，上限 `DELEGATED_MAX_CHAIN_DEPTH`，回报带 `chain="k/N"`
-  表示这一轮还能续派。那一批里有主人自己的输入时（例如插话打断回报轮），按主人亲自发起、以那条输入为准。
-  `install_skill`、记忆直写、自动化、`work_stop`、`work_followup` 等在这样的轮次里仍被拒绝。独立 worktree
+  先处理它。Worker 还没开始作答时（冷启动，或刚取走一条跟进），等模型对这一轮产出内容后再中断，否则
+  这一轮的输入会被消费掉而没进 SDK 会话；Worker 在等用量上限时跟进排到重置之后。
+  派发、停止和跟进都只接受工作区主人亲自发起的轮次（与 `install_skill` 同一闸门；派发请求不带
+  `inputTurnId` 时按非主人拒绝），并受计费闸门约束；每个会话最多 3 个、每个工作区最多 5 个未结束，
+  主人的一条输入（`originInputId`）累计最多派出 10 个。处理回报的那一轮不算主人亲自发起，只有
+  `work_delegate` 例外：回报全是正常完成（`ready`）、来源是 Web 或主人私聊、没有别人的输入时，可以
+  接着派下一阶段，沿用原请求的来源，最多连续 `DELEGATED_MAX_CHAIN_DEPTH` 次（回报带 `chain="k/N"`
+  表示还能续派）；完整条件见 `docs/ACL-MATRIX.md` §4。独立 worktree
   会话与自动化运行会话不能派发。Worker 的 summary 不超过 4000 字，更长的结果写进文件。Worker
-  一轮结束却没交回 ready、failed 或 blocked 时，宿主提醒它一次（每个任务只一次，消息 id 固定，重启不
-  重复；计费闸门不放行时不提醒），再没交回就记为失败；运行失败、被计费拒绝时直接记为失败。失败通知告知
-  派出的会话，并带上 Worker 最后的文字和提醒之前那一轮最后的文字（各取末尾 500 字）；`/break` 与停止
+  一轮结束却没交回 ready、failed 或 blocked 时，宿主提醒它一次（每个任务只一次，重启不重复；计费
+  闸门不放行时不提醒），再没交回就记为失败；运行失败、被计费拒绝时直接记为失败。失败通知带上 Worker
+  最后的文字和提醒之前那一轮最后的文字（各取末尾 500 字）。`/break` 与停止
   不会取消排队中的派发回报（会话没有在跑的查询时立即交出处理），`/clear`、`/fresh` 把它们排到重置之后
   照常处理。删除派出的会话会停止它未结束的任务。切回
   `single` 后，还有未结束派发项的会话仍按多任务运行到它们结束（只是不能再派），切换不中断运行，
@@ -128,6 +126,8 @@ Agent Profile（身份、四段 Prompt、能力策略）
 | `src/work-item-runtime.ts`         | 团队输入注入各 lane、团队回复经 Outbox 投递            |
 | `src/workspace-root.ts`            | 工作区根目录的解析、回退与候选校验                     |
 | `src/workspace-dir.ts`             | 工作区目录记录、`workspaceDirOf` 与删除前的安全检查    |
+| `src/attachment-store.ts`          | 消息图片的文件存储、引用格式与无引用文件的清理         |
+| `src/storage-retention.ts`         | 每天一次的保留期清理：轨迹、已结束会话目录、图片文件   |
 | `src/deployment-mode.ts`           | 部署方式（多人 / 单人宿主机）的解析与生效开关          |
 | `src/single-user-host-guard.ts`    | 单人宿主机模式只留一个启用账号的路由守卫               |
 | `src/web-push.ts`                  | Web Push：端点校验、推送判定与投递（VAPID、限时请求）  |
@@ -256,14 +256,14 @@ Web UI 约定：
   重启后会话续用 SDK 会话并收到「服务已重启」提示。终端按会话打开（`terminal_*` 的
   `chatJid` 是会话地址）。
 - 模型服务失败按类别处理（`provider-fallback.ts` 分类，`provider-failure.ts` 定处置与提示）：
-  额度、认证等账号类按用量上限等待或结束；529/5xx、无输出等暂时类用同一连接重放一次；宿主给 Claude
-  OAuth 连接续期后旧令牌立即失效，所以先把新凭据写进该连接正在运行的 Host Runner 的凭据文件和 macOS
-  Keychain 条目（`claude-oauth-live-runners.ts`，有这样的 Runner 时每 5 分钟检查一次是否该续期），
-  没赶上而认证失败的那一轮按暂时类重放一次；请求本身被拒
+  额度、认证等账号类按用量上限等待或结束；529/5xx、无输出等暂时类用同一连接重放一次；请求本身被拒
   （`invalid_request`、`model_not_found`，或 Claude Code 标为 `unknown`、上游为 400/404/413/422）
   直接结束，不重放。结束提示附上清洗过的上游原话（`upstreamErrorExcerpt`：只取 message，脱敏邮箱与
   密钥形状的串，截断），账号类只在没有 Runner 自带的限额文案时附上；Claude Code 自动压缩后仍溢出时
   提示缩短输入或 `/fresh`。
+- 宿主给 Claude OAuth 连接续期后旧令牌立即失效，所以先把新凭据写进该连接正在运行的 Host Runner 的
+  凭据文件和 macOS Keychain 条目（`claude-oauth-live-runners.ts`，有这样的 Runner 时每 5 分钟检查
+  一次是否该续期）；没赶上而认证失败的那一轮按暂时类重放一次。
 - 同一序列化键内的消息保持顺序。
 - 不同飞书话题、不同 Runtime Session 使用不同序列化键，可以并发。
 - Agent loop 运行期间到达的普通消息（Web 与全部 IM 渠道）逐条进入可见、可编辑和可排序的 durable 队列；
@@ -308,9 +308,8 @@ Web UI 约定：
   60 秒；退出码 0 执行、2 跳过（不耗 token）、其他记失败。脚本与 Agent 轮次共用
   `CONTAINER_TIMEOUT` 无输出看门狗，不设置独立并发池。
 - 撞用量上限时，自动化输入与其他输入一样留在 durable 队列里等待，运行保持 `queued`。
-  预计恢复时刻在 1 小时以后，或等待已让这条自动化的一次触发被跳过时，按它的通知路由提醒
-  一次（原因是用量上限、预计恢复时间、会自动继续），安静模式也提醒；同一聊天已经显示过这次
-  等待的提示时不再发。同一次等待按上游重置时刻区分，记在运行记录上，重启后不重复。
+  要等 1 小时以上，或已因此跳过一次触发时，按它的通知路由提醒一次，安静模式也提醒；同一聊天
+  已经显示过这次等待的提示时不再发。同一次等待按上游重置时刻区分，记在运行记录上，重启后不重复。
 - 安静模式（`silentWhenIdle`）下没有发现变化的成功运行生为已读、不向 IM 投递，脚本有输出
   就算有发现，照常通知；失败总是通知，同一错误连续失败只通知一次，恢复成功后通知一次
   「已恢复」。
@@ -394,7 +393,8 @@ preset 的身份和默认风格，只低于平台的安全、权限、工具和�
 3. Container 模式逐个只读挂载选中的 Skill。
 4. Host 模式也使用同步后的 Session `.claude` 目录和相同能力清单。
 5. Plugin 使用用户版本化 runtime snapshot，通过 SDK `options.plugins` 注入。
-6. PromptPlan 和 ContextBudget 记录最终上下文来源与预算。
+6. PromptPlan 和 ContextBudget 记录最终上下文来源与预算。用量取 Claude Code 的本地估算，不发
+   `count_tokens`；估算达到告警线的 70% 才逐项计数复核一次，硬限制只凭复核结果中断运行。
 
 规则：
 
@@ -774,6 +774,7 @@ cancelled 结束且游标前进。批次含其他输入时不中断。回复锚�
 data/
 ├── db/messages.db
 ├── config/
+├── attachments/{前两位}/{sha256}
 ├── groups/{folder}/
 ├── logs/{folder}/
 ├── worktrees/{folder}/{sessionId}/
@@ -789,6 +790,22 @@ data/
 ├── env/
 └── extra/
 ```
+
+`data/attachments/` 存消息图片（`src/attachment-store.ts`）：`storeMessageDirect` 和
+`updateMessageAttachments` 写库时把内联图片写成按内容 sha256 命名的文件（权限 600），
+`messages.attachments` 里原来的 `data` 换成 `sha256` 和 `bytes`；写文件失败时照旧内联。db.ts 的
+读取函数返回的是引用，需要图片内容的地方用 `inlineStoredImage(s)`（给 Agent 的图片、Web 缩略图
+与排队列表），发给 Web 的数据不带引用。旧行的内联图片照常可读，不自动改写，手动脚本是
+`scripts/externalize-message-images.ts`。文件缺失只让那张图片不可用。没有消息引用、且超过 24 小时
+没有被写入引用的文件由每日清理删除，不要在别处删。
+
+每日清理（`src/storage-retention.ts`，启动 10 分钟后第一次）按系统设置删除过期数据（默认天数见 §9，
+0 为永久保留）：`turnTraceRetentionDays` 删 `turn_traces`，消息保留、不再带 `has_trace`；
+`endedSessionRetentionDays` 删已归档的自动化会话和已结束工作项的会话在
+`data/sessions/{folder}/agents/{id}` 与 `data/ipc/{folder}/agents/{id}` 的目录，会话行、消息、
+`automation_runs` 和 `work_items` 保留（消息上的 Workflow 运行明细读自该目录，随之消失），
+同时清掉它的 SDK 会话 id，下次运行因此开新的 SDK 会话并补注近期历史。有 Runner、未处理或排队的
+输入、用量等待、未结束的运行，或仍是某个自动化目标的会话不删；手动会话和话题会话从不删。
 
 `data/cache/office-preview/` 是 Office 预览的 PDF 缓存：按源文件内容的 sha256 命名、跨用户
 共享，总量受 `OFFICE_PREVIEW_CACHE_MAX_MB` 限制，可随时删除。
@@ -815,8 +832,9 @@ v88 把每个工作区的旧主会话迁成普通会话，映射记在 router_st
 - 渠道：`channel_accounts`、`channel_mounts`、`agent_channel_mounts`、
   `im_context_bindings`
 - 消息：`chats`、`messages`、`subagent_checkpoints`、`turn_traces`（回合的思考摘要、
-  执行轨迹与有序步骤，按 `(chat_jid, turn_id)` 存放，随消息一起清理）、
-  `usage_limit_waits`、`web_message_dedup`（Web 发送的幂等键，保留 24 小时）
+  执行轨迹与有序步骤，按 `(chat_jid, turn_id)` 存放，随消息一起清理，
+  超过保留天数也会删除）、`usage_limit_waits`、`web_message_dedup`（Web 发送的幂等键，保留
+  24 小时）
 - 自动化：`automations`、`automation_runs`、`automation_failure_streaks`
 - 团队模式：`team_mounts`、`work_items`、`work_item_subscriptions`、`work_item_events`、
   `work_decisions`
@@ -924,6 +942,8 @@ Web 持久设置 > 环境变量 > 代码默认值
 | `OFFICE_PREVIEW_STIRLING_URL`        | 未设置                            | Office 预览转换服务（Stirling-PDF 兼容），设置后优先使用              |
 | `OFFICE_PREVIEW_SOFFICE_BIN`         | 未设置                            | 本机 soffice 绝对路径；只有显式设置才启用，在宿主机以服务身份解析文档 |
 | `WEB_PUSH_SUBJECT`                   | 本项目 GitHub 地址                | Web Push 的 VAPID 联系地址（`mailto:` 或 `https://`）                 |
+| `TURN_TRACE_RETENTION_DAYS`          | `90`                              | 处理过程（`turn_traces`）保留天数，0 为永久；Web 设置优先             |
+| `ENDED_SESSION_RETENTION_DAYS`       | `30`                              | 已结束的自动化、工作项会话的运行目录保留天数，0 为永久；Web 设置优先  |
 
 其余 `OFFICE_PREVIEW_*`（密钥文件、大小、超时、缓存上限）见 `DEPLOYMENT.md`。
 

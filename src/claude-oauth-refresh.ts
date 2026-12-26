@@ -46,8 +46,9 @@ import {
   liveRunnerMissedRotation,
   registerLiveClaudeOAuthRunner,
   resetLiveClaudeOAuthRunnersForTest,
-  type ClaudeOAuthHandoffSummary,
   type LiveClaudeOAuthRunner,
+  type LiveRunnerHandoff,
+  type LiveRunnerHandoffOutcome,
 } from './claude-oauth-live-runners.js';
 import { logger } from './logger.js';
 import { updateProviderSessionCredentials } from './provider-session-credentials.js';
@@ -194,10 +195,7 @@ export function trackLiveClaudeOAuthRunner(
     );
     liveRunnerRenewalTimer.unref?.();
   }
-  let released = false;
   return () => {
-    if (released) return;
-    released = true;
     release();
     if (liveClaudeOAuthProviderIds().length === 0 && liveRunnerRenewalTimer) {
       clearInterval(liveRunnerRenewalTimer);
@@ -413,15 +411,7 @@ async function runRefresh(
 
   // The previous access token is already refused: live runners first, the
   // synchronous fan-out to every bound session after.
-  const handoffDone = handOffClaudeOAuthRotation(providerId).catch(
-    (err): null => {
-      logger.warn(
-        { err, providerId },
-        'Failed to hand refreshed OAuth credentials to live runners',
-      );
-      return null;
-    },
-  );
+  const handoffDone = handOffClaudeOAuthRotation(providerId);
   let waitTimer: ReturnType<typeof setTimeout> | undefined;
   const handoff = await Promise.race([
     handoffDone,
@@ -432,9 +422,7 @@ async function runRefresh(
   clearTimeout(waitTimer);
   logHostRotation(providerId, handoff);
   if (handoff === 'pending') {
-    void handoffDone.then((summary) =>
-      logHostRotation(providerId, summary, 'late'),
-    );
+    void handoffDone.then((late) => logHostRotation(providerId, late, 'late'));
   }
 
   const updated = getProviderById(providerId);
@@ -464,7 +452,7 @@ async function runRefresh(
  */
 function logHostRotation(
   providerId: string,
-  handoff: ClaudeOAuthHandoffSummary | null | 'pending',
+  handoff: LiveRunnerHandoff[] | 'pending',
   phase?: 'late',
 ): void {
   if (handoff === 'pending') {
@@ -474,16 +462,16 @@ function logHostRotation(
     );
     return;
   }
+  const count = (outcome: LiveRunnerHandoffOutcome) =>
+    handoff.filter((runner) => runner.outcome === outcome).length;
   logger.info(
     {
       providerId,
-      liveRunners: handoff?.liveRunners ?? null,
-      handedOff: handoff?.handedOff ?? 0,
-      kept: handoff?.kept ?? 0,
-      failed: handoff?.failed ?? 0,
-      ...(handoff && handoff.runners.length > 0
-        ? { runners: handoff.runners }
-        : {}),
+      liveRunners: handoff.length,
+      handedOff: count('handed_off'),
+      kept: count('kept'),
+      failed: count('failed'),
+      ...(handoff.length > 0 ? { runners: handoff } : {}),
     },
     phase === 'late'
       ? 'Finished handing refreshed Claude OAuth credentials to live runners'

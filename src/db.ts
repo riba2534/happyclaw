@@ -160,6 +160,11 @@ import { splitLegacyEmbeddedReferenceContent } from './message-prompt.js';
 // Whoever deletes a chat's messages or cancels an input goes through here, so
 // this is where the frames that showed them are dropped as well.
 import { wsResumeBuffer } from './ws-resume-buffer.js';
+import {
+  externalizeImages,
+  STORED_IMAGE_MARKER,
+  storedImagesInJson,
+} from './attachment-store.js';
 
 let db: InstanceType<typeof Database>;
 /**
@@ -3350,6 +3355,8 @@ export function ensureChatExists(chatJid: string): void {
 /**
  * Store a message with full content (channel-agnostic).
  * Only call this for registered groups where message history is needed.
+ * Inline images in `attachments` go to files (attachment-store.ts); the row,
+ * and what the readers below return, only names them.
  */
 export function storeMessageDirect(
   msgId: string,
@@ -3390,6 +3397,7 @@ export function storeMessageDirect(
           | undefined)
       : undefined;
   const effectiveMsgId = existingFinalRow?.id || msgId;
+  const storedAttachments = attachments ? externalizeImages(attachments) : null;
   const insert = () =>
     stmts().storeMessageInsert.run(
       effectiveMsgId,
@@ -3400,7 +3408,7 @@ export function storeMessageDirect(
       toUtf8String(content, 'messages.content'),
       timestamp,
       isFromMe ? 1 : 0,
-      attachments ?? null,
+      storedAttachments,
       tokenUsage ?? null,
       channelContext ? JSON.stringify(channelContext) : null,
       meta?.turnId ?? null,
@@ -3452,7 +3460,52 @@ export function updateMessageAttachments(
 ): void {
   prepareCached(
     `UPDATE messages SET attachments = ? WHERE id = ? AND chat_jid = ?`,
-  ).run(attachmentsJson, msgId, chatJid);
+  ).run(externalizeImages(attachmentsJson), msgId, chatJid);
+}
+
+/** How long the scan below may hold the event loop at a time. */
+const REFERENCED_IMAGE_SCAN_SLICE_MS = 15;
+
+/**
+ * The stored images any message names, for removing the others. No index
+ * holds this, so it walks the whole table, inline images of older rows
+ * included, a slice at a time. Rows written meanwhile may be missed: their
+ * files are new enough to be kept anyway (attachment-store.ts). Null when
+ * `shouldStop` ended the walk early.
+ */
+export async function collectReferencedImages(
+  shouldStop?: () => boolean,
+): Promise<Set<string> | null> {
+  const referenced = new Set<string>();
+  const rows = db.prepare(
+    `SELECT rowid AS row_id,
+            CASE WHEN instr(attachments, @marker) > 0
+              THEN attachments END AS attachments
+     FROM messages WHERE rowid > @after ORDER BY rowid`,
+  );
+  let after = 0;
+  for (;;) {
+    if (shouldStop?.()) return null;
+    const sliceEnd = Date.now() + REFERENCED_IMAGE_SCAN_SLICE_MS;
+    let finished = true;
+    for (const row of rows.iterate({
+      marker: STORED_IMAGE_MARKER,
+      after,
+    }) as Iterable<{ row_id: number; attachments: string | null }>) {
+      after = row.row_id;
+      if (row.attachments) {
+        for (const sha256 of storedImagesInJson(row.attachments)) {
+          referenced.add(sha256);
+        }
+      }
+      if (Date.now() >= sliceEnd) {
+        finished = false;
+        break;
+      }
+    }
+    if (finished) return referenced;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
 }
 
 /** Return the sanitized provider context bound to one exact persisted turn. */
@@ -5723,6 +5776,19 @@ export function deleteTurnTracesForChat(chatJid: string): number {
   return prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(
     chatJid,
   ).changes;
+}
+
+/**
+ * Drop up to `limit` traces of turns older than `before`, oldest first, and
+ * return how many went. Their messages stay and stop being flagged as having
+ * a trace. Callers repeat until it returns less than `limit`.
+ */
+export function deleteTurnTracesBefore(before: string, limit: number): number {
+  return prepareCached(`DELETE FROM turn_traces
+     WHERE rowid IN (
+       SELECT rowid FROM turn_traces
+       WHERE created_at < ? ORDER BY created_at LIMIT ?
+     )`).run(before, limit).changes;
 }
 
 /**
@@ -9821,16 +9887,7 @@ export function ensureUserHomeGroup(
 }
 
 export function deleteChatHistory(chatJid: string): void {
-  const tx = db.transaction((jid: string) => {
-    prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(jid);
-    prepareCached(
-      'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
-    ).run(jid);
-    prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(jid);
-    prepareCached('DELETE FROM chats WHERE jid = ?').run(jid);
-  });
-  tx(chatJid);
-  wsResumeBuffer.forget(chatJid);
+  db.transaction(deleteMessagesForChatJid)(chatJid);
 }
 
 /**
@@ -9941,31 +9998,10 @@ export function rebuildWorkspacePersistentState(input: {
       }
 
       for (const siblingJid of siblingJids) {
-        prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(
-          siblingJid,
-        );
-        prepareCached(
-          'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
-        ).run(siblingJid);
-        prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(
-          siblingJid,
-        );
-        prepareCached('DELETE FROM chats WHERE jid = ?').run(siblingJid);
-        wsResumeBuffer.forget(siblingJid);
+        deleteMessagesForChatJid(siblingJid);
       }
       for (const agent of agents) {
-        const virtualJid = `${agent.chat_jid}#agent:${agent.id}`;
-        prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(
-          virtualJid,
-        );
-        prepareCached(
-          'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
-        ).run(virtualJid);
-        prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(
-          virtualJid,
-        );
-        prepareCached('DELETE FROM chats WHERE jid = ?').run(virtualJid);
-        wsResumeBuffer.forget(virtualJid);
+        deleteMessagesForChatJid(`${agent.chat_jid}#agent:${agent.id}`);
       }
 
       if (deletedAgentIds.length > 0) {
@@ -10036,12 +10072,7 @@ export function deleteImGroupRecord(jid: string): void {
       jid,
     );
     prepareCached('DELETE FROM registered_groups WHERE jid = ?').run(jid);
-    prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(jid);
-    prepareCached(
-      'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
-    ).run(jid);
-    prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(jid);
-    prepareCached('DELETE FROM chats WHERE jid = ?').run(jid);
+    deleteMessagesForChatJid(jid);
     prepareCached('DELETE FROM user_pinned_groups WHERE jid = ?').run(jid);
     prepareCached('DELETE FROM im_context_bindings WHERE source_jid = ?').run(
       jid,
@@ -11974,6 +12005,27 @@ export function archiveInactiveConversationAgents(
   return result.changes;
 }
 
+/**
+ * Sessions made for one automation run or work item that are over and have
+ * not been active since `before`: the ones whose runtime directories may go
+ * (session-dir-reclaim.ts, which checks each again before it removes them).
+ */
+export function listEndedTemporarySessions(before: string): SubAgent[] {
+  return (
+    prepareCached(`SELECT a.* FROM agents a
+       WHERE a.kind = 'conversation'
+         AND COALESCE(a.last_active_at, a.created_at) < @before
+         AND ((a.source_kind = 'automation' AND a.status = 'completed')
+           OR (a.source_kind = 'work_item' AND a.status != 'running'
+             AND EXISTS (
+               SELECT 1 FROM work_items w
+               WHERE w.agent_id = a.id AND w.status = 'ended'
+                 AND COALESCE(w.ended_at, w.updated_at) < @before
+             )))
+       ORDER BY a.created_at`).all({ before }) as Array<Record<string, unknown>>
+  ).map(mapAgentRow);
+}
+
 export function getRunningTaskAgentsByChat(chatJid: string): SubAgent[] {
   const rows = prepareCached(
     "SELECT * FROM agents WHERE chat_jid = ? AND kind = 'task' AND status = 'running'",
@@ -12257,6 +12309,7 @@ export function listConversationAgentsByJids(
   return result;
 }
 
+/** Delete one chat: its row, messages, ingest sequences and turn traces. */
 export function deleteMessagesForChatJid(chatJid: string): void {
   prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(chatJid);
   prepareCached('DELETE FROM message_ingest_sequences WHERE chat_jid = ?').run(

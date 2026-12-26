@@ -59,8 +59,7 @@ import {
   listAgentsByAutomationId,
   storeMessageDirect,
 } from './db.js';
-import { channelConversationJid } from './channel-address.js';
-import { resolveChannelConversationKind } from './channel-conversation-kind.js';
+import { isDirectChannelRoute } from './channel-conversation-kind.js';
 import { resolveInputChannelReplySource } from './channel-reply-source.js';
 import { canExecuteOnHost } from './host-execution-policy.js';
 import { getChannelType } from './im-channel.js';
@@ -483,13 +482,8 @@ export function createAutomationRuntimeDeps(
       return routes.length === 1 ? routes[0] : null;
     },
 
-    isPrivateRoute(routeJid) {
-      const chatJid = channelConversationJid(routeJid);
-      const kind = resolveChannelConversationKind(chatJid, {
-        feishu_chat_mode: hooks.getGroup(chatJid)?.feishu_chat_mode,
-      });
-      return kind === 'direct';
-    },
+    isPrivateRoute: (routeJid) =>
+      isDirectChannelRoute(routeJid, hooks.getGroup),
 
     usageLimitWaitOf({ sessionJid, inputMessageId }) {
       const session = resolveAutomationSession(sessionJid, hooks.getGroup);

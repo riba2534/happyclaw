@@ -3774,6 +3774,8 @@ function toSystemSettingsResponse(
     loginLockoutMinutes: settings.loginLockoutMinutes,
     fallbackModel: settings.fallbackModel,
     allowMemberGuests: settings.allowMemberGuests,
+    turnTraceRetentionDays: settings.turnTraceRetentionDays,
+    endedSessionRetentionDays: settings.endedSessionRetentionDays,
   };
 }
 

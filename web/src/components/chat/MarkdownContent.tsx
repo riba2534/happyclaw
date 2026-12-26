@@ -15,18 +15,14 @@ import ReactMarkdown, {
   type UrlTransform,
 } from 'react-markdown';
 import { Check, Copy, Download, Loader2 } from 'lucide-react';
-import { toast } from 'sonner';
 import { useIsPhone } from '../layout/phone';
-import {
-  DownloadError,
-  downloadFromUrl,
-  downloadTextFile,
-} from '../../utils/download';
+import { useWorkspaceDownload } from '@/hooks/useWorkspaceDownload';
+import { downloadTextFile } from '../../utils/download';
 import { ImageLightbox } from './ImageLightbox';
 import { isOfficeFile } from './OfficePreview';
 import { WorkspaceFilePreview } from './WorkspaceFilePreview';
 import { isPreviewableFileName } from '../../lib/file-preview';
-import { useFileStore } from '../../stores/files';
+import { useWorkspaceFileScope } from '../../stores/files';
 import { workspaceJidOf } from '../../lib/session-jid';
 import {
   decodeMarkdownImagePath,
@@ -174,17 +170,6 @@ function markdownFileName(src: string): string | undefined {
     .split('/')
     .pop();
   return base ? decodeMarkdownImagePath(base) : undefined;
-}
-
-/**
- * The session whose worktree the workspace's files are read from (the file
- * panel's scope), or undefined for the workspace directory itself.
- */
-function useWorkspaceFileScope(
-  groupJid: string | undefined,
-): string | undefined {
-  const baseJid = workspaceJidOf(groupJid ?? '');
-  return useFileStore((s) => (baseJid ? s.fileScope[baseJid] : undefined));
 }
 
 /**
@@ -570,7 +555,6 @@ function MarkdownLink({
 }) {
   const isPhone = useIsPhone();
   const [preview, setPreview] = useState(false);
-  const [downloading, setDownloading] = useState(false);
   const inPage = href?.startsWith('#') ?? false;
   const baseJid = workspaceJidOf(groupJid ?? '');
   const fileScopeAgentId = useWorkspaceFileScope(groupJid);
@@ -590,22 +574,7 @@ function MarkdownLink({
       ? resolveMarkdownDownloadHref(href, groupJid, fileScopeAgentId)
       : resolved;
   const inApp = workspaceFile && (previewable || isPhone);
-  const triggerDownload = () => {
-    if (!downloadUrl || downloading) return;
-    setDownloading(true);
-    // iOS and an installed app ignore a link's `download`.
-    void downloadFromUrl(new URL(downloadUrl, window.location.href).href, name)
-      .catch((err: unknown) => {
-        if (err instanceof DownloadError && err.status === 404) {
-          toast.error('文件不存在或已被移除');
-          return;
-        }
-        toast.error(err instanceof Error ? err.message : '下载失败');
-      })
-      .finally(() => {
-        setDownloading(false);
-      });
-  };
+  const { downloading, download } = useWorkspaceDownload(downloadUrl, name);
 
   return (
     <>
@@ -651,7 +620,7 @@ function MarkdownLink({
       {workspaceFile && downloadUrl && (
         <button
           type="button"
-          onClick={triggerDownload}
+          onClick={download}
           disabled={downloading}
           aria-label={`直接下载 ${name}`}
           title={`直接下载 ${name}`}
@@ -679,7 +648,7 @@ function MarkdownLink({
           fileName={name}
           agentId={fileScopeAgentId}
           onClose={() => setPreview(false)}
-          onDownload={triggerDownload}
+          onDownload={download}
         />
       )}
     </>

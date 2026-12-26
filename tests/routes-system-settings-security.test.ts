@@ -159,6 +159,32 @@ describe('system settings capability boundaries', () => {
     expect(body).not.toHaveProperty('maxTasksPerUser');
   });
 
+  test('retention days are read and saved within their bounds', async () => {
+    asUser('member', ['manage_system_config']);
+    const put = (body: object) =>
+      app.request('/api/config/system', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    const before = await (await app.request('/api/config/system')).json();
+    expect(before).toMatchObject({
+      turnTraceRetentionDays: 90,
+      endedSessionRetentionDays: 30,
+    });
+    const saved = await put({
+      turnTraceRetentionDays: 0,
+      endedSessionRetentionDays: 14,
+    });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({
+      turnTraceRetentionDays: 0,
+      endedSessionRetentionDays: 14,
+    });
+    expect((await put({ turnTraceRetentionDays: -1 })).status).toBe(400);
+    expect((await put({ endedSessionRetentionDays: 1.5 })).status).toBe(400);
+  });
+
   test('member with system permission cannot read or write host integration', async () => {
     asUser('member', ['manage_system_config']);
     expect((await app.request('/api/config/host-integration')).status).toBe(

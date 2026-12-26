@@ -1,4 +1,4 @@
-import { isOfficeFile } from '../components/chat/OfficePreview';
+import { OFFICE_EXTENSIONS } from './office-extensions';
 
 export type FilePreviewKind =
   | 'image'
@@ -112,7 +112,7 @@ export function classifyFilePreview(name: string): FilePreviewKind {
   if (!ext) return 'unsupported';
   if (IMAGE_EXTS.has(ext)) return 'image';
   if (ext === 'pdf') return 'pdf';
-  if (isOfficeFile(name)) return 'office';
+  if (OFFICE_EXTENSIONS.has(ext)) return 'office';
   if (MARKDOWN_EXTS.has(ext)) return 'markdown';
   if (CSV_EXTS.has(ext)) return 'csv';
   if (ext === 'json') return 'json';

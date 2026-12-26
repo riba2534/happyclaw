@@ -26,7 +26,7 @@
 //
 // Exit code is non-zero if any scenario deviates from its expectation.
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -55,7 +55,15 @@ const MODEL = 'stub-model';
 const QUOTED_OVERFLOW = 'Input is too long for requested model.';
 
 const SCENARIOS = [
-  { mode: 'ok', expect: null, slow: false, note: 'healthy turn' },
+  // The startup context audit reads Claude Code's local estimate: an ordinary
+  // turn asks the upstream to count nothing.
+  {
+    mode: 'ok',
+    expect: null,
+    slow: false,
+    expectNoCounting: true,
+    note: 'healthy turn',
+  },
   // magpie answers deferred tools with this 400 on a route that cannot load
   // them in place. Claude Code 2.1.327 and later ask again with every tool
   // declared in full; 2.1.296 surfaced the 400 as the turn's error.
@@ -131,6 +139,7 @@ function hasDeferredTool(body) {
 function startStub() {
   let mode = 'ok';
   let refusedDeferred = 0;
+  let countRequests = 0;
   const okEvents = (text) => [
     {
       type: 'message_start',
@@ -183,6 +192,7 @@ function startStub() {
         req.url.includes('/count_tokens') ||
         !req.url.includes('/v1/messages')
       ) {
+        if (req.url.includes('/count_tokens')) countRequests += 1;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ input_tokens: 100 }));
       }
@@ -240,8 +250,10 @@ function startStub() {
         setMode: (m) => {
           mode = m;
           refusedDeferred = 0;
+          countRequests = 0;
         },
         refusedDeferred: () => refusedDeferred,
+        countRequests: () => countRequests,
       }),
     );
   });
@@ -271,6 +283,9 @@ async function runScenario({ mode, port, timeoutMs, tmp, toolSearch }) {
   const workDir = path.join(tmp, 'workspace');
   fs.mkdirSync(ipcDir, { recursive: true });
   fs.mkdirSync(workDir, { recursive: true });
+  // A git root and a config directory of its own keep this machine's Skills
+  // and memory files out of the context.
+  execFileSync('git', ['init', '-q', workDir]);
 
   // Inherit the environment the real runner gets (the Claude CLI needs more
   // than PATH/HOME), but strip every real provider credential first so this
@@ -282,6 +297,7 @@ async function runScenario({ mode, port, timeoutMs, tmp, toolSearch }) {
   env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`;
   env.ANTHROPIC_API_KEY = 'stub-key-not-a-real-credential';
   env.ANTHROPIC_MODEL = MODEL;
+  env.CLAUDE_CONFIG_DIR = path.join(tmp, 'claude');
   env.HAPPYCLAW_WORKSPACE_IPC = ipcDir;
   env.HAPPYCLAW_WORKSPACE_GROUP = workDir;
   env.HAPPYCLAW_REQUIRE_BUNDLED_CLAUDE = '1';
@@ -373,13 +389,18 @@ for (const scenario of selected) {
     scenario.expect === null
       ? r.actual === null && r.answer === (scenario.answer ?? 'STUB_OK')
       : r.actual === scenario.expect;
-  const ok = answered && (!scenario.expectRefusals || refused > 0);
+  const counted = stub.countRequests();
+  const ok =
+    answered &&
+    (!scenario.expectRefusals || refused > 0) &&
+    (!scenario.expectNoCounting || counted === 0);
   if (!ok) failed += 1;
   const detail =
     (scenario.expect === null
       ? `answer=${JSON.stringify(r.answer)}`
       : `class=${r.actual}${r.livenessTimeout ? ' +livenessTimeout' : ''}`) +
-    (scenario.expectRefusals ? ` refused=${refused}` : '');
+    (scenario.expectRefusals ? ` refused=${refused}` : '') +
+    (scenario.expectNoCounting ? ` count_tokens=${counted}` : '');
   console.log(
     `${ok ? 'PASS' : 'FAIL'}  ${scenario.mode.padEnd(12)} ${String(r.elapsedSec).padStart(3)}s  ` +
       `expect=${scenario.expect ?? 'no failure'}  ${detail}  (${scenario.note})`,

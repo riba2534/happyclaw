@@ -95,6 +95,7 @@ function host(inputs: Record<string, Input>) {
     readTeamInput,
   };
   const harness = createRuntimeSourceHarness(globals);
+  harness.install('buildWorkspaceOwnerIdentityLookup');
   harness.install('ownerTurnRejection');
   harness.install('ownerTurnOf');
   harness.install('reportedDelegationTurnOf');

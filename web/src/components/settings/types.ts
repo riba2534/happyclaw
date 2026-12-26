@@ -107,6 +107,9 @@ export interface SystemSettings {
   loginLockoutMinutes: number;
   fallbackModel: string;
   allowMemberGuests: boolean;
+  /** Days; 0 keeps them for good. */
+  turnTraceRetentionDays: number;
+  endedSessionRetentionDays: number;
 }
 
 export interface HostIntegrationSettings {

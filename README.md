@@ -374,6 +374,8 @@ HappyClaw 优先通过 Web 设置管理配置，不要求用户维护一组庞�
 | `HTTPS_PROXY` / `HTTP_PROXY`         | 未设置                            | 独立配置 HTTPS/HTTP 出站代理；主进程与每个智能体容器都会使用，也接受对应的小写变量 |
 | `NO_PROXY`                           | 未设置                            | 独立配置不走代理的地址列表，也接受 `no_proxy`                                      |
 | `WEB_PUSH_SUBJECT`                   | 本项目 GitHub 地址                | Web Push 的 VAPID 联系地址，填本实例的 `mailto:` 或 `https://` 地址，见下文        |
+| `TURN_TRACE_RETENTION_DAYS`          | `90`                              | 处理过程（思考摘要与执行轨迹）保留天数，`0` 为永久；Web 设置中保存过的值优先       |
+| `ENDED_SESSION_RETENTION_DAYS`       | `30`                              | 已结束的自动化与工作项会话的运行目录保留天数，`0` 为永久；Web 设置中保存过的值优先 |
 
 Provider 与渠道凭据建议只在 Web 设置中填写。它们使用 AES-256-GCM 加密存储，相关 API 只返回是否已配置，不返回密钥明文。
 
@@ -390,6 +392,7 @@ Web 推送通知（设置 → 常规 → 推送通知）要求页面通过 HTTPS
 ```text
 data/
 ├── db/messages.db     # SQLite 主数据库（含 Workspace Memory v2）
+├── attachments/       # 消息里的图片，数据库只存引用
 ├── config/            # 加密配置、密钥、系统设置与 Web 添加的存储源
 ├── groups/            # 已有工作区与 Container 工作区的目录
 ├── logs/              # 工作区根目录下工作区的运行日志
@@ -404,6 +407,8 @@ data/
 ```
 
 不要把 `data/` 提交到 Git。迁移实例时优先使用 `make backup` 和 `make restore`；恢复流程会检查归档路径、文件类型、符号链接、清单和数据库完整性。工作区根目录（默认 `~/happyclaw`）在 `data/` 之外，不在 `make backup` 范围内，需要单独备份。
+
+服务每天清理超过保留天数的处理过程和已结束会话的运行目录（天数见上面的环境变量，也可在「设置 → 执行与容量」里修改），消息、运行记录和工作项都保留。旧消息的图片仍存在数据库里，可以手动移到 `data/attachments/`，见 [DEPLOYMENT.md](DEPLOYMENT.md) 第 10 节。
 
 ## 系统架构
 

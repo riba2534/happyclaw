@@ -40,6 +40,7 @@ const controls = vi.hoisted(() => ({
 
 vi.mock('../src/config.js', async (importOriginal) => ({
   ...((await importOriginal()) as Record<string, unknown>),
+  DATA_DIR: tmpDir,
   STORE_DIR: tmpStoreDir,
   GROUPS_DIR: tmpGroupsDir,
 }));

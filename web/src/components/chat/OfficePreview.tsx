@@ -5,6 +5,7 @@ import { withBasePath } from '../../utils/url';
 import { buildWorkspaceFileUrl } from '../../utils/markdownImageSrc';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/common/IconButton';
+import { fileFormatBadge } from '@/lib/file-preview';
 import { OFFICE_EXTENSIONS } from '@/lib/office-extensions';
 import { PreviewDialog } from './PreviewDialog';
 
@@ -14,25 +15,11 @@ export function isOfficeFile(name: string): boolean {
   return OFFICE_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
 }
 
-function fileFormatBadge(name: string): string | null {
-  const dot = name.lastIndexOf('.');
-  if (dot <= 0 || dot === name.length - 1) return null;
-  return name.slice(dot + 1).toUpperCase();
-}
-
 export function buildPreviewUrl(
   groupJid: string,
   filePath: string,
   route: 'preview' | 'office-preview' = 'preview',
-  agentId?: string,
 ): string {
-  if (agentId) {
-    if (route === 'preview') {
-      return buildWorkspaceFileUrl('preview', filePath, groupJid, agentId);
-    }
-    const base = `/api/groups/${encodeURIComponent(groupJid)}/files/${route}/${toBase64Url(filePath)}`;
-    return withBasePath(`${base}?agentId=${encodeURIComponent(agentId)}`);
-  }
   return withBasePath(
     workspaceFilesUrl(groupJid, `files/${route}/${toBase64Url(filePath)}`),
   );
@@ -232,7 +219,9 @@ export function OfficePreview({
   onDownload: (file: FileEntry) => void;
 }) {
   const [state, setState] = useState<OfficePreviewLoad>({ status: 'loading' });
-  const url = buildPreviewUrl(groupJid, file.path, 'office-preview', agentId);
+  const url = agentId
+    ? buildWorkspaceFileUrl('office-preview', file.path, groupJid, agentId)
+    : buildPreviewUrl(groupJid, file.path, 'office-preview');
 
   useEffect(() => {
     // HEAD runs the conversion and reports how it went without sending the
