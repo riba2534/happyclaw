@@ -2,7 +2,7 @@
 
 本文档描述当前授权边界。具体中间件和条件分支以代码为准：
 
-- Cookie 与 Permission Middleware：`src/web-context.ts`
+- 会话（Cookie 或 Bearer）与 Permission Middleware：`src/middleware/auth.ts`
 - 资源级工作区判断：`canAccessGroup()`、`canModifyGroup()`、`canDeleteGroup()`
 - IM Owner 命令：`src/im-command-utils.ts`
 - 渠道响应对象：`src/im-audience-policy.ts`
@@ -45,6 +45,7 @@
 | `/api/auth/login/2fa`                | POST | 有效 challenge、限流   |
 | `/api/auth/passkey/login/options`    | POST | 页面来源可用           |
 | `/api/auth/passkey/login`            | POST | 有效 challenge、签名   |
+| `/api/auth/pair-codes/redeem`        | POST | 有效配对码、限流       |
 | `/api/auth/register/status`          | GET  | 无                     |
 | `/api/auth/register`                 | POST | 注册策略、邀请码、限流 |
 | `/api/auth/avatars/:filename`        | GET  | 仅允许受管头像路径     |
@@ -53,7 +54,11 @@
 | `/api/health`                        | GET  | 不返回敏感运行详情     |
 | `/api/build`                         | GET  | 只返回前端构建标识     |
 
-`/ws` 不是 Public。Upgrade 时必须同时通过 Cookie Session 与 Origin 校验。
+`/ws` 不是 Public。Upgrade 时必须同时通过 Origin 校验与会话校验（Cookie 或
+`Authorization: Bearer`）；Bearer 请求同样先查 Origin。
+
+一个请求只代表一个身份：Bearer 签名有效时用它，否则用 Cookie，HTTP、`/ws` 与访客 Guard 共用
+`verifySessionFromHeaders()`。浏览器请求（带 `Sec-Fetch-Site` 或 `Origin`）的响应体不含会话 token。
 
 内嵌 ChatGPT/Codex 网关 `/gateway/chatgpt/v1/messages`（含 `/count_tokens`）不使用
 Cookie Session，也不是 Public：只接受当前存活 Runner 或宿主机一次性查询的临时网关
@@ -69,6 +74,7 @@ token（Runner/查询退出即吊销），并拒绝带 `Forwarded`、`X-Forwarde
 | `/api/auth/me`、profile、password、sessions、avatar | Login，仅本人                                                                     |
 | `/api/auth/2fa/*`                                   | Login，仅本人；访客 403；开启、关闭需当前密码                                     |
 | `/api/auth/passkeys*`                               | Login，仅本人；访客 403；添加需当前密码（开了二次验证还要验证码），删除需当前密码 |
+| `/api/auth/pair-codes`                              | Login，仅本人；访客 403；需当前密码（开了二次验证还要验证码）                     |
 | `/api/agent-profiles/*`                             | Login，仅本人 Agent                                                               |
 | `/api/channel-accounts/*`                           | Login，仅本人渠道账号                                                             |
 | `/api/skills/*`                                     | Login，仅本人用户 Skills                                                          |
@@ -536,12 +542,13 @@ Agent MCP 调用没有 Cookie，但必须携带由主进程创建的运行上下
   不变。读取路径单独使用 `canViewGroup` = Access ∨ 有效授权。有效授权要求：授权行
   存在；访客 active；owner active 且能持有访客；工作区 `created_by` 仍是授权 owner。
   IM 行与 `#agent:` 虚拟 JID 先解析到所属 `web:*` 工作区再判断。
-- 全局 Guard 挂在 `/api/*` 所有路由之前（`authMiddleware` 再查一次）：访客请求只放行
+- 全局 Guard 挂在 `/api/*` 所有路由之前（`authMiddleware` 再查一次，Cookie 与 Bearer 会话
+  相同）：访客请求只放行
   `GUEST_ROUTE_ALLOWLIST` 中的 (方法, 路径)，其余一律 403
   `Guest accounts are read-only`，新路由默认拒绝。每次访客请求都重新读取 owner
   状态，owner 被禁用/删除或 `allowMemberGuests` 关闭（member owner）后立即 403，
   登录也失败；owner 被禁用/删除时同时注销其访客的会话。
-- 放行清单：Public 登录相关接口（含 `POST /api/auth/login/2fa`、`POST /api/auth/passkey/login[/options]`）、`GET /api/auth/me`、`POST /api/auth/logout`、
+- 放行清单：Public 登录相关接口（含 `POST /api/auth/login/2fa`、`POST /api/auth/passkey/login[/options]`、`POST /api/auth/pair-codes/redeem`）、`GET /api/auth/me`、`POST /api/auth/logout`、
   `PUT /api/auth/password`、`GET/DELETE /api/auth/sessions[/:id]`；
   `GET /api/groups`、`GET /api/groups/:jid/{messages,agents,sessions}`、消息附件原图、
   `GET /api/groups/:jid/turn-traces/:turnId`、`GET /api/follow-ups`、

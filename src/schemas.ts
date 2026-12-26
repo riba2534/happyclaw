@@ -996,6 +996,26 @@ export const PasskeyReauthSchema = z.object({
   code: SecondFactorCodeSchema.optional(),
 });
 
+/**
+ * Minting a pairing code: the same proof as adding a passkey. `base_path` is
+ * where the page is served from when the site lives under a sub-path.
+ */
+export const PairCodeCreateSchema = PasskeyReauthSchema.extend({
+  base_path: z
+    .string()
+    .max(256)
+    .regex(/^\/[\w.~/-]*$/)
+    .optional(),
+});
+
+export const PairCodeRedeemSchema = z.object({
+  code: z.string().trim().min(16).max(128),
+  device_name: z
+    .string()
+    .transform((name) => name.trim().slice(0, 80))
+    .nullish(),
+});
+
 export const ChangePasswordSchema = z.object({
   current_password: z.string().min(1),
   new_password: z.string().min(8).max(128),

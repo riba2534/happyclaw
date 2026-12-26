@@ -838,7 +838,8 @@ export type AuthEventType =
   | 'mfa_recovery_codes_regenerated'
   | 'passkey_added'
   | 'passkey_removed'
-  | 'passkeys_revoked';
+  | 'passkeys_revoked'
+  | 'pair_code_issued';
 
 export interface AuthAuditLog {
   id: number;

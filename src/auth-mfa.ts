@@ -53,7 +53,8 @@ interface MfaChallenge {
   credentials: string;
 }
 
-function credentialStamp(userId: string, passwordHash: string): string {
+/** Changes with the user's password and with their 2FA enrolment. */
+export function credentialStamp(userId: string, passwordHash: string): string {
   return crypto
     .createHash('sha256')
     .update(passwordHash)

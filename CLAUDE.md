@@ -820,6 +820,10 @@ Channel Reliability 的 Inbox/Turn/Outbox/Card 表由
 ## 8. 认证与权限
 
 - Cookie 会话使用 HMAC 签名，密钥来自环境变量、持久文件或首次自动生成。
+- 原生客户端可用 `Authorization: Bearer` 带同一种签名 token。一个请求只用一个身份：Bearer 签名有效
+  时用它，否则用 Cookie；HTTP、`/ws` 与访客 Guard 都经 `verifySessionFromHeaders`
+  （`src/middleware/auth.ts`），不要另写解析。token 只在响应体里给原生客户端：带 `Sec-Fetch-Site` 或
+  `Origin` 的请求视为浏览器，不返回。以 Bearer 认证的请求不设置也不清除 Cookie（它可能属于另一个用户）。
 - 二次验证（TOTP，`src/totp.ts`、`src/auth-mfa.ts`）：开启后密码正确只换来一个内存中的
   challenge（5 分钟、5 次、单次使用），`POST /api/auth/login/2fa` 交验证码或恢复码后才下发会话，
   失败与密码失败共用登录限流；发 challenge 时不清除已有的失败计数，第二步成功才清除。challenge
@@ -838,6 +842,12 @@ Channel Reliability 的 Inbox/Turn/Outbox/Card 表由
   换了主机名的凭据不被接受。登录与注册 challenge 分开存放，登录 challenge 每个客户端最多 50 个
   （分不出客户端的共用一个名额）。改密码和管理员重置二次验证都不删除通行密钥，管理员用
   `DELETE /api/admin/users/:id/passkeys` 撤销（连同进行中的注册）；本人删除需要当前密码。
+- 扫码配对（`src/auth-pair-codes.ts`）：网页端生成 120 秒、单次使用的配对码，原生客户端兑换成自己的
+  30 天会话。生成要经 `reauthenticate`（当前密码，开了二次验证还要验证码），访客不能生成。配对码绑定
+  生成时的密码、二次验证设置和生成它的会话，兑换时对着数据库复核，任何一项变了或会话已结束就作废；
+  开启二次验证和退出登录另外显式清除。兑换按客户端限流，失败一律同一个 400，原因只进审计。二维码里的
+  地址只取经 `isAllowedPageOrigin`（与通行密钥同一规则）核对过的 `Origin`，不从 `Host` 或
+  `X-Forwarded-Host` 推导。没有 Apple 通行密钥桥接页：自定义 URL scheme 交接没有 PKCE，不要加回来。
 - `canAccessGroup`、`canModifyGroup` 和 `canDeleteGroup` 不提供 admin 全局旁路；
   工作区和渠道资源按 `created_by` 隔离。
   唯一例外是额外挂载：`PATCH /api/groups/:jid` 的 `additional_mounts` 只有有效的 admin 能改，

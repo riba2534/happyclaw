@@ -6,7 +6,8 @@
 ## 约定
 
 - API 默认前缀为 `/api`，WebSocket 为 `/ws`。
-- 除明确标记 Public 的接口外，均需要有效的 HappyClaw Cookie Session。
+- 除明确标记 Public 的接口外，均需要有效的 HappyClaw 会话：Cookie，或原生客户端的
+  `Authorization: Bearer`（见「认证」末尾）。
 - 资源接口还会执行 owner、角色、Permission、Host 执行权限等检查，见
   [ACL 权限矩阵](ACL-MATRIX.md)。
 - 其他用户的资源通常以 `404` 返回，避免泄漏资源是否存在。
@@ -130,6 +131,29 @@ unavailable_reason, two_factor_enabled }`，`unavailable_reason` 说明当前页
 都不删除通行密钥，撤销用 `DELETE /api/admin/users/:id/passkeys`；删除用户时一并删除。访客没有
 通行密钥：管理接口返回 403，访客的凭据不能登录。
 
+扫码配对（`src/auth-pair-codes.ts`）让原生客户端不输密码登录：网页端生成二维码，客户端兑换成自己的
+会话。
+
+- `POST /api/auth/pair-codes`：`{ password, code?, base_path? }`，与添加通行密钥一样先核对当前密码，
+  开了二次验证还要验证码（可以是恢复码），失败计入登录限流（错误码见上文）。返回
+  `{ code, pair_url, qr_data_url, expires_at, ttl_seconds }`，`pair_url` 为
+  `happyclaw://pair?server=<地址>&code=<配对码>`；写审计 `pair_code_issued`。访客返回 403
+- `POST /api/auth/pair-codes/redeem`（Public）：`{ code, device_name? }`，返回
+  `{ success, session_token, user }`，不设置 Cookie；写审计 `login_success`
+  （`details.method` 为 `qr_pair_code`）
+
+配对码 192 位随机，120 秒过期，只能用一次，每个用户同时只有一个（新的顶掉旧的），内存里只存摘要。
+它绑定生成时的密码、二次验证设置和生成它的会话：之后改了密码（本人、管理员或 `reset:admin`）、开启、
+关闭或重置二次验证、退出登录（任一设备）、生成它的会话被撤销、账号停用（即使再启用）或删除，都立即
+作废。兑换失败不分原因，一律返回 400 `PAIR_CODE_INVALID`，原因只写进审计；浏览器发出的兑换请求
+（判断同下文的 `session_token`）也这样拒绝，且不消耗配对码。兑换失败按客户端（IPv4 地址或 IPv6
+/64）限流，阈值沿用 `maxLoginAttempts`/`loginLockoutMinutes`，与登录分开计数，超限返回 429；
+loopback 与未知地址共用一个桶（反向代理后要设 `TRUST_PROXY`）。
+
+二维码里的地址取请求的 `Origin` 头，只在它与 `Host` 同源、是 localhost（`CORS_ALLOW_LOCALHOST=false`
+时除外）或列在 `CORS_ALLOWED_ORIGINS`（`*` 不算）时接受，否则返回 400 `PAIR_ORIGIN_NOT_ALLOWED`；
+`X-Forwarded-Host` 不参与。HTTP 和 IP 地址可以用。站点部署在子路径下时由 `base_path` 补上路径。
+
 `POST /api/auth/login` 的失败次数按三个桶计数，任一超限返回 429（与 `/login/2fa` 及上面的复核
 接口同形：`{ error, code: "TOO_MANY_ATTEMPTS", retry_after_seconds }`，带 `Retry-After` 头）：用户名+IP
 （`maxLoginAttempts`/`loginLockoutMinutes`）、用户名（4 倍/1 小时）、客户端 IP
@@ -144,8 +168,22 @@ unavailable_reason, two_factor_enabled }`，`unavailable_reason` 说明当前页
 
 会话 Cookie 在 HTTPS 下名为 `__Host-happyclaw_session`，HTTP 下名为
 `happyclaw_session`；每次下发会话都会同时让另一个名称过期。`POST /api/auth/logout`
-让两个名称都过期，并删除该请求在两个名称下携带、且属于同一用户的全部会话；
-其他设备的会话不受影响。
+让两个名称都过期，并删除该请求在两个名称下及 `Authorization: Bearer` 中携带、且属于
+同一用户的全部会话；其他设备的会话不受影响。以 Bearer 认证的退出不改动 Cookie。
+
+原生客户端（iOS / macOS / Android）在调用 `/api/auth/setup`、`/api/auth/login`、
+`/api/auth/login/2fa`、`/api/auth/passkey/login` 或 `/api/auth/register` 时携带请求头
+`X-HappyClaw-Client: ios`（也接受 `native`、`macos`、`android`），响应体将附带
+HMAC 签名的 `session_token`（响应带 `Cache-Control: private, no-store`）。浏览器发出的请求
+一律不返回它，会话只在 HttpOnly Cookie 里：带 `Sec-Fetch-Site` 或 `Origin` 就视为浏览器
+（`/passkey/login` 本身要求 `Origin`，只看 `Sec-Fetch-Site`），原生客户端不要带这两个头。
+
+后续 HTTP 请求和 `/ws` 握手可使用 `Authorization: Bearer <session_token>` 认证；Bearer 方式只
+接受有效签名的 token，不接受未签名的历史 token。请求同时带 Bearer 和 Cookie 时，Bearer 签名有效
+就只用 Bearer（会话已结束时返回 401，不改用 Cookie），否则用 Cookie；HTTP、`/ws` 和访客 Guard
+用同一个判断。会话过期、吊销、停用账号、强制改密和登录限流与 Cookie 会话相同。以 Bearer 认证的
+改密码（`PUT /api/auth/password`，以及管理员用 `PATCH /api/admin/users/:id` 改自己的密码）在响应体
+返回替换后的 `session_token`，旧 token 随即失效，且不设置 Cookie。
 
 ## 访客账号
 
@@ -1845,7 +1883,7 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 
 ## WebSocket
 
-`/ws` 在 Upgrade 时校验 Cookie Session 和 Origin。
+`/ws` 在 Upgrade 时校验 Origin 和会话（Cookie 或 Bearer，规则与 HTTP 相同）。
 
 客户端主要操作：
 
