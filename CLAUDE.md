@@ -558,7 +558,7 @@ preset 的身份和默认风格，只低于平台的安全、权限、工具和�
 - Web 输入只回到 Web，不因 Session 同时绑定 IM 而自动发往 IM；不同来源的输入
   不合并成只有单一回复目标的批次。
 - 文件和图片投递必须使用当前 Turn 的 `ChannelTurnContext`，不能从“最近一条群消息”
-  猜测目标。
+  猜测目标。`send_image`、`send_file` 同时写进 Web 对话；没有 IM 路由时写入 Web 即为送达。
 - 主动模式下 Agent 用 `send_message(delivery_role=progress)` 发的进展，按这一轮输入自己的
   来源渠道路由：IM 来源作为独立消息发出（IM 无法折叠），没有可用路由时以
   `native_route_unavailable` 拒绝，绝不转进 Web；Web 来源进入过程视图，在
@@ -840,8 +840,9 @@ Channel Reliability 的 Inbox/Turn/Outbox/Card 表由
   路径单独使用 `canViewGroup`，全局 Guard（`src/middleware/guest-guard.ts`）按显式
   白名单放行访客的 GET，新路由默认拒绝；访客 WebSocket 只接收（`ping` 除外）。
   文件路由对访客隐藏所有点开头的条目、常见密钥文件和 `logs`/`conversations`，按
-  会话的文件根和真实路径判断。访客看到的思考和工具调用与 owner 相同，但看不到
-  git diff 与 worktree、模型选择、上下文用量、token 用量与费用和自动化的前置检查，
+  会话的文件根和真实路径判断，`send_file` 附件里也不给出这些文件的名字和路径。访客看到
+  的思考和工具调用与 owner 相同，但看不到 git diff 与 worktree、模型选择、上下文用量、
+  token 用量与费用和自动化的前置检查，
   REST 与 WebSocket 一致（广播用 `getGroupAudience` 区分 owner 与访客）。Host
   工作区的授权只在 owner 仍是 admin 时生效。访客没有 Home、Agent、记忆写入、钱包或
   订阅。

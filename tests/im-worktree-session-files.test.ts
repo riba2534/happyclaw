@@ -53,6 +53,8 @@ const FOLDER = 'im-worktree';
 const WORKSPACE_JID = 'web:im-worktree';
 const MAIN_CHAT = 'feishu:oc_bound_to_main';
 const SESSION_ID = '22222222-3333-4444-8555-666666666666';
+// A session of the same workspace without a worktree of its own.
+const CHECKOUT_SESSION_ID = '33333333-4444-4555-8666-777777777777';
 // What resolveAdmittedChannelRoute yields for a chat routed to the session.
 const SESSION_ROUTE = `${WORKSPACE_JID}#agent:${SESSION_ID}`;
 const REPO = path.join(ROOT, 'repo');
@@ -75,7 +77,7 @@ const globals: Record<string, any> = {
   getJidsByFolder: db.getJidsByFolder,
   getAgent: db.getAgent,
   ensureChatExists: db.ensureChatExists,
-  storeMessageDirect: db.storeMessageDirect,
+  storeMessageDirect: vi.fn(db.storeMessageDirect),
   resolveWorkspaceProjectRoot,
   resolveHostIpcLogicalChatJid,
   resolveIpcOutputWorkspaceJid: (jid: string) => jid,
@@ -291,7 +293,7 @@ describe('IM files of a worktree session', () => {
       false,
       db.getRegisteredGroup(WORKSPACE_JID),
       path.join(ROOT, 'tasks'),
-      null,
+      CHECKOUT_SESSION_ID,
       null,
     );
 
@@ -301,13 +303,15 @@ describe('IM files of a worktree session', () => {
       scopeKey: 'scope',
       inputTurnId: 'turn-web-1',
     });
+    // Stored and broadcast in the conversation of the session that sent it.
+    const chatJid = `${WORKSPACE_JID}#agent:${CHECKOUT_SESSION_ID}`;
     expect(broadcastNewMessage).toHaveBeenCalledTimes(1);
-    const persisted = broadcastNewMessage.mock.calls[0][1] as {
-      content: string;
-      attachments: string;
-    };
+    expect(broadcastNewMessage.mock.calls[0][0]).toBe(chatJid);
+    expect(broadcastNewMessage.mock.calls[0][1].chat_jid).toBe(chatJid);
+    const [persisted, ...others] = db.getMessagesPage(chatJid);
+    expect(others).toEqual([]);
     expect(persisted.content).toBe('[文件: summary.csv]');
-    expect(JSON.parse(persisted.attachments)).toEqual([
+    expect(JSON.parse(persisted.attachments!)).toEqual([
       {
         type: 'file',
         path: 'exports/summary.csv',
@@ -318,5 +322,36 @@ describe('IM files of a worktree session', () => {
 
     fs.rmSync(path.join(REPO, 'exports'), { recursive: true, force: true });
     currentImRoute = SESSION_CHAT;
+  });
+
+  test('a file already in the IM chat is delivered even if its Web message is not stored', async () => {
+    recordDeliveredUtterance.mockClear();
+    broadcastNewMessage.mockClear();
+    globals.storeMessageDirect.mockImplementationOnce(() => {
+      throw new Error('database is locked');
+    });
+    fs.writeFileSync(path.join(worktreePath, 'late.txt'), 'late');
+
+    await globals.processTaskIpc(
+      {
+        type: 'send_file',
+        chatJid: WORKSPACE_JID,
+        filePath: 'late.txt',
+        fileName: 'late.txt',
+        requestId: 'req-late',
+        inputTurnId: 'turn-late',
+      },
+      FOLDER,
+      false,
+      false,
+      db.getRegisteredGroup(WORKSPACE_JID),
+      path.join(ROOT, 'tasks'),
+      SESSION_ID,
+      null,
+    );
+
+    expect(sendResults.at(-1)).toEqual({ success: true });
+    expect(recordDeliveredUtterance).toHaveBeenCalledTimes(1);
+    expect(broadcastNewMessage).not.toHaveBeenCalled();
   });
 });

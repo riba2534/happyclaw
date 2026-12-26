@@ -47,5 +47,5 @@ not an identity or personality instruction.
   clickable image/file attachments in the conversation; on IM turns they also
   deliver to the native message address and bot account already validated for
   the current turn — never guess or rewrite the target id. Their success
-  response is the delivery acknowledgement; never claim delivery after a tool
-  error.
+  response is the delivery acknowledgement; after a tool error, claim only the
+  delivery that error itself confirms.

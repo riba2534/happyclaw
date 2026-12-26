@@ -8880,12 +8880,22 @@ function startIpcWatcher(): void {
                       { chatJid: data.chatJid, sourceGroup },
                       'No IM route for send_image, skipped IM delivery',
                     );
-                    const skipImgMsg = `⚠️ 图片 "${fileName || 'image'}" 未发送到 IM 通道（当前会话无 IM 路由绑定）。`;
-                    broadcastToWebClients(
-                      data.chatJid ?? sourceGroup,
-                      skipImgMsg,
-                    );
                   }
+                  // An image is user-visible speech. Without this the turn
+                  // looks silent, so a later runner error replays the input
+                  // and the user receives the artifact twice.
+                  const recordImageDelivered = (): void => {
+                    if (
+                      typeof data.inputTurnId === 'string' &&
+                      data.inputTurnId
+                    ) {
+                      activeTurnOutputs.recordDeliveredUtterance({
+                        scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
+                        inputTurnId: data.inputTurnId,
+                      });
+                    }
+                  };
+                  if (regularImageDelivered) recordImageDelivered();
 
                   // Sessions store in their runtime JIDs.
                   // Shares the text path's resolver so images are attributed to
@@ -8906,66 +8916,63 @@ function startIpcWatcher(): void {
                   const imgAttachments = JSON.stringify([
                     { type: 'image', data: data.imageBase64, mimeType },
                   ]);
-                  const imgMsgId = crypto.randomUUID();
-                  const imgTimestamp = new Date().toISOString();
-                  ensureChatExists(imgChatJid);
-                  const persistedImgMsgId = storeMessageDirect(
-                    imgMsgId,
-                    imgChatJid,
-                    'happyclaw-agent',
-                    ASSISTANT_NAME,
-                    displayText,
-                    imgTimestamp,
-                    true,
-                    {
-                      attachments: imgAttachments,
-                      meta: { sourceKind: 'sdk_send_message' },
-                    },
-                  );
-                  broadcastNewMessage(imgChatJid, {
-                    id: persistedImgMsgId,
-                    chat_jid: imgChatJid,
-                    sender: 'happyclaw-agent',
-                    sender_name: ASSISTANT_NAME,
-                    content: displayText,
-                    attachments: imgAttachments,
-                    timestamp: imgTimestamp,
-                    is_from_me: true,
-                    turn_id: null,
-                    session_id: null,
-                    sdk_message_uuid: null,
-                    source_kind: 'sdk_send_message',
-                    finalization_reason: null,
-                  });
-                  broadcastToWebClients(imgChatJid, displayText);
-
-                  {
-                    messageResultWritten = writeIpcMessageResult(
-                      messageResultsDir,
-                      messageRequestId,
-                      regularImageDelivered
-                        ? { success: true }
-                        : {
-                            success: false,
-                            error: durableScopedImage
-                              ? 'Image delivery outcome is uncertain; do not retry automatically.'
-                              : 'Image could not be delivered to its IM target.',
-                          },
+                  try {
+                    const imgMsgId = crypto.randomUUID();
+                    const imgTimestamp = new Date().toISOString();
+                    ensureChatExists(imgChatJid);
+                    const persistedImgMsgId = storeMessageDirect(
+                      imgMsgId,
+                      imgChatJid,
+                      'happyclaw-agent',
+                      ASSISTANT_NAME,
+                      displayText,
+                      imgTimestamp,
+                      true,
+                      {
+                        attachments: imgAttachments,
+                        meta: { sourceKind: 'sdk_send_message' },
+                      },
                     );
-                    // An image is user-visible speech. Without this the turn
-                    // looks silent, so a later runner error replays the input
-                    // and the user receives the artifact twice.
-                    if (
-                      regularImageDelivered &&
-                      typeof data.inputTurnId === 'string' &&
-                      data.inputTurnId
-                    ) {
-                      activeTurnOutputs.recordDeliveredUtterance({
-                        scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
-                        inputTurnId: data.inputTurnId,
-                      });
-                    }
+                    broadcastNewMessage(imgChatJid, {
+                      id: persistedImgMsgId,
+                      chat_jid: imgChatJid,
+                      sender: 'happyclaw-agent',
+                      sender_name: ASSISTANT_NAME,
+                      content: displayText,
+                      attachments: imgAttachments,
+                      timestamp: imgTimestamp,
+                      is_from_me: true,
+                      turn_id: null,
+                      session_id: null,
+                      sdk_message_uuid: null,
+                      source_kind: 'sdk_send_message',
+                      finalization_reason: null,
+                    });
+                    broadcastToWebClients(imgChatJid, displayText);
+                  } catch (err) {
+                    // Already in the IM chat: a failure here would have the
+                    // model send it there again.
+                    if (!regularImageDelivered) throw err;
+                    logger.error(
+                      { err, chatJid: imgChatJid, sourceGroup },
+                      'Image reached IM but its Web message was not stored',
+                    );
                   }
+                  // Without an IM route the Web conversation is the target.
+                  if (!imgImRoute) recordImageDelivered();
+
+                  messageResultWritten = writeIpcMessageResult(
+                    messageResultsDir,
+                    messageRequestId,
+                    regularImageDelivered || !imgImRoute
+                      ? { success: true }
+                      : {
+                          success: false,
+                          error: durableScopedImage
+                            ? 'The image is already shown in the Web conversation, but whether it reached the IM chat is uncertain. Do not send it again.'
+                            : 'The image is already shown in the Web conversation, but sending it to the IM chat failed. Do not send it again for the Web; tell the user the IM copy is missing.',
+                        },
+                  );
 
                   logger.info(
                     {
@@ -11032,7 +11039,16 @@ async function processTaskIpc(
               source_kind: 'sdk_send_message',
               finalization_reason: null,
             });
-            broadcastToWebClients(fileChatJid, displayText);
+          };
+          // A delivered file is user-visible speech; record it so the turn
+          // is not treated as silent and replayed.
+          const recordFileDelivered = (): void => {
+            if (typeof data.inputTurnId === 'string' && data.inputTurnId) {
+              activeTurnOutputs.recordDeliveredUtterance({
+                scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
+                inputTurnId: data.inputTurnId,
+              });
+            }
           };
 
           const regularFileImRoute = resolveImRoute({
@@ -11068,19 +11084,17 @@ async function processTaskIpc(
               }
             }
             if (sent) {
-              persistSentFileMessage();
-            }
-            // A delivered file is user-visible speech; record it so the turn
-            // is not treated as silent and replayed.
-            if (
-              sent &&
-              typeof data.inputTurnId === 'string' &&
-              data.inputTurnId
-            ) {
-              activeTurnOutputs.recordDeliveredUtterance({
-                scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
-                inputTurnId: data.inputTurnId,
-              });
+              recordFileDelivered();
+              try {
+                persistSentFileMessage();
+              } catch (err) {
+                // Already in the IM chat: a failure here would have the
+                // model send it there again.
+                logger.error(
+                  { err, sourceGroup, fileName: imFileName },
+                  'File reached IM but its Web message was not stored',
+                );
+              }
             }
             finishSendFile(
               sent,
@@ -11096,12 +11110,7 @@ async function processTaskIpc(
               'No IM route for send_file, skipped IM delivery',
             );
             persistSentFileMessage();
-            if (typeof data.inputTurnId === 'string' && data.inputTurnId) {
-              activeTurnOutputs.recordDeliveredUtterance({
-                scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
-                inputTurnId: data.inputTurnId,
-              });
-            }
+            recordFileDelivered();
             finishSendFile(true);
           }
           logger.info(

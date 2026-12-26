@@ -1070,7 +1070,7 @@ export function createMcpTools(ctx: McpContext): SdkMcpToolDefinition<any>[] {
     // --- send_image ---
     tool(
       'send_image',
-      'Send an image file from the workspace to the current native IM conversation. Supports PNG/JPEG/GIF/WebP/TIFF/BMP, with a 10MB runner-side limit. Optional caption.',
+      'Send an image file from the workspace to the current conversation. It is shown in the Web/App chat; when the turn is bound to a native IM conversation, it is also delivered there. Supports PNG/JPEG/GIF/WebP/TIFF/BMP, with a 10MB runner-side limit. Optional caption.',
       {
         file_path: z
           .string()
