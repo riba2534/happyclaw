@@ -253,52 +253,64 @@ export async function quiesceWorkspaceRunnersAroundCommit<T>(
 }
 
 /**
- * Safety-gate source of the operations that take mounts away. Its own, so
- * lifting it never lifts the gate a failed capability change left behind.
+ * Safety-gate source of the operations that take access away from a user's
+ * runtimes: mounts, an account, the administrator role. Its own, so lifting
+ * it never lifts the gate a failed capability change left behind.
  */
-export const MOUNT_ACCESS_SAFETY_SOURCE = 'mount-access';
+export const ACCESS_REVOKED_SAFETY_SOURCE = 'access-revoked';
 
 /**
  * Stop every runtime of `targets` for access the database already denies.
  * Call it in the same synchronous step as that write: the gate goes up before
  * anything can start, and a launch still being prepared reads the new state.
- * Returns the function that lifts the gate. It stays when a runtime survives,
- * and WorkspaceRuntimeQuiesceError is thrown; calling again retries.
- * Workspaces stop in parallel, which bounds how long a request waits.
+ * The gate stays when a runtime survives, and WorkspaceRuntimeQuiesceError is
+ * thrown; calling again retries.
+ *
+ * Input a stopped runner had taken but not acknowledged goes back to its lane
+ * and starts it once the gate is down. The owner gate of a session's cold
+ * start drops it in that same step while the account is inactive, so an
+ * account is enabled after this returns, never before.
  */
 export async function stopRuntimesAfterRevocation(
   deps: WebDeps,
   targets: WorkspaceRuntimeQuiesceTarget[],
   reason: string,
-): Promise<() => void> {
+): Promise<void> {
   const runtimeJids = collectWorkspaceRuntimeJids(deps, targets);
   deps.queue.blockGroupsForRuntimeSafety(
     runtimeJids,
     reason,
-    MOUNT_ACCESS_SAFETY_SOURCE,
+    ACCESS_REVOKED_SAFETY_SOURCE,
   );
-  // Stopping a workspace or chat JID stops its session lanes.
-  const failures = (
-    await Promise.all(
-      runtimeJids
-        .filter((jid) => !jid.includes('#agent:'))
-        .map((jid) =>
-          forceStopRuntimeJids(deps, [jid], {
-            preserveQueuedWork: true,
-            revokesAccess: true,
-          }),
-        ),
-    )
-  ).flat();
-  if (failures.length > 0) {
-    logger.error({ failures, reason }, 'Runtimes survived a revocation');
-    throw new WorkspaceRuntimeQuiesceError('post_commit', failures);
+  // The gate alone would leave those receipts and the stop markers behind:
+  // only releasing a pause settles them.
+  const pauseToken = deps.queue.pauseGroupsForMutation(runtimeJids);
+  try {
+    // Stopping a workspace or chat JID stops its session lanes. Workspaces
+    // stop in parallel, which bounds how long a request waits.
+    const failures = (
+      await Promise.all(
+        runtimeJids
+          .filter((jid) => !jid.includes('#agent:'))
+          .map((jid) =>
+            forceStopRuntimeJids(deps, [jid], {
+              preserveQueuedWork: true,
+              revokesAccess: true,
+            }),
+          ),
+      )
+    ).flat();
+    if (failures.length > 0) {
+      logger.error({ failures, reason }, 'Runtimes survived a revocation');
+      throw new WorkspaceRuntimeQuiesceError('post_commit', failures);
+    }
+  } finally {
+    deps.queue.resumeGroupsAfterMutation(pauseToken);
   }
-  return () =>
-    deps.queue.unblockGroupsForRuntimeSafety(
-      runtimeJids,
-      MOUNT_ACCESS_SAFETY_SOURCE,
-    );
+  deps.queue.unblockGroupsForRuntimeSafety(
+    runtimeJids,
+    ACCESS_REVOKED_SAFETY_SOURCE,
+  );
 }
 
 export async function stopWorkspaceRunnersForAgentIdentityChange(

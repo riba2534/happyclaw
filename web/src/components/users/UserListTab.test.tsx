@@ -158,6 +158,67 @@ describe('an account change that fails', () => {
   });
 });
 
+describe('retrying after a runtime did not stop', () => {
+  const menuItem = (label: string) =>
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (element) => element.textContent === label,
+    );
+
+  test('a disabled user whose stop failed can be disabled again', async () => {
+    mocks.store.updateUser.mockRejectedValueOnce({ status: 503, message: '' });
+    mocks.store.fetchUsers.mockImplementationOnce(async () => {
+      mocks.store.users = [{ ...bob, status: 'disabled' }];
+      return undefined;
+    });
+    await openMenu('Bob 的操作');
+    await act(async () => menuItem('禁用')!.click());
+
+    mocks.store.updateUser.mockReset();
+    await openMenu('Bob 的操作');
+    expect(menuItem('启用')).toBeDefined();
+    await act(async () => menuItem('重试停用')!.click());
+    expect(mocks.store.updateUser).toHaveBeenCalledWith(
+      'bob',
+      expect.objectContaining({ status: 'disabled' }),
+    );
+
+    // It worked: nothing left to retry.
+    await openMenu('Bob 的操作');
+    expect(menuItem('启用')).toBeDefined();
+    expect(menuItem('重试停用')).toBeUndefined();
+  });
+
+  test.each([
+    [503, 1],
+    [408, 1],
+    [400, 0],
+  ])(
+    'an edit answering %i reloads the list %i times',
+    async (status, times) => {
+      await openMenu('Bob 的操作');
+      await act(async () => menuItem('编辑')!.click());
+      const name = [...document.querySelectorAll('input')].find(
+        (input) => input.value === 'Bob',
+      )!;
+      await type(name, 'Bobby');
+      mocks.store.updateUser.mockRejectedValueOnce({ status, message: '' });
+      mocks.store.fetchUsers.mockClear();
+      await act(async () =>
+        document
+          .querySelector('form')!
+          .dispatchEvent(
+            new Event('submit', { bubbles: true, cancelable: true }),
+          ),
+      );
+      expect(mocks.store.updateUser).toHaveBeenCalledWith('bob', {
+        display_name: 'Bobby',
+      });
+      expect(mocks.store.fetchUsers).toHaveBeenCalledTimes(times);
+      mocks.store.updateUser.mockReset();
+    },
+  );
+});
+
 describe('changing your own password from user management', () => {
   test('asks for the current password too', async () => {
     mocks.store.users = [admin, bob];

@@ -79,6 +79,7 @@ import {
 import { getClientIp, escapeCsvField } from '../utils.js';
 import { DATA_DIR } from '../config.js';
 import {
+  ACCESS_REVOKED_SAFETY_SOURCE,
   collectWorkspaceRuntimeJids,
   quiesceWorkspaceRunnersAroundCommit,
   stopRuntimesAfterRevocation,
@@ -142,12 +143,11 @@ async function stopDeactivatedMember(
   const deps = getWebDeps();
   if (!deps) return null;
   try {
-    const liftGate = await stopRuntimesAfterRevocation(
+    await stopRuntimesAfterRevocation(
       deps,
       getUserWorkspaceRuntimeTargets(userId),
       `Member ${userId} was disabled or deleted`,
     );
-    liftGate();
     return null;
   } catch (err) {
     if (!(err instanceof WorkspaceRuntimeQuiesceError)) throw err;
@@ -180,22 +180,27 @@ async function commitHostPrivilegeRevocation<T>(
     await terminateScriptsForOwner(userId);
     let value: T;
     if (deps && targets.length > 0) {
-      value = (
-        await quiesceWorkspaceRunnersAroundCommit(
-          deps,
-          targets,
-          {
-            reason,
-            revokesAccess: true,
-            onPostCommitFailure: (runtimeJids) =>
-              deps.queue.blockGroupsForRuntimeSafety(
-                runtimeJids,
-                `${reason}: post-commit runtime cleanup failed`,
-              ),
-          },
-          commit,
-        )
-      ).value;
+      const result = await quiesceWorkspaceRunnersAroundCommit(
+        deps,
+        targets,
+        {
+          reason,
+          revokesAccess: true,
+          onPostCommitFailure: (runtimeJids) =>
+            deps.queue.blockGroupsForRuntimeSafety(
+              runtimeJids,
+              `${reason}: post-commit runtime cleanup failed`,
+              ACCESS_REVOKED_SAFETY_SOURCE,
+            ),
+        },
+        commit,
+      );
+      value = result.value;
+      // Left by an earlier attempt whose runtimes have now stopped.
+      deps.queue.unblockGroupsForRuntimeSafety(
+        result.runtimeJids,
+        ACCESS_REVOKED_SAFETY_SOURCE,
+      );
     } else {
       value = commit();
     }
@@ -866,30 +871,32 @@ adminRoutes.patch(
           targetRemainsActiveAdmin &&
           isAdminHostOnlyEffective() &&
           (!targetIsActiveAdmin || hasPendingHostOnlyCleanup);
-        // A gate still up from disabling the account means a runtime survived
-        // it: stop that before the account is usable again, then lift the gate.
-        let liftGate: (() => void) | undefined;
+        // A gate still up means a runtime survived disabling or demoting the
+        // account: stop that before the account is usable again, and when an
+        // administrator's change is retried.
         const deps = getWebDeps();
         const leftoverTargets = getUserWorkspaceRuntimeTargets(id);
         if (
           deps &&
-          target.status !== 'active' &&
-          nextStatus === 'active' &&
+          !targetIsActiveAdmin &&
+          !deactivatesMember &&
+          (validation.data.status !== undefined ||
+            validation.data.role !== undefined) &&
           collectWorkspaceRuntimeJids(deps, leftoverTargets).some((jid) =>
             deps.queue.isGroupRuntimeSafetyBlocked(jid),
           )
         ) {
           try {
-            liftGate = await stopRuntimesAfterRevocation(
+            await stopRuntimesAfterRevocation(
               deps,
               leftoverTargets,
-              `Member ${id} is being enabled again`,
+              `Account ${id} still had runtimes from before`,
             );
           } catch (err) {
             if (!(err instanceof WorkspaceRuntimeQuiesceError)) throw err;
             return c.json(
               {
-                error: '停用时没停下的容器还在运行，账号未启用，可重试',
+                error: '之前没停下的容器还在运行，这次修改没有保存，可重试',
                 persisted: false,
                 retryable: true,
               },
@@ -965,7 +972,6 @@ adminRoutes.patch(
         }
         if (!updateAlreadyCommitted) updateUserFields(id, updates);
         runPostCommitActions();
-        liftGate?.();
         if (deactivatesMember) {
           const failed = await stopDeactivatedMember(
             c,
@@ -1019,7 +1025,7 @@ adminRoutes.delete(
       return c.json({ error: 'Cannot delete the last active admin' }, 400);
     }
     try {
-      if (target.role === 'admin' && target.status === 'active') {
+      if (target.role === 'admin') {
         await commitHostPrivilegeRevocation(
           id,
           `Administrator ${id} was deleted`,
