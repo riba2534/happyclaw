@@ -306,6 +306,7 @@ describe('copy, export and import', () => {
         profile: imported,
         stripped: [],
         dropped: { skills: ['pdf'], host_skills: [], mcp: ['user:github'] },
+        skipped_optional_mcp: ['user:phone'],
       });
 
     await act(async () => button('导入智能体').click());
@@ -348,6 +349,10 @@ describe('copy, export and import', () => {
     expect(mocks.toastWarning).toHaveBeenCalledWith(
       '未导入：HappyClaw Skills：pdf；MCP：user:github',
     );
+    // An optional MCP stays in the Agent, so the user is told it is there.
+    expect(mocks.toastWarning).toHaveBeenCalledWith(
+      expect.stringContaining('运行时会跳过：user:phone'),
+    );
   });
 });
 
@@ -368,6 +373,7 @@ describe('import grants', () => {
         profile: imported,
         stripped: [],
         dropped: { skills: [], host_skills: [], mcp: [] },
+        skipped_optional_mcp: [],
       });
 
     await act(async () => button('导入智能体').click());

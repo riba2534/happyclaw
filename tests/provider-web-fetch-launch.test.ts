@@ -94,6 +94,7 @@ fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({
   sent: 'webFetchPreflightPolicy' in input,
   endpoint: process.env.ANTHROPIC_BASE_URL,
   accountingMode: input.usageAccountingMode,
+  warnings: input.contextAudit.warnings,
 }));
 console.log('---HAPPYCLAW_OUTPUT_START---');
 console.log(JSON.stringify({status:'success', result:'captured'}));
@@ -148,6 +149,7 @@ async function launch(
   mode: 'host' | 'container',
   agentConnection: string | null,
   callerPolicy?: 'skip',
+  mcp?: { mode: 'custom'; ids: string[]; optional_ids?: string[] },
 ) {
   const existsSync = fs.existsSync.bind(fs);
   const exists = vi.spyOn(fs, 'existsSync').mockImplementation((target) => {
@@ -175,6 +177,9 @@ async function launch(
       identityPrompt: '',
       includeClaudePreset: true,
       modelConfigId: agentConnection,
+      ...(mcp
+        ? { runtimePolicy: db.normalizeAgentProfileRuntimePolicy({ mcp }) }
+        : {}),
     },
   };
   try {
@@ -277,6 +282,26 @@ describe('selected connection WebFetch policy at launch', () => {
       skipWebFetchPreflight: true,
     });
   });
+});
+
+describe('optional MCP at the real launch boundary', () => {
+  test.each(['host', 'container'] as const)(
+    '%s names the skipped servers in the context audit of the run',
+    async (mode) => {
+      const mcpWarnings = (saw: { warnings: string[] }) =>
+        saw.warnings.filter((warning) => warning.includes('MCP'));
+      const ids = ['user:phone', 'system:search'];
+      const skipped = await launch(mode, firstId, undefined, {
+        mode: 'custom',
+        ids,
+        optional_ids: ids,
+      });
+      expect(mcpWarnings(skipped)).toEqual([
+        '可选 MCP 已停用或不存在，本次运行已跳过：user:phone、system:search',
+      ]);
+      expect(mcpWarnings(await launch(mode, firstId))).toEqual([]);
+    },
+  );
 });
 
 describe('Codex usage source at the real launch boundary', () => {

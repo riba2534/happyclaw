@@ -187,11 +187,16 @@ export function recordRunContextSnapshot(input: {
   return snapshot;
 }
 
-export function getRunContextSnapshot(
+/** The latest run of any session of the Workspace `chatJid`. */
+export function latestRunContextSnapshot(
   chatJid: string,
-  agentId?: string,
 ): RunContextSnapshot | null {
-  return snapshots.get(snapshotKey(chatJid, agentId)) ?? null;
+  let latest: RunContextSnapshot | null = null;
+  // Insertion order is recency: a newer snapshot is re-inserted last.
+  for (const snapshot of snapshots.values()) {
+    if (snapshot.chatJid === chatJid) latest = snapshot;
+  }
+  return latest;
 }
 
 /**
