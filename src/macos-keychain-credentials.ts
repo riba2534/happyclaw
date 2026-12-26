@@ -126,6 +126,11 @@ export interface ReconcileClaudeKeychainOptions {
   folder?: string;
   previousOwner?: KeychainPreviousOwnerHarvest;
   /**
+   * Set when handing a rotation to a live runner: an item recorded for another
+   * owner is left alone (MacosKeychainOwnerChangedError) instead of taken over.
+   */
+  requireCurrentOwner?: boolean;
+  /**
    * The provider login `claudeAiOauth` comes from: its
    * `claudeOAuthGrantId`, new on every sign-in or pasted credential and kept
    * through renewals; null for a credential stored before logins were
@@ -161,6 +166,14 @@ export class MacosKeychainCredentialConflictError extends MacosKeychainCredentia
   constructor() {
     super('Provider and Keychain OAuth credentials changed concurrently');
     this.name = 'MacosKeychainCredentialConflictError';
+  }
+}
+
+/** `requireCurrentOwner`: the item belongs to another connection by now. */
+export class MacosKeychainOwnerChangedError extends MacosKeychainCredentialError {
+  constructor() {
+    super('Keychain OAuth item belongs to another provider');
+    this.name = 'MacosKeychainOwnerChangedError';
   }
 }
 
@@ -665,6 +678,14 @@ export class MacosKeychainCredentialStore {
       const ownershipJson = ownershipRead.value;
       const desiredFingerprint = oauthFingerprint(desired);
       const ownership = ownershipJson ? parseOwnership(ownershipJson) : null;
+
+      if (
+        options.requireCurrentOwner &&
+        ownership &&
+        ownership.providerId !== options.providerId
+      ) {
+        throw new MacosKeychainOwnerChangedError();
+      }
 
       if (existingJson === null) {
         if (

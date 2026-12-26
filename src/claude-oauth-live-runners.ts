@@ -5,11 +5,11 @@
  * A refresh retires the previous access token at once: a host runner's query
  * failed seconds after a host refresh, with most of its token's lifetime left.
  * Claude Code answers that 401 by re-reading its own credential store and
- * adopting a different access token if one is there. Only when the store
- * still holds the token that was just refused does it spend the stored refresh
- * token itself, and the host has already rotated that one, so the grant
- * refuses it and the run ends with "OAuth session expired and could not be
- * refreshed".
+ * adopting a different access token if one is there (checked on Linux against
+ * 2.1.354 with a stub upstream). Only when the store still holds the token that
+ * was just refused does it spend the stored refresh token itself, and the host
+ * has already rotated that one, so the grant refuses it and the run ends with
+ * "OAuth session expired and could not be refreshed".
  *
  * The session `.credentials.json` is that store everywhere but macOS, where
  * Claude Code reads its Keychain item first and HappyClaw reconciled that item
@@ -21,7 +21,10 @@
  * expiry, and a runner only adopts what the host wrote.
  */
 import { logger } from './logger.js';
-import { syncClaudeKeychainOAuth } from './macos-keychain-credentials.js';
+import {
+  MacosKeychainOwnerChangedError,
+  syncClaudeKeychainOAuth,
+} from './macos-keychain-credentials.js';
 import {
   buildClaudeAiOauthPayload,
   getProviderById,
@@ -48,7 +51,7 @@ export interface LiveClaudeOAuthRunner {
 export type LiveRunnerHandoffOutcome =
   /** The runner's stores now hold the rotation. */
   | 'handed_off'
-  /** The Keychain reconcile kept another credential (it was not ours). */
+  /** The Keychain item holds another credential or has another owner. */
   | 'kept'
   | 'failed';
 
@@ -143,7 +146,9 @@ export async function handOffClaudeOAuthToRunner(
   const { config, payload } = current;
   try {
     // Claude Code falls back to this file while it has no Keychain item yet,
-    // and reads it everywhere but macOS.
+    // and reads it everywhere but macOS. Written before anything is awaited:
+    // the runner is live now, but could exit while the Keychain is slow, and
+    // the session's next launch may have cleared this file by then.
     writeCredentialsFile(runner.sessionDir, config);
   } catch (err) {
     logger.warn(
@@ -168,23 +173,11 @@ export async function handOffClaudeOAuthToRunner(
           expected,
           refreshed,
         ),
-      previousOwner: {
-        loadProviderCredentials: (providerId) => {
-          const owner = getProviderById(providerId);
-          return owner
-            ? buildClaudeAiOauthPayload(providerToConfig(owner))
-            : null;
-        },
-        persistProviderRefresh: (providerId, expected, refreshed) =>
-          updateProviderOAuthCredentialsIfCurrent(
-            providerId,
-            expected,
-            refreshed,
-          ),
-      },
+      requireCurrentOwner: true,
     });
     return sameCredential(result, payload) ? 'handed_off' : 'kept';
   } catch (err) {
+    if (err instanceof MacosKeychainOwnerChangedError) return 'kept';
     logger.warn(
       {
         providerId: runner.providerId,

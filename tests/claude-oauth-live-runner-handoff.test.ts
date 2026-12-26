@@ -500,6 +500,35 @@ describe('host refresh while a runner is mid-query', () => {
   });
 });
 
+describe('an item that belongs to another connection by now', () => {
+  test('is left alone by a hand-off', async () => {
+    useFakes();
+    const start = { accessToken: 'access-0', refreshToken: 'refresh-0' };
+    server.seed(start);
+    const provider = createDueProvider(start);
+    const live = await launchHostRunner(provider.id, 'moved-on');
+    const release = refresh.trackLiveClaudeOAuthRunner(
+      live.runner,
+      live.launchCredentials,
+    );
+    // An API-key launch stripped the login and took the item over.
+    await keychainStore.current!.remove(live.runner.configDir, 'api-key');
+    const before = new Map(fakeKeychain.items);
+
+    await refresh.refreshClaudeProviderOAuth(provider.id);
+
+    expect(fakeKeychain.items).toEqual(before);
+    expect(fakeKeychain.oauth(live.runner.configDir)).toBeUndefined();
+    expect(refreshLog()[0][0]).toMatchObject({
+      liveRunners: 1,
+      handedOff: 0,
+      kept: 1,
+      failed: 0,
+    });
+    release();
+  });
+});
+
 describe('a stuck Keychain', () => {
   test('does not hold up the refresh past its wait', async () => {
     useFakes();

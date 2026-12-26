@@ -244,7 +244,10 @@ Web UI 约定：
   重启后会话续用 SDK 会话并收到「服务已重启」提示。终端按会话打开（`terminal_*` 的
   `chatJid` 是会话地址）。
 - 模型服务失败按类别处理（`provider-fallback.ts` 分类，`provider-failure.ts` 定处置与提示）：
-  额度、认证等账号类按用量上限等待或结束；529/5xx、无输出等暂时类用同一连接重放一次；请求本身被拒
+  额度、认证等账号类按用量上限等待或结束；529/5xx、无输出等暂时类用同一连接重放一次；宿主给 Claude
+  OAuth 连接续期后旧令牌立即失效，所以先把新凭据写进该连接正在运行的 Host Runner 的凭据文件和 macOS
+  Keychain 条目（`claude-oauth-live-runners.ts`，有这样的 Runner 时每 5 分钟检查一次是否该续期），
+  没赶上而认证失败的那一轮按暂时类重放一次；请求本身被拒
   （`invalid_request`、`model_not_found`，或 Claude Code 标为 `unknown`、上游为 400/404/413/422）
   直接结束，不重放。结束提示附上清洗过的上游原话（`upstreamErrorExcerpt`：只取 message，脱敏邮箱与
   密钥形状的串，截断），账号类只在没有 Runner 自带的限额文案时附上；Claude Code 自动压缩后仍溢出时
