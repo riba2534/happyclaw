@@ -130,12 +130,13 @@ function getUserWorkspaceRuntimeTargets(userId: string) {
 }
 
 /**
- * Stop a member's containers after the account was disabled or deleted; they
+ * Stop a member's containers, or what an administrator without Host rights
+ * left running, after the account was disabled or deleted; they
  * would otherwise keep their mounts until they exit. The account change is
  * already committed, so a runtime that will not stop never keeps someone
  * signed in. Returns the 503 to answer with, or null.
  */
-async function stopDeactivatedMember(
+async function stopDeactivatedAccount(
   c: Context,
   userId: string,
   committed: '停用' | '删除',
@@ -146,7 +147,7 @@ async function stopDeactivatedMember(
     await stopRuntimesAfterRevocation(
       deps,
       getUserWorkspaceRuntimeTargets(userId),
-      `Member ${userId} was disabled or deleted`,
+      `Account ${userId} was disabled or deleted`,
     );
     return null;
   } catch (err) {
@@ -871,21 +872,27 @@ adminRoutes.patch(
           targetRemainsActiveAdmin &&
           isAdminHostOnlyEffective() &&
           (!targetIsActiveAdmin || hasPendingHostOnlyCleanup);
-        // A gate still up means a runtime survived disabling or demoting the
-        // account: stop that before the account is usable again, and when an
-        // administrator's change is retried.
+        // The revocation gate still up means a runtime survived disabling or
+        // demoting the account: stop that before the account is usable again,
+        // and when an administrator's change is retried. Only the workspaces
+        // behind it; another source's gate says nothing about the account.
         const deps = getWebDeps();
-        const leftoverTargets = getUserWorkspaceRuntimeTargets(id);
-        if (
+        const leftoverTargets =
           deps &&
           !targetIsActiveAdmin &&
           !deactivatesMember &&
           (validation.data.status !== undefined ||
-            validation.data.role !== undefined) &&
-          collectWorkspaceRuntimeJids(deps, leftoverTargets).some((jid) =>
-            deps.queue.isGroupRuntimeSafetyBlocked(jid),
-          )
-        ) {
+            validation.data.role !== undefined)
+            ? getUserWorkspaceRuntimeTargets(id).filter((item) =>
+                collectWorkspaceRuntimeJids(deps, [item]).some((jid) =>
+                  deps.queue.isGroupRuntimeSafetyBlocked(
+                    jid,
+                    ACCESS_REVOKED_SAFETY_SOURCE,
+                  ),
+                ),
+              )
+            : [];
+        if (deps && leftoverTargets.length > 0) {
           try {
             await stopRuntimesAfterRevocation(
               deps,
@@ -973,7 +980,7 @@ adminRoutes.patch(
         if (!updateAlreadyCommitted) updateUserFields(id, updates);
         runPostCommitActions();
         if (deactivatesMember) {
-          const failed = await stopDeactivatedMember(
+          const failed = await stopDeactivatedAccount(
             c,
             id,
             nextStatus === 'deleted' ? '删除' : '停用',
@@ -1024,8 +1031,10 @@ adminRoutes.delete(
     ) {
       return c.json({ error: 'Cannot delete the last active admin' }, 400);
     }
+    const losesHostPrivilege =
+      target.role === 'admin' && target.status === 'active';
     try {
-      if (target.role === 'admin') {
+      if (losesHostPrivilege) {
         await commitHostPrivilegeRevocation(
           id,
           `Administrator ${id} was deleted`,
@@ -1090,8 +1099,8 @@ adminRoutes.delete(
       details: { action: 'deleted' },
     });
 
-    if (target.role === 'member') {
-      const failed = await stopDeactivatedMember(c, id, '删除');
+    if (target.role !== 'guest' && !losesHostPrivilege) {
+      const failed = await stopDeactivatedAccount(c, id, '删除');
       if (failed) return failed;
     }
 

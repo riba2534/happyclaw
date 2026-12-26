@@ -561,8 +561,12 @@ export class GroupQueue {
     this.drainWaiting();
   }
 
-  isGroupRuntimeSafetyBlocked(groupJid: string): boolean {
-    return this.runtimeSafetyBlocks.has(this.getMutationPauseKey(groupJid));
+  /** Whether any safety gate is up, or the one of `source` when given. */
+  isGroupRuntimeSafetyBlocked(groupJid: string, source?: string): boolean {
+    const blocks = this.runtimeSafetyBlocks.get(
+      this.getMutationPauseKey(groupJid),
+    );
+    return source === undefined ? !!blocks : !!blocks?.has(source);
   }
 
   private isTerminalMutationDiscarded(groupJid: string): boolean {

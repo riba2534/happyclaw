@@ -438,6 +438,10 @@ describe('GroupQueue mutation pause', () => {
     await tick();
     await tick();
     expect(queue.isGroupRuntimeSafetyBlocked(WEB_JID)).toBe(true);
+    expect(queue.isGroupRuntimeSafetyBlocked(WEB_JID, 'default')).toBe(true);
+    expect(
+      queue.isGroupRuntimeSafetyBlocked(WEB_JID, 'provider-config-mutation'),
+    ).toBe(false);
     expect(runs).toBe(0);
 
     queue.unblockGroupsForRuntimeSafety([WEB_JID, IM_JID]);

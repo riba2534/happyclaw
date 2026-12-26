@@ -268,8 +268,8 @@ export const ACCESS_REVOKED_SAFETY_SOURCE = 'access-revoked';
  *
  * Input a stopped runner had taken but not acknowledged goes back to its lane
  * and starts it once the gate is down. The owner gate of a session's cold
- * start drops it in that same step while the account is inactive, so an
- * account is enabled after this returns, never before.
+ * start drops it in that same step while the account is inactive (unless no
+ * container slot is free), so an account is enabled after this returns.
  */
 export async function stopRuntimesAfterRevocation(
   deps: WebDeps,
