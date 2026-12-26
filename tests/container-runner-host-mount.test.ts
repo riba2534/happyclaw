@@ -194,26 +194,52 @@ describe.sequential(
       ).toThrow();
     });
 
-    it('mounts host directories for a member the allowed root lists', () => {
-      const hostPath = source('member-listed');
+    it('mounts the allowed root for a member it lists, and re-checks every launch', () => {
+      const hostPath = fs.realpathSync(ALLOWED_ROOT);
+      const launch = () =>
+        runtimeAdditionalMounts([
+          { hostPath, containerPath: 'member-listed', readonly: true },
+        ]);
       db.updateUserFields(OWNER_ID, { role: 'member' });
       writePolicy(ALLOWED_ROOT, [OWNER_ID]);
 
-      expect(
-        runtimeAdditionalMounts([
-          { hostPath, containerPath: 'member-listed', readonly: true },
-        ]),
-      ).toEqual([
+      expect(launch()).toEqual([
         {
           hostPath,
           containerPath: '/workspace/extra/member-listed',
           readonly: true,
         },
       ]);
+
+      // Taken off the list: the next launch no longer mounts it.
+      writePolicy(ALLOWED_ROOT, ['someone-else']);
+      expect(launch).toThrow(/allowedUserIds/);
+
+      // Swapped for a link after an earlier launch accepted it.
+      writePolicy(ALLOWED_ROOT, [OWNER_ID]);
+      fs.rmSync(ALLOWED_ROOT, { recursive: true });
+      fs.symlinkSync(OTHER_ROOT, ALLOWED_ROOT, 'dir');
+      try {
+        expect(launch).toThrow(/real path/);
+      } finally {
+        fs.unlinkSync(ALLOWED_ROOT);
+      }
+    });
+
+    it('refuses a directory below the root once its administrator owner is a member', () => {
+      const hostPath = source('below-root');
+      const launch = () =>
+        runtimeAdditionalMounts([
+          { hostPath, containerPath: 'below-root', readonly: true },
+        ]);
+      writePolicy(ALLOWED_ROOT, [OWNER_ID]);
+      expect(launch).not.toThrow();
+      db.updateUserFields(OWNER_ID, { role: 'member' });
+      expect(launch).toThrow(/only an allowed root/);
     });
 
     it('rejects a member the allowed root does not list, or who is disabled', () => {
-      const hostPath = source('member-unlisted');
+      const hostPath = fs.realpathSync(ALLOWED_ROOT);
       db.updateUserFields(OWNER_ID, { role: 'member' });
       writePolicy(ALLOWED_ROOT, ['someone-else']);
       expect(() =>

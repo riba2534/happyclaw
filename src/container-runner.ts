@@ -63,14 +63,11 @@ import {
   isAgentRunnerDistStale,
 } from './agent-runner-build.js';
 import {
-  ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR,
   AdditionalMountValidationError,
   additionalMountVolumes,
-  canOwnerUseAdditionalMounts,
   loadMountAllowlist,
   parseContainerConfig,
-  validateAdditionalMounts,
-  validateAdditionalMountsStrict,
+  validateOwnerAdditionalMounts,
   type ValidatedAdditionalMount,
 } from './mount-security.js';
 import {
@@ -2344,27 +2341,6 @@ function prepareVolumeMounts(
   }
   const configuredAdditionalMounts =
     parsedContainerConfig.config?.additionalMounts;
-  // Validated once, before anything is mounted: the owner check needs the
-  // allowed root each host directory resolved to.
-  let validatedAdditionalMounts: ValidatedAdditionalMount[] = [];
-  if (configuredAdditionalMounts && configuredAdditionalMounts.length > 0) {
-    let currentOwner;
-    try {
-      currentOwner = group.created_by
-        ? getUserById(group.created_by)
-        : undefined;
-    } catch {
-      currentOwner = undefined;
-    }
-    validatedAdditionalMounts = validateAdditionalMountsStrict(
-      configuredAdditionalMounts,
-      group.name,
-      group.is_home === true,
-    );
-    if (!canOwnerUseAdditionalMounts(currentOwner, validatedAdditionalMounts)) {
-      throw new Error(ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR);
-    }
-  }
 
   const mounts: VolumeMount[] = [];
   let feishuCliBinding: FeishuCliRuntimeBinding | null = null;
@@ -2793,11 +2769,16 @@ function prepareVolumeMounts(
     readonly: false,
   });
 
-  // Additional mounts validated against external allowlist (tamper-proof from containers)
-  if (validatedAdditionalMounts.length > 0) {
-    mounts.push(
-      ...withHostNfsSources(additionalMountVolumes(validatedAdditionalMounts)),
+  // Additional mounts validated against external allowlist (tamper-proof from containers).
+  // Checked last: from here to the docker spawn nothing yields, so the checked
+  // paths and the owner's rights have the least time to change.
+  if (configuredAdditionalMounts && configuredAdditionalMounts.length > 0) {
+    const validated = validateOwnerAdditionalMounts(
+      configuredAdditionalMounts,
+      group,
+      ownerId ? getUserById(ownerId) : undefined,
     );
+    mounts.push(...withHostNfsSources(additionalMountVolumes(validated)));
   }
 
   return {
@@ -2882,12 +2863,12 @@ export async function ensureGroupStorageVolumes(
   const configured = parseContainerConfig(group.containerConfig).config
     ?.additionalMounts;
   if (!configured?.some(isStorageSourceMount)) return names;
-  let validated: VolumeMount[];
+  let validated: ValidatedAdditionalMount[];
   try {
-    validated = validateAdditionalMounts(
+    validated = validateOwnerAdditionalMounts(
       configured,
-      group.name,
-      group.is_home === true,
+      group,
+      group.created_by ? getUserById(group.created_by) : undefined,
     );
   } catch {
     return names;

@@ -613,10 +613,8 @@ import {
   HOST_EXECUTION_FORBIDDEN_ERROR,
 } from './host-execution-policy.js';
 import {
-  ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR,
-  canOwnerUseAdditionalMounts,
   parseContainerConfig,
-  validateAdditionalMountsStrict,
+  validateOwnerAdditionalMounts,
 } from './mount-security.js';
 import {
   agentIdOfJid,
@@ -7236,19 +7234,11 @@ function registerGroup(jid: string, group: RegisteredGroup): void {
         'registerGroup: additional mounts require container execution mode',
       );
     }
-    const currentOwner = group.created_by
-      ? getUserById(group.created_by)
-      : undefined;
-    const validated = validateAdditionalMountsStrict(
+    const validated = validateOwnerAdditionalMounts(
       additionalMounts,
-      group.name,
-      group.is_home === true,
+      group,
+      group.created_by ? getUserById(group.created_by) : undefined,
     );
-    if (!canOwnerUseAdditionalMounts(currentOwner, validated)) {
-      throw new Error(
-        `registerGroup: ${ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR}`,
-      );
-    }
     group = {
       ...group,
       containerConfig: {

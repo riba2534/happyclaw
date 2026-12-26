@@ -29,6 +29,7 @@ import type {
   ContainerConfig,
   HostDirectoryMount,
   MountAllowlist,
+  RegisteredGroup,
   StorageSource,
   User,
 } from './types.js';
@@ -650,14 +651,81 @@ export interface MountValidationResult {
   effectiveReadonly?: boolean;
   /** The allowed root (as configured) that opts this path into NFS direct mounting. */
   nfsDirectMountRoot?: string;
-  /** Members the matched allowed root admits; see AllowedRoot.allowedUserIds. */
-  allowedUserIds?: readonly string[];
 }
 
+function fileIdentity(target: string): string | null {
+  try {
+    const stat = fs.statSync(target, { bigint: true });
+    return `${stat.dev}:${stat.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `target` is `dir` or below it. Also compared by inode, so another spelling
+ * on a case-insensitive file system or a bind mount of `dir` still counts.
+ */
+function isAtOrBelow(target: string, dir: string): boolean {
+  if (isPathInside(target, dir)) return true;
+  const identity = fileIdentity(dir);
+  if (!identity) return false;
+  for (let current = target; ; current = path.dirname(current)) {
+    if (fileIdentity(current) === identity) return true;
+    if (current === path.dirname(current)) return false;
+  }
+}
+
+/**
+ * Why a member's workspace may not mount `realPath`, or null when it may.
+ *
+ * Docker resolves the path again after this check, so a member must not be
+ * able to replace it with a symbolic link in between. Only an allowed root
+ * itself is accepted, never a directory below it (which a read-write mount of
+ * the root could swap), and not under another root members can write to. That
+ * leaves the root's own parents, which the administrator keeps out of members'
+ * reach (docs/API.md).
+ */
+function memberMountDenial(
+  realPath: string,
+  readWrite: boolean,
+  memberId: string,
+  allowedRoots: AllowedRoot[],
+): string | null {
+  let admitted = false;
+  for (const root of allowedRoots) {
+    const configured = path.resolve(expandPath(root.path));
+    // A root that does not exist yet still counts where it is configured.
+    const realRoot = getRealPath(configured) ?? configured;
+    const listsMember = root.allowedUserIds?.includes(memberId) === true;
+    if (isAtOrBelow(realRoot, realPath)) {
+      if (!listsMember) {
+        return `Path "${realPath}" is or contains allowed root "${root.path}", whose allowedUserIds does not list the workspace owner`;
+      }
+      if (readWrite && !root.allowReadWrite) {
+        return `Path "${realPath}" is or contains read-only allowed root "${root.path}"`;
+      }
+      // Equal only when the root is configured by its real path.
+      if (configured === realPath) admitted = true;
+    } else if (
+      root.allowReadWrite &&
+      root.allowedUserIds?.length &&
+      isAtOrBelow(realPath, realRoot)
+    ) {
+      return `Path "${realPath}" is below allowed root "${root.path}", which members can write to`;
+    }
+  }
+  return admitted
+    ? null
+    : `Members may mount only an allowed root that lists them in allowedUserIds and is configured by its real path, not a directory below it: "${realPath}"`;
+}
+
+/** `memberId` is set when a member, not an administrator, owns the workspace. */
 export function validateMount(
   mount: HostDirectoryMount,
   isMain: boolean,
   protectedPaths?: string[],
+  memberId?: string,
 ): MountValidationResult {
   const allowlist = loadMountAllowlist();
   if (!allowlist || allowlist.allowedRoots.length === 0) {
@@ -760,6 +828,16 @@ export function validateMount(
       reason: `Allowed root "${allowedRoot.path}" does not permit read-write mounts`,
     };
   }
+  const memberDenial =
+    memberId === undefined
+      ? null
+      : memberMountDenial(
+          realPath,
+          requestedReadWrite,
+          memberId,
+          allowlist.allowedRoots,
+        );
+  if (memberDenial) return { allowed: false, reason: memberDenial };
 
   return {
     allowed: true,
@@ -769,9 +847,6 @@ export function validateMount(
     effectiveReadonly: !requestedReadWrite,
     ...(allowedRoot.nfsDirectMount
       ? { nfsDirectMountRoot: allowedRoot.path }
-      : {}),
-    ...(allowedRoot.allowedUserIds
-      ? { allowedUserIds: allowedRoot.allowedUserIds }
       : {}),
   };
 }
@@ -785,8 +860,6 @@ export interface ValidatedAdditionalMount {
   storage?: ResolvedStorage;
   /** Host directories only: the allowed root that opts into NFS direct mounting. */
   nfsDirectMountRoot?: string;
-  /** Host directories only: members the matched allowed root admits. */
-  allowedUserIds?: readonly string[];
   persisted: AdditionalMount;
 }
 
@@ -806,11 +879,14 @@ export class AdditionalMountValidationError extends Error {
 /**
  * Strict, atomic resolver used by both workspace creation and container start.
  * It throws if any item is invalid; callers must never partially apply output.
+ * Whoever validates for a stored workspace goes through
+ * validateOwnerAdditionalMounts, which derives `isMain` and `memberId`.
  */
 export function validateAdditionalMountsStrict(
   mounts: unknown,
   groupName: string,
   isMain: boolean,
+  memberId?: string,
 ): ValidatedAdditionalMount[] {
   const shape = parseContainerConfig({ additionalMounts: mounts });
   if (shape.error) throw new AdditionalMountValidationError([shape.error]);
@@ -832,6 +908,12 @@ export function validateAdditionalMountsStrict(
   for (let index = 0; index < parsedMounts.length; index += 1) {
     const mount = parsedMounts[index];
     if (isStorageSourceMount(mount)) {
+      if (memberId !== undefined) {
+        issues.push(
+          `additionalMounts[${index}]: storage sources require an administrator owner`,
+        );
+        continue;
+      }
       const allowlist = loadMountAllowlist();
       let containerSuffix: string;
       try {
@@ -884,7 +966,7 @@ export function validateAdditionalMountsStrict(
       });
       continue;
     }
-    const result = validateMount(mount, isMain, protectedPaths);
+    const result = validateMount(mount, isMain, protectedPaths, memberId);
     if (
       !result.allowed ||
       !result.realHostPath ||
@@ -901,9 +983,6 @@ export function validateAdditionalMountsStrict(
       readonly: result.effectiveReadonly,
       ...(result.nfsDirectMountRoot
         ? { nfsDirectMountRoot: result.nfsDirectMountRoot }
-        : {}),
-      ...(result.allowedUserIds
-        ? { allowedUserIds: result.allowedUserIds }
         : {}),
       persisted: {
         hostPath: result.realHostPath,
@@ -968,37 +1047,32 @@ export function additionalMountVolumes(
   );
 }
 
-/** Compatibility wrapper for callers that only need Docker volume records. */
-export function validateAdditionalMounts(
-  mounts: unknown,
-  groupName: string,
-  isMain: boolean,
-): AdditionalMountVolume[] {
-  return additionalMountVolumes(
-    validateAdditionalMountsStrict(mounts, groupName, isMain),
-  );
-}
+export const ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR =
+  'Additional mounts require an active administrator owner, or an active member listed in allowedUserIds';
 
 /**
- * Whether a workspace owner, read from the database at the point of use, may
- * run with these validated additional mounts. An active administrator may use
- * any of them. An active member may use host directories only, and only when
- * every one sits under an allowed root that lists the member in
- * `allowedUserIds`; storage sources stay administrator-only.
+ * Validates a workspace's additional mounts for its current owner, whom the
+ * caller reads from the database at the point of use. An active administrator
+ * may use any allowed mount, and only an administrator's Home is the main
+ * workspace `nonMainReadOnly` exempts. An active member gets the member rules
+ * of memberMountDenial and no storage sources. Anyone else gets nothing.
  */
-export function canOwnerUseAdditionalMounts(
-  owner: (Pick<User, 'role' | 'status'> & { id?: string }) | null | undefined,
-  mounts: readonly ValidatedAdditionalMount[],
-): boolean {
-  if (canExecuteOnHost(owner)) return true;
-  if (!owner?.id || owner.role !== 'member' || owner.status !== 'active') {
-    return false;
+export function validateOwnerAdditionalMounts(
+  mounts: unknown,
+  group: Pick<RegisteredGroup, 'name' | 'is_home'>,
+  owner: Pick<User, 'id' | 'role' | 'status'> | null | undefined,
+): ValidatedAdditionalMount[] {
+  if (canExecuteOnHost(owner)) {
+    return validateAdditionalMountsStrict(
+      mounts,
+      group.name,
+      group.is_home === true,
+    );
   }
-  const ownerId = owner.id;
-  return mounts.every(
-    (mount) => !mount.storage && !!mount.allowedUserIds?.includes(ownerId),
-  );
+  if (owner?.role !== 'member' || owner.status !== 'active') {
+    throw new AdditionalMountValidationError([
+      ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR,
+    ]);
+  }
+  return validateAdditionalMountsStrict(mounts, group.name, false, owner.id);
 }
-
-export const ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR =
-  'Additional mounts require a currently active administrator owner, or a member listed in allowedUserIds of every mounted root';

@@ -71,8 +71,8 @@ export interface AllowedRoot {
   // Host directories under this root that sit on an NFS mount are mounted by
   // Docker straight from the export instead of bound (default false)
   nfsDirectMount?: boolean;
-  // Members (non-admin users) whose container workspaces may mount host
-  // directories under this root. Administrators can mount any allowed root.
+  // Members (non-admin users) whose container workspaces may mount this root
+  // itself, not a directory below it. Administrators can mount any allowed root.
   allowedUserIds?: string[];
 }
 
