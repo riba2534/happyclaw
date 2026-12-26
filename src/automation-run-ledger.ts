@@ -317,6 +317,17 @@ export class AutomationTurnTracker {
     return null;
   }
 
+  /** The route `holdReplyRoute` set aside for the turn, if any. */
+  heldRouteOf(inputTurnId: string): string | null {
+    return this.heldRoutes.get(inputTurnId) ?? null;
+  }
+
+  /** The turn's run is unsettled and no quiet one (any more). */
+  runSpeaks(inputTurnId: string): boolean {
+    const runId = this.runOf(inputTurnId);
+    return runId !== null && !isAutomationRunSilenced(runId);
+  }
+
   /** The held route a run escalated mid-turn still owes its final answer. */
   takeEscalatedRoute(inputTurnId: string): string | null {
     const routeJid = this.heldRoutes.get(inputTurnId);

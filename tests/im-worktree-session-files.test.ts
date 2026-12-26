@@ -13,7 +13,11 @@ import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
-import { resolveHostIpcLogicalChatJid } from '../src/host-ipc-output-router.js';
+import {
+  MEDIA_ROUTE_UNAVAILABLE_ERROR,
+  QUIET_RUN_MEDIA_HELD_ERROR,
+  resolveHostIpcLogicalChatJid,
+} from '../src/host-ipc-output-router.js';
 import { createRuntimeSourceHarness } from './helpers/runtime-source.js';
 
 const ROOT =
@@ -46,6 +50,8 @@ const { GROUPS_DIR } = await import('../src/config.js');
 const { createSessionWorktree, resolveWorkspaceProjectRoot } =
   await import('../src/session-worktree.js');
 const { agentIdOfJid, isRealpathInside } = await import('../src/utils.js');
+const { resolveInputChannelReplySource } =
+  await import('../src/channel-reply-source.js');
 const { saveDownloadedFile, setImDownloadRootResolver } =
   await import('../src/im-downloader.js');
 
@@ -66,6 +72,8 @@ const sendTaskFileWithRetry = vi.fn(async () => true);
 const broadcastNewMessage = vi.fn();
 const recordDeliveredUtterance = vi.fn();
 let currentImRoute: string | null = SESSION_CHAT;
+let turnSource: 'im' | 'web' = 'web';
+let heldRoute: { routeJid: string; open: boolean } | undefined;
 const globals: Record<string, any> = {
   crypto,
   fs,
@@ -96,8 +104,16 @@ const globals: Record<string, any> = {
   resolveImRoute: () => currentImRoute,
   canDeliverTurnUtterance: () => true,
   channelTurnScope: () => 'scope',
-  channelOutboxRefForInput: () => null,
-  activeTurnOutputs: { recordDeliveredUtterance },
+  channelOutboxRefForInput: vi.fn(() => null),
+  resolveInputChannelReplySource,
+  getAgentBuilderInputMessage: db.getAgentBuilderInputMessage,
+  MEDIA_ROUTE_UNAVAILABLE_ERROR,
+  QUIET_RUN_MEDIA_HELD_ERROR,
+  activeTurnOutputs: {
+    recordDeliveredUtterance,
+    sourceOf: () => turnSource,
+    heldImRouteOf: () => heldRoute,
+  },
   findFileInSubdirs: () => null,
   broadcastNewMessage,
   broadcastToWebClients: vi.fn(),
@@ -119,6 +135,8 @@ for (const name of [
   'extractLocalImImagePaths',
   'recordTurnUtterance',
   'storeAgentAttachmentMessage',
+  'inputCameFromIm',
+  'resolveMediaTarget',
   'processTaskIpc',
 ]) {
   harness.install(name);
@@ -313,6 +331,12 @@ describe('IM files of a worktree session', () => {
     const [persisted, ...others] = db.getMessagesPage(chatJid);
     expect(others).toEqual([]);
     expect(persisted.content).toBe('[文件: summary.csv]');
+    // The turn's last message when nothing follows it: a proactive turn hangs
+    // the progress it sent there instead of dropping it.
+    expect(db.getLastAgentMessageIdForTurn(chatJid, 'turn-web-1')).toBe(
+      persisted.id,
+    );
+    expect(broadcastNewMessage.mock.calls[0][1].turn_id).toBe('turn-web-1');
     expect(JSON.parse(persisted.attachments!)).toEqual([
       {
         type: 'file',
@@ -324,6 +348,64 @@ describe('IM files of a worktree session', () => {
 
     fs.rmSync(path.join(REPO, 'exports'), { recursive: true, force: true });
     currentImRoute = SESSION_CHAT;
+  });
+
+  test('send_file of an IM input without a route fails closed; an escalated quiet run reaches its held chat', async () => {
+    fs.writeFileSync(path.join(worktreePath, 'report.txt'), 'report');
+    const send = async () => {
+      sendTaskFileWithRetry.mockClear();
+      broadcastNewMessage.mockClear();
+      recordDeliveredUtterance.mockClear();
+      await globals.processTaskIpc(
+        {
+          type: 'send_file',
+          chatJid: WORKSPACE_JID,
+          filePath: 'report.txt',
+          fileName: 'report.txt',
+          requestId: 'req-held',
+          inputTurnId: 'turn-held',
+        },
+        FOLDER,
+        false,
+        false,
+        db.getRegisteredGroup(WORKSPACE_JID),
+        path.join(ROOT, 'tasks'),
+        SESSION_ID,
+        null,
+      );
+      return sendResults.at(-1);
+    };
+    currentImRoute = null;
+    try {
+      turnSource = 'im';
+      expect(await send()).toEqual({
+        success: false,
+        error: MEDIA_ROUTE_UNAVAILABLE_ERROR,
+      });
+      turnSource = 'web';
+      heldRoute = { routeJid: SESSION_CHAT, open: false };
+      expect(await send()).toEqual({
+        success: false,
+        error: QUIET_RUN_MEDIA_HELD_ERROR,
+      });
+      expect(sendTaskFileWithRetry).not.toHaveBeenCalled();
+      expect(broadcastNewMessage).not.toHaveBeenCalled();
+      expect(recordDeliveredUtterance).not.toHaveBeenCalled();
+
+      heldRoute = { routeJid: SESSION_CHAT, open: true };
+      expect(await send()).toEqual({ success: true });
+      expect(sendTaskFileWithRetry).toHaveBeenCalledExactlyOnceWith(
+        SESSION_CHAT,
+        path.join(worktreePath, 'report.txt'),
+        'report.txt',
+        undefined,
+      );
+      expect(recordDeliveredUtterance).toHaveBeenCalledTimes(1);
+    } finally {
+      currentImRoute = SESSION_CHAT;
+      turnSource = 'web';
+      heldRoute = undefined;
+    }
   });
 
   test('a file already in the IM chat is delivered even if its Web message is not stored', async () => {

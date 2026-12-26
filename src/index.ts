@@ -62,7 +62,9 @@ import { preserveUnacknowledgedProactiveFinal } from './proactive-final-recovery
 import {
   canDeleteAcknowledgedIpcSource,
   resolveHostIpcLogicalChatJid,
+  MEDIA_ROUTE_UNAVAILABLE_ERROR,
   NATIVE_ROUTE_UNAVAILABLE_ERROR,
+  QUIET_RUN_MEDIA_HELD_ERROR,
   routeHostIpcOutput,
 } from './host-ipc-output-router.js';
 import { resolveBoundWorkspaceJid } from './workspace-attribution.js';
@@ -1662,9 +1664,11 @@ function canDeliverTurnUtterance(
 }
 
 /**
- * Count a delivery as speech of its turn. Without this the turn looks silent,
- * so a later runner error replays the input and the user receives the
- * artifact twice.
+ * Count a delivery as speech of its turn: it spends the reply fuse, and an
+ * automation run that sent something does not end as a quiet one. A Proactive
+ * turn is also acknowledged by it, so a later runner error does not replay the
+ * input. An Assistant turn still owes its answer: such an error replays it,
+ * and the artifact is sent again.
  */
 function recordTurnUtterance(
   sourceGroup: string,
@@ -1678,13 +1682,20 @@ function recordTurnUtterance(
   });
 }
 
-/** Store what send_image or send_file sent on a chat message and show it. */
+/**
+ * Store what send_image or send_file sent on a chat message and show it. The
+ * message belongs to its turn, like a send_message text: a Proactive turn that
+ * sends nothing after it hangs its progress there.
+ */
 function storeAgentAttachmentMessage(
   chatJid: string,
   content: string,
   attachment: object,
+  inputTurnId: unknown,
 ): void {
   const attachments = JSON.stringify([attachment]);
+  const turnId =
+    typeof inputTurnId === 'string' && inputTurnId ? inputTurnId : undefined;
   const timestamp = new Date().toISOString();
   ensureChatExists(chatJid);
   const id = storeMessageDirect(
@@ -1695,7 +1706,7 @@ function storeAgentAttachmentMessage(
     content,
     timestamp,
     true,
-    { attachments, meta: { sourceKind: 'sdk_send_message' } },
+    { attachments, meta: { turnId, sourceKind: 'sdk_send_message' } },
   );
   broadcastNewMessage(chatJid, {
     id,
@@ -1706,7 +1717,7 @@ function storeAgentAttachmentMessage(
     attachments,
     timestamp,
     is_from_me: true,
-    turn_id: null,
+    turn_id: turnId ?? null,
     session_id: null,
     sdk_message_uuid: null,
     source_kind: 'sdk_send_message',
@@ -2766,6 +2777,47 @@ function resolveImRoute(opts: {
       opts.inputTurnId,
     )?.sourceJid ?? null
   );
+}
+
+/** The input came from an IM chat, whether or not its route is still open. */
+function inputCameFromIm(
+  scopeKey: string,
+  logicalChatJid: string,
+  inputTurnId: string,
+): boolean {
+  return (
+    activeTurnOutputs.sourceOf(scopeKey, inputTurnId) === 'im' ||
+    !!activeTurnOutputs.heldImRouteOf(scopeKey, inputTurnId) ||
+    !!resolveInputChannelReplySource(
+      getAgentBuilderInputMessage(logicalChatJid, inputTurnId)?.source_jid,
+    )
+  );
+}
+
+/**
+ * Where send_image and send_file deliver for an input: its open IM route, the
+ * route of a quiet automation run once it escalated, or, only for an input
+ * that did not come from an IM chat, the Web conversation (no route, no
+ * error). An IM input without a route fails closed.
+ */
+function resolveMediaTarget(input: {
+  sourceGroup: string;
+  ipcAgentId: string;
+  logicalChatJid: string;
+  inputTurnId?: string;
+}): { imRoute: string | null; held?: boolean; error?: string } {
+  const imRoute = resolveImRoute(input);
+  if (imRoute || !input.inputTurnId) return { imRoute };
+  const scopeKey = channelTurnScope(input.sourceGroup, input.ipcAgentId);
+  const held = activeTurnOutputs.heldImRouteOf(scopeKey, input.inputTurnId);
+  if (held) {
+    return held.open
+      ? { imRoute: held.routeJid, held: true }
+      : { imRoute: null, error: QUIET_RUN_MEDIA_HELD_ERROR };
+  }
+  return inputCameFromIm(scopeKey, input.logicalChatJid, input.inputTurnId)
+    ? { imRoute: null, error: MEDIA_ROUTE_UNAVAILABLE_ERROR }
+    : { imRoute: null };
 }
 
 function detachThreadMapWorkspace(
@@ -8596,11 +8648,10 @@ function startIpcWatcher(): void {
                       }
                     }
                   } else if (
-                    resolveInputChannelReplySource(
-                      getAgentBuilderInputMessage(
-                        effectiveChatJid,
-                        data.inputTurnId,
-                      )?.source_jid,
+                    inputCameFromIm(
+                      channelTurnScope(sourceGroup, ipcAgentId),
+                      effectiveChatJid,
+                      data.inputTurnId,
                     )
                   ) {
                     // The session is owned by a native channel, so a missing
@@ -8895,30 +8946,48 @@ function startIpcWatcher(): void {
                   const caption = data.caption || undefined;
                   const fileName = data.fileName || undefined;
 
+                  // Sessions store in their runtime JIDs.
+                  // Shares the text path's resolver so images are attributed to
+                  // the bound workspace instead of the raw IM row.
+                  const imgChatJid = resolveHostIpcLogicalChatJid({
+                    sourceChatJid: data.chatJid,
+                    agentId: ipcAgentId,
+                    agentChatJid: getAgent(ipcAgentId)?.chat_jid,
+                    resolveWorkspaceJid: resolveIpcOutputWorkspaceJid,
+                  });
+                  const imageTarget = resolveMediaTarget({
+                    sourceGroup,
+                    ipcAgentId,
+                    logicalChatJid: imgChatJid,
+                    inputTurnId: data.inputTurnId,
+                  });
+
                   // Runaway-loop fuse, sharing send_message's budget. An image
                   // is an irreversible side effect in a real chat, so it must
                   // be gated too: otherwise images drain the budget silently
                   // and the turn's actual answer is the delivery that gets
                   // refused.
-                  if (
-                    !canDeliverTurnUtterance(
-                      sourceGroup,
-                      ipcAgentId,
-                      data.inputTurnId,
-                    )
-                  ) {
+                  const imageRefusal = canDeliverTurnUtterance(
+                    sourceGroup,
+                    ipcAgentId,
+                    data.inputTurnId,
+                  )
+                    ? imageTarget.error
+                    : REPLY_LIMIT_REACHED_ERROR;
+                  if (imageRefusal) {
                     logger.warn(
                       {
                         sourceGroup,
                         agentId: ipcAgentId,
                         inputTurnId: data.inputTurnId,
+                        reason: imageRefusal,
                       },
-                      'Suppressed IPC send_image: per-turn reply limit reached',
+                      'Suppressed IPC send_image',
                     );
                     messageResultWritten = writeIpcMessageResult(
                       messageResultsDir,
                       messageRequestId,
-                      { success: false, error: REPLY_LIMIT_REACHED_ERROR },
+                      { success: false, error: imageRefusal },
                     );
                     if (
                       !canDeleteAcknowledgedIpcSource(
@@ -8927,26 +8996,26 @@ function startIpcWatcher(): void {
                       )
                     ) {
                       throw new Error(
-                        'Failed to acknowledge reply-limited image request',
+                        'Failed to acknowledge refused image request',
                       );
                     }
                     await fsp.unlink(filePath);
                     continue;
                   }
-                  const imgImRoute = resolveImRoute({
-                    inputTurnId: data.inputTurnId,
-                    ipcAgentId,
-                    sourceGroup,
-                  });
+                  const imgImRoute = imageTarget.imRoute;
                   let regularImageDelivered: boolean | null = null;
                   let durableScopedImage = false;
                   if (imgImRoute) {
-                    const imageOutboxRef = channelOutboxRefForInput(
-                      channelTurnScope(sourceGroup, ipcAgentId),
-                      imgImRoute,
-                      data.inputTurnId,
-                      `ipc-image:${messageRequestId ?? file}`,
-                    );
+                    // A held route has no channel Turn, hence no Outbox; the
+                    // escalated run's answer goes out the same way.
+                    const imageOutboxRef = imageTarget.held
+                      ? undefined
+                      : channelOutboxRefForInput(
+                          channelTurnScope(sourceGroup, ipcAgentId),
+                          imgImRoute,
+                          data.inputTurnId,
+                          `ipc-image:${messageRequestId ?? file}`,
+                        );
                     durableScopedImage = Boolean(imageOutboxRef);
                     regularImageDelivered = await sendTaskImageWithRetry(
                       imgImRoute,
@@ -8976,16 +9045,6 @@ function startIpcWatcher(): void {
                     );
                   }
 
-                  // Sessions store in their runtime JIDs.
-                  // Shares the text path's resolver so images are attributed to
-                  // the bound workspace instead of the raw IM row.
-                  const imgChatJid = resolveHostIpcLogicalChatJid({
-                    sourceChatJid: data.chatJid,
-                    agentId: ipcAgentId,
-                    agentChatJid: getAgent(ipcAgentId)?.chat_jid,
-                    resolveWorkspaceJid: resolveIpcOutputWorkspaceJid,
-                  });
-
                   // Persist image message to DB and broadcast to WebSocket (same as sendMessage flow)
                   const displayText = caption
                     ? `[图片: ${fileName || 'image'}]\n${caption}`
@@ -8993,11 +9052,16 @@ function startIpcWatcher(): void {
                   try {
                     // The picture itself, not only the "[图片: name]"
                     // placeholder; same shape as IM inbound images.
-                    storeAgentAttachmentMessage(imgChatJid, displayText, {
-                      type: 'image',
-                      data: data.imageBase64,
-                      mimeType,
-                    });
+                    storeAgentAttachmentMessage(
+                      imgChatJid,
+                      displayText,
+                      {
+                        type: 'image',
+                        data: data.imageBase64,
+                        mimeType,
+                      },
+                      data.inputTurnId,
+                    );
                     broadcastToWebClients(imgChatJid, displayText);
                   } catch (err) {
                     // Already in the IM chat: a failure here would have the
@@ -9015,6 +9079,13 @@ function startIpcWatcher(): void {
                       ipcAgentId,
                       data.inputTurnId,
                     );
+                  } else if (!regularImageDelivered && data.inputTurnId) {
+                    // The picture is in the Web conversation: the turn said
+                    // something, though its chat has not acknowledged it.
+                    activeTurnOutputs.recordProjectedUtterance({
+                      scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
+                      inputTurnId: data.inputTurnId,
+                    });
                   }
 
                   messageResultWritten = writeIpcMessageResult(
@@ -11056,25 +11127,42 @@ async function processTaskIpc(
             break;
           }
 
-          if (
-            !canDeliverTurnUtterance(sourceGroup, ipcAgentId, data.inputTurnId)
-          ) {
-            // Runaway-loop fuse, sharing send_message's budget. A delivered
-            // file is user-visible speech and is recorded against the turn,
-            // so it must be gated by the same bound.
+          const fileChatJid = resolveHostIpcLogicalChatJid({
+            sourceChatJid: data.chatJid,
+            agentId: ipcAgentId,
+            agentChatJid: getAgent(ipcAgentId)?.chat_jid,
+            resolveWorkspaceJid: resolveIpcOutputWorkspaceJid,
+          });
+          const fileTarget = resolveMediaTarget({
+            sourceGroup,
+            ipcAgentId,
+            logicalChatJid: fileChatJid,
+            inputTurnId: data.inputTurnId,
+          });
+          // Runaway-loop fuse, sharing send_message's budget. A delivered
+          // file is user-visible speech and is recorded against the turn,
+          // so it must be gated by the same bound.
+          const fileRefusal = canDeliverTurnUtterance(
+            sourceGroup,
+            ipcAgentId,
+            data.inputTurnId,
+          )
+            ? fileTarget.error
+            : REPLY_LIMIT_REACHED_ERROR;
+          if (fileRefusal) {
             logger.warn(
               {
                 sourceGroup,
                 agentId: ipcAgentId,
                 inputTurnId: data.inputTurnId,
+                reason: fileRefusal,
               },
-              'Suppressed IPC send_file: per-turn reply limit reached',
+              'Suppressed IPC send_file',
             );
-            finishSendFile(false, REPLY_LIMIT_REACHED_ERROR);
+            finishSendFile(false, fileRefusal);
             break;
           }
 
-          const sourceChatJid = data.chatJid;
           const imFileName = data.fileName || path.basename(resolvedPath);
           const relativeFilePath = path
             .relative(sendRoot, resolvedPath)
@@ -11085,33 +11173,33 @@ async function processTaskIpc(
             sendRoot !== path.resolve(agentWorkingRoot(sourceGroup, null));
 
           const persistSentFileMessage = (): void => {
-            const fileChatJid = resolveHostIpcLogicalChatJid({
-              sourceChatJid,
-              agentId: ipcAgentId,
-              agentChatJid: getAgent(ipcAgentId)?.chat_jid,
-              resolveWorkspaceJid: resolveIpcOutputWorkspaceJid,
-            });
-            storeAgentAttachmentMessage(fileChatJid, `[文件: ${imFileName}]`, {
-              type: 'file',
-              path: relativeFilePath,
-              name: imFileName,
-              size: fileStat.size,
-              ...(isWorktreeFile && ipcAgentId ? { agentId: ipcAgentId } : {}),
-            });
+            storeAgentAttachmentMessage(
+              fileChatJid,
+              `[文件: ${imFileName}]`,
+              {
+                type: 'file',
+                path: relativeFilePath,
+                name: imFileName,
+                size: fileStat.size,
+                ...(isWorktreeFile && ipcAgentId
+                  ? { agentId: ipcAgentId }
+                  : {}),
+              },
+              data.inputTurnId,
+            );
           };
 
-          const regularFileImRoute = resolveImRoute({
-            inputTurnId: data.inputTurnId,
-            ipcAgentId,
-            sourceGroup,
-          });
+          const regularFileImRoute = fileTarget.imRoute;
           if (regularFileImRoute) {
-            const regularFileOutboxRef = channelOutboxRefForInput(
-              channelTurnScope(sourceGroup, ipcAgentId),
-              regularFileImRoute,
-              data.inputTurnId,
-              `ipc-file:${data.requestId ?? data.filePath}`,
-            );
+            // A held route has no channel Turn, hence no Outbox.
+            const regularFileOutboxRef = fileTarget.held
+              ? undefined
+              : channelOutboxRefForInput(
+                  channelTurnScope(sourceGroup, ipcAgentId),
+                  regularFileImRoute,
+                  data.inputTurnId,
+                  `ipc-file:${data.requestId ?? data.filePath}`,
+                );
             const durableScopedFile = Boolean(regularFileOutboxRef);
             const sent = await sendTaskFileWithRetry(
               regularFileImRoute,
@@ -12569,7 +12657,16 @@ async function processAgentConversation(
   ): TurnOutputCoordinator => {
     const existing = agentTurnOutputCoordinators.get(inputTurnId);
     if (existing) return existing;
+    const heldRouteJid = automationTurns.heldRouteOf(inputTurnId);
     const coordinator = activeTurnOutputs.bind(agentAdmissionKey, inputTurnId, {
+      ...(heldRouteJid
+        ? {
+            heldImRoute: {
+              routeJid: heldRouteJid,
+              isOpen: () => automationTurns.runSpeaks(inputTurnId),
+            },
+          }
+        : {}),
       // Where this input came from: a Web admission owns a null source.
       source: resolveOutputChannelReplySource({
         inputTurnId,
@@ -13976,7 +14073,11 @@ async function processAgentConversation(
           ''
         ).trim();
         if (!isInternalOnlyAgentOutput(runFinalText)) {
-          automationTurns.recordResult(proactiveInputId, runFinalText);
+          // Notices and run records show it as it is.
+          automationTurns.recordResult(
+            proactiveInputId,
+            stripAgentInternalTags(runFinalText),
+          );
         } else if (
           !agentTurnOutputCoordinators.get(proactiveInputId)
             ?.hasDeliveredUtterance

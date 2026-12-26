@@ -588,7 +588,9 @@ preset 的身份和默认风格，只低于平台的安全、权限、工具和�
 - Web 输入只回到 Web，不因 Session 同时绑定 IM 而自动发往 IM；不同来源的输入
   不合并成只有单一回复目标的批次。
 - 文件和图片投递必须使用当前 Turn 的 `ChannelTurnContext`，不能从“最近一条群消息”
-  猜测目标。`send_image`、`send_file` 同时写进 Web 对话；没有 IM 路由时写入 Web 即为送达。
+  猜测目标。`send_image`、`send_file` 同时写进 Web 对话；Web 来源的输入写入 Web 即为送达。
+  IM 来源没有可用路由时（例如已撤回）返回失败，不转进 Web；安静模式的自动化运行升级后发到
+  被扣住的路由，升级前同样返回失败。
 - 主动模式下 Agent 用 `send_message(delivery_role=progress)` 发的进展，按这一轮输入自己的
   来源渠道路由：IM 来源作为独立消息发出（IM 无法折叠），没有可用路由时以
   `native_route_unavailable` 拒绝，绝不转进 Web；Web 来源进入过程视图，在
