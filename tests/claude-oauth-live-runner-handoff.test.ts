@@ -552,7 +552,7 @@ describe('a stuck Keychain', () => {
         'Refreshed Claude OAuth credentials on host',
       ],
     ]);
-    // The fan-out to persisted sessions still ran.
+    // The runner's own file did not wait for the Keychain.
     expect(
       JSON.parse(
         fs.readFileSync(
@@ -561,6 +561,58 @@ describe('a stuck Keychain', () => {
         ),
       ).claudeAiOauth.accessToken,
     ).toBe('access-1');
+    release();
+  });
+});
+
+describe('a container on the same provider', () => {
+  test('has the rotation in its file while a host runner still waits for the Keychain', async () => {
+    useFakes();
+    const start = { accessToken: 'access-0', refreshToken: 'refresh-0' };
+    server.seed(start);
+    const provider = createDueProvider(start);
+    const live = await launchHostRunner(provider.id, 'host-side');
+    const release = refresh.trackLiveClaudeOAuthRunner(
+      live.runner,
+      live.launchCredentials,
+    );
+    // A container is not a live host runner: it only has its session's file.
+    const containerDir = path.join(
+      tmpDir,
+      'sessions',
+      'container-side',
+      '.claude',
+    );
+    fs.mkdirSync(containerDir, { recursive: true });
+    runtimeConfig.writeCredentialsFile(
+      containerDir,
+      runtimeConfig.providerToConfig(
+        runtimeConfig.getProviderById(provider.id)!,
+      ),
+    );
+    db.setSessionProviderId('container-side', null, provider.id);
+    let answer!: () => void;
+    const stuck = new Promise<void>((resolve) => (answer = resolve));
+    const reached = new Promise<void>((resolve) => {
+      fakeKeychain.beforeWrite = () => {
+        resolve();
+        return stuck;
+      };
+    });
+
+    const outcome = refresh.refreshClaudeProviderOAuth(provider.id);
+    await reached;
+    const inContainer = JSON.parse(
+      fs.readFileSync(path.join(containerDir, '.credentials.json'), 'utf8'),
+    ).claudeAiOauth;
+    expect(inContainer).toMatchObject({
+      accessToken: 'access-1',
+      refreshToken: 'refresh-1',
+    });
+
+    answer();
+    await expect(outcome).resolves.toMatchObject({ status: 'refreshed' });
+    expect(refreshLog()[0][0]).toMatchObject({ liveRunners: 1, handedOff: 1 });
     release();
   });
 });

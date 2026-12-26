@@ -5,11 +5,12 @@
  * A refresh retires the previous access token at once: a host runner's query
  * failed seconds after a host refresh, with most of its token's lifetime left.
  * Claude Code answers that 401 by re-reading its own credential store and
- * adopting a different access token if one is there (checked on Linux against
- * 2.1.354 with a stub upstream). Only when the store still holds the token that
- * was just refused does it spend the stored refresh token itself, and the host
- * has already rotated that one, so the grant refuses it and the run ends with
- * "OAuth session expired and could not be refreshed".
+ * adopting a different access token if one is there (checked with 2.1.354 on
+ * Linux and, with the Keychain, on macOS arm64, against a stub upstream). Only
+ * when the store still holds the token that was just refused does it spend the
+ * stored refresh token itself, and the host has already rotated that one, so the
+ * grant refuses it and the run ends with "OAuth session expired and could not be
+ * refreshed".
  *
  * The session `.credentials.json` is that store everywhere but macOS, where
  * Claude Code reads its Keychain item first and HappyClaw reconciled that item
@@ -179,9 +180,8 @@ export async function handOffClaudeOAuthToRunner(
 
 /**
  * Write a host rotation into the stores of every live runner of the provider.
- * Runs before the fan-out to persisted sessions: a live runner's request can
- * be refused the moment the rotation lands, and the fan-out is one synchronous
- * write per bound session. Never throws.
+ * The credentials files are written before this returns its promise, only the
+ * Keychain items are left to wait for. Never throws.
  */
 export async function handOffClaudeOAuthRotation(
   providerId: string,

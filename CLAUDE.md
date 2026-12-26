@@ -260,9 +260,9 @@ Web UI 约定：
   直接结束，不重放。结束提示附上清洗过的上游原话（`upstreamErrorExcerpt`：只取 message，脱敏邮箱与
   密钥形状的串，截断），账号类只在没有 Runner 自带的限额文案时附上；Claude Code 自动压缩后仍溢出时
   提示缩短输入或 `/fresh`。
-- 宿主给 Claude OAuth 连接续期后旧令牌立即失效，所以先把新凭据写进该连接正在运行的 Host Runner 的
-  凭据文件和 macOS Keychain 条目（`claude-oauth-live-runners.ts`，有这样的 Runner 时每 5 分钟检查
-  一次是否该续期）；没赶上而认证失败的那一轮按暂时类重放一次。
+- 宿主给 Claude OAuth 连接续期后旧令牌立即失效，所以马上把新凭据写进该连接各会话的凭据文件，再写
+  正在运行的 Host Runner 的 macOS Keychain 条目（`claude-oauth-live-runners.ts`，有这样的 Runner 时
+  每 5 分钟检查一次是否该续期）；没赶上而认证失败的那一轮按暂时类重放一次。
 - 同一序列化键内的消息保持顺序。
 - 不同飞书话题、不同 Runtime Session 使用不同序列化键，可以并发。
 - Agent loop 运行期间到达的普通消息（Web 与全部 IM 渠道）逐条进入可见、可编辑和可排序的 durable 队列；
