@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 
+import { stripAgentInternalTags } from './utils.js';
+
 /**
  * User-visible delivery semantics are deliberately owned by the HappyClaw
  * host, not inferred from the fact that an MCP tool happened to run.
@@ -243,13 +245,16 @@ export class TurnOutputCoordinator {
     sdkResult: string | null | undefined,
   ): ResolvedPrimaryAnswer {
     const sdkText = sdkResult?.trim() ? sdkResult : null;
+    const stagedFinal = this.stagedFinal?.trim() ? this.stagedFinal : null;
     // Result.success.result is the SDK's authoritative answer. Never reject
-    // it based on a heuristic comparison with earlier process narration.
-    if (sdkText) {
+    // it based on a heuristic comparison with earlier process narration. One
+    // with nothing outside its <internal> blocks answers nobody, though: a
+    // final staged through send_message is the answer then.
+    if (sdkText && !(stagedFinal && !stripAgentInternalTags(sdkText))) {
       return { text: sdkText, source: 'sdk_final' };
     }
-    if (this.stagedFinal?.trim()) {
-      return { text: this.stagedFinal, source: 'mcp_final' };
+    if (stagedFinal) {
+      return { text: stagedFinal, source: 'mcp_final' };
     }
     if (this.answerCandidate.trim()) {
       return { text: this.answerCandidate, source: 'candidate' };
