@@ -75,7 +75,7 @@ Agent Profile（身份、四段 Prompt、能力策略）
   输入。派出的任务是派发型工作项（`work_items.origin='delegated'`），由它自己的执行会话
   （`source_kind='work_item'`，不建 worktree，与派出它的会话共用工作目录，复制派出会话当时的
   模型选择；派发时可用 `model`、`effort` 改选，只能选派出会话当前连接里的模型，校验同会话模型选择，
-  不通过时不建工作项）完成；Worker 只用
+  不通过时不建工作项；只给 `effort` 时用派出会话实际运行的模型）完成；Worker 只用
   `work_report`（progress、ready、blocked、failed）。ready、blocked、failed，以及并非派出会话自己
   `work_stop` 造成的停止（`state="stopped"`），以 `work_item_input` 注入派出它的会话，排在当前轮次
   之后、不 steer，回复沿用派出那一轮所回答输入的来源路由；派出的会话转述给用户，用

@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -40,9 +41,14 @@ vi.mock('../src/session-worktree.js', async (importOriginal) => ({
   createSessionWorktree: (...args: unknown[]) => createSessionWorktree(...args),
 }));
 
-// One connection with a model list, for delegations that name a model.
+// One connection with a model list, for delegations that name a model, and
+// the workspace's own provider environment, set per test.
+const workspaceEnv = vi.hoisted(() => ({
+  current: {} as Record<string, string>,
+}));
 vi.mock('../src/runtime-config.js', async (importOriginal) => ({
   ...((await importOriginal()) as Record<string, unknown>),
+  getContainerEnvConfig: () => workspaceEnv.current,
   getProviders: () => [
     {
       id: 'glm',
@@ -55,6 +61,7 @@ vi.mock('../src/runtime-config.js', async (importOriginal) => ({
       models: [
         { id: 'glm-5.3', efforts: ['low', 'high'] },
         { id: 'glm-5.3-air', efforts: ['low'] },
+        { id: 'glm-5.3-pro', efforts: ['low', 'medium', 'high'] },
       ],
       codexOAuthCredentials: null,
     },
@@ -69,6 +76,7 @@ const gate = await import('../src/team-gate.js');
 const replySource = await import('../src/channel-reply-source.js');
 const sessions = await import('../src/session-factory.js');
 const webContext = await import('../src/web-context.js');
+const containerRunner = await import('../src/container-runner.js');
 const worktreeStore = await import('../src/session-worktree-store.js');
 
 import type { ChannelTurnContext, NewMessage } from '../src/types.js';
@@ -456,7 +464,8 @@ describe('work_delegate', () => {
         expect.objectContaining({
           seq: item.seq,
           model: 'glm-5.3-air',
-          effort: null,
+          // What it runs at: the model's own default.
+          effort: 'low',
         }),
         expect.objectContaining({
           seq: effortOnly.seq,
@@ -502,6 +511,180 @@ describe('work_delegate', () => {
     }
   });
 
+  describe('whatever the session follows (resolveModelBinding)', () => {
+    const ADMIN = 'mt-admin';
+    // The connection's own model is glm-5.3; every level names another one.
+    const bound = {
+      modelConfigId: 'glm',
+      model: 'glm-5.3-pro',
+      runtimePolicy: { reasoning: { effort: 'high' } } as never,
+    };
+    const unbound = {
+      modelConfigId: null,
+      model: null,
+      runtimePolicy: { reasoning: { effort: 'inherit' } } as never,
+    };
+    let ownerMain: string;
+    let adminMain: string;
+    let plainAgent: string;
+
+    beforeAll(() => {
+      const now = new Date().toISOString();
+      db.createUser({
+        id: ADMIN,
+        username: ADMIN,
+        password_hash: 'hash',
+        display_name: ADMIN,
+        role: 'admin',
+        status: 'active',
+        created_at: now,
+        updated_at: now,
+        must_change_password: false,
+      });
+      ownerMain = db.getOrCreateDefaultAgentProfile(OWNER).id;
+      adminMain = db.getOrCreateDefaultAgentProfile(ADMIN).id;
+      plainAgent = db.createAgentProfile({
+        ownerUserId: OWNER,
+        name: '没有绑定的智能体',
+      }).id;
+    });
+
+    afterEach(() => {
+      workspaceEnv.current = {};
+      db.setSessionModelSelection(FOLDER, MAIN, null);
+      db.updateAgentProfile(ownerMain, OWNER, unbound);
+      db.updateAgentProfile(adminMain, ADMIN, unbound);
+      db.assignWorkspaceAgentProfile(FOLDER, ownerMain);
+    });
+
+    function useAgent(profileId: string): void {
+      db.assignWorkspaceAgentProfile(FOLDER, profileId);
+      db.setWorkspaceWorkMode(FOLDER, 'multi');
+    }
+
+    /** What a session's next launch resolves to. */
+    function launchOf(agentId: string) {
+      const profile = db.peekAgentProfileForWorkspace(FOLDER, OWNER);
+      const binding = containerRunner.resolveModelBinding(
+        { modelConfigId: profile?.model_config_id, model: profile?.model },
+        { groupFolder: FOLDER, agentId },
+      );
+      const { model, effort } = containerRunner.summarizeModelBinding(
+        binding,
+        FOLDER,
+        agentId,
+        profile?.runtime_policy.reasoning.effort === 'high'
+          ? 'high'
+          : undefined,
+      );
+      return { source: binding.source, model, effort };
+    }
+
+    async function listedModel(item: WorkItem) {
+      const listed = (await service.handleWorkIpc(callerOf(MAIN), {
+        type: 'work_delegations',
+      })) as {
+        data: { workItemId: string; model: string; effort: string }[];
+      };
+      const { model, effort } = listed.data.find(
+        (entry) => entry.workItemId === item.id,
+      )!;
+      return { model, effort };
+    }
+
+    const levels: [string, () => void][] = [
+      [
+        'session',
+        () =>
+          db.setSessionModelSelection(FOLDER, MAIN, 'glm', OWNER, {
+            model: 'glm-5.3-pro',
+            effort: 'high',
+          }),
+      ],
+      [
+        'agent',
+        () => {
+          db.updateAgentProfile(ownerMain, OWNER, bound);
+          useAgent(ownerMain);
+        },
+      ],
+      [
+        'owner_main',
+        () => {
+          db.updateAgentProfile(ownerMain, OWNER, bound);
+          useAgent(plainAgent);
+        },
+      ],
+      [
+        'system_main',
+        () => {
+          db.updateAgentProfile(adminMain, ADMIN, bound);
+          useAgent(plainAgent);
+        },
+      ],
+    ];
+
+    test.each(levels)('%s', async (source, follow) => {
+      follow();
+      const running = { source, model: 'glm-5.3-pro', effort: 'high' };
+      expect(launchOf(MAIN)).toEqual(running);
+
+      // An effort alone changes only the effort.
+      const effortOnly = await delegateOk(MAIN, { effort: 'low' });
+      expect(launchOf(effortOnly.agentId)).toMatchObject({
+        model: 'glm-5.3-pro',
+        effort: 'low',
+      });
+      expect(await listedModel(effortOnly)).toEqual({
+        model: 'glm-5.3-pro',
+        effort: 'low',
+      });
+
+      // The model it runs on already, by name: the session's effort stays.
+      const same = await delegateOk(MAIN, { model: 'glm-5.3-pro' });
+      expect(launchOf(same.agentId)).toEqual(running);
+
+      // Nothing named: its model is listed all the same.
+      const plain = await delegateOk(MAIN);
+      expect(await listedModel(plain)).toEqual({
+        model: 'glm-5.3-pro',
+        effort: 'high',
+      });
+    });
+
+    test("the workspace's own environment names its model and takes no pick", async () => {
+      workspaceEnv.current = {
+        anthropicBaseUrl: 'https://own.example.test',
+        anthropicAuthToken: 'own-token',
+        anthropicModel: 'own-model',
+      };
+      useAgent(plainAgent);
+      expect(launchOf(MAIN).source).toBe('workspace_env');
+      expect(await delegate(callerOf(MAIN), { effort: 'low' })).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('工作区环境变量'),
+      });
+      const same = await delegateOk(MAIN, { model: 'own-model' });
+      expect(
+        db.getSessionModelSelectionDetail(FOLDER, same.agentId),
+      ).toBeNull();
+      expect(await listedModel(same)).toMatchObject({ model: 'own-model' });
+    });
+
+    test('a pick the connection no longer lists is what the session falls back from', async () => {
+      db.setSessionModelSelection(FOLDER, MAIN, 'glm', OWNER, {
+        model: 'glm-gone',
+        effort: 'high',
+      });
+      expect(launchOf(MAIN)).toMatchObject({ model: 'glm-5.3' });
+      const item = await delegateOk(MAIN, { effort: 'low' });
+      expect(launchOf(item.agentId)).toMatchObject({
+        model: 'glm-5.3',
+        effort: 'low',
+      });
+    });
+  });
+
   test('a model outside the connection, or an effort it does not take, is refused before anything is made', async () => {
     db.setSessionModelSelection(FOLDER, MAIN, 'glm', OWNER, {});
     const unknown = await delegate(callerOf(MAIN, ownerInput(MAIN)), {
@@ -515,7 +698,11 @@ describe('work_delegate', () => {
       model: 'glm-5.3-air',
       effort: 'high',
     });
-    expect(badEffort).toMatchObject({ ok: false });
+    // The model is right: the reply names its efforts, not the other models.
+    expect(badEffort).toEqual({
+      ok: false,
+      error: '模型 glm-5.3-air 不支持推理档位 high，可选档位：low',
+    });
     // Refused before the item: nothing is open.
     expect(store.listOpenDelegatedWorkItems(MAIN)).toEqual([]);
     db.setSessionModelSelection(FOLDER, MAIN, null);

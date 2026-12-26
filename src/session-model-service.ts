@@ -16,6 +16,7 @@ import { updateLiveSessionEffort } from './codex-gateway/runner-tokens.js';
 import { maybeRefreshCodexProviderCatalog } from './codex-gateway/model-catalog-sync.js';
 import {
   resolveModelBinding,
+  resolveModelLaunch,
   summarizeModelBinding,
 } from './container-runner.js';
 import {
@@ -27,6 +28,8 @@ import {
 } from './db.js';
 import { hasPermission } from './permissions.js';
 import {
+  getContainerEnvConfig,
+  getGlobalProvider,
   getProviders,
   providerHasCredentials,
   type UnifiedProvider,
@@ -34,6 +37,7 @@ import {
 import {
   buildCodexSelectionView,
   chatGptDefaultModel,
+  chatGptLaunchModel,
   listConnectionModels,
   readStoredChoice,
   readStoredConnectionChoice,
@@ -476,13 +480,79 @@ export function copySessionModelSelection(
 }
 
 /**
+ * What a conversation runs on, resolved as its next launch resolves it: its
+ * pick, else what it follows (the Agent, the Workspace's environment, a main
+ * Agent). No model when nothing names one (a pass-through relay, no usable
+ * connection).
+ */
+export function resolveSessionRunModel(
+  group: RegisteredGroup,
+  agentId: string,
+): {
+  provider: UnifiedProvider | null;
+  model: string | null;
+  effort: string | null;
+} {
+  const profile = workspaceProfile(group);
+  const agentEffort = resolveAgentSdkEffort(profile?.runtime_policy);
+  const binding = resolveModelBinding(
+    { modelConfigId: profile?.model_config_id, model: profile?.model },
+    { groupFolder: group.folder, agentId },
+  );
+  const { provider } = binding;
+  if (binding.source === 'workspace_env') {
+    return {
+      provider,
+      model: storedModelName(
+        getContainerEnvConfig(group.folder).anthropicModel ||
+          getGlobalProvider()?.anthropicModel,
+      ),
+      effort: agentEffort ?? null,
+    };
+  }
+  if (!provider?.codexOAuthCredentials) {
+    const { model, effort } = summarizeModelBinding(
+      binding,
+      group.folder,
+      agentId,
+      agentEffort,
+    );
+    return { provider, model: storedModelName(model), effort };
+  }
+  // The gateway applies a ChatGPT effort: the pick, else the Agent's or the
+  // inherited one, else the connection's.
+  const launch = resolveModelLaunch(
+    { ...binding, provider },
+    group.folder,
+    agentId,
+    agentEffort,
+    { warn: false },
+  );
+  const model = chatGptLaunchModel(launch.model, provider);
+  const view = buildCodexSelectionView(provider, {
+    canExceedCeiling: true,
+    agentEffort: launch.gatewayAgentEffort,
+  });
+  return {
+    provider,
+    model,
+    effort:
+      launch.sessionEffort ??
+      view.models.find((entry) => entry.value === model)?.defaultEffort ??
+      null,
+  };
+}
+
+/**
  * The choice a delegated Worker starts on when its delegating session names
- * a model or an effort (work_delegate). The pick stays on the connection the
- * delegating session runs on now: one Claude Code process talks to one
- * endpoint, so a delegation cannot reach another connection's credential,
- * as for subagents. A missing model keeps the session's own (on that
- * connection), so an effort alone changes only the effort. Checked exactly
- * as a session pick by its owner.
+ * a model or an effort (work_delegate); null when that asks for nothing the
+ * session does not already run on, so the Worker copies the session's record
+ * and keeps its effort. The pick stays on the connection the delegating
+ * session runs on now: one Claude Code process talks to one endpoint, so a
+ * delegation cannot reach another connection's credential, as for subagents.
+ * An effort alone names the model the session runs on: the Worker's own
+ * record would otherwise start it on the connection's default. Checked
+ * exactly as a session pick by its owner.
  */
 export function resolveDelegatedModelChoice(
   group: RegisteredGroup,
@@ -490,51 +560,39 @@ export function resolveDelegatedModelChoice(
   requested: { model: string | null; effort: string | null },
   chooser: SessionModelChooser,
 ):
-  | { ok: true; choice: SessionModelChoice }
+  | { ok: true; choice: SessionModelChoice | null }
   | { ok: false; error: string; models: string[] } {
-  const profile = workspaceProfile(group);
-  const binding = resolveModelBinding(
-    { modelConfigId: profile?.model_config_id, model: profile?.model },
-    { groupFolder: group.folder, agentId: fromAgentId },
-    { ownerUserId: group.created_by ?? null },
-  );
-  const provider = binding.provider;
+  const running = resolveSessionRunModel(group, fromAgentId);
+  const model = storedModelName(requested.model) ?? running.model;
+  if (!requested.effort && model === running.model) {
+    return { ok: true, choice: null };
+  }
+  const { provider } = running;
   if (!provider) {
     return {
       ok: false,
       error:
-        '当前会话没有使用可选择模型的连接（例如使用工作区环境变量），不能为后台任务指定模型。',
+        '当前会话没有使用可选择模型的连接（例如使用工作区环境变量），不能为后台任务指定模型或推理档位。',
       models: [],
     };
   }
-  const canExceedCeiling = hasPermission(chooser, 'manage_system_config');
-  const models = provider.codexOAuthCredentials
-    ? buildCodexSelectionView(provider, { canExceedCeiling }).models.map(
-        (entry) => entry.value,
-      )
-    : listConnectionModels(provider).map((entry) => entry.id);
-  const stored = getSessionModelSelectionDetail(group.folder, fromAgentId);
-  const sameConnection = stored?.modelConfigId === provider.id;
-  // When only `effort` is requested, keep the model the session actually runs
-  // (explicit session pick, else the resolved binding model from agent/owner
-  // profile) instead of silently falling back to the connection default.
-  const inheritedModel = sameConnection
-    ? (stored.model ?? binding.model ?? null)
-    : (binding.model ?? null);
   const checked = checkSessionModelChoice(
     group,
-    {
-      modelConfigId: provider.id,
-      model: requested.model ?? inheritedModel,
-      // A new model takes its own default effort, not the session's.
-      effort:
-        requested.effort ??
-        (sameConnection && !requested.model ? stored.effort : null),
-    },
+    { modelConfigId: provider.id, model, effort: requested.effort },
     chooser,
   );
-  if (!checked.ok) {
-    return { ok: false, error: checked.rejection.error, models };
+  if (checked.ok) return { ok: true, choice: checked.choice };
+  const { error, code } = checked.rejection;
+  const offered = listConnectionModels(provider);
+  if (!code.startsWith('EFFORT_')) {
+    return { ok: false, error, models: offered.map((entry) => entry.id) };
   }
-  return { ok: true, choice: checked.choice };
+  // The model is fine: name what it takes, not the other models.
+  const efforts = offered.find((entry) => entry.id === model)?.efforts ?? [];
+  return {
+    ok: false,
+    error:
+      efforts.length > 0 ? `${error}，可选档位：${efforts.join('、')}` : error,
+    models: [],
+  };
 }

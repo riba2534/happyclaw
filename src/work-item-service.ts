@@ -29,7 +29,6 @@ import {
   getUserById,
   getWorkspaceWorkMode,
   listChannelMountsByWorkspace,
-  getSessionModelSelectionDetail,
 } from './db.js';
 import { getChannelType } from './im-channel.js';
 import { logger } from './logger.js';
@@ -40,6 +39,7 @@ import {
 import {
   copySessionModelSelection,
   resolveDelegatedModelChoice,
+  resolveSessionRunModel,
   setNewSessionModelChoice,
   type SessionModelChoice,
 } from './session-model-service.js';
@@ -2668,31 +2668,33 @@ async function delegate(
   return {
     workItemId: item.id,
     seq: item.seq,
-    ...(modelChoice
-      ? { model: modelChoice.model, effort: modelChoice.effort }
+    ...(request.model || request.effort
+      ? workerRunModel(lane.workspace, agentId)
       : {}),
   };
 }
 
+/** The model and effort a Worker runs on, picked or followed. */
+function workerRunModel(
+  workspace: RegisteredGroup,
+  agentId: string,
+): { model: string | null; effort: string | null } {
+  const { model, effort } = resolveSessionRunModel(workspace, agentId);
+  return { model, effort };
+}
+
 function handleWorkDelegations(caller: WorkIpcCaller): DelegatedWorkSummary[] {
   const lane = requireDelegatingLane(caller, 'manage');
-  return listOpenDelegatedWorkItems(lane.agentId).map((item) => {
-    const sel = getSessionModelSelectionDetail(
-      lane.workspace.folder,
-      item.agentId,
-    );
-    return {
-      workItemId: item.id,
-      seq: item.seq,
-      title: item.title,
-      stage: deriveWorkStage(item),
-      lastReport: item.lastReport,
-      lastSummary: item.lastSummary,
-      createdAt: item.createdAt,
-      model: sel?.model ?? null,
-      effort: sel?.effort ?? null,
-    };
-  });
+  return listOpenDelegatedWorkItems(lane.agentId).map((item) => ({
+    workItemId: item.id,
+    seq: item.seq,
+    title: item.title,
+    stage: deriveWorkStage(item),
+    lastReport: item.lastReport,
+    lastSummary: item.lastSummary,
+    createdAt: item.createdAt,
+    ...workerRunModel(lane.workspace, item.agentId),
+  }));
 }
 
 function handleWorkStop(

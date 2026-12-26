@@ -576,9 +576,9 @@ export interface DelegatedWorkSummary {
   lastReport: WorkReportState | null;
   lastSummary: string | null;
   createdAt: string;
-  /** The model the worker's session picked; null runs the default. */
+  /** The model the worker runs on, picked or followed; null when unknown. */
   model?: string | null;
-  /** The effort the worker's session picked; null runs the model default. */
+  /** The effort it runs at; null when none is passed. */
   effort?: string | null;
 }
 

@@ -135,7 +135,7 @@ export function createDelegationTools(
           .max(DELEGATE_MODEL_CHAR_LIMIT)
           .optional()
           .describe(
-            'Worker 的推理档位（如 low、medium、high）；不填用模型默认',
+            'Worker 的推理档位（如 low、medium、high）；不填时，没有换模型就沿用当前会话的档位，换了模型则用智能体设定的档位，没有设定或该模型不支持时用模型默认',
           ),
       }),
       async ({ title, task, context, files, model, effort }) =>
