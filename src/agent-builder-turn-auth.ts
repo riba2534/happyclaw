@@ -201,6 +201,7 @@ export interface AgentBuilderPersistedInput {
   is_from_me: number;
   source_kind: string | null;
   automation_run_id: string | null;
+  attachments?: string | null;
 }
 
 /**
@@ -271,6 +272,20 @@ function batchNamedBy(
 ): (batch: AgentBuilderTurnContext[]) => boolean {
   return (batch) => batch.every((turn) => turn.runtimeTurnId === runtimeTurnId);
 }
+
+/** A Worker's report among a session's inputs (multi-task mode). */
+export interface WorkReportInput {
+  itemId: string;
+  /** The Worker handed back a finished result. */
+  ready: boolean;
+}
+
+/** Who a delegating turn that has Worker reports in flight speaks for. */
+export type DelegationTurn =
+  /** The owner's own input in the named batch, which the delegation answers. */
+  | { by: 'owner'; input: { chatJid: string; messageId: string } }
+  /** The `ready` reports of the named batch, and every report in flight. */
+  | { by: 'report'; itemIds: string[]; inFlightItemIds: string[] };
 
 export class AgentBuilderTurnRegistry {
   private readonly active = new Map<string, AgentBuilderTurnContext[]>();
@@ -504,6 +519,74 @@ export class AgentBuilderTurnRegistry {
       );
     }
     return { ...current.turn, content: current.input.content };
+  }
+
+  /**
+   * What the batch `runtimeTurnId` names may delegate work for while Worker
+   * reports are among the inputs the runner holds. Only work_delegate asks:
+   * for every other owner gate such a turn is not the owner's own.
+   *
+   * Null when the runner holds any input that is neither the owner's own nor
+   * a report (a group member's, an automation's): it is in the turn's
+   * context.
+   */
+  delegationTurn(
+    folder: string,
+    runtimeTurnId: string | null | undefined,
+    loadPersistedInput: (
+      chatJid: string,
+      messageId: string,
+    ) => AgentBuilderPersistedInput | null,
+    isOwnerInput: (input: AgentBuilderPersistedInput) => boolean,
+    reportOf: (input: AgentBuilderPersistedInput) => WorkReportInput | null,
+  ): DelegationTurn | null {
+    if (!runtimeTurnId) return null;
+    const batches = this.deliveredBatches(folder);
+    const named = batches.findIndex(batchNamedBy(runtimeTurnId));
+    if (named < 0) return null;
+    const reports: (WorkReportInput & { batch: number })[] = [];
+    let ownerInput: AgentBuilderTurnContext | undefined;
+    for (const [batch, turns] of batches.entries()) {
+      for (const turn of turns) {
+        const input = loadPersistedInput(turn.chatJid, turn.messageId);
+        if (!input || input.is_from_me !== 0) return null;
+        const report =
+          input.source_kind === 'work_item_input' &&
+          !isAutomationTurnInput(turn, input)
+            ? reportOf(input)
+            : null;
+        if (report) reports.push({ ...report, batch });
+        else if (isUnattendedTurnInput(turn, input) || !isOwnerInput(input)) {
+          return null;
+        } else if (batch === named) ownerInput = turn;
+      }
+    }
+    if (ownerInput) {
+      // A report delivered behind it may be what the runner answers now: an
+      // earlier owner turn does not lend it a fresh start.
+      return reports.some((report) => report.batch > named)
+        ? null
+        : {
+            by: 'owner',
+            input: {
+              chatJid: ownerInput.chatJid,
+              messageId: ownerInput.messageId,
+            },
+          };
+    }
+    // A stopped turn delegates nothing more, and only finished work goes on.
+    const answered = reports.filter((report) => report.batch === named);
+    if (
+      named < (this.stopped.get(folder)?.length ?? 0) ||
+      !answered.every((report) => report.ready)
+    ) {
+      return null;
+    }
+    return {
+      by: 'report',
+      itemIds: answered.map((report) => report.itemId),
+      inFlightItemIds: reports.map((report) => report.itemId),
+    };
   }
 
   /**

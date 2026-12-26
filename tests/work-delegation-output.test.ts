@@ -277,6 +277,31 @@ describe('the stream event each output shows stuck recovery', () => {
     ).rejects.toBe(STOP);
     expect(serving).toHaveBeenLastCalledWith(LANE, undefined);
   });
+
+  test("the model's first output of a turn lets a steer held for it through", async () => {
+    const run = host(DELEGATED);
+    run.globals.bindRunnerActiveIpcCoverage = vi.fn(() => {
+      throw STOP;
+    });
+    const releaseHeldSteer = vi.fn();
+    run.globals.releaseHeldSteer = releaseHeldSteer;
+    const queue = run.globals.queue as {
+      markRunnerServingQuery: ReturnType<typeof vi.fn>;
+    };
+    const emit = () =>
+      expect(
+        run.emit({
+          status: 'stream',
+          result: null,
+          streamEvent: { eventType: 'text_delta', queryRunId: 'query-2' },
+        }),
+      ).rejects.toBe(STOP);
+    queue.markRunnerServingQuery.mockReturnValueOnce(true);
+    await emit();
+    await emit();
+    expect(releaseHeldSteer).toHaveBeenCalledTimes(1);
+    expect(releaseHeldSteer).toHaveBeenCalledWith(LANE);
+  });
 });
 
 describe('a delegated worker whose connections all failed', () => {

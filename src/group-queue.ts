@@ -253,6 +253,8 @@ interface GroupState {
    * again, `ipc_echoed` once model output carried its queryRunId. Null while
    * a reservation still waits for its input, and between queries. */
   queryOpening?: 'stdin' | 'ipc' | 'ipc_echoed' | null;
+  /** The query whose input the model has begun answering. */
+  begunQueryId?: string | null;
   /** Oldest IPC inject appended to the query in flight after its opening
    * input. */
   ipcAppendedSinceAt?: number | null;
@@ -1559,25 +1561,42 @@ export class GroupQueue {
    * quiet after the Runner took the input), and the debt clock follows the
    * oldest input appended to it, which only the query's end pays. A system
    * event proves nothing (see isModelOutput), nor does a late event of an
-   * earlier query, which carries that query's id.
+   * earlier query, which carries that query's id. Returns whether this is
+   * the model's first output for the query in flight.
    */
   markRunnerServingQuery(
     groupJid: string,
     event: StreamEvent | undefined,
-  ): void {
+  ): boolean {
     const queryRunId = event?.queryRunId;
-    if (!queryRunId || !isModelOutput(event)) return;
+    if (!queryRunId || !isModelOutput(event)) return false;
     const state = this.resolveActiveState(groupJid);
     if (
       !state?.active ||
       !state.queryInFlight ||
-      state.queryId !== queryRunId ||
-      state.queryOpening !== 'ipc'
+      state.queryId !== queryRunId
     ) {
-      return;
+      return false;
     }
-    state.queryOpening = 'ipc_echoed';
-    state.ipcOwedSinceAt = state.ipcAppendedSinceAt ?? null;
+    if (state.queryOpening === 'ipc') {
+      state.queryOpening = 'ipc_echoed';
+      state.ipcOwedSinceAt = state.ipcAppendedSinceAt ?? null;
+    }
+    const begins = state.begunQueryId !== queryRunId;
+    state.begunQueryId = queryRunId;
+    return begins;
+  }
+
+  /**
+   * Whether the model has begun the query in flight, so its input is in the
+   * SDK session. Interrupting a query before that consumes the input unread.
+   */
+  hasActiveQueryBegun(groupJid: string): boolean {
+    const queryId = this.getActiveQueryId(groupJid);
+    return (
+      queryId !== null &&
+      this.resolveActiveState(groupJid)?.begunQueryId === queryId
+    );
   }
 
   /**
@@ -1718,6 +1737,7 @@ export class GroupQueue {
         // idle rule keeps watching until the query ends.
         state.ipcOwedSinceAt ??= Date.now();
         state.queryOpening = 'ipc';
+        state.begunQueryId = null;
         state.ipcAppendedSinceAt = null;
         return;
       }

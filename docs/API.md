@@ -281,7 +281,12 @@ PUT 可以携带 `model`、`effort`，请求整体替换该会话的选择：只
 
 由一个会话派生出的会话从它的选择开始：多任务派发的 Worker 复制派出会话当时的选择，
 团队模式的路由会话复制群绑定会话的选择，执行会话复制路由会话的选择。复制的是记录本身
-（含选择者），之后各自独立；启动时照常校验，失效则回到默认。
+（含选择者），之后各自独立；启动时照常校验，失效则回到默认。`work_delegate` 带 `model`、
+`effort` 时 Worker 改用它们：模型只能取派出会话实际生效的连接里的，校验同 PUT，不通过时
+不建工作项。只给 `effort` 时 Worker 用派出会话实际运行的模型（手选的或跟随智能体、
+主智能体得到的）；只给 `model` 且就是当前模型时按不填处理，沿用派出会话的档位；换了模型
+则按智能体显式档位、模型默认的顺序取。会话用工作区自带的 Provider 环境变量时没有可选的
+连接，指定别的模型或档位会被拒绝。`work_delegations` 列出每个 Worker 实际运行的模型和档位。
 
 `context-usage` 以 `agentId` 查询参数区分 Runtime Session，访问检查同
 `model-selection` 的 GET，返回
@@ -1459,8 +1464,12 @@ Legacy 渠道 facade 位于 `/api/config/user-im/*`，涵盖飞书、Telegram、
 为 `null`。对派发型工作项调用 `POST /api/work-items/:id/stop` 时，工作项结束为
 `stopped`，Worker 停下，派出它的会话收到一条 `state="stopped"` 的 `work_report` 输入；
 `/approve` 不适用，派发型工作项一开始就可修改，调用返回 409。派出会话的 `/break` 或
-Web 停止不会取消队列里尚未处理的派发回报；Worker 一轮结束却没有交回结果（或运行彻底
-失败、计费被拒）时，工作项结束为 `failed`，派出会话收到 `state="failed"` 的回报。
+Web 停止不会取消队列里尚未处理的派发回报；Worker 一轮结束却没有交回结果时，宿主提醒它
+一次（时间线里的 `reminder` 事件，`text` 是它那一轮最后的文字），再次没有交回，或运行彻底
+失败、计费被拒时，工作项结束为 `failed`，派出会话收到 `state="failed"` 的回报，正文附
+Worker 最后的文字（含提醒之前那一轮的）。`work_followup` 默认排在 Worker 当前这一轮之后，
+`steer: true` 中断那一轮（Worker 还没开始作答时，等它开始后再中断），返回
+`{ delivery }`：`steered`、`started`、`queued`，或在等用量上限重置时为 `waiting`。
 
 ## Web Push
 

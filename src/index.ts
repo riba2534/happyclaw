@@ -452,6 +452,7 @@ import {
   ownerImIdFromDirectConversationJid,
   ownerImIdFromPersistedSender,
   resolveTrustedDirectOwnerUpgrade,
+  type DelegationTurn,
 } from './agent-builder-turn-auth.js';
 import {
   ActiveChannelTurnRegistry,
@@ -4479,25 +4480,47 @@ async function deliverTerminalFailureNotice(input: {
 }
 
 /**
+ * Steers waiting for the model to begin the turn they interrupt, by lane.
+ * An interrupt consumes the turn's input, and that input is in the SDK
+ * session only once the model has begun on it: steering a Worker that is
+ * still starting would lose its whole assignment. Memory is enough: a
+ * restart ends the turn, and its input runs again before the queued steer.
+ */
+const heldSteers = new Map<string, string>();
+
+/** The model has begun a lane's turn: the steer held for it interrupts it. */
+function releaseHeldSteer(laneJid: string): void {
+  const messageId = heldSteers.get(laneJid);
+  if (!messageId) return;
+  heldSteers.delete(laneJid);
+  // Refused when the input has run or was withdrawn meanwhile.
+  steerQueuedFollowUpBatch(laneJid, messageId);
+}
+
+/**
  * Admit an input the host composed (an automation run's, a team input) like
- * an inbound follow-up in `queue` mode: behind an active turn it becomes a
- * visible queued item.
+ * an inbound follow-up: behind an active turn it becomes a visible queued
+ * item, and `steer` interrupts that turn for it.
  */
 function admitComposedLaneInput(input: {
   laneJid: string;
   messageId: string;
   sourceJid: string;
-}): 'started' | 'queued' {
+  mode?: 'queue' | 'steer';
+}): 'started' | 'queued' | 'steered' {
+  const held =
+    input.mode === 'steer' && !queue.hasActiveQueryBegun(input.laneJid);
   const { disposition } = handleIncomingFollowUp({
     targetJid: input.laneJid,
     sourceJid: input.sourceJid,
     messageId: input.messageId,
     senderImId: '',
-    requestedMode: 'queue',
+    requestedMode: held ? 'queue' : (input.mode ?? 'queue'),
   });
   if (disposition === 'started') return 'started';
+  if (held) heldSteers.set(input.laneJid, input.messageId);
   broadcastFollowUpUpdate(input.laneJid);
-  return 'queued';
+  return held || disposition === 'steered' ? 'steered' : 'queued';
 }
 
 /**
@@ -9377,7 +9400,7 @@ function ipcReceiptMessageIds(
 function settleDelegatedWorkerTurn(
   laneJid: string,
   agentId: string,
-  output: Pick<ContainerOutput, 'ipcReceipts'>,
+  output: Pick<ContainerOutput, 'ipcReceipts' | 'proactiveFinalCandidate'>,
 ): void {
   const answered = new Set(ipcReceiptMessageIds(output));
   if (
@@ -9389,7 +9412,9 @@ function settleDelegatedWorkerTurn(
   ) {
     return;
   }
-  failDelegatedWorkerRun(agentId, null);
+  failDelegatedWorkerRun(agentId, null, {
+    finalText: output.proactiveFinalCandidate ?? null,
+  });
 }
 
 /**
@@ -9625,6 +9650,47 @@ function ownerTurnOf(
   return answered
     ? { input: { chatJid: answered.chatJid, messageId: answered.messageId } }
     : null;
+}
+
+/**
+ * work_delegate only: who the calling turn speaks for when Worker reports are
+ * among the inputs the runner holds, which ownerTurnOf refuses (see
+ * AgentBuilderTurnRegistry.delegationTurn).
+ */
+function reportedDelegationTurnOf(
+  sourceGroup: string,
+  sourceGroupEntry: RegisteredGroup | undefined,
+  ipcAgentId: string,
+  inputTurnId: string | null,
+): DelegationTurn | null {
+  const ownerUserId = sourceGroupEntry?.created_by;
+  if (!ownerUserId) return null;
+  const ownerIdentity = {
+    ownerUserId,
+    workspaceFolder: sourceGroup,
+    homeFolder: getUserHomeGroup(ownerUserId)?.folder,
+    registration: (jid: string) =>
+      registeredGroups[jid] ?? getRegisteredGroup(jid),
+    ownerRegistrations: () => getGroupsByOwner(ownerUserId),
+  };
+  return activeAgentBuilderTurns.delegationTurn(
+    agentBuilderTurnScope(sourceGroup, ipcAgentId),
+    inputTurnId,
+    getAgentBuilderInputMessage,
+    (input) => isWorkspaceOwnerInput(input, ownerIdentity),
+    (input) => {
+      const header = readTeamInput(input.attachments);
+      const itemId = header?.tag === 'work_report' && header.facts?.workItemId;
+      return itemId
+        ? {
+            itemId,
+            ready: header.attrs.some(
+              ([name, value]) => name === 'state' && value === 'ready',
+            ),
+          }
+        : null;
+    },
+  );
 }
 
 async function processTaskIpc(
@@ -9876,6 +9942,13 @@ async function processTaskIpc(
         agentId: ipcAgentId,
         ownerTurn: (inputTurnId) =>
           ownerTurnOf(sourceGroup, sourceGroupEntry, ipcAgentId, inputTurnId),
+        reportedTurn: (inputTurnId) =>
+          reportedDelegationTurnOf(
+            sourceGroup,
+            sourceGroupEntry,
+            ipcAgentId,
+            inputTurnId,
+          ),
       },
       data as unknown as { type: string } & Record<string, unknown>,
     ).then((result) =>
@@ -13318,7 +13391,9 @@ async function processAgentConversation(
     // Model output stamped with the query's id shows the CLI at work on the
     // input that opened it over IPC: that input's debt stops aging toward
     // the stuck-recovery ceiling.
-    queue.markRunnerServingQuery(virtualJid, output.streamEvent);
+    if (queue.markRunnerServingQuery(virtualJid, output.streamEvent)) {
+      releaseHeldSteer(virtualJid);
+    }
     const isInterruptStatus =
       output.status === 'stream' &&
       output.streamEvent?.eventType === 'status' &&
@@ -19978,7 +20053,9 @@ async function main(): Promise<void> {
   const automationCore = createAutomationCore(
     createAutomationRuntimeDeps({
       getGroup: (jid) => registeredGroups[jid] ?? getRegisteredGroup(jid),
-      admitInput: admitComposedLaneInput,
+      // Automation runs always queue, so never come back steered.
+      admitInput: (input) =>
+        admitComposedLaneInput(input) === 'started' ? 'started' : 'queued',
       wake: (session) =>
         buildOnAgentMessage()(session.workspaceJid, session.agentId),
       broadcastNewMessage: (laneJid, message) =>
