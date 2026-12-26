@@ -436,6 +436,7 @@ export interface AutomationFormValues {
   stopWhen: string;
   endAtLocal: string;
   silentWhenIdle: boolean;
+  noticeFullText: boolean;
   preRunCheckEnabled: boolean;
   preRunCheckCommand: string;
   /** Seconds, as typed. */
@@ -461,6 +462,7 @@ export function emptyAutomationForm(
     stopWhen: '',
     endAtLocal: '',
     silentWhenIdle: true,
+    noticeFullText: false,
     preRunCheckEnabled: false,
     preRunCheckCommand: '',
     preRunCheckTimeout: String(
@@ -486,6 +488,7 @@ export function automationFormFrom(
     stopWhen: automation.stopWhen ?? '',
     endAtLocal: toLocalInputValue(automation.endAt),
     silentWhenIdle: automation.silentWhenIdle,
+    noticeFullText: automation.noticeFullText,
     preRunCheckEnabled: !!automation.preRunCheck,
     preRunCheckCommand: automation.preRunCheck?.command ?? '',
     preRunCheckTimeout: String(
@@ -535,6 +538,7 @@ export function draftFromForm(values: AutomationFormValues): AutomationDraft {
     endAt: fromLocalInputValue(values.endAtLocal),
     sessionMode: values.sessionMode,
     silentWhenIdle: values.silentWhenIdle,
+    noticeFullText: values.noticeFullText,
     preRunCheck:
       !script && values.preRunCheckEnabled
         ? {

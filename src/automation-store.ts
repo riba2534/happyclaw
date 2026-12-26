@@ -76,6 +76,7 @@ export function initAutomationStore(db: SqliteDatabase | null): void {
       reasoning_effort TEXT,
       delivery_route_jid TEXT,
       silent_when_idle INTEGER NOT NULL DEFAULT 0,
+      notice_full_text INTEGER NOT NULL DEFAULT 0,
       pre_run_check_command TEXT,
       pre_run_check_timeout_ms INTEGER,
       execution TEXT NOT NULL DEFAULT 'agent',
@@ -137,6 +138,14 @@ export function initAutomationStore(db: SqliteDatabase | null): void {
   ensureColumn(db, 'automations', 'model_config_id', 'TEXT');
   ensureColumn(db, 'automations', 'model', 'TEXT');
   ensureColumn(db, 'automations', 'reasoning_effort', 'TEXT');
+  // v94 -> v95: completion notices with the whole result. Automations made
+  // before it keep the summary.
+  ensureColumn(
+    db,
+    'automations',
+    'notice_full_text',
+    'INTEGER NOT NULL DEFAULT 0',
+  );
 }
 
 export function inAutomationTransaction<T>(fn: () => T): T {
@@ -183,6 +192,7 @@ function toAutomation(row: Record<string, unknown>): Automation {
       : null,
     deliveryRouteJid: str(row.delivery_route_jid),
     silentWhenIdle: Number(row.silent_when_idle) === 1,
+    noticeFullText: Number(row.notice_full_text) === 1,
     preRunCheck: preRunCommand
       ? {
           command: preRunCommand,
@@ -224,6 +234,7 @@ function automationColumns(a: Automation): Record<string, unknown> {
     reasoning_effort: a.model?.effort ?? null,
     delivery_route_jid: a.deliveryRouteJid,
     silent_when_idle: a.silentWhenIdle ? 1 : 0,
+    notice_full_text: a.noticeFullText ? 1 : 0,
     pre_run_check_command: a.preRunCheck?.command ?? null,
     pre_run_check_timeout_ms: a.preRunCheck?.timeoutMs ?? null,
     execution: a.execution,
@@ -844,6 +855,7 @@ export function migrateLegacyScheduledTasks(options: {
       model: null,
       deliveryRouteJid,
       silentWhenIdle: false,
+      noticeFullText: false,
       preRunCheck: null,
       execution,
       scriptCommand: execution === 'script' ? scriptCommand : null,
