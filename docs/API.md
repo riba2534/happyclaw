@@ -147,9 +147,9 @@ unavailable_reason, two_factor_enabled }`，`unavailable_reason` 说明当前页
 它绑定生成时的密码、二次验证设置和生成它的会话：之后改了密码（本人、管理员或 `reset:admin`）、开启、
 关闭或重置二次验证、退出登录（任一设备）、生成它的会话被撤销、账号停用（即使再启用）或删除，都立即
 作废。兑换失败不分原因，一律返回 400 `PAIR_CODE_INVALID`，原因只写进审计；浏览器发出的兑换请求
-（判断同下文的 `session_token`）也这样拒绝，且不消耗配对码。兑换失败按客户端（IPv4 地址或 IPv6
-/64）限流，阈值沿用 `maxLoginAttempts`/`loginLockoutMinutes`，与登录分开计数，超限返回 429；
-loopback 与未知地址共用一个桶（反向代理后要设 `TRUST_PROXY`）。
+（判断同下文的 `session_token`）也这样拒绝，且不消耗配对码。兑换不限次数：192 位随机码猜不中，而限流
+会让别人的坏请求挡住有效的码；只限制审计，不存在的码每小时最多记 20 条（全站合计）。二维码显示在页面
+上，能在页面里执行脚本的人（XSS）在有效期内也能读到它。
 
 二维码里的地址取请求的 `Origin` 头，只在它与 `Host` 同源、是 localhost（`CORS_ALLOW_LOCALHOST=false`
 时除外）或列在 `CORS_ALLOWED_ORIGINS`（`*` 不算）时接受，否则返回 400 `PAIR_ORIGIN_NOT_ALLOWED`；
@@ -173,15 +173,15 @@ loopback 与未知地址共用一个桶（反向代理后要设 `TRUST_PROXY`）
 同一用户的全部会话；其他设备的会话不受影响。以 Bearer 认证的退出不改动 Cookie。
 
 原生客户端（iOS / macOS / Android）在调用 `/api/auth/setup`、`/api/auth/login`、
-`/api/auth/login/2fa`、`/api/auth/passkey/login` 或 `/api/auth/register` 时携带请求头
+`/api/auth/login/2fa` 或 `/api/auth/register` 时携带请求头
 `X-HappyClaw-Client: ios`（也接受 `native`、`macos`、`android`），响应体将附带
 HMAC 签名的 `session_token`（响应带 `Cache-Control: private, no-store`）。浏览器发出的请求
-一律不返回它，会话只在 HttpOnly Cookie 里：带 `Sec-Fetch-Site` 或 `Origin` 就视为浏览器
-（`/passkey/login` 本身要求 `Origin`，只看 `Sec-Fetch-Site`），原生客户端不要带这两个头。
+一律不返回它，会话只在 HttpOnly Cookie 里：带 `Sec-Fetch-Site` 或 `Origin` 就视为浏览器，原生
+客户端不要带这两个头。`/api/auth/passkey/login` 本身要求 `Origin`，所以从不返回 `session_token`。
 
 后续 HTTP 请求和 `/ws` 握手可使用 `Authorization: Bearer <session_token>` 认证；Bearer 方式只
 接受有效签名的 token，不接受未签名的历史 token。请求同时带 Bearer 和 Cookie 时，Bearer 签名有效
-就只用 Bearer（会话已结束时返回 401，不改用 Cookie），否则用 Cookie；HTTP、`/ws` 和访客 Guard
+就只用 Bearer（会话已结束时返回 401，不改用 Cookie），否则（包括重复的 `Authorization` 头）用 Cookie；HTTP、`/ws` 和访客 Guard
 用同一个判断。会话过期、吊销、停用账号、强制改密和登录限流与 Cookie 会话相同。以 Bearer 认证的
 改密码（`PUT /api/auth/password`，以及管理员用 `PATCH /api/admin/users/:id` 改自己的密码）在响应体
 返回替换后的 `session_token`，旧 token 随即失效，且不设置 Cookie。

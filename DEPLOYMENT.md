@@ -222,8 +222,7 @@ Stirling。配置后在文件面板打开一个 docx 确认能预览；第二次
 在登录页点「使用通行密钥登录」，应直接进入。
 
 「设置 → 安全」里的客户端扫码配对用同样的地址规则，但允许 HTTP 和 IP 地址：代理改写了 `Host` 又没有
-把公网地址加进 `CORS_ALLOWED_ORIGINS` 时返回 `PAIR_ORIGIN_NOT_ALLOWED`。没有设置 `TRUST_PROXY`
-时所有客户端共用一份兑换失败次数，任何人连续试错都会让大家暂时无法配对。
+把公网地址加进 `CORS_ALLOWED_ORIGINS` 时返回 `PAIR_ORIGIN_NOT_ALLOWED`。
 
 ## 9. 二次验证的应急恢复
 

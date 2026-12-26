@@ -1,7 +1,7 @@
 /**
  * QR pairing codes through the real middleware: minting takes the password
  * again, a code is spent once and dies with the credentials and the session
- * it was minted under, redeeming is limited and tells nothing, and the
+ * it was minted under, a refused redemption tells nothing, and the
  * address in the QR code follows the page's own origin.
  */
 import crypto from 'node:crypto';
@@ -27,7 +27,9 @@ vi.hoisted(() => {
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pair-codes-'));
 const dataDir = path.join(tmp, 'install', 'data');
 // Runs once, right after a password was compared.
-const hook = vi.hoisted(() => ({ afterCompare: null as (() => void) | null }));
+const hook = vi.hoisted(() => ({
+  afterCompare: null as (() => unknown) | null,
+}));
 
 vi.mock('../src/config.js', async (importOriginal) => {
   const real = (await importOriginal()) as Record<string, unknown>;
@@ -49,7 +51,7 @@ vi.mock('../src/password-hash-worker.js', async (importOriginal) => {
     ...real,
     comparePasswordOffThread: async (password: string, hash: string) => {
       const match = await real.comparePasswordOffThread(password, hash);
-      hook.afterCompare?.();
+      await hook.afterCompare?.();
       hook.afterCompare = null;
       return match;
     },
@@ -57,7 +59,7 @@ vi.mock('../src/password-hash-worker.js', async (importOriginal) => {
 });
 
 const db = await import('../src/db.js');
-const { resetLoginAttemptsForTest, signSessionToken } =
+const { loginAttemptStats, resetLoginAttemptsForTest, signSessionToken } =
   await import('../src/auth.js');
 const { PAIR_CODE_TTL_MS, resetPairingCodesForTest } =
   await import('../src/auth-pair-codes.js');
@@ -477,6 +479,19 @@ describe('a code dies with what it was minted under', () => {
     const { code } = await mint(token);
     expect((await redeem({ code })).status).toBe(400);
   });
+
+  test('the user logs out on another device while it is being minted', async () => {
+    const { id, token } = newUser();
+    const other = sessionOf(id);
+    hook.afterCompare = async () => {
+      const res = await web('POST', '/api/auth/logout', other);
+      expect(res.status).toBe(200);
+    };
+    const { code } = await mint(token);
+    expect(await (await redeem({ code })).json()).toEqual(INVALID);
+    // The next one is good again.
+    expect((await redeem(await mint(token))).status).toBe(200);
+  });
 });
 
 describe('redeeming', () => {
@@ -533,46 +548,29 @@ describe('redeeming', () => {
     expect(res.status).toBe(413);
   });
 
-  test('failures are limited per client, whatever its IPv6 suffix', async () => {
-    const { token } = newUser();
+  test('bad requests lock nobody out, and do not flood the audit log', async () => {
+    const { id, token } = newUser();
     const { code } = await mint(token);
-    const from = (ip: string, value = 'wrong-code-0123456789') =>
-      redeem({ code: value }, { 'x-forwarded-for': ip });
-    for (let i = 0; i < 5; i += 1) {
-      expect((await from(`2001:db8:1:2::${i + 1}`)).status).toBe(400);
+    const before = audits('login_failed').length;
+    for (let i = 0; i < 30; i += 1) {
+      const res = await redeem({ code: `wrong-code-0123456789-${i}` });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual(INVALID);
     }
-    const failures = audits('login_failed').length;
-    const limited = await from('2001:db8:1:2::99', code);
-    expect(limited.status).toBe(429);
-    expect(limited.headers.get('retry-after')).toBeTruthy();
-    expect((await limited.json()).code).toBe('TOO_MANY_ATTEMPTS');
-    // Refused ones do not grow the audit log.
-    expect(audits('login_failed')).toHaveLength(failures);
-    // Another client is not affected, nor are logins.
-    expect((await from('2001:db8:1:3::1', code)).status).toBe(200);
-    const login = await web(
-      'POST',
-      '/api/auth/login',
-      '',
-      { username: 'owner', password: PASSWORD },
-      { 'x-forwarded-for': '2001:db8:1:2::1' },
-    );
-    expect(login.status).toBe(200);
-  });
-
-  test('failed logins cannot fill the bucket of a client', async () => {
-    const { token } = newUser();
-    const { code } = await mint(token);
-    for (let i = 0; i < 25; i += 1) {
-      await web(
-        'POST',
-        '/api/auth/login',
-        '',
-        { username: 'PAIR-CODE:ip:198.51.100.20', password: 'x' },
-        { 'x-forwarded-for': `203.0.113.${i}` },
-      );
-    }
+    expect(audits('login_failed')).toHaveLength(before + 20);
+    // They touch no login counter either.
+    expect(loginAttemptStats().entries).toBe(0);
     expect((await redeem({ code })).status).toBe(200);
+
+    // A code that did exist still gets its row.
+    const stale = await mint(token);
+    await web('POST', '/api/auth/logout', token);
+    expect((await redeem(stale)).status).toBe(400);
+    expect(audits('login_failed')).toHaveLength(before + 21);
+    expect(audits('login_failed')[0]).toMatchObject({
+      username: id,
+      details: { reason: 'stale' },
+    });
   });
 });
 

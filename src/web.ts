@@ -1535,7 +1535,8 @@ function setupWebSocket(server: any): WebSocketServer {
     // WebSocket upgrade cannot return Set-Cookie, so legacy cookies are
     // accepted here but upgraded on the next HTTP request instead.
     const cookieHeader = request.headers.cookie as string | undefined;
-    const authHeader = request.headers.authorization as string | undefined;
+    // Repeated headers joined, as over HTTP: then none of them counts.
+    const authHeader = request.headersDistinct.authorization?.join(', ');
     const verifyResult = verifySessionFromHeaders(cookieHeader, authHeader);
     if (!verifyResult) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');

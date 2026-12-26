@@ -45,7 +45,7 @@
 | `/api/auth/login/2fa`                | POST | 有效 challenge、限流   |
 | `/api/auth/passkey/login/options`    | POST | 页面来源可用           |
 | `/api/auth/passkey/login`            | POST | 有效 challenge、签名   |
-| `/api/auth/pair-codes/redeem`        | POST | 有效配对码、限流       |
+| `/api/auth/pair-codes/redeem`        | POST | 有效配对码             |
 | `/api/auth/register/status`          | GET  | 无                     |
 | `/api/auth/register`                 | POST | 注册策略、邀请码、限流 |
 | `/api/auth/avatars/:filename`        | GET  | 仅允许受管头像路径     |

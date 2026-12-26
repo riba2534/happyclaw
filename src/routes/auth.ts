@@ -34,13 +34,14 @@ import {
   dropPairingCodeForUser,
   issuePairingCode,
   PAIR_CODE_TTL_MS,
+  pairingBinding,
   redeemPairingCode,
   resolvePairingOrigin,
+  takeUnknownCodeAuditSlot,
 } from '../auth-pair-codes.js';
 import {
   confirmTotpEnrolment,
   createMfaChallenge,
-  credentialStamp,
   failMfaChallenge,
   mfaChallengeIsCurrent,
   peekMfaChallenge,
@@ -85,7 +86,6 @@ import {
   checkLoginRateLimit,
   reserveLoginAttempt,
   settleLoginAttempt,
-  ipBucketKey,
   validateUsername,
   validatePassword,
   generateUserId,
@@ -173,16 +173,12 @@ const NATIVE_CLIENT_VALUES = new Set(['native', 'ios', 'macos', 'android']);
 
 /**
  * Whether a browser sent the request, by headers a page's script can neither
- * set nor remove. Browsers leave Sec-Fetch-Site out on a plain HTTP address
- * but still name the Origin of every POST and PUT. A passkey login needs an
- * Origin from native clients too; browsers offer passkeys only where they
- * also send Sec-Fetch-Site. (Not Sec-Fetch-Mode: Node's fetch sends it.)
+ * set nor remove. Safari before 16.4, and every browser on a plain HTTP
+ * address, leave Sec-Fetch-Site out but still name the Origin of every POST
+ * and PUT. (Not Sec-Fetch-Mode: Node's fetch sends it.)
  */
 function isBrowserRequest(c: Context<{ Variables: Variables }>): boolean {
-  if (c.req.header('sec-fetch-site')) return true;
-  return (
-    !!c.req.header('origin') && !c.req.path.endsWith('/auth/passkey/login')
-  );
+  return !!(c.req.header('sec-fetch-site') || c.req.header('origin'));
 }
 
 /**
@@ -1565,16 +1561,13 @@ authRoutes.post('/pair-codes', authMiddleware, authJsonBodyLimit, async (c) => {
   const { password, code, base_path: basePath = '' } = validation.data;
   const fullUser = getUserById(user.id);
   if (!fullUser) return c.json({ error: 'User not found' }, 404);
-  // Taken before the awaited check: a password or two-factor change that
-  // lands during it leaves the new code already void.
-  const credentials = credentialStamp(user.id, fullUser.password_hash);
+  // Taken before the awaited check: a password or two-factor change or a
+  // logout that lands during it leaves the new code already void.
+  const binding = pairingBinding(fullUser, c.get('sessionId'));
   const denied = await reauthenticate(c, user, password, code);
   if (denied) return denied;
 
-  const issued = await issuePairingCode(
-    { userId: user.id, sessionId: c.get('sessionId'), credentials },
-    `${origin}${basePath}`,
-  );
+  const issued = await issuePairingCode(binding, `${origin}${basePath}`);
   logAuthEvent({
     event_type: 'pair_code_issued',
     username: user.username,
@@ -1594,30 +1587,14 @@ authRoutes.post('/pair-codes', authMiddleware, authJsonBodyLimit, async (c) => {
 /**
  * Exchange a pairing code for a session (public). Every refusal reads the
  * same, so nothing tells whether a code existed; the audit log has the
- * reason. Failures are limited per client (IPv6 by /64); clients whose
- * address tells nobody apart share one bucket.
+ * reason. Attempts are not limited: 192 random bits cannot be guessed, and a
+ * limit would let bad requests lock out a good code.
  */
 authRoutes.post('/pair-codes/redeem', authJsonBodyLimit, async (c) => {
   const validation = PairCodeRedeemSchema.safeParse(
     await c.req.json().catch(() => ({})),
   );
   const ip = getClientIp(c);
-  const client = ipBucketKey(ip) ?? 'unknown';
-  // Upper case: login attempts are keyed by lowercased usernames, so none can
-  // fill this bucket.
-  const attemptKey = `PAIR-CODE:${client}`;
-  const { maxLoginAttempts, loginLockoutMinutes } = getSystemSettings();
-  const rateCheck = reserveLoginAttempt(
-    attemptKey,
-    client,
-    maxLoginAttempts,
-    loginLockoutMinutes,
-    { perIp: false },
-  );
-  if (!rateCheck.allowed) {
-    return tooManyAttemptsResponse(c, rateCheck.retryAfterSeconds);
-  }
-
   const deviceName = validation.data?.device_name || undefined;
   const userAgent = c.req.header('user-agent') || null;
   const ua = deviceName
@@ -1629,16 +1606,18 @@ authRoutes.post('/pair-codes/redeem', authJsonBodyLimit, async (c) => {
       ? redeemPairingCode(validation.data.code)
       : ({ problem: 'malformed' } as const);
   if ('problem' in redeemed) {
-    logAuthEvent({
-      event_type: 'login_failed',
-      username: ('username' in redeemed && redeemed.username) || '',
-      ip_address: ip,
-      user_agent: ua,
-      details: { method: 'qr_pair_code', reason: redeemed.problem },
-    });
+    // A code that did exist is always worth a row.
+    if ('username' in redeemed || takeUnknownCodeAuditSlot()) {
+      logAuthEvent({
+        event_type: 'login_failed',
+        username: ('username' in redeemed && redeemed.username) || '',
+        ip_address: ip,
+        user_agent: ua,
+        details: { method: 'qr_pair_code', reason: redeemed.problem },
+      });
+    }
     return c.json(PAIR_CODE_INVALID, 400);
   }
-  settleLoginAttempt(attemptKey, client, 'success', { perIp: false });
   const { user } = redeemed;
   const { token, user: updated } = startLoginSession(
     user,

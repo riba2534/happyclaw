@@ -301,7 +301,7 @@ describe('Bearer and cookie sessions follow the same rules', () => {
 
   /** The user a WebSocket acts as, or the status its upgrade was refused with. */
   function wsIdentity(
-    headers: Record<string, string>,
+    headers: Record<string, string | string[]>,
   ): Promise<string | number> {
     return new Promise((resolve, reject) => {
       const known = new Set(wsClients.keys());
@@ -345,6 +345,17 @@ describe('Bearer and cookie sessions follow the same rules', () => {
     // An ended Bearer session is refused rather than becoming the cookie user.
     expect(await whoami(both)).toBe(401);
     expect(await wsIdentity(both)).toBe(401);
+  });
+
+  test('a repeated Authorization header counts for nothing, everywhere', async () => {
+    createUser('twice-a');
+    createUser('twice-b');
+    const a = `Bearer ${sessionOf('twice-a')}`;
+    const b = cookie(sessionOf('twice-b'));
+    // HTTP joins repeated headers into one value.
+    expect(await whoami({ ...b, authorization: `${a}, ${a}` })).toBe('twice-b');
+    expect(await wsIdentity({ ...b, authorization: [a, a] })).toBe('twice-b');
+    expect(await wsIdentity({ authorization: [a, a] })).toBe(401);
   });
 
   test('a password change hands a Bearer client its new token', async () => {
