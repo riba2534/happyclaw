@@ -48,6 +48,7 @@ import {
   DingTalkPartialDeliveryError,
 } from '../src/dingtalk.js';
 import { classifyImSendFailure } from '../src/im-send-retry-policy.js';
+import { logger } from '../src/logger.js';
 
 const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -208,6 +209,23 @@ describe('DingTalk multi-chunk physical delivery', () => {
       connection.sendMessage('dingtalk:group:cid-1', 'x'.repeat(4500)),
     ).rejects.not.toMatchObject({ code: 'CHANNEL_DELIVERY_PARTIAL' });
     expect(groupSendCount).toBe(1);
+    await connection.disconnect();
+  });
+
+  test('logs the length of a reply, never its text', async () => {
+    const connection = await connected();
+    const text = '张三的工资是三万';
+    await connection.sendMessage('dingtalk:group:cid-1', text);
+    expect(groupSendCount).toBe(1);
+
+    const logged = (['debug', 'info', 'warn', 'error'] as const).flatMap(
+      (level) => vi.mocked(logger[level]).mock.calls,
+    );
+    expect(logged).toContainEqual([
+      expect.objectContaining({ textLen: text.length }),
+      'DingTalk sendMessage called',
+    ]);
+    expect(JSON.stringify(logged)).not.toContain('张三');
     await connection.disconnect();
   });
 

@@ -757,8 +757,9 @@ export function createWeComConnection(
       try {
         commandReplies.set(dedupKey, (await run()) ?? null);
       } catch (error) {
+        // The length only: any message starting with "/" is a command here.
         logger.error(
-          { ...logCtx, jid, command, error },
+          { ...logCtx, jid, commandLen: command?.length, error },
           'WeCom slash command failed',
         );
         commandReplies.set(dedupKey, '命令执行失败，请稍后重试。');

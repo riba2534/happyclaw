@@ -375,6 +375,29 @@ describe('inbound parsing', () => {
     );
   });
 
+  test('a message that cannot be parsed is logged without its text', async () => {
+    loggerMock.warn.mockClear();
+    const { receive, persisted } = await connect();
+    const content = '张三的工资是三万';
+    await receive(event('oc_p2p_broken', 'om_broken', { content }));
+
+    expect(persisted.map((m) => m.content)).toEqual(['[text]']);
+    const failed = loggerMock.warn.mock.calls.filter(
+      (call) => call[1] === 'Failed to parse message content',
+    );
+    // Exactly these fields: the parse error itself quotes the message.
+    expect(failed).toEqual([
+      [
+        {
+          messageType: 'text',
+          contentLen: content.length,
+          errorType: 'SyntaxError',
+        },
+        'Failed to parse message content',
+      ],
+    ]);
+  });
+
   test('voice messages are downloaded like files and read as voice', async () => {
     const { receive, persisted } = await connect();
     await receive(

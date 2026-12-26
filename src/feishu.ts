@@ -1508,8 +1508,13 @@ function extractMessageContent(
     // 未知消息类型：返回类型占位符，避免静默丢弃
     return { text: `[${messageType}]` };
   } catch (err) {
+    // Not `err` itself: a JSON syntax error quotes the text it failed on.
     logger.warn(
-      { err, messageType, content },
+      {
+        messageType,
+        contentLen: content?.length,
+        errorType: err instanceof Error ? err.name : typeof err,
+      },
       'Failed to parse message content',
     );
     return { text: `[${messageType}]` };
