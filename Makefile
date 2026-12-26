@@ -13,12 +13,13 @@
 # WEB_PORT=3000 here masks a custom .env port in every child process, including
 # maintenance safety checks.
 DOTENV_WEB_PORT := $(shell node -e "try { process.loadEnvFile(); } catch {} process.stdout.write(process.env.WEB_PORT || '')")
+RESOLVED_DATA_DIR := $(shell node -e "const path = require('node:path'); try { process.loadEnvFile(); } catch {} const v = (process.env.HAPPYCLAW_DATA_DIR || '').trim(); process.stdout.write(v && path.isAbsolute(v) ? path.resolve(v) : 'data')")
 PORT    ?= $(or $(WEB_PORT),$(DOTENV_WEB_PORT),3000)
 export WEB_PORT := $(PORT)
 PKG     := npm
 RUN     := npx
 RUNNER  := npx tsx src/index.ts
-RUNTIME_DATA_DIR ?= data
+RUNTIME_DATA_DIR ?= $(RESOLVED_DATA_DIR)
 BACKUP_DIR ?= .
 CONTAINER_IMAGE ?= riba2534/happyclaw-agent:latest
 export CONTAINER_IMAGE
@@ -82,9 +83,9 @@ _check-sync: ## (内部) 检测 shared/ 类型变更并同步
 	if [ "$$NEED_SYNC" = "1" ]; then echo "🔄 检测到 shared/ 类型变更，同步类型..."; $(MAKE) sync-types; fi
 
 _ensure-builtin-skills: ## (内部) 物化固定版本、Host/Container 共用的内置 Skills
-	@if ! node scripts/builtin-skill-catalog.mjs validate data/builtin-skills; then \
+	@if ! node scripts/builtin-skill-catalog.mjs validate "$(RUNTIME_DATA_DIR)/builtin-skills"; then \
 	  echo "📚 固定版本内置 Skills 缺失，正在物化..."; \
-	  ./scripts/install-host-tools.sh skills; \
+	  HAPPYCLAW_DATA_DIR="$(if $(filter /%,$(RUNTIME_DATA_DIR)),$(RUNTIME_DATA_DIR),$(CURDIR)/$(RUNTIME_DATA_DIR))" ./scripts/install-host-tools.sh skills; \
 	else \
 	  echo "✅ 内置 Skills catalog 已就绪"; \
 	fi
@@ -250,7 +251,7 @@ clean: ## 清理构建产物
 	rm -f .build-sentinel
 
 reset-init: ## 完全重置为首装状态（清空所有运行时数据）
-	rm -rf data store groups
+	rm -rf "$(RUNTIME_DATA_DIR)" store groups
 	@echo "✅ 已完全重置为首装状态（数据库、配置、工作区、记忆、会话全部清除）"
 
 # ─── Backup / Restore ────────────────────────────────────────
