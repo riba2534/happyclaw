@@ -1016,3 +1016,772 @@ describe('StreamEventProcessor main tool results', () => {
     expect(new Set(sent)).toEqual(new Set(['Explore']));
   });
 });
+
+describe('TaskCreate and TaskUpdate plan card projection (#1035)', () => {
+  test('projects TaskCreate, tool_result ID reconciliation, TaskUpdate transitions and deletion to todo_update', () => {
+    const { processor, outputs } = makeProcessor();
+    const todoEvents = () =>
+      outputs
+        .filter((o) => o.streamEvent?.eventType === 'todo_update')
+        .map((o) => o.streamEvent?.todos);
+
+    // 1) TaskCreate streamed via content_block_start + input_json_delta
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: {
+          type: 'tool_use',
+          id: 'toolu_tc1',
+          name: 'TaskCreate',
+        },
+      },
+    });
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: {
+          type: 'input_json_delta',
+          partial_json: '{"subject":"实现存储层","description":"details"}',
+        },
+      },
+    });
+    // Fallback complete assistant message for the same tool_use_id must not duplicate.
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_tc1',
+            name: 'TaskCreate',
+            input: { subject: '实现存储层' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents()).toHaveLength(1);
+    expect(todoEvents()[0]).toEqual([
+      { id: 'provisional:1', content: '实现存储层', status: 'pending' },
+    ]);
+
+    // 2) CLI tool_result assigns real task ID #7 -> re-keyed cleanly
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_tc1',
+            content: 'Task #7 created successfully: 实现存储层',
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '7', content: '实现存储层', status: 'pending' },
+    ]);
+
+    // 3) TaskUpdate moves #7 -> in_progress -> completed, and renames subject
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_tu1',
+            name: 'TaskUpdate',
+            input: { taskId: '7', status: 'in_progress' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '7', content: '实现存储层', status: 'in_progress' },
+    ]);
+
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_tu2',
+            name: 'TaskUpdate',
+            input: {
+              taskId: '7',
+              status: 'completed',
+              subject: '存储层已完成',
+            },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '7', content: '存储层已完成', status: 'completed' },
+    ]);
+
+    // 4) Subagent TaskCreate does not clobber main plan
+    const countBeforeSub = todoEvents().length;
+    processor.processAssistantMessage({
+      type: 'assistant',
+      parent_tool_use_id: 'toolu_sub_agent',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_sub_tc',
+            name: 'TaskCreate',
+            input: { subject: '子代理内部任务' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents()).toHaveLength(countBeforeSub);
+
+    // 5) TaskUpdate status="deleted" removes the item
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_tu3',
+            name: 'TaskUpdate',
+            input: { taskId: '7', status: 'deleted' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([]);
+  });
+
+  test('removes provisional TaskCreate item if CLI tool_result returns is_error', () => {
+    const { processor, outputs } = makeProcessor();
+    const todoEvents = () =>
+      outputs
+        .filter((o) => o.streamEvent?.eventType === 'todo_update')
+        .map((o) => o.streamEvent?.todos);
+
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_tc_err',
+            name: 'TaskCreate',
+            input: { subject: '失败的任务' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toHaveLength(1);
+
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_tc_err',
+            content: 'Permission denied',
+            is_error: true,
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([]);
+  });
+
+  test('rolls back optimistic TaskUpdate mutations when tool_result returns is_error', () => {
+    const { processor, outputs } = makeProcessor();
+    const todoEvents = () =>
+      outputs
+        .filter((o) => o.streamEvent?.eventType === 'todo_update')
+        .map((o) => o.streamEvent?.todos);
+
+    // Seed two tasks (#1 and #2)
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_c1',
+            name: 'TaskCreate',
+            input: { subject: '任务一' },
+          },
+          {
+            type: 'tool_use',
+            id: 'toolu_c2',
+            name: 'TaskCreate',
+            input: { subject: '任务二' },
+          },
+        ],
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          { type: 'tool_result', tool_use_id: 'toolu_c1', content: 'Task #1 created' },
+          { type: 'tool_result', tool_use_id: 'toolu_c2', content: 'Task #2 created' },
+        ],
+      },
+    });
+
+    // 1) Failed status/subject update on #1 rolls back to previous state without touching #2
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_u1',
+            name: 'TaskUpdate',
+            input: { taskId: '1', status: 'completed', subject: '错误标题' },
+          },
+          {
+            type: 'tool_use',
+            id: 'toolu_u2',
+            name: 'TaskUpdate',
+            input: { taskId: '2', status: 'in_progress' },
+          },
+        ],
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_u1',
+            content: 'Task locked',
+            is_error: true,
+          },
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_u2',
+            content: 'Updated task #2',
+            is_error: false,
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '任务一', status: 'pending' },
+      { id: '2', content: '任务二', status: 'in_progress' },
+    ]);
+
+    // 2) Failed deletion restores the task at its original slot order
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_del1',
+            name: 'TaskUpdate',
+            input: { taskId: '1', status: 'deleted' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '2', content: '任务二', status: 'in_progress' },
+    ]);
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_del1',
+            content: 'Cannot delete task with dependents',
+            is_error: true,
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '任务一', status: 'pending' },
+      { id: '2', content: '任务二', status: 'in_progress' },
+    ]);
+
+    // 3) Failed update for unknown taskId removes optimistic placeholder
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_missing',
+            name: 'TaskUpdate',
+            input: { taskId: '99', status: 'completed' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)?.map((t) => t.id)).toEqual(['1', '2', '99']);
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_missing',
+            content: 'Task #99 not found',
+            is_error: true,
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '任务一', status: 'pending' },
+      { id: '2', content: '任务二', status: 'in_progress' },
+    ]);
+  });
+
+  test('hydrates plan card from top-level TaskList and TaskGet tool_results (and ignores nested subagent calls)', () => {
+    const { processor, outputs } = makeProcessor();
+    const todoEvents = () =>
+      outputs
+        .filter((o) => o.streamEvent?.eventType === 'todo_update')
+        .map((o) => o.streamEvent?.todos);
+
+    // 1) Cold-start TaskList plain text format hydrates all items
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_tl1', name: 'TaskList' },
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_tl1',
+            content:
+              '#1 [completed] 调研现状\n#2 [in_progress] 修复缺陷 (blocked by #1)\n#3 [pending] 补充回归测试',
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '调研现状', status: 'completed' },
+      { id: '2', content: '修复缺陷', status: 'in_progress' },
+      { id: '3', content: '补充回归测试', status: 'pending' },
+    ]);
+
+    // 2) Top-level TaskGet plain text updates an existing item
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 1,
+        content_block: { type: 'tool_use', id: 'toolu_tg1', name: 'TaskGet' },
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_tg1',
+            content: 'Task #2: 修复缺陷\nStatus: completed\nDescription: done',
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '调研现状', status: 'completed' },
+      { id: '2', content: '修复缺陷', status: 'completed' },
+      { id: '3', content: '补充回归测试', status: 'pending' },
+    ]);
+
+    // 3) Nested subagent TaskList must NOT overwrite main agent plan
+    const countBeforeSub = todoEvents().length;
+    processor.processStreamEvent({
+      type: 'stream_event',
+      parent_tool_use_id: 'toolu_sub_agent',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: {
+          type: 'tool_use',
+          id: 'toolu_sub_tl',
+          name: 'TaskList',
+        },
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_sub_tl',
+            content: '#99 [pending] 子代理任务',
+          },
+        ],
+      },
+    });
+    expect(todoEvents()).toHaveLength(countBeforeSub);
+
+    // 4) Structured TaskList replaces list and filters deleted entries
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 2,
+        content_block: { type: 'tool_use', id: 'toolu_tl2', name: 'TaskList' },
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      tool_use_result: {
+        tasks: [
+          { id: '1', subject: '调研现状', status: 'completed' },
+          { id: '4', subject: '已删任务', status: 'deleted' },
+        ],
+      },
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_tl2',
+            content: 'ok',
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '调研现状', status: 'completed' },
+    ]);
+  });
+
+  test('summarizes TaskCreate/TaskUpdate/TaskGet inputs via subject and taskId', () => {
+    const { processor, outputs } = makeProcessor();
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: {
+          type: 'tool_use',
+          id: 'toolu_sum1',
+          name: 'TaskCreate',
+        },
+      },
+    });
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: {
+          type: 'input_json_delta',
+          partial_json: JSON.stringify({
+            subject: '优化发布速度',
+            description: '缩短等待时间',
+          }),
+        },
+      },
+    });
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: { type: 'content_block_stop', index: 0 },
+    });
+    const summaryEvent = outputs.find(
+      (o) =>
+        o.streamEvent?.toolUseId === 'toolu_sum1' &&
+        o.streamEvent.toolInputSummary,
+    );
+    expect(summaryEvent?.streamEvent?.toolInputSummary).toBe(
+      'subject: 优化发布速度',
+    );
+
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 1,
+        content_block: {
+          type: 'tool_use',
+          id: 'toolu_sum2',
+          name: 'TaskUpdate',
+        },
+      },
+    });
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        index: 1,
+        delta: {
+          type: 'input_json_delta',
+          partial_json: JSON.stringify({
+            taskId: '3',
+            status: 'completed',
+          }),
+        },
+      },
+    });
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: { type: 'content_block_stop', index: 1 },
+    });
+    const updateSummaryEvent = outputs.find(
+      (o) =>
+        o.streamEvent?.toolUseId === 'toolu_sum2' &&
+        o.streamEvent.toolInputSummary,
+    );
+    expect(updateSummaryEvent?.streamEvent?.toolInputSummary).toBe('taskId: 3');
+  });
+
+  test('parallel TaskCreate in a resumed session never collides with real numeric IDs or TaskList', () => {
+    const { processor, outputs } = makeProcessor();
+    const todoEvents = () =>
+      outputs
+        .filter((o) => o.streamEvent?.eventType === 'todo_update')
+        .map((o) => o.streamEvent?.todos);
+
+    // Parallel TaskCreate A & B + TaskList in the same turn (task #1 already exists on disk)
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'tl_par', name: 'TaskList' },
+      },
+    });
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'tool_use', id: 'tl_par', name: 'TaskList', input: {} },
+          {
+            type: 'tool_use',
+            id: 'tc_a',
+            name: 'TaskCreate',
+            input: { subject: 'Task A' },
+          },
+          {
+            type: 'tool_use',
+            id: 'tc_b',
+            name: 'TaskCreate',
+            input: { subject: 'Task B' },
+          },
+        ],
+      },
+    });
+
+    // TaskList arrives first with existing #1; in-flight Task A & Task B must be preserved
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'tl_par',
+            content: '#1 [completed] Existing (owner: alice) (blocked by #0)',
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)?.map((t) => t.content)).toEqual([
+      'Existing',
+      'Task A',
+      'Task B',
+    ]);
+
+    // CLI assigns real IDs #2 (unquoted numeric JSON) and #3
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'tc_a',
+            content: '{"id": 2, "subject": "Task A"}',
+          },
+          {
+            type: 'tool_result',
+            tool_use_id: 'tc_b',
+            content: 'Task #3 created',
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: 'Existing', status: 'completed' },
+      { id: '2', content: 'Task A', status: 'pending' },
+      { id: '3', content: 'Task B', status: 'pending' },
+    ]);
+  });
+
+  test('TaskList inside an active Skill still hydrates and subagent TodoWrite does not wipe main plan', () => {
+    const { processor, outputs } = makeProcessor();
+    const todoEvents = () =>
+      outputs
+        .filter((o) => o.streamEvent?.eventType === 'todo_update')
+        .map((o) => o.streamEvent?.todos);
+
+    // Main agent activates a Skill
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'skill_1', name: 'Skill' },
+      },
+    });
+    // Main agent invokes TaskList while Skill is active
+    processor.processStreamEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 1,
+        content_block: { type: 'tool_use', id: 'tl_skill', name: 'TaskList' },
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'tl_skill',
+            content: '#1 [in_progress] Inside Skill',
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: 'Inside Skill', status: 'in_progress' },
+    ]);
+
+    // Subagent TodoWrite must NOT wipe main agent's taskPlanItems
+    processor.processAssistantMessage({
+      type: 'assistant',
+      parent_tool_use_id: 'toolu_sub_1',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'sub_todo',
+            name: 'TodoWrite',
+            input: {
+              todos: [{ id: 's1', content: 'Subagent todo', status: 'pending' }],
+            },
+          },
+        ],
+      },
+    });
+    // Subsequent top-level TaskUpdate still sees main agent's task #1
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'tu_after_sub',
+            name: 'TaskUpdate',
+            input: { taskId: '1', status: 'completed' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: 'Inside Skill', status: 'completed' },
+    ]);
+  });
+
+  test('chained failed TaskUpdate calls on the same task roll back to the pre-chain state', () => {
+    const { processor, outputs } = makeProcessor();
+    const todoEvents = () =>
+      outputs
+        .filter((o) => o.streamEvent?.eventType === 'todo_update')
+        .map((o) => o.streamEvent?.todos);
+
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'tc_chain',
+            name: 'TaskCreate',
+            input: { subject: '链式任务' },
+          },
+        ],
+      },
+    });
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          { type: 'tool_result', tool_use_id: 'tc_chain', content: 'Task #1 created' },
+        ],
+      },
+    });
+
+    // Two chained updates on #1 in one turn: pending -> in_progress -> completed
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'tu_chain_1',
+            name: 'TaskUpdate',
+            input: { taskId: '1', status: 'in_progress' },
+          },
+          {
+            type: 'tool_use',
+            id: 'tu_chain_2',
+            name: 'TaskUpdate',
+            input: { taskId: '1', status: 'completed' },
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '链式任务', status: 'completed' },
+    ]);
+
+    // Both fail -> must restore original 'pending', NOT intermediate 'in_progress'
+    processor.processMainToolResults({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'tu_chain_1',
+            content: 'Err 1',
+            is_error: true,
+          },
+          {
+            type: 'tool_result',
+            tool_use_id: 'tu_chain_2',
+            content: 'Err 2',
+            is_error: true,
+          },
+        ],
+      },
+    });
+    expect(todoEvents().at(-1)).toEqual([
+      { id: '1', content: '链式任务', status: 'pending' },
+    ]);
+  });
+});

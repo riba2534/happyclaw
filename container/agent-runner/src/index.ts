@@ -316,6 +316,10 @@ const DEFAULT_ALLOWED_TOOLS = [
   // (skills: 'all' below), not by listing a 'Skill' tool here. Keeping the dead
   // entry just invited confusion.
   'TodoWrite',
+  'TaskCreate',
+  'TaskUpdate',
+  'TaskList',
+  'TaskGet',
   'ToolSearch',
   'NotebookEdit',
   'mcp__happyclaw__*',
