@@ -59,7 +59,10 @@ const OTHER_ROOT = path.join(SHARED_TMP, 'other');
 const POLICY_PATH = path.join(SHARED_TMP, 'mount-allowlist.json');
 let policyRevision = 0;
 
-function writePolicy(allowedRoot = ALLOWED_ROOT): void {
+function writePolicy(
+  allowedRoot = ALLOWED_ROOT,
+  allowedUserIds?: string[],
+): void {
   fs.writeFileSync(
     POLICY_PATH,
     JSON.stringify({
@@ -68,6 +71,7 @@ function writePolicy(allowedRoot = ALLOWED_ROOT): void {
           path: allowedRoot,
           allowReadWrite: false,
           description: 'runner test root',
+          ...(allowedUserIds ? { allowedUserIds } : {}),
         },
       ],
       blockedPatterns: ['blocked'],
@@ -188,6 +192,46 @@ describe.sequential(
           { hostPath, containerPath: 'downgraded', readonly: true },
         ]),
       ).toThrow();
+    });
+
+    it('mounts host directories for a member the allowed root lists', () => {
+      const hostPath = source('member-listed');
+      db.updateUserFields(OWNER_ID, { role: 'member' });
+      writePolicy(ALLOWED_ROOT, [OWNER_ID]);
+
+      expect(
+        runtimeAdditionalMounts([
+          { hostPath, containerPath: 'member-listed', readonly: true },
+        ]),
+      ).toEqual([
+        {
+          hostPath,
+          containerPath: '/workspace/extra/member-listed',
+          readonly: true,
+        },
+      ]);
+    });
+
+    it('rejects a member the allowed root does not list, or who is disabled', () => {
+      const hostPath = source('member-unlisted');
+      db.updateUserFields(OWNER_ID, { role: 'member' });
+      writePolicy(ALLOWED_ROOT, ['someone-else']);
+      expect(() =>
+        runtimeAdditionalMounts([
+          { hostPath, containerPath: 'member-unlisted', readonly: true },
+        ]),
+      ).toThrow(/allowedUserIds/);
+
+      writePolicy(ALLOWED_ROOT, [OWNER_ID]);
+      db.updateUserFields(OWNER_ID, {
+        status: 'disabled',
+        disable_reason: 'security test',
+      });
+      expect(() =>
+        runtimeAdditionalMounts([
+          { hostPath, containerPath: 'member-unlisted', readonly: true },
+        ]),
+      ).toThrow(/allowedUserIds/);
     });
 
     it('rejects old persisted mounts immediately after the owner is disabled', () => {

@@ -556,6 +556,24 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
 `GET /api/browse/directories?purpose=mount` 浏览服务器目录；未配置有效 allowlist
 时该入口 fail-closed。
 
+普通成员的工作区默认不能挂宿主机目录。allowlist 的根目录列出成员的用户 ID
+（`allowedUserIds`）后，该成员拥有的容器工作区可以挂这个根下的目录：每次启动时，
+每个挂载都要落在列了该成员的根下（取匹配到的最具体的根），成员停用后立即失效；
+存储源仍只限管理员。这个字段只放宽运行时校验，上面的创建接口仍只接受管理员，
+成员工作区的挂载由管理员写进该工作区的 `container_config`。
+
+```json
+{
+  "allowedRoots": [
+    {
+      "path": "/Volumes/nas/members/alice",
+      "allowReadWrite": true,
+      "allowedUserIds": ["<alice 的用户 ID>"]
+    }
+  ]
+}
+```
+
 位于宿主机 NFS 挂载之下的目录默认仍按普通绑定挂进容器。allowlist 的根目录设置
 `nfsDirectMount: true` 后，该根下位于 NFS 上的目录改由 Docker 直接挂同一个导出
 子目录（`local` 卷驱动）。宿主机重挂 NFS（NAS 重启、断网恢复）因此不会让运行中的

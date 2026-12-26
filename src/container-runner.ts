@@ -63,12 +63,16 @@ import {
   isAgentRunnerDistStale,
 } from './agent-runner-build.js';
 import {
+  ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR,
   AdditionalMountValidationError,
+  additionalMountVolumes,
+  canOwnerUseAdditionalMounts,
   loadMountAllowlist,
   parseContainerConfig,
   validateAdditionalMounts,
+  validateAdditionalMountsStrict,
+  type ValidatedAdditionalMount,
 } from './mount-security.js';
-import { canExecuteOnHost } from './host-execution-policy.js';
 import {
   buildContainerEnvLines,
   clearInheritedClaudeProviderEnv,
@@ -2340,6 +2344,9 @@ function prepareVolumeMounts(
   }
   const configuredAdditionalMounts =
     parsedContainerConfig.config?.additionalMounts;
+  // Validated once, before anything is mounted: the owner check needs the
+  // allowed root each host directory resolved to.
+  let validatedAdditionalMounts: ValidatedAdditionalMount[] = [];
   if (configuredAdditionalMounts && configuredAdditionalMounts.length > 0) {
     let currentOwner;
     try {
@@ -2349,10 +2356,13 @@ function prepareVolumeMounts(
     } catch {
       currentOwner = undefined;
     }
-    if (!canExecuteOnHost(currentOwner)) {
-      throw new Error(
-        'Host directory mounts require a currently active administrator owner',
-      );
+    validatedAdditionalMounts = validateAdditionalMountsStrict(
+      configuredAdditionalMounts,
+      group.name,
+      group.is_home === true,
+    );
+    if (!canOwnerUseAdditionalMounts(currentOwner, validatedAdditionalMounts)) {
+      throw new Error(ADDITIONAL_MOUNTS_OWNER_FORBIDDEN_ERROR);
     }
   }
 
@@ -2784,13 +2794,10 @@ function prepareVolumeMounts(
   });
 
   // Additional mounts validated against external allowlist (tamper-proof from containers)
-  if (configuredAdditionalMounts && configuredAdditionalMounts.length > 0) {
-    const validatedMounts = validateAdditionalMounts(
-      configuredAdditionalMounts,
-      group.name,
-      group.is_home === true,
+  if (validatedAdditionalMounts.length > 0) {
+    mounts.push(
+      ...withHostNfsSources(additionalMountVolumes(validatedAdditionalMounts)),
     );
-    mounts.push(...withHostNfsSources(validatedMounts));
   }
 
   return {
