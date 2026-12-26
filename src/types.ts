@@ -1,4 +1,5 @@
 import type { StreamEvent, WorkflowRunSnapshot } from './stream-event.types.js';
+import type { WsResumeAck } from './ws-resume-buffer.js';
 
 /** A host directory, bound into the container (or mounted from its NFS export). */
 export interface HostDirectoryMount {
@@ -1079,6 +1080,7 @@ export type WsMessageOut =
       finishedAt: string;
       reason: RunFinishReason;
     }
+  | WsResumeAck
   | {
       type: 'active_run_snapshot';
       runs: ActiveRunSnapshot[];

@@ -131,6 +131,7 @@ Agent Profile（身份、四段 Prompt、能力策略）
 | `src/deployment-mode.ts`           | 部署方式（多人 / 单人宿主机）的解析与生效开关          |
 | `src/single-user-host-guard.ts`    | 单人宿主机模式只留一个启用账号的路由守卫               |
 | `src/web-push.ts`                  | Web Push：端点校验、推送判定与投递（VAPID、限时请求）  |
+| `src/ws-resume-buffer.ts`          | WebSocket 断线续传的帧缓冲，只为声明 `resume` 的客户端 |
 
 渠道实现位于：
 

@@ -424,6 +424,7 @@ describe('GET /api/groups/:jid/sessions pagination', () => {
       offset: 0,
       limit: 10,
       hasMore: false,
+      nextCursor: null,
     });
   });
 

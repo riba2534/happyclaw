@@ -21,6 +21,7 @@
 | `/api/groups`                      | `src/routes/groups.ts`           | 工作区兼容模型、消息和环境    |
 | `/api/groups`                      | `src/routes/files.ts`            | 工作区文件                    |
 | `/api/groups`                      | `src/routes/agents.ts`           | Runtime Session 与渠道绑定    |
+| `/api/inbox`                       | `src/routes/inbox.ts`            | 跨工作区的待处理事项          |
 | `/api/groups`                      | `src/routes/turn-traces.ts`      | 回合的思考摘要与执行轨迹      |
 | `/api/groups`                      | `src/routes/workspace-config.ts` | 项目 Skills/MCP               |
 | `/api/groups`                      | `src/routes/git-review.ts`       | 代码改动与会话 worktree       |
@@ -943,11 +944,12 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 `null`），按「置顶的在前，再按最近活跃」排序（`shared/session-order.ts`）。
 
 - `GET /api/groups/:jid/sessions` 与 `GET /api/groups/:jid/agents` 接受可选的分页参数
-  `limit` 与 `offset`。两个都不传时与旧调用一样返回全部会话（Web 客户端就这样调用）；
+  `limit`、`offset` 与 `cursor`。都不传时与旧调用一样返回全部会话（Web 客户端就这样调用）；
   只传 `offset` 时返回从它开始的全部剩余项。`limit` 取 1–200 的整数，超出范围按边界
   夹紧，不是整数时按 `50`；`offset` 是非负整数，负数或不是整数时按 `0`。响应在原有的
   `sessions` / `agents` 数组之外多出 `total`（总条数）、`offset`、`limit`（没传时为
-  `null`）与 `hasMore`（`offset + 本页条数 < total`）。`/agents` 的分页包含排在会话之后的
+  `null`）与 `hasMore`（`offset + 本页条数 < total`）；带 `limit` 或 `cursor` 时再多一个
+  `nextCursor`（最后一页为 `null`）。`/agents` 的分页包含排在会话之后的
   `/sw` 任务行。服务端先排序再切片，最新消息摘要、绑定渠道与 worktree 状态只为当前页
   查询，自动化名称只在当前页有自动化会话时才查。
 - 分页按偏移量切片，而排序随活跃时间变化，两次翻页之间列表变了就可能错位：有会话变得
@@ -955,6 +957,12 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   移到前面的会话落在已经取过的页里，不会再出现；有会话被删除或取消置顶时，后面的行上移，
   下一页会跳过一行。客户端应按 `id` 去重合并，收到会话变化（例如 WebSocket 的
   `new_message`、`agent_status`）后从第一页重新翻；需要一次拿到完整列表时不传分页参数。
+- `cursor` 传上一页的 `nextCursor`，优先于 `offset`：它记的是上一页最后一行在排序里的位置，
+  本页从排在它后面的第一行开始，因此前面的行增减、移动，或那一行自己被删除，都不会让剩下的
+  行重复或被跳过（响应里的 `offset` 是本页实际的起点）。还没取到的会话若在翻页期间变得活跃，
+  会移到前面已经取过的部分，仍要靠会话变化事件补上。`cursor` 是不透明字符串，不是服务端
+  发出的返回 400 `{ "error": "Invalid cursor" }`。
+- `view=list` 省略每行的 `prompt` 与 `result_summary`，其余字段不变。
 
 - `PATCH /api/groups/:jid/sessions/:sessionId` 接受 `{ "pinned": true | false }`，返回
   `{ "success": true, "pinned_at": … }`；置顶按用户记录，访客不能置顶。
@@ -966,6 +974,13 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   绑定随会话删除，该话题下一条消息新建会话；绑定该会话的自动化暂停。有 worktree 时另走
   worktree 的 409 确认。
 - `GET /api/groups/:jid/agents` 的 spawn 行带 `spawned_from_jid`（发起它的会话地址）。
+
+首屏打包：`GET /api/groups?include_sessions=1` 在原有响应之外多返回
+`sessions_by_group[jid]`（按上面的共享排序，每行 `id`、`name`、`status`、`kind`、`created_at`、
+`last_active_at`、`pinned_at`、`source_kind`、`latest_message`）。再带 `sessions_limit=<n>`
+（取值规则同 `limit`）时每个工作区只带前 n 个会话，并返回
+`sessions_page_by_group[jid] = { total, limit, hasMore, nextCursor }`，后续页把 `nextCursor` 交给
+`GET /api/groups/:jid/sessions?cursor=`。不带 `include_sessions` 时响应不变。
 
 约束：
 
@@ -1027,6 +1042,47 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 - 绑定管理 `PUT /api/config/user-im/bindings/:imJid` 用 `target_session_id` 选择会话；
   仅指定 `target_main_jid` 表示话题群的 Workspace 绑定（只接受原生话题群）。
 - 请求必须携带或解析出正确的 `channel_account_id`，不能跨机器人账号绑定。
+
+## 跨工作区收件箱
+
+- `GET /api/inbox/pending-questions`：当前用户能看到的全部会话里还没回答的
+  AskUserQuestion，按提问时间从新到旧：
+
+```json
+{
+  "questions": [
+    {
+      "chatJid": "web:ws#agent:s1",
+      "workspaceJid": "web:ws",
+      "sessionId": "s1",
+      "turnId": "turn-1",
+      "toolUseId": "toolu_…",
+      "questions": [
+        {
+          "question": "选哪个？",
+          "multiSelect": false,
+          "options": [{ "label": "A", "description": "说明或 null" }]
+        }
+      ],
+      "askedAt": "2026-12-12T08:00:00.000Z"
+    }
+  ]
+}
+```
+
+AskUserQuestion 没有单独的作答通道，人发来的下一条消息就是回答，所以每个会话最多列一个问题：最近
+一个提问的回合里最后一次提问，且满足下面全部条件。
+
+- 提问之后没有人发过消息。还在队列里等待的消息也算已回答；被撤回或从队列里取消的不算，问题
+  重新列出。宿主写进会话的输入不是回答：派出任务的回报（`work_item_input`）、自动化的提示词
+  （`automation_prompt`）和 `/sw` 的回显（`user_command`）。
+- 提问之后会话没有重置过（`/clear`、`/fresh`、自动重置）。
+- 提问的那一轮没有在答复完成前被停止。
+- 工作区当前允许在过程里看到提问（与 `turn-traces` 相同）：主动模式的工作区不发送提问的内容，
+  不列出。
+
+问题在提问的那一轮结束、回复入库之后才会列出；每个会话只往回找最近 200 条消息。`toolUseId` 缺失时为
+`null`，`askedAt` 是提问的时间。访客只看到已授权的工作区，Host 工作区的规则同 `turn-traces`。
 
 ## Agent Profiles
 
@@ -1949,3 +2005,52 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 - `docker_pull_complete`
 
 精确联合类型和字段以 `src/web.ts`、`src/types.ts` 与 `shared/stream-event.ts` 为准。
+
+### 断线恢复
+
+客户端在查询串里带 `resume=1`（或带 `afterSeq`）声明支持续传。没有声明的连接（包括本项目的 Web）
+与没有这项功能时完全一样：帧里没有 `seq`，没有 `ws_resume_ack`，不协商压缩，服务端也不为它
+缓冲任何东西。声明了的连接协商 `permessage-deflate`（1 KiB 以下的帧不压缩，两端都不保留上下文）。
+
+用户的第一个续传连接建立时，服务端给该用户开一条帧流：此后每一条发给该用户的广播都带
+单调递增的 `seq`，断线期间也照常编号和保留；同一用户的多个续传连接拿到同一个 `seq`。只有该
+用户真正会收到的帧才占号，客户端把跳号当作缺口处理。连接建立时直接发送的快照、`pong` 和终端帧
+不属于帧流，没有 `seq`。帧流有自己的 `streamId`；该用户没有续传连接超过约 5 分钟后帧流结束，
+下次连接换一条新流、`seq` 从 1 重新计数，服务重启也是如此。
+
+保留的上限：每个用户最近 256 帧、5 分钟、4 MiB，全部用户合计 64 MiB（按字符串在内存里可能占用的
+大小计，每个 UTF-16 单元 2 字节），超出时丢掉最旧的帧；单帧超过 128 KiB 的只占号不保留。
+
+首次连接用 `/ws?resume=1`，重连用
+`/ws?resume=1&afterSeq=<最后处理的 seq>&streamId=<上次 ack 的 streamId>`。每个续传连接建立后都会
+收到恰好一条 `ws_resume_ack`，排在补发的帧之后：
+
+```json
+{
+  "type": "ws_resume_ack",
+  "streamId": "0d4c6c2e-6a51-4f0e-9a0b-7f5d8f2b9c11",
+  "afterSeq": 42,
+  "latestSeq": 45,
+  "replayed": 3,
+  "gap": false
+}
+```
+
+- `streamId`：当前帧流的标识，只做相等比较，客户端保存下来供下次连接带上；`seq` 只在它所属的
+  帧流里有意义，广播帧本身不带 `streamId`。
+- `afterSeq`：客户端带来的位置；没带时等于 `latestSeq`。
+- `latestSeq`：当前帧流里发给该用户的最大 `seq`，还没有帧时为 0。
+- `replayed`：在 ack 之前补发的帧数，这些帧与实时帧格式相同。
+- `gap`：为 `true` 时 `afterSeq` 之后有帧没能补上，客户端应经 REST 重新拉取，然后以
+  `latestSeq` 和 `streamId` 作为位置。服务端不会静默缺帧。
+
+`gap` 的判定：
+
+| 情形                                                            | 补发                         | `gap`   |
+| --------------------------------------------------------------- | ---------------------------- | ------- |
+| 没带 `afterSeq`                                                 | 不补发                       | `false` |
+| `streamId` 没带或与当前不同（服务重启、帧流已结束）             | 不补发                       | `true`  |
+| `afterSeq` 大于 `latestSeq`，或不是非负整数                     | 不补发，或补发仍保留的帧     | `true`  |
+| `afterSeq` 之后有帧因数量、时间、大小上限没有保留               | 补发仍保留的帧               | `true`  |
+| `afterSeq` 之后有帧按当前权限不能再给该用户看（见 ACL 矩阵 §7） | 补发其余的帧                 | `true`  |
+| 其余                                                            | 补发 `afterSeq` 之后的全部帧 | `false` |

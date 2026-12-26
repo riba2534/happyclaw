@@ -113,6 +113,11 @@ export const GUEST_ROUTE_ALLOWLIST: ReadonlyArray<{
     note: 'stored turn trace',
   },
   { method: 'GET', pattern: /^\/api\/follow-ups$/, note: 'visible queue' },
+  {
+    method: 'GET',
+    pattern: /^\/api\/inbox\/pending-questions$/,
+    note: 'pending questions of granted workspaces',
+  },
   { method: 'GET', pattern: /^\/api\/workspaces\/?$/, note: 'workspaces' },
   {
     method: 'GET',

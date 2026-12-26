@@ -13761,3 +13761,46 @@ export function closeDatabase(): void {
     db.close();
   }
 }
+
+/** One message as the search for a session's open question reads it. */
+export interface QuestionHistoryRow {
+  sender: string;
+  timestamp: string;
+  is_from_me: number;
+  turn_id: string | null;
+  source_kind: string | null;
+  finalization_reason: string | null;
+  delivery_status: string | null;
+  delivery_updated_at: string | null;
+  /** 1 for the divider of `/clear`, `/fresh` or an automatic reset. */
+  is_reset: number;
+  /** Steps of an agent message's turn, only when they mention the tool. */
+  steps_json: string | null;
+}
+
+/**
+ * A chat's messages, newest first, at most `limit`. Read row by row: the
+ * caller stops at the message that settles the matter, usually the second or
+ * third, and neither older rows nor their steps are loaded.
+ */
+export function iterateQuestionHistory(
+  chatJid: string,
+  limit: number,
+): IterableIterator<QuestionHistoryRow> {
+  return prepareCached(
+    `SELECT m.sender, m.timestamp, m.is_from_me, m.turn_id, m.source_kind,
+            m.finalization_reason, m.delivery_status, m.delivery_updated_at,
+            (m.sender = '__system__'
+             AND (m.content = 'context_fresh_window'
+                  OR m.content GLOB 'context_reset*')) AS is_reset,
+            (SELECT t.steps_json FROM turn_traces t
+             WHERE m.is_from_me = 1
+               AND t.chat_jid = m.chat_jid AND t.turn_id = m.turn_id
+               AND instr(t.steps_json, 'AskUserQuestion') > 0) AS steps_json
+     FROM message_ingest_sequences seq
+     JOIN messages m ON m.chat_jid = seq.chat_jid AND m.id = seq.message_id
+     WHERE seq.chat_jid = ?
+     ORDER BY seq.sequence DESC
+     LIMIT ?`,
+  ).iterate(chatJid, limit) as IterableIterator<QuestionHistoryRow>;
+}

@@ -84,6 +84,7 @@ token（Runner/查询退出即吊销），并拒绝带 `Forwarded`、`X-Forwarde
 | `/api/usage/*`                                      | Login；普通用户只见本人，管理视图再按角色过滤                                     |
 | `/api/billing/my/*`                                 | Login，仅本人                                                                     |
 | `/api/push/*`                                       | Login，仅本人订阅；访客 403                                                       |
+| `/api/inbox/pending-questions`                      | Login；只列 `canViewGroup` 可见工作区的会话；Host 再加 admin 或访客授权           |
 
 产品级 Agent 删除前必须先迁移其工作区（`migrate-and-delete` 一次性迁移并归档，
 目标也必须是本人的 active Agent）。复制、导入不授予宿主机资源：非 admin 得到的
@@ -409,6 +410,12 @@ Workspace Memory 直写、自动化、Agent Builder、Owner Profile、`work_stop
 
 不能仅依赖 `terminal_start` 的历史授权；终端 owner 映射和连接关闭清理是协议的一部分。
 
+断线续传（`/ws?resume=1`，见 `docs/API.md`「断线恢复」）补发的每一帧都按**当前**的角色、工作区归属和
+访客授权重新判断，规则与实时广播是同一个函数：帧按用户分流保存，记着它显示在哪个工作区、是否只给
+owner。访客授权被撤回、工作区换了主人或 admin 被降级之后，之前的帧不会补发，ack 以 `gap: true` 告知
+有帧没补上；停用的账号和它的访客在升级连接时就被拒绝（401）。访客流里只有访客版本的帧（没有
+token 用量、worktree、前置检查输出和工作项）。
+
 ## 8. IM 响应对象与激活
 
 渠道消息先执行响应对象检查，再执行 @/话题激活：
@@ -563,6 +570,7 @@ Agent MCP 调用没有 Cookie，但必须携带由主进程创建的运行上下
 - 放行清单：Public 登录相关接口（含 `POST /api/auth/login/2fa`、`POST /api/auth/passkey/login[/options]`、`POST /api/auth/pair-codes/redeem`）、`GET /api/auth/me`、`POST /api/auth/logout`、
   `PUT /api/auth/password`、`GET/DELETE /api/auth/sessions[/:id]`；
   `GET /api/groups`、`GET /api/groups/:jid/{messages,agents,sessions}`、消息附件原图、
+  `GET /api/inbox/pending-questions`（只含已授权工作区）、
   `GET /api/groups/:jid/turn-traces/:turnId`、`GET /api/follow-ups`、
   `GET /api/workspaces[/:jid]`；`GET /api/groups/:jid/files` 与
   `files/{download,preview,office-preview,content}/:path`；Workspace Memory 的列表、搜索、条目和版本；
