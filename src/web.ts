@@ -70,6 +70,7 @@ import monitorRoutes, { injectMonitorDeps } from './routes/monitor.js';
 import skillsRoutes from './routes/skills.js';
 import browseRoutes from './routes/browse.js';
 import agentRoutes from './routes/agents.js';
+import inboxRoutes from './routes/inbox.js';
 import mcpServersRoutes from './routes/mcp-servers.js';
 import pluginsRoutes from './routes/plugins.js';
 import workspaceConfigRoutes from './routes/workspace-config.js';
@@ -173,6 +174,7 @@ import {
   createWebSocketHeartbeat,
   startWebSocketHeartbeat,
 } from './ws-heartbeat.js';
+import { WsResumeBuffer, type WsResumeRequest } from './ws-resume-buffer.js';
 import { recordRunContextSnapshot } from './run-context-snapshot.js';
 import {
   appendTraceEvent,
@@ -377,6 +379,7 @@ app.route('/api/mcp-servers', mcpServersRoutes);
 app.route('/api/plugins', pluginsRoutes);
 app.route('/api/agent-profiles', agentProfileRoutes);
 app.route('/api/workspaces', workspaceRoutes);
+app.route('/api/inbox', inboxRoutes);
 app.route('/api/groups', agentRoutes); // Workspace session routes; /agents paths remain compatibility aliases
 app.route('/api/groups', workspaceConfigRoutes); // Workspace config under /api/groups/:jid/workspace-config
 app.route('/api/groups', turnTraceRoutes); // Stored thinking/trace of a finished turn
@@ -1434,6 +1437,15 @@ function setupWebSocket(server: any): WebSocketServer {
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: 8 * 1024 * 1024,
+    // Compress frames >= 1 KiB (long assistant replies, thinking streams, snapshots)
+    // while leaving tiny delta/control frames uncompressed for minimal CPU overhead.
+    perMessageDeflate: {
+      threshold: 1024,
+      zlibDeflateOptions: { level: 1 },
+      concurrencyLimit: 10,
+      clientNoContextTakeover: true,
+      serverNoContextTakeover: true,
+    },
   });
 
   // 心跳：保活反代/NAT 会掐掉的空闲 upgraded 连接，并回收 TCP 半开的死连接。
@@ -1663,6 +1675,30 @@ function setupWebSocket(server: any): WebSocketServer {
             usageLimitWaits,
           } satisfies WsMessageOut),
         );
+      } catch {
+        /* client not ready */
+      }
+    }
+
+    // Resumable stream handshake. Every connection gets exactly one
+    // ws_resume_ack (after any replayed frames) so a client can tell "nothing
+    // new" from "the server lost its buffer": `/ws?afterSeq=N&streamId=S`
+    // replays this user's frames after N when S is still the current stream;
+    // a different stream or a cursor ahead of it is reported as a gap.
+    if (connSession) {
+      const resume = wsResumeBuffer.resume(
+        connSession.user_id,
+        parseWsResumeRequest(request),
+      );
+      for (const frame of resume.frames) {
+        try {
+          ws.send(frame.json);
+        } catch {
+          break;
+        }
+      }
+      try {
+        ws.send(JSON.stringify(resume.ack satisfies WsMessageOut));
       } catch {
         /* client not ready */
       }
@@ -2345,6 +2381,34 @@ export function isWsClientBackedUp(client: {
 /** Drops a client only after it stays over the limit for 10s / 3 checks. */
 const wsBackpressure = createBackpressureTracker();
 
+/** Per-user resumable frame buffer behind `?afterSeq=N&streamId=S`. */
+const wsResumeBuffer = new WsResumeBuffer();
+
+/** Read the resume cursor (`afterSeq`) and stream identity (`streamId`) from `/ws?...`. */
+function parseWsResumeRequest(request: {
+  url?: string;
+  headers?: { host?: string };
+}): WsResumeRequest {
+  let params: URLSearchParams;
+  try {
+    params = new URL(
+      request.url || '/ws',
+      `http://${request.headers?.host || 'localhost'}`,
+    ).searchParams;
+  } catch {
+    return { afterSeq: null, streamId: null };
+  }
+  let afterSeq: number | null = null;
+  const rawSeq = params.get('afterSeq');
+  if (rawSeq && /^\d+$/.test(rawSeq)) {
+    const parsed = Number(rawSeq);
+    if (Number.isSafeInteger(parsed)) afterSeq = parsed;
+  }
+  // Only compared for equality, never stored: any unknown value reads as a
+  // different stream.
+  return { afterSeq, streamId: params.get('streamId') || null };
+}
+
 /**
  * Broadcast to all connected WebSocket clients.
  * If adminOnly is true, only send to clients whose session belongs to an admin user.
@@ -2368,7 +2432,33 @@ function safeBroadcast(
   adminOnly = false,
   allowedUserIds?: Set<string> | null,
 ): void {
-  const data = JSON.stringify(msg);
+  // Stamp a per-user monotonic `seq` into the resume ring buffer for every
+  // user that will receive this frame — also while disconnected, so a mobile
+  // client reconnecting with `?afterSeq=N` recovers it. A seq is only ever
+  // stamped for a user the frame is delivered to: the client treats any skipped
+  // seq as a gap and resyncs. One seq per user, however many sockets it has.
+  const recordObj = msg as unknown as Record<string, unknown>;
+  const perUserData = new Map<string, string>();
+  const stampFor = (userId: string): string => {
+    let json = perUserData.get(userId);
+    if (json === undefined) {
+      json = wsResumeBuffer.record(userId, recordObj).json;
+      perUserData.set(userId, json);
+    }
+    return json;
+  };
+  if (allowedUserIds && allowedUserIds.size > 0) {
+    for (const userId of allowedUserIds) {
+      // Admin-only frames reach admins and the guests granted this workspace
+      // (they are in allowedUserIds); the same rule as the live filter below.
+      if (adminOnly) {
+        const role = getUserById(userId)?.role;
+        if (role !== 'admin' && role !== 'guest') continue;
+      }
+      stampFor(userId);
+    }
+  }
+
   for (const [client, clientInfo] of wsClients) {
     if (client.readyState !== WebSocket.OPEN) {
       wsClients.delete(client);
@@ -2431,8 +2521,10 @@ function safeBroadcast(
       continue;
     }
 
+    const payloadToSend = stampFor(session.user_id);
+
     try {
-      client.send(data);
+      client.send(payloadToSend);
     } catch {
       wsClients.delete(client);
     }
@@ -4015,7 +4107,11 @@ export function startWebServer(webDeps: WebDeps): void {
       // 上做 body 限速/超时。10min 是"支持大文件"与"限制 DoS 占用"的折中默认值。
       serverOptions: {
         requestTimeout: 10 * 60 * 1000,
-        headersTimeout: 60 * 1000,
+        // Keep HTTP/1.1 & reverse-proxy connections alive for 65s (above typical
+        // 60s proxy/mobile idle windows) instead of Node's 5s default, preventing
+        // premature RST/FIN churn on multiplexed/pooled clients.
+        keepAliveTimeout: 65 * 1000,
+        headersTimeout: 66 * 1000,
       },
     },
     (info) => {
