@@ -252,7 +252,8 @@ describe('Agent prompt and capability frontend contract', () => {
     expect(capabilityFormPolicy({ ...value, effort: 'max' })).toEqual({
       reasoning: { effort: 'max' },
       skills: { mode: 'inherit', ids: [], host: { mode: 'inherit', ids: [] } },
-      mcp: { mode: 'custom', ids: ['user:github'] },
+      // No optional marks are sent as [] (clear), stored as absent.
+      mcp: { mode: 'custom', ids: ['user:github'], optional_ids: [] },
       // No sub-agent settings: sent as null (clear), stored as absent.
       subagents: null,
     });

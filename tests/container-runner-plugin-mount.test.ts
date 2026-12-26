@@ -1025,6 +1025,51 @@ describe('buildVolumeMounts — AgentProfile runtime policy', () => {
       'AgentProfile agent-profile-disabled-mcp requires unavailable MCP server(s): github',
     );
   });
+
+  test('custom MCP policy starts without an optional server but not without a required one', () => {
+    const mcpDir = path.join(tmpDataDir, 'mcp-servers', USER);
+    fs.mkdirSync(mcpDir, { recursive: true });
+    const start = (required: { enabled: boolean }) => {
+      fs.writeFileSync(
+        path.join(mcpDir, 'servers.json'),
+        JSON.stringify({
+          servers: {
+            github: { ...required, command: 'github-mcp' },
+            phone: { enabled: false, command: 'phone-mcp' },
+          },
+        }),
+      );
+      buildVolumeMounts(
+        fakeGroup('grp-policy-mcp-optional', USER) as any,
+        false,
+        SESSION,
+        true,
+        undefined,
+        undefined,
+        {
+          id: 'agent-profile-optional-mcp',
+          name: 'MCP Agent',
+          version: 1,
+          identityHash: 'hash',
+          identityPrompt: '',
+          includeClaudePreset: true,
+          runtimePolicy: {
+            skills: { mode: 'inherit' as const, ids: [] },
+            mcp: {
+              mode: 'custom' as const,
+              ids: ['user:github', 'user:phone', 'user:deleted'],
+              optional_ids: ['user:phone', 'user:deleted'],
+            },
+          },
+        } as any,
+      );
+    };
+
+    expect(() => start({ enabled: true })).not.toThrow();
+    expect(() => start({ enabled: false })).toThrow(
+      /requires unavailable MCP server\(s\): user:github$/,
+    );
+  });
 });
 
 describe('prepareHostPlugins — host-mode pre-spawn materialize', () => {

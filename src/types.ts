@@ -454,6 +454,11 @@ export interface AgentProfileRuntimePolicy {
   mcp: {
     mode: 'inherit' | 'custom' | 'disabled';
     ids: string[];
+    /**
+     * The members of `ids` a run may start without: skipped with a warning
+     * while disabled or deleted. Omitted when every one is required.
+     */
+    optional_ids?: string[];
   };
   /** Sub-agents (Agent tool). Absent when none of it is set. */
   subagents?: AgentSubagentPolicy;

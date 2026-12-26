@@ -1665,6 +1665,15 @@ Returns null if the current chat is a DM (DMs do not belong to a server). Only w
     const skillsPolicySchema = capabilityPolicySchema.extend({
       host: capabilityPolicySchema.optional(),
     });
+    const mcpPolicySchema = capabilityPolicySchema.extend({
+      optional_ids: z
+        .array(z.string())
+        .max(100)
+        .optional()
+        .describe(
+          'The members of ids the Agent may run without: skipped while disabled or deleted, instead of failing the run.',
+        ),
+    });
     const requiredPromptSection = (description: string) =>
       z
         .string()
@@ -1726,7 +1735,7 @@ Returns null if the current chat is a DM (DMs do not belong to a server). Only w
             })
             .optional(),
           skills: skillsPolicySchema.optional(),
-          mcp: capabilityPolicySchema.optional(),
+          mcp: mcpPolicySchema.optional(),
         })
         .optional(),
     });

@@ -521,7 +521,14 @@ export async function publishAgentBuilderDraft(
                 promptMode: definition.prompt_mode,
                 avatarEmoji: definition.avatar_emoji,
                 avatarColor: definition.avatar_color,
-                runtimePolicy: definition.runtime_policy,
+                runtimePolicy: {
+                  ...definition.runtime_policy,
+                  mcp: {
+                    // A definition is complete: no marks means none are kept.
+                    optional_ids: [],
+                    ...definition.runtime_policy.mcp,
+                  },
+                },
               });
               if (!updated) throw new Error('Target Agent disappeared');
               return updated;

@@ -521,6 +521,41 @@ describe('AgentProfile DB model', () => {
     });
   });
 
+  test('optional MCP marks stay a subset of the selection and clear explicitly', () => {
+    const userId = 'agent-profile-user-optional-mcp';
+    seedUser(userId);
+    const profile = createAgentProfile({
+      ownerUserId: userId,
+      name: 'Optional MCP Agent',
+      runtimePolicy: {
+        mcp: {
+          mode: 'custom',
+          ids: ['user:github', 'phone'],
+          optional_ids: ['user:phone', 'user:not-selected'],
+        },
+      },
+    });
+    expect(profile.runtime_policy.mcp).toEqual({
+      mode: 'custom',
+      ids: ['user:github', 'phone'],
+      optional_ids: ['phone'],
+    });
+
+    const patch = (mcp: { ids?: string[]; optional_ids?: string[] }) =>
+      updateAgentProfile(profile.id, userId, { runtimePolicy: { mcp } })!
+        .runtime_policy.mcp;
+    // A client that does not know the field keeps the marks still selected.
+    expect(patch({ ids: ['user:phone', 'user:linear'] })).toEqual({
+      mode: 'custom',
+      ids: ['user:phone', 'user:linear'],
+      optional_ids: ['user:phone'],
+    });
+    expect(patch({ optional_ids: [] })).toEqual({
+      mode: 'custom',
+      ids: ['user:phone', 'user:linear'],
+    });
+  });
+
   test('preserves legacy missing host Skill policy and deep-merges explicit host selection', () => {
     const legacy = normalizeAgentProfileRuntimePolicy({
       context: { source: 'host_claude' },

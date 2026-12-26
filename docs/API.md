@@ -940,7 +940,11 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 唯一性在数据库层的创建与改名里检查，Agent Builder 准备和发布草稿同样受约束。
 
 `runtime_policy.mcp.ids` 的引用可带 `system:`/`user:` 前缀，前缀不计入 id 的 128 字符
-上限。
+上限。`mcp.optional_ids`（可选）标出 `ids` 里可以缺少的服务器，不在 `ids` 里的标记会被
+丢弃，没有标记时响应不带这个字段。`custom` 模式下，必选服务器被停用或删除时运行以
+`agent_profile_unavailable` 失败；可选的会被跳过并记告警，保存和导入时不算无效引用，也不
+阻止停用或删除该服务器（只被必选引用时返回 409）。这里只看是否配置并启用，不探测能否连上。
+PATCH 省略 `optional_ids` 时保留仍在 `ids` 里的标记，传 `[]` 清除。
 
 每个 profile 的 `runtime_policy.skills.host` 都是显式值（schema v84 起），宿主机
 Skills 不再随有效上下文来源隐式继承。

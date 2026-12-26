@@ -7,6 +7,7 @@ import path from 'path';
 import { randomUUID } from 'node:crypto';
 
 import { DATA_DIR } from './config.js';
+import type { AgentProfileRuntimePolicy } from './types.js';
 
 export type McpMemberAccess = 'admin_only' | 'shared';
 
@@ -455,23 +456,54 @@ export function parseManagedMcpReference(reference: string): {
   return { scope: 'user', id: reference };
 }
 
+/** `system:<id>` or `user:<id>`, so a legacy bare id equals its scoped form. */
+export function canonicalMcpReference(reference: string): string {
+  const { scope, id } = parseManagedMcpReference(reference);
+  return `${scope}:${id}`;
+}
+
+export function isOptionalMcpReference(
+  policy: Pick<AgentProfileRuntimePolicy['mcp'], 'optional_ids'>,
+  reference: string,
+): boolean {
+  const canonical = canonicalMcpReference(reference);
+  return (policy.optional_ids ?? []).some(
+    (optional) => canonicalMcpReference(optional) === canonical,
+  );
+}
+
 export function resolveManagedMcpPolicy(
   layers: ManagedMcpLayers,
-  policy: { mode: 'inherit' | 'custom' | 'disabled'; ids: string[] },
-): { servers: Record<string, Record<string, unknown>>; missing: string[] } {
-  if (policy.mode === 'disabled') return { servers: {}, missing: [] };
+  policy: AgentProfileRuntimePolicy['mcp'],
+): {
+  servers: Record<string, Record<string, unknown>>;
+  /** Required references that do not resolve; a run must not start. */
+  missing: string[];
+  /** Optional references that do not resolve; a run goes on without them. */
+  skipped: string[];
+} {
+  if (policy.mode === 'disabled') {
+    return { servers: {}, missing: [], skipped: [] };
+  }
   if (policy.mode === 'inherit') {
-    return { servers: { ...layers.system, ...layers.user }, missing: [] };
+    return {
+      servers: { ...layers.system, ...layers.user },
+      missing: [],
+      skipped: [],
+    };
   }
 
   const selectedSystem: Record<string, Record<string, unknown>> = {};
   const selectedUser: Record<string, Record<string, unknown>> = {};
   const missing: string[] = [];
+  const skipped: string[] = [];
   for (const reference of policy.ids) {
     const { scope, id } = parseManagedMcpReference(reference);
     const source = layers[scope];
     if (!id || !Object.prototype.hasOwnProperty.call(source, id)) {
-      missing.push(reference);
+      (isOptionalMcpReference(policy, reference) ? skipped : missing).push(
+        reference,
+      );
       continue;
     }
     if (scope === 'system') selectedSystem[id] = source[id];
@@ -481,5 +513,6 @@ export function resolveManagedMcpPolicy(
     // User scope wins deterministic runtime name collisions, matching inherit.
     servers: { ...selectedSystem, ...selectedUser },
     missing,
+    skipped,
   };
 }
