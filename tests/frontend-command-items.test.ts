@@ -170,6 +170,12 @@ describe('command palette items', () => {
             ...session('cut', ''),
             latest_message: latest('<process>隐藏过程'),
           },
+          {
+            ...session('folded', ''),
+            latest_message: latest(
+              '<details>\n<summary>💭 Reasoning</summary>\n\n隐藏思考\n\n</details>\n\n结论在此',
+            ),
+          },
         ],
       },
     });
@@ -185,6 +191,7 @@ describe('command palette items', () => {
     expect(first('a'.repeat(10000))?.excerpt?.length).toBeLessThan(100);
     expect(first('a'.repeat(10000) + 'b')).toBeUndefined();
     expect(first('隐藏')).toBeUndefined();
+    expect(first('结论在此')?.excerpt).toBe('结论在此');
     expect(first('opaque-123')).toBeUndefined();
   });
 

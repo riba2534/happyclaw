@@ -20,7 +20,10 @@ import type { ColorScheme, Theme } from '../hooks/useTheme';
 import { SHORTCUTS } from './shortcuts';
 import { compareSessionsForList } from './session-order';
 import { messagePreview, sessionDisplayName } from './session-presentation';
-import { isHeldBackgroundAcknowledgement } from './message-presentation';
+import {
+  isHeldBackgroundAcknowledgement,
+  stripFoldedReasoning,
+} from './message-presentation';
 import { resolveSystemMessage } from './system-message-registry';
 import { getAgentProfileDisplayName } from '../utils/agent-product';
 import { compareWorkspaces, type GroupEntry } from '../utils/group-utils';
@@ -122,13 +125,12 @@ function sessionPreview(agent: AgentInfo): string {
   ) {
     return '';
   }
-  return text
-    .replace(
+  return stripFoldedReasoning(
+    text.replace(
       /<(internal|process|thinking|system-reminder)>.*?(?:<\/\1>|$)/gi,
       ' ',
-    )
-    .replace(/<details>\s*<summary>💭.*?(?:<\/details>|$)/gi, ' ')
-    .trim();
+    ),
+  ).trim();
 }
 
 function excerptAt(text: string, index: number): string {

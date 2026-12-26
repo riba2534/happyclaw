@@ -10422,7 +10422,7 @@ export function getLatestMessagePreviewPerChat(
          AND COALESCE(x.sender, '') NOT IN ('__system__', '__billing__')
          AND COALESCE(x.source_kind, '') NOT IN (
            'work_item_input', 'automation_prompt', 'input_rejection_warning',
-           'provider_fallback_notice', 'scheduled_task_prompt', 'scheduled_task_result'
+           'provider_fallback_notice', 'scheduled_task_prompt'
          )
          AND (x.is_from_me = 1 OR COALESCE(x.delivery_status, '') NOT IN (
            'queued', 'promoting', 'cancelled', 'subsumed'

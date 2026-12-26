@@ -166,7 +166,6 @@ describe('getLatestMessagePreviewPerChat', () => {
           'input_rejection_warning',
           'provider_fallback_notice',
           'scheduled_task_prompt',
-          'scheduled_task_result',
         ] as const
       ).map((sourceKind) => ({ sender: 'u', meta: { sourceKind } })),
       { sender: '__billing__', meta: {} },
@@ -203,6 +202,28 @@ describe('getLatestMessagePreviewPerChat', () => {
     for (const jid of jids) {
       expect(preview.get(jid)?.content).toBe('visible');
     }
+  });
+
+  test('previews the result of a retired scheduled task, as the transcript shows it', () => {
+    const jid = 'web:preview-task-result';
+    db.ensureChatExists(jid);
+    const add = (id: string, sourceKind: any, fromMe: boolean) =>
+      db.storeMessageDirect(
+        id,
+        jid,
+        'u',
+        'U',
+        id,
+        `2026-01-0${id === 'prompt' ? 1 : 2}`,
+        fromMe,
+        { meta: { sourceKind } },
+      );
+    add('prompt', 'scheduled_task_prompt', false);
+    expect(db.getLatestMessagePreviewPerChat([jid]).has(jid)).toBe(false);
+    add('result', 'scheduled_task_result', true);
+    expect(db.getLatestMessagePreviewPerChat([jid]).get(jid)?.content).toBe(
+      'result',
+    );
   });
 });
 

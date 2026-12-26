@@ -45,12 +45,12 @@ export function isMessageVisibleInTimeline(
   );
 }
 
-// Notices and retired scheduled tasks can also occur in older transcripts.
+// Notices and the prompts of retired scheduled tasks can also occur in older
+// transcripts. A task's result reads as an ordinary reply there, so it counts.
 const NON_CHAT_SOURCES = new Set([
   'input_rejection_warning',
   'provider_fallback_notice',
   'scheduled_task_prompt',
-  'scheduled_task_result',
 ]);
 
 /** Chat search and session previews, matching getLatestMessagePreviewPerChat. */

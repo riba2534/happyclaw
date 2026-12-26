@@ -44,6 +44,18 @@ export function getPresentedMessageContent(
 }
 
 /**
+ * Older interrupted replies carry their reasoning in a folded 💭 block. A
+ * search hit or a preview must not quote what the transcript folds away. A
+ * block cut before its end folds the rest of the text.
+ */
+export function stripFoldedReasoning(content: string): string {
+  return content.replace(
+    /<details>\s*<summary>💭[\s\S]*?(?:<\/details>|$)/gi,
+    ' ',
+  );
+}
+
+/**
  * A short, neutral note for a reply that ended before it finished, so a
  * stopped or cut-off answer doesn't read as complete. Null for finished
  * replies and user messages.

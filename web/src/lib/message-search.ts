@@ -1,5 +1,8 @@
 import type { Message } from '../stores/chat';
-import { getPresentedMessageContent } from './message-presentation';
+import {
+  getPresentedMessageContent,
+  stripFoldedReasoning,
+} from './message-presentation';
 import {
   getMessageDisplayTimestamp,
   isSearchableMessage,
@@ -28,8 +31,12 @@ export function indexMessages(messages: readonly Message[]): SearchEntry[] {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (!isSearchableMessage(message)) continue;
+    const content = getPresentedMessageContent(message);
+    // Only replies render HTML; a question shows such a block as typed.
     const text =
-      singleLine(getPresentedMessageContent(message)) ||
+      singleLine(
+        message.is_from_me ? stripFoldedReasoning(content) : content,
+      ) ||
       (message.attachments && message.attachments !== '[]' ? '[附件]' : '');
     if (!text) continue;
     entries.push({

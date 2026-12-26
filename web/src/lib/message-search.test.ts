@@ -51,6 +51,52 @@ describe('searching the visible transcript', () => {
     expect(entries).toEqual([]);
   });
 
+  test('finds the result of a retired scheduled task, not its prompt', () => {
+    const entries = indexMessages([
+      message('prompt', {
+        source_kind: 'scheduled_task_prompt' as Message['source_kind'],
+      }),
+      message('result', {
+        is_from_me: true,
+        source_kind: 'scheduled_task_result' as Message['source_kind'],
+      }),
+    ]);
+    expect(entries.map((entry) => entry.id)).toEqual(['result']);
+  });
+
+  test('never quotes the folded reasoning of an older interrupted reply', () => {
+    const folded = (summary: string, end = '\n\n</details>') =>
+      `<details>\n<summary>${summary}</summary>\n\n先查\n账本${end}`;
+    const interrupted = {
+      is_from_me: true,
+      source_kind: 'interrupt_partial',
+      finalization_reason: 'interrupted',
+    } as const;
+    const entries = indexMessages([
+      message('partial', {
+        ...interrupted,
+        content: folded('💭 Reasoning (已中断)') + '\n\n结论在此',
+      }),
+      message('only', { ...interrupted, content: folded('💭 Reasoning') }),
+      message('cut', {
+        ...interrupted,
+        content: '开头\n\n' + folded('💭 Reasoning', ''),
+      }),
+      message('other', { is_from_me: true, content: folded('附录') }),
+      // Shown as typed, so it can be found.
+      message('question', { content: folded('💭 Reasoning') }),
+    ]);
+    expect(searchMessages(entries, '账本').map((hit) => hit.id)).toEqual([
+      'question',
+      'other',
+    ]);
+    expect(entries.find((entry) => entry.id === 'partial')?.text).toBe(
+      '结论在此',
+    );
+    expect(entries.find((entry) => entry.id === 'cut')?.text).toBe('开头');
+    expect(entries.some((entry) => entry.id === 'only')).toBe(false);
+  });
+
   test('lists image-only questions without searching or copying attachment data', () => {
     const attachments = JSON.stringify([{ type: 'image', data: 'private' }]);
     const entries = indexMessages([
