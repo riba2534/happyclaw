@@ -126,6 +126,12 @@ function getUserWorkspaceRuntimeTargets(userId: string) {
     .map(([jid, group]) => ({ folder: group.folder, primaryJid: jid }));
 }
 
+/**
+ * Commit an account change that ends what the user's runtimes may reach, with
+ * every one of them stopped around it: an administrator losing Host rights,
+ * or a member being disabled or deleted, whose containers would otherwise
+ * keep their mounts until they exit.
+ */
 async function commitHostPrivilegeRevocation<T>(
   userId: string,
   reason: string,
@@ -144,21 +150,22 @@ async function commitHostPrivilegeRevocation<T>(
     await terminateScriptsForOwner(userId);
     let value: T;
     if (deps && targets.length > 0) {
-      value = (
-        await quiesceWorkspaceRunnersAroundCommit(
-          deps,
-          targets,
-          {
-            reason,
-            onPostCommitFailure: (runtimeJids) =>
-              deps.queue.blockGroupsForRuntimeSafety(
-                runtimeJids,
-                `${reason}: post-commit runtime cleanup failed`,
-              ),
-          },
-          commit,
-        )
-      ).value;
+      const result = await quiesceWorkspaceRunnersAroundCommit(
+        deps,
+        targets,
+        {
+          reason,
+          onPostCommitFailure: (runtimeJids) =>
+            deps.queue.blockGroupsForRuntimeSafety(
+              runtimeJids,
+              `${reason}: post-commit runtime cleanup failed`,
+            ),
+        },
+        commit,
+      );
+      value = result.value;
+      // Everything is stopped: a gate an earlier failed attempt left can go.
+      deps.queue.unblockGroupsForRuntimeSafety(result.runtimeJids);
     } else {
       value = commit();
     }
@@ -813,6 +820,11 @@ adminRoutes.patch(
         let updateAlreadyCommitted = false;
         const revokesHostPrivilege =
           targetIsActiveAdmin && !targetRemainsActiveAdmin;
+        // Also when already inactive, so retrying after a 503 stops the rest.
+        const deactivatesMember =
+          target.role === 'member' &&
+          validation.data.status !== undefined &&
+          nextStatus !== 'active';
         const userRuntimeFolders = new Set(
           getUserWorkspaceRuntimeTargets(id).map((item) => item.folder),
         );
@@ -860,11 +872,13 @@ adminRoutes.patch(
               503,
             );
           }
-        } else if (revokesHostPrivilege) {
+        } else if (revokesHostPrivilege || deactivatesMember) {
           try {
             await commitHostPrivilegeRevocation(
               id,
-              `Administrator ${id} lost active host privileges`,
+              deactivatesMember
+                ? `Member ${id} was disabled or deleted`
+                : `Administrator ${id} lost active host privileges`,
               () => updateUserFields(id, updates),
             );
             updateAlreadyCommitted = true;
@@ -872,7 +886,7 @@ adminRoutes.patch(
             if (!(err instanceof WorkspaceRuntimeQuiesceError)) throw err;
             logger.error(
               { err, userId: id, persisted: err.persisted },
-              'Failed to revoke active administrator host privileges',
+              'Failed to stop the runtimes of a revoked account',
             );
             if (err.persisted) runPostCommitActions();
             // No cookie goes out: end the session it would have been.
@@ -880,7 +894,7 @@ adminRoutes.patch(
             return c.json(
               {
                 error: err.persisted
-                  ? 'Account changed, but one or more host runtimes could not be stopped'
+                  ? 'Account changed, but one or more runtimes could not be stopped'
                   : 'Could not stop active runtimes; account was not changed',
                 persisted: err.persisted,
                 retryable: true,
@@ -944,10 +958,13 @@ adminRoutes.delete(
       return c.json({ error: 'Cannot delete the last active admin' }, 400);
     }
     try {
-      if (target.role === 'admin' && target.status === 'active') {
+      if (
+        target.role === 'member' ||
+        (target.role === 'admin' && target.status === 'active')
+      ) {
         await commitHostPrivilegeRevocation(
           id,
-          `Administrator ${id} was deleted`,
+          `${target.role === 'admin' ? 'Administrator' : 'Member'} ${id} was deleted`,
           () => deleteUser(id),
         );
       } else if (target.role === 'guest') {

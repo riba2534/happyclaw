@@ -557,22 +557,58 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
 时该入口 fail-closed。
 
 普通成员的工作区默认不能挂宿主机目录。allowlist 的根目录列出成员的用户 ID
-（`allowedUserIds`）后，该成员拥有的容器工作区可以挂这个根下的目录：每次启动时，
-每个挂载都要落在列了该成员的根下（取匹配到的最具体的根），成员停用后立即失效；
-存储源仍只限管理员。这个字段只放宽运行时校验，上面的创建接口仍只接受管理员，
-成员工作区的挂载由管理员写进该工作区的 `container_config`。
+（`allowedUserIds`）后，该成员拥有的容器工作区可以挂这个根：
 
 ```json
 {
   "allowedRoots": [
     {
-      "path": "/Volumes/nas/members/alice",
+      "path": "/srv/nas/members/alice",
       "allowReadWrite": true,
       "allowedUserIds": ["<alice 的用户 ID>"]
     }
-  ]
+  ],
+  "blockedPatterns": [],
+  "nonMainReadOnly": false
 }
 ```
+
+成员工作区比管理员工作区多这些限制，任何一项不满足，整次启动失败：
+
+- 只能挂根本身，不能挂根下的子目录。成员能在一个容器里把子目录换成符号链接，另一个容器
+  启动时 Docker 就会挂到链接指向的任意目录；要分开授权就给每个目录单独写一个根。
+- 根必须按真实路径填写：`path` 自身或上级是符号链接时，成员挂不上（管理员不受影响）。
+- 根的上级目录对成员不可写，这一条由管理员保证：成员经 SMB、SSH 等途径能改上级目录时，
+  可以在校验之后把根换掉。服务只能检查 allowlist 里的部分：根的上级是另一个可读写、且
+  列了成员的根时拒绝。
+- 挂载路径下还有别的根时，每个都要列出该成员；读写挂载还要求它们都是
+  `allowReadWrite: true`。同一目录写了多个条目时同样按最严的算。
+- `nonMainReadOnly: true` 时只能只读挂载，成员的 Home 也一样：只有所有者是管理员的
+  Home 才算主工作区。
+- 不能用存储源。
+
+成员工作区的挂载由管理员设置，成员自己不能设置。管理员用
+`PATCH /api/groups/:jid` 整体替换某个容器工作区的额外挂载，自己的和别人的工作区都可以，
+空数组表示清空：
+
+```bash
+curl -X PATCH "$BASE/api/groups/web%3A<工作区 id>" \
+  -H 'Content-Type: application/json' -b "$ADMIN_COOKIE" \
+  -d '{"additional_mounts":[{"host_path":"/srv/nas/members/alice","container_path":"nas","readonly":false}]}'
+```
+
+- 字段格式与创建时相同，并且必须是请求里唯一的字段。工作区 JID 是成员自己
+  `GET /api/groups` 返回的键，用户 ID 见 `GET /api/admin/users`。
+- 按工作区所有者的规则校验，不按发请求的管理员。写入前后各停一次该工作区的全部 Runner，
+  排队的消息保留，会话上下文不变。
+- 成员提交这个字段返回 403（`HOST_MOUNT_ADMIN_REQUIRED`），别人的工作区返回 404；host
+  模式或非 `web:` 工作区返回 400（`HOST_MOUNT_CONTAINER_ONLY`）；校验不通过返回 400
+  （`INVALID_ADDITIONAL_MOUNTS`）或 409（`HOST_MOUNT_TARGET_CONFLICT`）；Runner 停不下来
+  返回 503，`persisted` 表示是否已写入，可以重试同一请求。
+
+授权在每次容器启动时按当前的 allowlist 和所有者重新校验。停用或删除成员、管理员降为成员
+会停掉其全部运行中的容器，之后的启动按新身份判定。只改 allowlist 不会停掉运行中的容器，
+要立即收回，就再用上面的接口清空该工作区的挂载。
 
 位于宿主机 NFS 挂载之下的目录默认仍按普通绑定挂进容器。allowlist 的根目录设置
 `nfsDirectMount: true` 后，该根下位于 NFS 上的目录改由 Docker 直接挂同一个导出
