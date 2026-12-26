@@ -1974,7 +1974,7 @@ export class GroupQueue {
   }
 
   /** A task serving conversation input runs or waits on the lane of `jid`. */
-  private laneHasInputTask(jid: string): boolean {
+  laneHasInputTask(jid: string): boolean {
     const key = this.getSerializationKey(jid);
     for (const [otherJid, other] of this.groups) {
       if (this.getSerializationKey(otherJid) !== key) continue;

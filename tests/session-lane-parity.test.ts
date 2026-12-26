@@ -585,23 +585,25 @@ describe('a migrated main session elsewhere in the runtime', () => {
       listActiveConversationAgents: () =>
         db.listActiveConversationAgents().filter((a) => a.id === recovered),
       updateAgentStatus: db.updateAgentStatus,
-      broadcastAgentStatus: vi.fn(),
+      recoverStartupTypedIpcDeliveries: vi.fn(),
       lastCommittedCursor: {},
       lastAgentTimestamp: {},
       clearPersistedIpcDeliveriesForChats: vi.fn(),
       rewindNextPullCursorToCommitted: vi.fn(),
       EMPTY_CURSOR: { timestamp: '', id: '' },
       getMessagesSince: db.getMessagesSince,
+      getMessagesSinceBounded: db.getMessagesSinceBounded,
       storeMessageDirect: db.storeMessageDirect,
       broadcastNewMessage: vi.fn(),
       ASSISTANT_NAME: 'HappyClaw',
-      queue: { enqueueTask: vi.fn() },
+      queue: { enqueueTask: vi.fn(), laneHasInputTask: () => false },
       processAgentConversation: vi.fn(),
     };
     const harness = createRuntimeSourceHarness(globals);
     harness.install('isCursorAfter');
+    harness.install('resetInterruptedSessions');
     harness.install('recoverConversationAgents');
-    globals.recoverConversationAgents();
+    globals.recoverConversationAgents(globals.resetInterruptedSessions());
     expect(db.getAgent(recovered)?.status).toBe('idle');
     expect(globals.queue.enqueueTask).toHaveBeenCalledWith(
       lane,
