@@ -110,15 +110,32 @@ export interface AutomationRuntimeDeps {
    * Where a run's replies and notices go, resolved at fire time so a later
    * unbind, rebind or target change can never send into a stale chat:
    * `preferredRouteJid` (the creating turn's source, e.g. a Feishu topic)
-   * when it still routes to `sessionJid` (bound) or to a session of the
-   * automation's workspace (fresh/persistent notices); otherwise the
-   * session's only IM binding; otherwise null (Web only).
+   * when it still routes to `sessionJid`, or, for a null `sessionJid`, to any
+   * session of the automation's workspace; otherwise the session's only IM
+   * binding; otherwise null (Web only).
+   *
+   * Replies are only ever resolved by the run's own session. A notice of a
+   * run whose session has no chat is looked up again with a null session, for
+   * bound runs too. The chat may by then belong to another session of the
+   * workspace, so what a bound run found or how it failed goes to a private
+   * chat only (`isPrivateRoute`); a group is told that it ended.
    */
   resolveDeliveryRoute(req: {
     automation: Automation;
     sessionJid: string | null;
     preferredRouteJid: string | null;
   }): string | null;
+  /** The route is a one-to-one chat; a chat of unknown kind is not. */
+  isPrivateRoute(routeJid: string): boolean;
+  /**
+   * The usage-limit wait the run's input is parked in, or null. `toldRouteJid`
+   * is the IM route the wait was already announced on, if any.
+   */
+  usageLimitWaitOf(req: { sessionJid: string; inputMessageId: string }): {
+    resetAt: string;
+    resumeAt: string;
+    toldRouteJid: string | null;
+  } | null;
   /** True if the session JID resolves to a live Main or Runtime Session. */
   sessionExists(sessionJid: string): boolean;
   /**
@@ -150,8 +167,8 @@ export interface AutomationRuntimeDeps {
     inputMessageId: string;
   }): Promise<void>;
   /**
-   * Send a framework notice (result summary, failure, recovery) to an IM
-   * route. Notices are never written into a session.
+   * Send a framework notice (result summary, failure, recovery, usage-limit
+   * wait) to an IM route. Notices are never written into a session.
    */
   sendAutomationNotice(req: {
     automation: Automation;

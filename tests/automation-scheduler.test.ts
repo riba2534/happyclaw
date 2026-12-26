@@ -1354,9 +1354,13 @@ describe('results that have no chat of their own', () => {
    * lookup for another session finds nothing and a workspace lookup (null)
    * finds the chat.
    */
-  function world(chatSession: string) {
+  function world(
+    chatSession: string,
+    overrides: Parameters<typeof harness.createFakeRuntime>[0] = {},
+  ) {
     const calls: Array<string | null> = [];
     const fixture = setup('2026-10-30T00:00:00Z', {
+      ...overrides,
       resolveDeliveryRoute: ({ sessionJid, preferredRouteJid }) => {
         calls.push(sessionJid);
         return sessionJid === null || sessionJid === chatSession
@@ -1446,6 +1450,45 @@ describe('results that have no chat of their own', () => {
     ]);
   });
 
+  test('a group reached over the stored route learns that a bound run ended, not what it found', async () => {
+    const w = world(`${WS}#agent:other`, { isPrivateRoute: () => false });
+    const a = boundAgent(w.service);
+    await w.settle(a.id, { status: 'success', resultText: '今日十条要闻' });
+    await w.settle(a.id, { status: 'failed', error: 'token sk-123 rejected' });
+    await w.settle(a.id, { status: 'success', resultText: '又十条' });
+    expect(w.texts()).toEqual([
+      '自动化「news」已完成，结果见会话',
+      '自动化「news」运行失败，原因见运行记录',
+      '自动化「news」已恢复正常',
+      '自动化「news」已完成，结果见会话',
+    ]);
+
+    const script = boundScript(w.service, 'sync', 'echo "曲库有更新"');
+    const nothing = boundScript(w.service, 'backup', 'true');
+    await w.fire(script.id);
+    await w.fire(nothing.id);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.texts().slice(4)).toEqual(['自动化「sync」已完成，结果见会话']);
+  });
+
+  test("a group that is the run session's own chat, or a run not bound to a session, is told in full", async () => {
+    const own = world(BOUND, { isPrivateRoute: () => false });
+    const a = boundAgent(own.service);
+    await own.settle(a.id, { status: 'failed', error: 'boom' });
+    expect(own.texts()).toEqual(['自动化「news」运行失败：boom']);
+
+    const elsewhere = world(BOUND, { isPrivateRoute: () => false });
+    const fresh = elsewhere.service.create(owner, {
+      workspaceJid: WS,
+      ...harness.draft({ name: 'digest', schedule: { kind: 'manual' } }),
+    });
+    await elsewhere.settle(fresh.id, {
+      status: 'success',
+      resultText: '今日十条要闻',
+    });
+    expect(elsewhere.texts()).toEqual(['自动化「digest」已完成：今日十条要闻']);
+  });
+
   test('a bound run whose session has the chat answered there and is not announced', async () => {
     const w = world(BOUND);
     const a = boundAgent(w.service);
@@ -1514,6 +1557,38 @@ describe('results that have no chat of their own', () => {
     }
   });
 
+  test('in quiet mode what a script prints is a finding; printing nothing stays quiet', async () => {
+    const w = world(`${WS}#agent:other`);
+    const quietScript = (name: string, scriptCommand: string) =>
+      w.service.create(owner, {
+        workspaceJid: WS,
+        ...harness.draft({
+          name,
+          prompt: null,
+          execution: 'script',
+          scriptCommand,
+          silentWhenIdle: true,
+          sessionMode: 'bound',
+          schedule: { kind: 'manual' },
+        }),
+        targetSessionJid: BOUND,
+      });
+    const printed = quietScript('sync', 'echo "曲库有更新"');
+    const nothing = quietScript('backup', 'true');
+    await w.fire(printed.id);
+    await w.fire(nothing.id);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.texts()).toEqual(['自动化「sync」已完成：曲库有更新']);
+    expect(store.listAutomationRuns(printed.id, 1)[0]).toMatchObject({
+      silenced: false,
+      readAt: null,
+    });
+    expect(store.listAutomationRuns(nothing.id, 1)[0]).toMatchObject({
+      silenced: true,
+      readAt: expect.any(String),
+    });
+  });
+
   test('a failing script is told once per streak and its recovery once, even when it prints nothing', async () => {
     const w = world(`${WS}#agent:other`);
     const flag = path.join(root, `backup-ok-${Date.now()}`);
@@ -1535,5 +1610,200 @@ describe('results that have no chat of their own', () => {
       '自动化「backup」运行失败：脚本退出码 3',
       '自动化「backup」已恢复正常',
     ]);
+  });
+});
+
+describe('a run waiting for a usage limit to reset', () => {
+  const CHAT = 'telegram:1';
+  const START = '2026-10-30T00:00:00.000Z'; // 08:00 in Shanghai
+  const owner: AutomationActor = {
+    kind: 'owner_turn',
+    userId: OWNER,
+    isAdmin: true,
+    workspaceJid: WS,
+    sessionJid: BOUND,
+    sourceRouteJid: CHAT,
+  };
+  type Wait = NonNullable<
+    ReturnType<ReturnType<typeof setup>['runtime']['deps']['usageLimitWaitOf']>
+  >;
+
+  /** `state.wait` is the wait every live run is parked in, if any. */
+  function world() {
+    const state: { wait: Wait | null } = { wait: null };
+    const overrides = { usageLimitWaitOf: () => state.wait };
+    const fixture = setup(START, overrides);
+    const waitUntil = (
+      resetAt: string,
+      toldRouteJid: string | null = null,
+    ): void => {
+      state.wait = {
+        resetAt,
+        resumeAt: new Date(Date.parse(resetAt) + 60_000).toISOString(),
+        toldRouteJid,
+      };
+    };
+    const texts = () => fixture.runtime.notices.map((n) => n.text);
+    return { ...fixture, overrides, state, waitUntil, texts };
+  }
+
+  function create(
+    service: ReturnType<typeof setup>['service'],
+    extra: Record<string, unknown> = {},
+  ) {
+    return service.create(owner, {
+      workspaceJid: WS,
+      ...harness.draft({ name: 'news', ...extra }),
+      ...(extra.sessionMode === 'bound' ? { targetSessionJid: BOUND } : {}),
+    });
+  }
+
+  const REMINDER =
+    '自动化「news」在等模型服务的用量上限重置，预计 14:01 自动继续，不用重新运行';
+
+  test.each([
+    ['cron', { kind: 'cron', cronExpr: '0 9 * * *' }],
+    ['interval', { kind: 'interval', intervalMs: 3_600_000 }],
+    ['once', { kind: 'once', runAt: '2026-10-30T01:00:00.000Z' }],
+  ])(
+    'a long wait is told once and the run stays queued: %s',
+    async (_kind, schedule) => {
+      const w = world();
+      const a = create(w.service, { schedule });
+      w.clock.set('2026-10-30T01:00:00.000Z');
+      w.engine.tick();
+      await w.engine.idle();
+      expect(w.texts()).toEqual([]);
+
+      w.waitUntil('2026-10-30T06:00:00.000Z');
+      w.engine.tick();
+      w.clock.advance(60_000);
+      w.engine.tick();
+      expect(w.runtime.notices).toEqual([{ routeJid: CHAT, text: REMINDER }]);
+      const run = store.getLiveAutomationRun(a.id)!;
+      expect(run).toMatchObject({ status: 'queued', error: null });
+
+      // The wait ends and the run finishes the way it always did.
+      w.state.wait = null;
+      w.service.runSink.onRunInputSettled(run.id, {
+        status: 'success',
+        resultText: '今日十条要闻',
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(w.texts().slice(1)).toEqual([
+        '自动化「news」已完成：今日十条要闻',
+      ]);
+    },
+  );
+
+  test('a short wait is told only once it costs the automation a fire', async () => {
+    const w = world();
+    const a = create(w.service, {
+      schedule: { kind: 'cron', cronExpr: '*/30 * * * *' },
+    });
+    w.clock.set('2026-10-30T00:30:00.000Z');
+    w.engine.tick();
+    await w.engine.idle();
+    w.waitUntil('2026-10-30T01:10:00.000Z');
+    w.engine.tick();
+    expect(w.texts()).toEqual([]);
+
+    w.clock.set('2026-10-30T01:00:00.000Z');
+    w.engine.tick();
+    expect(store.listAutomationRuns(a.id, 1)[0].status).toBe('skipped');
+    expect(w.texts()).toEqual([
+      '自动化「news」在等模型服务的用量上限重置，预计 09:11 自动继续，不用重新运行',
+    ]);
+  });
+
+  test('a fire skipped behind a run that is merely slow tells nothing', async () => {
+    const w = world();
+    create(w.service, { schedule: { kind: 'cron', cronExpr: '*/30 * * * *' } });
+    for (const at of ['2026-10-30T00:30:00Z', '2026-10-30T01:00:00Z']) {
+      w.clock.set(at);
+      w.engine.tick();
+      await w.engine.idle();
+    }
+    expect(w.texts()).toEqual([]);
+  });
+
+  test('quiet mode does not hold the reminder back', async () => {
+    const w = world();
+    const a = create(w.service, {
+      schedule: { kind: 'manual' },
+      silentWhenIdle: true,
+    });
+    await w.service.runNow(web, a.id);
+    await w.engine.idle();
+    w.waitUntil('2026-10-30T06:00:00.000Z');
+    w.engine.tick();
+    expect(w.texts()).toEqual([REMINDER]);
+  });
+
+  test('a restart, or another attempt at the same limit, does not tell again; a later limit does', async () => {
+    const w = world();
+    const a = create(w.service, { schedule: { kind: 'manual' } });
+    await w.service.runNow(web, a.id);
+    await w.engine.idle();
+    w.waitUntil('2026-10-30T06:00:00.000Z');
+    w.engine.tick();
+    expect(w.texts()).toHaveLength(1);
+
+    // A new process over the same database.
+    const next = harness.createFakeRuntime({
+      ...w.overrides,
+      isAutomationInputPending: () => true,
+    });
+    next.sessions = w.runtime.sessions;
+    const restarted = createAutomationCore(next.deps, { now: w.clock.now })
+      .scheduler as AutomationEngine;
+    restarted.start();
+    try {
+      expect(next.notices).toEqual([]);
+      // New input ended the wait and hit the same limit: only the jitter of
+      // the resume time differs.
+      w.state.wait = {
+        ...w.state.wait!,
+        resumeAt: '2026-10-30T06:01:20.000Z',
+      };
+      restarted.tick();
+      expect(next.notices).toEqual([]);
+
+      w.waitUntil('2026-11-12T06:00:00.000Z');
+      restarted.tick();
+      expect(next.notices.map((n) => n.text)).toEqual([
+        '自动化「news」在等模型服务的用量上限重置，预计 11月12日 14:01 自动继续，不用重新运行',
+      ]);
+    } finally {
+      await restarted.stop();
+    }
+  });
+
+  test('a chat that already showed the wait is not told again; another chat is', async () => {
+    const w = world();
+    const a = create(w.service, {
+      schedule: { kind: 'manual' },
+      sessionMode: 'bound',
+    });
+    await w.service.runNow(web, a.id);
+    await w.engine.idle();
+    w.waitUntil('2026-10-30T06:00:00.000Z', `${CHAT}#thread:9`);
+    w.engine.tick();
+    expect(w.texts()).toEqual([]);
+    // Still the same wait, now last hit by an input from the Web.
+    w.waitUntil('2026-10-30T06:00:00.000Z');
+    w.engine.tick();
+    expect(w.texts()).toEqual([]);
+
+    const b = create(w.service, {
+      name: 'other',
+      schedule: { kind: 'manual' },
+      sessionMode: 'bound',
+    });
+    await w.service.runNow(web, b.id);
+    await w.engine.idle();
+    w.waitUntil('2026-10-30T06:00:00.000Z', 'telegram:2');
+    w.engine.tick();
+    expect(w.texts()).toEqual([expect.stringContaining('自动化「other」')]);
   });
 });

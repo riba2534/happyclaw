@@ -78,6 +78,8 @@ export function createFakeRuntime(
           archived: runtime.archived.includes(c.sessionJid),
         })),
     resolveDeliveryRoute: ({ preferredRouteJid }) => preferredRouteJid,
+    isPrivateRoute: () => true,
+    usageLimitWaitOf: () => null,
     releaseAutomationSessionModel({ sessionJid }) {
       runtime.released.push(sessionJid);
     },

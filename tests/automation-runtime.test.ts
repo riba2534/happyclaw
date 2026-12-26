@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -36,6 +37,8 @@ const { selectChannelReplyBatch, resolveBatchChannelReplySource } =
 const { AgentBuilderTurnRegistry, agentBuilderTurnScope } =
   await import('../src/agent-builder-turn-auth.js');
 const webContext = await import('../src/web-context.js');
+const runtimeState = await import('../src/runtime-state-store.js');
+const waits = await import('../src/usage-limit-wait.js');
 const { executeSessionReset } = await import('../src/commands.js');
 
 import type {
@@ -392,6 +395,88 @@ describe('an automation input is a turn of its own', () => {
     expect(
       db.claimNextQueuedFollowUpBatch(lane, 'next-3').map((item) => item.id),
     ).toEqual(['q-u2']);
+  });
+});
+
+describe('where a notice may go', () => {
+  test('only a one-to-one chat is private; an unknown Feishu chat is not', () => {
+    const modes: Record<string, string> = {
+      'feishu:oc_p2p': 'p2p',
+      'feishu:oc_group': 'group',
+    };
+    const deps = runtime.createAutomationRuntimeDeps(
+      hooks({
+        getGroup: (jid) =>
+          modes[jid] ? ({ feishu_chat_mode: modes[jid] } as never) : undefined,
+      }),
+    );
+    expect(deps.isPrivateRoute('feishu:oc_p2p#root:om_1')).toBe(true);
+    expect(deps.isPrivateRoute(TOPIC_ROUTE)).toBe(false);
+    expect(deps.isPrivateRoute('feishu:oc_unknown')).toBe(false);
+    expect(deps.isPrivateRoute('telegram:42')).toBe(true);
+    expect(deps.isPrivateRoute('telegram:-42')).toBe(false);
+  });
+});
+
+describe('the usage-limit wait of a run', () => {
+  const RESET_AT = Date.parse('2026-10-30T06:00:00.000Z');
+  const park = (inputKey: string) =>
+    waits.reserveUsageLimitWaitFor({
+      scopeKey: SESSION,
+      inputKey,
+      resetAtMs: RESET_AT,
+      nowMs: RESET_AT - 3 * 3_600_000,
+    })!;
+  afterEach(() => runtimeState.clearUsageLimitWait(SESSION));
+
+  test('names the chat the wait was announced on, once per input', async () => {
+    const deps = runtime.createAutomationRuntimeDeps(hooks());
+    const runId = nextRunId();
+    const { inputMessageId } = await inject(deps, runId, SESSION, TOPIC_ROUTE);
+    const waitOf = (id = inputMessageId) =>
+      deps.usageLimitWaitOf({ sessionJid: SESSION, inputMessageId: id });
+    expect(waitOf()).toBeNull();
+
+    const first = park(inputMessageId);
+    expect(waitOf()).toEqual({
+      resetAt: '2026-10-30T06:00:00.000Z',
+      resumeAt: first.resumeAt,
+      toldRouteJid: TOPIC_ROUTE,
+    });
+    // Its second wait in a row is not announced again by the channel notice.
+    park(inputMessageId);
+    expect(waitOf()?.toldRouteJid).toBeNull();
+    // For another run in the lane, that input's chat still knows.
+    expect(waitOf('automation-run-other')?.toldRouteJid).toBe(TOPIC_ROUTE);
+
+    // Running again: no longer waiting.
+    runtimeState.markUsageLimitWaitResumed(SESSION);
+    expect(waitOf()).toBeNull();
+  });
+
+  test('a quiet run, or an input without a chat, was announced nowhere', async () => {
+    const deps = runtime.createAutomationRuntimeDeps(hooks());
+    const quietRun = nextRunId();
+    ledger.setAutomationRuntimeService(
+      fakeService(new Set([quietRun])).service,
+    );
+    const quiet = await inject(deps, quietRun, SESSION, TOPIC_ROUTE);
+    park(quiet.inputMessageId);
+    expect(
+      deps.usageLimitWaitOf({
+        sessionJid: SESSION,
+        inputMessageId: quiet.inputMessageId,
+      }),
+    ).toMatchObject({ toldRouteJid: null });
+
+    const webOnly = await inject(deps, nextRunId());
+    park(webOnly.inputMessageId);
+    expect(
+      deps.usageLimitWaitOf({
+        sessionJid: SESSION,
+        inputMessageId: quiet.inputMessageId,
+      }),
+    ).toMatchObject({ toldRouteJid: null });
   });
 });
 
