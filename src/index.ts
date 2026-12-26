@@ -370,6 +370,7 @@ import {
 import {
   appendStreamingSessionAnswer,
   getChannelType,
+  closeStreamingSessionWithoutAnswer,
   isStreamingSessionSettled,
   type StreamingSession,
   type ChannelMessageDeliveryOptions,
@@ -11845,6 +11846,8 @@ async function processAgentConversation(
   };
   const completeAgentChannelRuntimesForOutput = async (
     result: ContainerOutput,
+    /** The turn deliberately ends without an answer: no delivery is owed. */
+    { silent = false } = {},
   ): Promise<boolean> => {
     if (!result.inputTurnCompleted) return false;
     let allCompleted = true;
@@ -11940,7 +11943,11 @@ async function processAgentConversation(
       }
       const utteranceDelivered =
         agentPhysicalDeliveryAckByInput.get(inputId) === true;
-      if (publishesFrameworkAnswer(interactionMode) && !utteranceDelivered) {
+      if (
+        publishesFrameworkAnswer(interactionMode) &&
+        !utteranceDelivered &&
+        !silent
+      ) {
         allCompleted = false;
         logger.error(
           { chatJid, agentId, inputTurnId: inputId, runId: runtime.runId },
@@ -14066,7 +14073,6 @@ async function processAgentConversation(
       }
       if (
         !text &&
-        !outputAgentReplySourceJid &&
         output.status === 'success' &&
         output.inputTurnCompleted === true &&
         (output.pendingBgTasks ?? 0) === 0 &&
@@ -14086,9 +14092,7 @@ async function processAgentConversation(
         // finished without an answer. There is no reply to deliver, so
         // nothing below would settle the turn: the runner would stay warm
         // until the idle timeout and the run would be recorded as
-        // interrupted. Settle it now. Only a turn without a chat to answer in
-        // is settled here; one answering on an IM route still owes that
-        // route's Turn and card their own close.
+        // interrupted. Settle it now.
         //
         // A run that said nothing at all had nothing to report: a quiet
         // success. One that spoke through send_message on the way (a patrol
@@ -14100,7 +14104,32 @@ async function processAgentConversation(
         ) {
           automationTurns.markSilent(outputAgentScope.inputId);
         }
-        if (!(await completeAgentChannelRuntimesForOutput(output))) {
+        if (outputAgentCardProjection) {
+          // A run answering on an IM route may have a card or a progress
+          // message up. There is no answer to lose, so a refused close is
+          // only logged.
+          const { session, jid } = outputAgentCardProjection;
+          await closeStreamingSessionWithoutAnswer(
+            session,
+            getChannelType(outputAgentReplySourceJid ?? ''),
+          ).catch((err) => {
+            logger.warn(
+              { err, chatJid, agentId, inputTurnId: outputAgentScope.inputId },
+              'Could not close the card of a silent automation run',
+            );
+          });
+          unregisterStreamingSession(jid, session);
+          agentStreamingSessionsByInput.delete(outputAgentScope.inputId);
+          if (session === agentStreamingSession) {
+            agentStreamingSession = undefined;
+            activeAgentDurableCardLifecycle = undefined;
+          }
+        }
+        if (
+          !(await completeAgentChannelRuntimesForOutput(output, {
+            silent: true,
+          }))
+        ) {
           throw new Error(
             'host_turn_settlement_failed: silent automation final did not reach a durable terminal state',
           );

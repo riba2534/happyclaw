@@ -14,11 +14,19 @@ import * as ledger from '../src/automation-run-ledger.js';
 import { resolveContainerOutputInputTurnId } from '../src/channel-output-correlation.js';
 import * as replySource from '../src/channel-reply-source.js';
 import { channelTurnScope } from '../src/channel-turn-registry.js';
-import { getChannelType } from '../src/im-channel.js';
+import {
+  closeStreamingSessionWithoutAnswer,
+  getChannelType,
+} from '../src/im-channel.js';
 import { InputUsageProjection } from '../src/input-usage-projection.js';
+import { QQStreamingController } from '../src/qq-streaming-card.js';
 import * as replyDelivery from '../src/reply-delivery.js';
 import { stripRedundantCompletionPreamble } from '../src/reply-finalization.js';
 import { hasUnfinishedProactiveOutput } from '../src/turn-outcome.js';
+import {
+  TelegramStreamingController,
+  TELEGRAM_STREAM_UPDATE_INTERVAL_MS,
+} from '../src/telegram-streaming.js';
 import { TurnOutputCoordinator } from '../src/turn-output-coordinator.js';
 import * as interactionRuntime from '../src/workspace-interaction-runtime.js';
 import { createRuntimeSourceHarness } from './helpers/runtime-source.js';
@@ -112,6 +120,8 @@ function sessionTurn(options: TurnOptions = {}) {
     isInternalOnlyAgentOutput,
     isSystemMaintenanceNoise,
     stripRedundantCompletionPreamble,
+    closeStreamingSessionWithoutAnswer,
+    unregisterStreamingSession: vi.fn(),
     chatJid: WORKSPACE,
     virtualChatJid: LANE,
     virtualJid: LANE,
@@ -178,6 +188,7 @@ function sessionTurn(options: TurnOptions = {}) {
     takeRecallStop: () => undefined,
     agentRecallSuppression: false,
     agentRecalledInputIds: new Set(),
+    agentInterruptedInputId: null,
     activateAgentProjectionForInput: vi.fn(async () => {}),
     broadcastContextUsage: vi.fn(async () => {}),
     turnTraces: { persist: vi.fn(() => false) },
@@ -343,6 +354,174 @@ describe('a run that spoke through send_message before its <internal>-only final
   });
 });
 
+describe('a run that staged its answer with send_message (no delivery_role)', () => {
+  // In Assistant mode an omitted role is `final`: the text is staged on the
+  // turn, not sent, and used to be dropped for the internal-only SDK final.
+  test('the staged answer is the reply and the result, not a quiet success', async () => {
+    const turn = sessionTurn();
+    turn.coordinator.stageMessage('final', '发现 2 处异常');
+    await turn.emit(finalOutput('<internal>已汇报</internal>'));
+    expect(turn.settled).toEqual([
+      [turn.runId, { status: 'success', resultText: '发现 2 处异常' }],
+    ]);
+    expect(turn.storeMessageDirect).toHaveBeenCalledTimes(1);
+    expect(turn.storeMessageDirect.mock.calls[0]).toContain('发现 2 处异常');
+    expect(turn.commitCursor).toHaveBeenCalledWith(INPUT);
+  });
+
+  test('on an IM route it is delivered there', async () => {
+    const turn = sessionTurn({
+      sessionSourceKind: 'manual',
+      replySourceImJid: IM,
+    });
+    turn.coordinator.stageMessage('final', '发现 2 处异常');
+    await turn.emit(finalOutput('<internal>已汇报</internal>'));
+    expect(turn.sendImWithRetry).toHaveBeenCalledExactlyOnceWith(
+      IM,
+      '发现 2 处异常',
+      [],
+      expect.objectContaining({ scopeToken: 'scope-token' }),
+    );
+    expect(turn.settled).toEqual([
+      [turn.runId, { status: 'success', resultText: '发现 2 处异常' }],
+    ]);
+  });
+});
+
+describe('a run answering on an IM route that ends with only <internal> blocks', () => {
+  function imTurn(card?: Record<string, unknown>) {
+    const turn = sessionTurn({
+      sessionSourceKind: 'manual',
+      replySourceImJid: IM,
+    });
+    const runtime = {
+      runId: 'turn-run',
+      markFinalizing: vi.fn(() => true),
+      complete: vi.fn((_result: unknown) => true),
+      dispose: vi.fn(),
+    };
+    const runtimes = turn.globals.agentChannelTurnRuntimes as Map<
+      string,
+      unknown
+    >;
+    runtimes.set(INPUT, runtime);
+    if (card) {
+      (turn.globals.agentStreamingSessionsByInput as Map<string, unknown>).set(
+        INPUT,
+        { session: card, jid: `${IM}#agent:${SESSION_ID}` },
+      );
+      turn.globals.agentStreamingSession = card;
+    }
+    return { ...turn, runtime, runtimes };
+  }
+  const liveCard = () => ({
+    isActive: () => true,
+    append: vi.fn(),
+    complete: vi.fn(async (_text: string) => {}),
+    dispose: vi.fn(),
+  });
+
+  test('closes its channel Turn as silent at once, and says nothing in the chat', async () => {
+    const turn = imTurn();
+    await turn.emit(finalOutput(NOTHING_TO_REPORT));
+    expect(turn.settled).toEqual([
+      [turn.runId, { status: 'success', resultText: null, silent: true }],
+    ]);
+    expect(turn.runtime.complete).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ replyDelivered: false, silent: true }),
+    );
+    expect(turn.runtimes.size).toBe(0);
+    expect(turn.commitCursor).toHaveBeenCalledExactlyOnceWith(INPUT);
+    expect(turn.sendImWithRetry).not.toHaveBeenCalled();
+    expect(turn.storeMessageDirect).not.toHaveBeenCalled();
+    expect(turn.globals.hadError).toBe(false);
+  });
+
+  test('its live card is closed without the streamed blocks', async () => {
+    const card = liveCard();
+    const turn = imTurn(card);
+    await turn.emit(finalOutput(NOTHING_TO_REPORT));
+    expect(card.append).toHaveBeenCalledExactlyOnceWith('');
+    expect(card.complete).toHaveBeenCalledExactlyOnceWith('');
+    expect(card.dispose).toHaveBeenCalled();
+    expect(turn.globals.agentStreamingSession).toBeUndefined();
+    expect(turn.settled).toHaveLength(1);
+  });
+
+  test('a card that refuses to close does not keep the run open', async () => {
+    const card = liveCard();
+    card.complete.mockRejectedValueOnce(new Error('card update refused'));
+    const turn = imTurn(card);
+    await turn.emit(finalOutput(NOTHING_TO_REPORT));
+    expect(turn.runtime.complete).toHaveBeenCalledTimes(1);
+    expect(turn.settled).toHaveLength(1);
+  });
+
+  test("a person's turn there still owes its reply", async () => {
+    const turn = sessionTurn({
+      sessionSourceKind: 'manual',
+      automationInput: false,
+      replySourceImJid: IM,
+    });
+    await turn.emit(finalOutput(NOTHING_TO_REPORT));
+    expect(turn.commitCursor).not.toHaveBeenCalled();
+  });
+});
+
+describe('closing a live presentation without an answer', () => {
+  test('Telegram removes its progress message and never sends the draft', async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = {
+        send: vi.fn(async () => 7),
+        edit: vi.fn(async () => {}),
+        delete: vi.fn(async () => {}),
+      };
+      const shown = new TelegramStreamingController(transport);
+      shown.append(NOTHING_TO_REPORT);
+      await vi.advanceTimersByTimeAsync(TELEGRAM_STREAM_UPDATE_INTERVAL_MS);
+      expect(transport.send).toHaveBeenCalledTimes(1);
+      await closeStreamingSessionWithoutAnswer(shown, 'telegram');
+      expect(transport.delete).toHaveBeenCalledWith(7);
+
+      const unseen = new TelegramStreamingController(transport);
+      unseen.append(NOTHING_TO_REPORT);
+      await closeStreamingSessionWithoutAnswer(unseen, 'telegram');
+      expect(transport.send).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('an unpublished Feishu card is not created by closing it', async () => {
+    const idle = {
+      isActive: () => false,
+      append: vi.fn(),
+      complete: vi.fn(),
+      dispose: vi.fn(),
+    };
+    await closeStreamingSessionWithoutAnswer(idle as never, 'feishu');
+    expect(idle.append).not.toHaveBeenCalled();
+    expect(idle.complete).not.toHaveBeenCalled();
+    expect(idle.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  test('a QQ draft, which can only be extended, is left as it is', async () => {
+    const session = Object.assign(
+      Object.create(QQStreamingController.prototype),
+      {
+        isActive: () => true,
+        append: vi.fn(),
+        complete: vi.fn(async () => {}),
+        dispose: vi.fn(),
+      },
+    );
+    await closeStreamingSessionWithoutAnswer(session, 'qq');
+    expect(session.append).not.toHaveBeenCalled();
+    expect(session.complete).toHaveBeenCalledExactlyOnceWith('');
+  });
+});
+
 describe('finals the quiet settlement leaves alone', () => {
   test('a visible answer is recorded as the result and is not quiet', async () => {
     const turn = sessionTurn();
@@ -418,15 +597,15 @@ describe('finals the quiet settlement leaves alone', () => {
     expect(turn.queue.closeStdin).not.toHaveBeenCalled();
   });
 
-  test('a run answering on an IM route is left to that route: its Turn and card are not closed here', async () => {
-    const turn = sessionTurn({
-      sessionSourceKind: 'manual',
-      replySourceImJid: IM,
-    });
-    await turn.emit(finalOutput(NOTHING_TO_REPORT));
+  test('an answer swallowed by an unclosed block is not a deliberate silence', async () => {
+    const turn = sessionTurn();
+    await turn.emit(
+      finalOutput(
+        '<internal>核对名单\n发现 2 处异常\n<internal>已汇报</internal>',
+      ),
+    );
     expect(turn.settled).toEqual([]);
     expect(turn.commitCursor).not.toHaveBeenCalled();
-    expect(turn.sendImWithRetry).not.toHaveBeenCalled();
   });
 });
 
