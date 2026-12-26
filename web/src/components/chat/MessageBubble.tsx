@@ -51,7 +51,6 @@ import {
   FileAttachmentCard,
   type FileAttachmentItem,
 } from './FileAttachmentCard';
-import { useFileStore } from '../../stores/files';
 import { CollapsibleUserText } from './CollapsibleUserText';
 import { InfoTip } from '../common/InfoTip';
 import { useIsPhone } from '../layout/phone';
@@ -418,9 +417,6 @@ export const MessageBubble = memo(
     // with, so its blocks' rendered trees are reused (links resolve against
     // the workspace either way).
     const workspaceJid = workspaceJidOf(message.chat_jid);
-    const fileScopeAgentId = useFileStore((s) =>
-      workspaceJid ? s.fileScope[workspaceJid] : undefined,
-    );
     const process = useChatStore((s) => {
       const group = s.groups[workspaceJid];
       return normalizeInteractionMode(group?.interaction_mode) === 'proactive'
@@ -779,7 +775,6 @@ export const MessageBubble = memo(
               key={`${file.path}-${i}`}
               file={file}
               groupJid={workspaceJid}
-              fileScopeAgentId={fileScopeAgentId}
             />
           ))}
         </div>

@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { Download, Eye, FileText, Loader2 } from 'lucide-react';
-import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
-import { isPreviewableFileName } from '../../lib/file-preview';
-import { DownloadError, downloadFromUrl } from '../../utils/download';
+import { useWorkspaceDownload } from '@/hooks/useWorkspaceDownload';
+import { fileFormatBadge, isPreviewableFileName } from '../../lib/file-preview';
+import { useWorkspaceFileScope } from '../../stores/files';
 import { buildWorkspaceFileUrl } from '../../utils/markdownImageSrc';
 import { WorkspaceFilePreview } from './WorkspaceFilePreview';
 
@@ -27,13 +27,6 @@ function formatAttachmentSize(bytes?: number): string | null {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
-function fileExtensionLabel(name: string): string | null {
-  const dot = name.lastIndexOf('.');
-  if (dot <= 0 || dot === name.length - 1) return null;
-  const ext = name.slice(dot + 1).toUpperCase();
-  return ext.length <= 8 ? ext : null;
-}
-
 function parentDirOf(filePath: string): string | null {
   const normalized = filePath.replace(/\\/g, '/');
   const slash = normalized.lastIndexOf('/');
@@ -54,14 +47,12 @@ function parentDirOf(filePath: string): string | null {
 export function FileAttachmentCard({
   file,
   groupJid,
-  fileScopeAgentId,
 }: {
   file: FileAttachmentItem;
   groupJid: string;
-  fileScopeAgentId?: string;
 }) {
-  const [downloading, setDownloading] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const fileScopeAgentId = useWorkspaceFileScope(groupJid);
   const effectiveAgentId = file.agentId || fileScopeAgentId;
   const downloadUrl = buildWorkspaceFileUrl(
     'download',
@@ -70,29 +61,15 @@ export function FileAttachmentCard({
     effectiveAgentId,
   );
   const previewable = isPreviewableFileName(file.name);
-  const ext = fileExtensionLabel(file.name);
+  const ext = fileFormatBadge(file.name);
   const sizeText = formatAttachmentSize(file.size);
   const parentDir = parentDirOf(file.path);
   const metaParts = [ext, sizeText, parentDir].filter(Boolean);
 
-  const triggerDownload = () => {
-    if (downloading) return;
-    setDownloading(true);
-    void downloadFromUrl(
-      new URL(downloadUrl, window.location.href).href,
-      file.name,
-    )
-      .catch((err: unknown) => {
-        if (err instanceof DownloadError && err.status === 404) {
-          toast.error('文件不存在或已被移除');
-          return;
-        }
-        toast.error(err instanceof Error ? err.message : '下载失败');
-      })
-      .finally(() => {
-        setDownloading(false);
-      });
-  };
+  const { downloading, download } = useWorkspaceDownload(
+    downloadUrl,
+    file.name,
+  );
 
   const handleDownloadLinkClick = (
     event: React.MouseEvent<HTMLAnchorElement>,
@@ -107,7 +84,7 @@ export function FileAttachmentCard({
       return;
     }
     event.preventDefault();
-    triggerDownload();
+    download();
   };
 
   if (!previewable) {
@@ -208,7 +185,7 @@ export function FileAttachmentCard({
           fileName={file.name}
           agentId={effectiveAgentId}
           onClose={() => setPreviewOpen(false)}
-          onDownload={triggerDownload}
+          onDownload={download}
         />
       )}
     </>

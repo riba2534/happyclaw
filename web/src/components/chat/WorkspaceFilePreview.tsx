@@ -21,7 +21,7 @@ import {
 } from '@/components/common/SegmentedControl';
 import { ScrollEdgeAffordance } from '@/components/common/ScrollEdgeAffordance';
 import { useScrollIsolation } from '@/hooks/useScrollIsolation';
-import { useFileStore, type FileEntry } from '../../stores/files';
+import { useWorkspaceFileScope, type FileEntry } from '../../stores/files';
 import { workspaceJidOf } from '../../lib/session-jid';
 import {
   classifyFilePreview,
@@ -35,12 +35,13 @@ import {
 } from '../../lib/file-preview';
 import { buildWorkspaceFileUrl } from '../../utils/markdownImageSrc';
 import { copyToClipboard } from '../../utils/clipboard';
-import { DownloadError, downloadFromUrl } from '../../utils/download';
-import { withBasePath } from '../../utils/url';
-import { toBase64Url } from '../../stores/files';
 import { ImageLightbox } from './ImageLightbox';
 import { MediaOverlay, OfficePreview, PdfPreview } from './OfficePreview';
-import { PreviewDialog } from './PreviewDialog';
+import {
+  PREVIEW_FRAME_CLASS,
+  PREVIEW_SHELL_CLASS,
+  PreviewDialog,
+} from './PreviewDialog';
 
 const HighlightedCodeBlock = lazy(() =>
   import('./HighlightedCodeBlock').then((m) => ({
@@ -54,10 +55,6 @@ const LazyMarkdownRenderer = lazy(() =>
   })),
 );
 
-const PREVIEW_FRAME_CLASS =
-  'inset-0 h-[100dvh] w-screen sm:left-1/2 sm:top-1/2 sm:h-[90vh] sm:w-[calc(100vw-2rem)] sm:max-w-4xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:supports-[height:100dvh]:h-[90dvh]';
-const PREVIEW_SHELL_CLASS =
-  'flex h-full w-full flex-col bg-surface-raised [--md-table-bg:var(--surface-raised)] sm:animate-in sm:rounded-xl sm:shadow-floating sm:ring-1 sm:ring-foreground/10 sm:duration-200 sm:zoom-in-95';
 const PREVIEW_HEADER_CLASS =
   'grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 border-b border-surface-border px-3 py-2 sm:flex sm:h-12 sm:justify-between sm:gap-2 sm:px-4 sm:py-0';
 const PREVIEW_FOOTER_CLASS =
@@ -84,19 +81,7 @@ export interface WorkspaceFilePreviewProps {
   fileName: string;
   agentId?: string;
   onClose: () => void;
-  onDownload?: () => void;
-}
-
-function buildContentUrl(
-  baseJid: string,
-  filePath: string,
-  agentId?: string,
-): string {
-  const encoded = toBase64Url(filePath);
-  const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
-  return withBasePath(
-    `/api/groups/${encodeURIComponent(baseJid)}/files/content/${encoded}${query}`,
-  );
+  onDownload: () => void;
 }
 
 /** What the preview says, above its download button, when there is no text. */
@@ -116,10 +101,10 @@ async function fetchTextForPreview(
   agentId: string | undefined,
   signal: AbortSignal,
 ): Promise<string> {
-  const res = await fetch(buildContentUrl(baseJid, filePath, agentId), {
-    credentials: 'include',
-    signal,
-  });
+  const res = await fetch(
+    buildWorkspaceFileUrl('content', filePath, baseJid, agentId),
+    { credentials: 'include', signal },
+  );
   if (res.ok) {
     const data = (await res.json()) as { content?: unknown };
     if (typeof data.content === 'string') return data.content;
@@ -553,9 +538,7 @@ export function WorkspaceFilePreview({
   onDownload,
 }: WorkspaceFilePreviewProps) {
   const baseJid = workspaceJidOf(groupJid);
-  const fileScopeAgentId = useFileStore((s) =>
-    baseJid ? s.fileScope[baseJid] : undefined,
-  );
+  const fileScopeAgentId = useWorkspaceFileScope(baseJid);
   const effectiveAgentId = agentId || fileScopeAgentId;
   const previewUrl = buildWorkspaceFileUrl(
     'preview',
@@ -563,27 +546,6 @@ export function WorkspaceFilePreview({
     baseJid,
     effectiveAgentId,
   );
-  const downloadUrl = buildWorkspaceFileUrl(
-    'download',
-    filePath,
-    baseJid,
-    effectiveAgentId,
-  );
-
-  const handleDownload =
-    onDownload ??
-    (() => {
-      void downloadFromUrl(
-        new URL(downloadUrl, window.location.href).href,
-        fileName,
-      ).catch((err: unknown) => {
-        if (err instanceof DownloadError && err.status === 404) {
-          toast.error('文件不存在或已被移除');
-          return;
-        }
-        toast.error(err instanceof Error ? err.message : '下载失败');
-      });
-    });
 
   const fileEntry: FileEntry = {
     name: fileName,
@@ -605,7 +567,7 @@ export function WorkspaceFilePreview({
           fileName={fileName}
           agentId={effectiveAgentId}
           onClose={onClose}
-          onDownload={handleDownload}
+          onDownload={onDownload}
         />
       );
     }
@@ -625,7 +587,7 @@ export function WorkspaceFilePreview({
         src={previewUrl}
         file={fileEntry}
         onClose={onClose}
-        onDownload={handleDownload}
+        onDownload={onDownload}
       />
     );
   }
@@ -637,7 +599,7 @@ export function WorkspaceFilePreview({
         file={fileEntry}
         agentId={effectiveAgentId}
         onClose={onClose}
-        onDownload={handleDownload}
+        onDownload={onDownload}
       />
     );
   }
@@ -652,7 +614,7 @@ export function WorkspaceFilePreview({
           <Button
             type="button"
             size="sm"
-            onClick={handleDownload}
+            onClick={onDownload}
             aria-label="下载原文件"
             className="pointer-coarse:min-h-11"
           >
@@ -716,7 +678,7 @@ export function WorkspaceFilePreview({
             type="button"
             variant="outline"
             size="sm"
-            onClick={handleDownload}
+            onClick={onDownload}
             className="w-full pointer-coarse:min-h-11"
           >
             <Download className="size-4" aria-hidden="true" />
@@ -742,7 +704,7 @@ export function WorkspaceFilePreview({
         kind={kind}
         agentId={effectiveAgentId}
         onClose={onClose}
-        onDownload={handleDownload}
+        onDownload={onDownload}
       />
     );
   }
@@ -762,7 +724,7 @@ export function WorkspaceFilePreview({
         </p>
         <Button
           type="button"
-          onClick={handleDownload}
+          onClick={onDownload}
           className="pointer-coarse:min-h-11"
         >
           <Download className="size-4" aria-hidden="true" />

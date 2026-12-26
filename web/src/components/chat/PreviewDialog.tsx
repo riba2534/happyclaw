@@ -4,6 +4,13 @@ import { Dialog as DialogPrimitive } from 'radix-ui';
 import { useBackDismiss } from '@/hooks/useBackDismiss';
 import { cn } from '@/lib/utils';
 
+// One window for the text preview, Markdown viewer and editor, so switching
+// between them never moves or resizes it. Full screen on phones.
+export const PREVIEW_FRAME_CLASS =
+  'inset-0 h-[100dvh] w-screen sm:left-1/2 sm:top-1/2 sm:h-[90vh] sm:w-[calc(100vw-2rem)] sm:max-w-4xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:supports-[height:100dvh]:h-[90dvh]';
+export const PREVIEW_SHELL_CLASS =
+  'flex h-full w-full flex-col bg-surface-raised [--md-table-bg:var(--surface-raised)] sm:animate-in sm:rounded-xl sm:shadow-floating sm:ring-1 sm:ring-foreground/10 sm:duration-200 sm:zoom-in-95';
+
 interface PreviewDialogProps extends Omit<
   React.ComponentProps<typeof DialogPrimitive.Content>,
   'title'

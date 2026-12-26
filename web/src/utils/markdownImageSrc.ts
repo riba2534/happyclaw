@@ -60,7 +60,7 @@ const NON_WORKSPACE_URL = /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i;
  * path (e.g. a stored `file` message attachment path).
  */
 export function buildWorkspaceFileUrl(
-  kind: 'download' | 'preview',
+  kind: 'download' | 'preview' | 'office-preview' | 'content',
   relativePath: string,
   groupJid: string,
   agentId?: string,
