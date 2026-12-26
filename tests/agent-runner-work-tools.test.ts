@@ -761,6 +761,28 @@ describe('delegation tools over IPC', () => {
     );
   });
 
+  test('work_delegate passes a named model and effort and names the model in its reply', async () => {
+    const env = await setup(undefined, 'multi');
+    env.ctx.currentInputTurnId = 'turn-3';
+    const { request, result } = await exchange(
+      env,
+      'work_delegate',
+      { title: 't', task: 'x', model: ' glm-5.3-air ', effort: 'low' },
+      { ok: true, data: { workItemId: 'item-9', seq: 3 } },
+    );
+    expect(body(request)).toEqual({
+      type: 'work_delegate',
+      title: 't',
+      task: 'x',
+      model: 'glm-5.3-air',
+      effort: 'low',
+      inputTurnId: 'turn-3',
+    });
+    expect(textOf(result)).toContain(
+      '（id: item-9，模型 glm-5.3-air，档位 low）',
+    );
+  });
+
   test('work_delegate leaves out empty context and files, and names no turn when there is none', async () => {
     const env = await setup(undefined, 'multi');
     env.ctx.currentInputTurnId = null;

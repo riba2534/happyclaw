@@ -21,6 +21,7 @@ import {
   DELEGATE_CONTEXT_CHAR_LIMIT,
   DELEGATE_FILES_LIMIT,
   DELEGATE_FOLLOWUP_CHAR_LIMIT,
+  DELEGATE_MODEL_CHAR_LIMIT,
   DELEGATE_TASK_CHAR_LIMIT,
   WORK_TITLE_CHAR_LIMIT,
   type DelegatedWorkSummary,
@@ -49,6 +50,12 @@ function describeDelegation(item: DelegatedWorkSummary): string {
     `最近回报: ${item.lastReport ?? '无'}`,
     `派出于 ${item.createdAt}`,
   ];
+  if (item.model || item.effort) {
+    const spec = [item.model, item.effort ? `effort=${item.effort}` : null]
+      .filter(Boolean)
+      .join(' / ');
+    parts.push(`模型: ${spec}`);
+  }
   if (item.lastSummary) parts.push(`摘要: ${item.lastSummary}`);
   return `- ${parts.join(' · ')}`;
 }
@@ -77,6 +84,7 @@ export function createDelegationTools(
 - 适合派出：预计耗时长、步骤多、批量处理，或需要长时间运行的任务（跑完整测试、批量改写、长时间调研或监控）。
 - 不要派出：一轮之内能完成的事；需要和用户边聊边改的事；用户说「就在这里做」「你直接做」时。
 - Worker 看不到这段对话：task 写成自足的说明（目标、约束、要交回的结果），需要的背景放进 context，相关文件放进 files。它与你共用工作目录。
+- model、effort 一般不填，Worker 沿用你当前的模型。只有用户指定，或任务明显更适合另一个模型（如批量机械改写用更快的、难题用更强的）时才填；只能选你当前连接里的模型，不确定有哪些时先不填，宿主拒绝时会列出可选模型。
 - 派出后简短告诉用户已交给后台，然后结束这一轮。结果会作为 <work_report> 输入自动回到本会话，不要等待或轮询。
 宿主拒绝时按返回的说明处理。`,
       strict({
@@ -111,8 +119,26 @@ export function createDelegationTools(
           .describe(
             `Worker 需要阅读或可以修改的文件，相对工作目录的路径，最多 ${DELEGATE_FILES_LIMIT} 个`,
           ),
+        model: z
+          .string()
+          .trim()
+          .min(1)
+          .max(DELEGATE_MODEL_CHAR_LIMIT)
+          .optional()
+          .describe(
+            'Worker 使用的模型 id，只能是当前会话连接里的模型；不填则沿用当前会话的模型',
+          ),
+        effort: z
+          .string()
+          .trim()
+          .min(1)
+          .max(DELEGATE_MODEL_CHAR_LIMIT)
+          .optional()
+          .describe(
+            'Worker 的推理档位（如 low、medium、high）；不填用模型默认',
+          ),
       }),
-      async ({ title, task, context, files }) =>
+      async ({ title, task, context, files, model, effort }) =>
         send<WorkDelegateResult>(
           'work_delegate',
           {
@@ -120,10 +146,26 @@ export function createDelegationTools(
             task,
             ...(context ? { context } : {}),
             ...(files?.length ? { files } : {}),
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
             inputTurnId: currentInputTurnId() || null,
           },
-          ({ seq, workItemId }) =>
-            `已派出 #${seq}「${title}」（id: ${workItemId}）。结果会作为 <work_report> 输入自动回到本会话，不要等待或轮询。简短告诉用户已交给后台，然后结束本轮。`,
+          ({
+            seq,
+            workItemId,
+            model: resolvedModel,
+            effort: resolvedEffort,
+          }) => {
+            const shownModel = resolvedModel ?? model;
+            const shownEffort = resolvedEffort ?? effort;
+            const modelNote = [
+              shownModel ? `模型 ${shownModel}` : null,
+              shownEffort ? `档位 ${shownEffort}` : null,
+            ]
+              .filter(Boolean)
+              .join('，');
+            return `已派出 #${seq}「${title}」（id: ${workItemId}${modelNote ? `，${modelNote}` : ''}）。结果会作为 <work_report> 输入自动回到本会话，不要等待或轮询。简短告诉用户已交给后台，然后结束本轮。`;
+          },
           DELEGATE_TIMEOUT_MS,
         ),
     ),
