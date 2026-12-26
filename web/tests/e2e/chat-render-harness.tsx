@@ -601,6 +601,16 @@ const filesHistory: Message[] = [
       token_usage: usage(3_100, 260, 6_400),
     },
   ),
+  msg(
+    'fl-a4',
+    4,
+    true,
+    [
+      '- 大表格：[wide.csv](exports/wide.csv)',
+      '- 压缩包：[bundle.zip](dist/bundle.zip)',
+      '- 已删除：[gone.png](outputs/gone.png)、[gone.pdf](outputs/gone.pdf)、[gone.mp4](outputs/gone.mp4)、[gone.mp3](outputs/gone.mp3)',
+    ].join('\n'),
+  ),
 ];
 
 if (scenario === 'files') {
@@ -638,6 +648,11 @@ if (scenario === 'files') {
       '文件预览,24,94.1%,已上线',
       '附件直连下载,12,98.0%,已上线',
     ].join('\n'),
+    'exports/wide.csv': Array.from({ length: 121 }, (_, row) =>
+      Array.from({ length: 16 }, (_, column) =>
+        row === 0 ? `column ${column + 1}` : `value ${row}-${column + 1}`,
+      ).join(','),
+    ).join('\n'),
     'outputs/metrics.json':
       '{"quarter":"2026-Q4","preview":{"markdown":true,"csvTable":true,"jsonPretty":true,"codeHighlight":true},"downloads":{"direct":true}}',
     'src/preview-sample.ts': [
@@ -683,6 +698,9 @@ if (scenario === 'files') {
         JSON.stringify({ error: 'Office preview converter is not configured' }),
         { status: 501, headers: { 'Content-Type': 'application/json' } },
       );
+    }
+    if (decodePathFromUrl(url, '/files/preview/').includes('/gone.')) {
+      return new Response(null, { status: 404 });
     }
     if (url.includes('/files/preview/')) {
       return new Response('# 2026 Q4 复盘\n\n模拟工作区文件预览内容。\n', {

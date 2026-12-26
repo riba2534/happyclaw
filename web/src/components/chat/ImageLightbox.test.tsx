@@ -121,6 +121,49 @@ describe('ImageLightbox and system back', () => {
   });
 });
 
+describe('ImageLightbox with an image that does not show', () => {
+  const fail = () =>
+    act(async () => {
+      document
+        .querySelector('[data-hc-zoom-content] img')!
+        .dispatchEvent(new Event('error'));
+    });
+
+  test('only a URL of ours is asked for the reason', async () => {
+    await render(
+      <ImageLightbox
+        images={['data:image/png;base64,AAAA', 'https://elsewhere.test/a.png']}
+        initialIndex={0}
+        onClose={() => {}}
+      />,
+    );
+    await fail();
+    expect(document.body.textContent).toContain('图片无法显示');
+    await press('下一张');
+    await fail();
+    expect(document.body.textContent).toContain('图片无法显示');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test('the next image still shows', async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 404 }));
+    await render(
+      <ImageLightbox
+        images={['/gone.png', '/b.png']}
+        initialIndex={0}
+        onClose={() => {}}
+      />,
+    );
+    await fail();
+    expect(document.body.textContent).toContain('文件不存在或已被移除');
+    await press('下一张');
+    expect(document.body.textContent).not.toContain('文件不存在或已被移除');
+    expect(
+      document.querySelector('[data-hc-zoom-content] img')?.getAttribute('src'),
+    ).toBe('/b.png');
+  });
+});
+
 describe('ImageLightbox save', () => {
   test('on iOS the loaded image is fetched and the tap shares it at once', async () => {
     fetchMock.mockImplementation(respondWith(PNG));

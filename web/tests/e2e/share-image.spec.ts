@@ -196,4 +196,35 @@ test.describe('share image', () => {
     expect(shared.clipped).toBe(true);
     expectOneImage(shared, 2);
   });
+
+  test('a sent picture is drawn above its caption, in the same one image', async ({
+    page,
+  }) => {
+    const shared = await share(page, 'picture');
+    expectOneImage(shared, shared.phone ? 3 : 2);
+    const { picture, exported } = await page.evaluate(() => {
+      const card = document.querySelector('.share-card-palette')!;
+      const drawn = card.querySelector('[data-share-card-body] > img')!;
+      const image =
+        document.querySelector<HTMLImageElement>('img[alt="分享预览"]')!;
+      const cardBox = card.getBoundingClientRect();
+      const box = drawn.getBoundingClientRect();
+      const scale = image.naturalWidth / cardBox.width;
+      const canvas = document.createElement('canvas');
+      canvas.width = 1;
+      canvas.height = 1;
+      const ctx = canvas.getContext('2d')!;
+      const x = (box.left - cardBox.left + box.width / 2) * scale;
+      const y = (box.top - cardBox.top + box.height / 2) * scale;
+      ctx.drawImage(image, x, y, 1, 1, 0, 0, 1, 1);
+      return {
+        picture: { width: box.width, height: box.height },
+        exported: Array.from(ctx.getImageData(0, 0, 1, 1).data),
+      };
+    });
+    // The harness picture: 600 × 400 in #334155, no wider than the card.
+    expect(picture.width).toBeCloseTo(shared.phone ? 342 : 600, 0);
+    expect(picture.height).toBeCloseTo((picture.width * 2) / 3, 0);
+    expect(exported).toEqual([0x33, 0x41, 0x55, 255]);
+  });
 });

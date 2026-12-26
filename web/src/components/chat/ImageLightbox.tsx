@@ -3,6 +3,8 @@ import { Dialog as DialogPrimitive } from 'radix-ui';
 import { ChevronLeft, ChevronRight, Download, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useBackDismiss } from '@/hooks/useBackDismiss';
+import { useMediaFailure } from '@/hooks/useMediaFailure';
+import { IMAGE_UNDECODABLE } from '@/lib/file-errors';
 import { cn } from '@/lib/utils';
 import {
   CrossOriginImageError,
@@ -11,6 +13,7 @@ import {
   prefersShareSheet,
   saveImageFile,
 } from '../../utils/download';
+import { PreviewCard, PreviewNotice } from './PreviewNotice';
 import { ZoomPanSurface } from './ZoomPanSurface';
 
 interface ImageLightboxProps {
@@ -94,6 +97,7 @@ export function ImageLightbox({
 
   const src = images[currentIndex];
   const name = names?.[currentIndex];
+  const { failure, onError } = useMediaFailure(src, IMAGE_UNDECODABLE);
   // The share sheet opens only within the tap's user activation, which an
   // `await fetch()` of a large image outlasts. Where saving goes through it,
   // the image on screen is fetched once it has loaded (so from the cache)
@@ -240,15 +244,26 @@ export function ImageLightbox({
             onPull={setPull}
             onPullClose={handleClose}
           >
-            <img
-              src={src}
-              alt={`${currentIndex + 1} / ${images.length}`}
-              // The system image menu at 1× only: zoomed, a held finger pans.
-              className="max-h-[calc(var(--vvh,100dvh)-2rem)] max-w-[calc(100vw-2rem)] object-contain select-none in-data-[zoomed=false]:touch-callout-default sm:max-w-[calc(100vw-8rem)]"
-              draggable={false}
-              onLoad={() => setLoadedSrc(src)}
-              onClick={(e) => e.stopPropagation()}
-            />
+            {failure ? (
+              <PreviewCard>
+                <PreviewNotice
+                  fileName={name}
+                  message={failure}
+                  onDownload={handleSave}
+                />
+              </PreviewCard>
+            ) : (
+              <img
+                src={src}
+                alt={`${currentIndex + 1} / ${images.length}`}
+                // The system image menu at 1× only: zoomed, a held finger pans.
+                className="max-h-[calc(var(--vvh,100dvh)-2rem)] max-w-[calc(100vw-2rem)] object-contain select-none in-data-[zoomed=false]:touch-callout-default sm:max-w-[calc(100vw-8rem)]"
+                draggable={false}
+                onLoad={() => setLoadedSrc(src)}
+                onError={onError}
+                onClick={(e) => e.stopPropagation()}
+              />
+            )}
           </ZoomPanSurface>
 
           {/* Page indicator */}

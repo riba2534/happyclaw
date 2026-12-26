@@ -1,6 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle,
   Check,
   Code,
   Copy,
@@ -20,6 +19,7 @@ import {
   type SegmentedOption,
 } from '@/components/common/SegmentedControl';
 import { ScrollEdgeAffordance } from '@/components/common/ScrollEdgeAffordance';
+import { useMediaFailure } from '@/hooks/useMediaFailure';
 import { useScrollIsolation } from '@/hooks/useScrollIsolation';
 import { useWorkspaceFileScope, type FileEntry } from '../../stores/files';
 import { workspaceJidOf } from '../../lib/session-jid';
@@ -33,6 +33,7 @@ import {
   parseDelimitedTable,
   type FilePreviewKind,
 } from '../../lib/file-preview';
+import { fileErrorMessage } from '../../lib/file-errors';
 import { buildWorkspaceFileUrl } from '../../utils/markdownImageSrc';
 import { copyToClipboard } from '../../utils/clipboard';
 import { ImageLightbox } from './ImageLightbox';
@@ -42,6 +43,7 @@ import {
   PREVIEW_SHELL_CLASS,
   PreviewDialog,
 } from './PreviewDialog';
+import { PreviewNotice } from './PreviewNotice';
 
 const HighlightedCodeBlock = lazy(() =>
   import('./HighlightedCodeBlock').then((m) => ({
@@ -84,10 +86,9 @@ export interface WorkspaceFilePreviewProps {
   onDownload: () => void;
 }
 
-/** What the preview says, above its download button, when there is no text. */
+/** What `/files/content/` alone refuses. */
 const TEXT_PREVIEW_ERRORS: Record<number, string> = {
-  403: '没有权限查看此文件',
-  404: '文件不存在或已被移除',
+  400: '此文件暂不支持在线文本预览',
   413: '文件超过 10 MB，无法在线预览，请下载后查看',
 };
 
@@ -101,16 +102,22 @@ async function fetchTextForPreview(
   agentId: string | undefined,
   signal: AbortSignal,
 ): Promise<string> {
-  const res = await fetch(
-    buildWorkspaceFileUrl('content', filePath, baseJid, agentId),
-    { credentials: 'include', signal },
-  );
-  if (res.ok) {
-    const data = (await res.json()) as { content?: unknown };
-    if (typeof data.content === 'string') return data.content;
+  let status = 0;
+  try {
+    const res = await fetch(
+      buildWorkspaceFileUrl('content', filePath, baseJid, agentId),
+      { credentials: 'include', signal },
+    );
+    if (res.ok) return ((await res.json()) as { content: string }).content;
+    status = res.status;
+  } catch {
+    // No answer, or one cut off midway.
   }
   throw new Error(
-    TEXT_PREVIEW_ERRORS[res.status] ?? '此文件暂不支持在线文本预览',
+    fileErrorMessage(
+      status,
+      TEXT_PREVIEW_ERRORS[status] ?? `加载文件失败 (${status})`,
+    ),
   );
 }
 
@@ -130,9 +137,12 @@ function CsvTablePreview({ raw, tsv }: { raw: string; tsv: boolean }) {
 
   return (
     <div className="space-y-2" data-hc-csv-preview="">
-      <div className="overflow-x-auto rounded-lg border border-surface-border">
+      {/* No scroll container of its own, so the header sticks in the pane;
+          its offset undoes the pane's padding (p-4 sm:p-5), and it stays above
+          the pane's edge fade. */}
+      <div className="w-max min-w-full overflow-clip rounded-lg border border-surface-border">
         <table className="min-w-full border-separate border-spacing-0 text-left font-sans text-caption">
-          <thead className="sticky top-0 z-10 bg-muted/80 backdrop-blur-xs">
+          <thead className="sticky -top-4 z-20 bg-muted sm:-top-5">
             <tr>
               <th className="w-10 border-r border-b border-surface-border px-2.5 py-2 text-right font-mono text-micro font-medium text-faint-foreground select-none">
                 #
@@ -370,16 +380,8 @@ function RichTextFilePreview({
                 <span>正在加载预览...</span>
               </div>
             ) : error ? (
-              <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-muted-foreground">
-                <AlertCircle
-                  className="size-8 text-faint-foreground"
-                  aria-hidden="true"
-                />
-                <p className="text-body text-foreground">{error}</p>
-                <Button type="button" onClick={onDownload}>
-                  <Download className="size-4" aria-hidden="true" />
-                  下载原文件
-                </Button>
+              <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
+                <PreviewNotice message={error} onDownload={onDownload} />
               </div>
             ) : kind === 'markdown' && viewMode === 'rich' ? (
               <div data-preview-select-root data-hc-markdown-preview="">
@@ -486,41 +488,16 @@ function SvgFilePreview({
   }
 
   return (
-    <MediaOverlay
-      onClose={onClose}
-      fileName={fileName}
-      action={
-        <Button
-          type="button"
-          size="sm"
-          onClick={onDownload}
-          className="pointer-coarse:min-h-11"
-        >
-          <Download className="size-4" aria-hidden="true" />
-          下载
-        </Button>
-      }
-    >
-      <div
-        className="flex w-[min(90vw,22rem)] flex-col items-center gap-3 rounded-xl bg-surface-raised p-6 text-center"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {error ? (
-          <>
-            <AlertCircle
-              className="size-8 text-faint-foreground"
-              aria-hidden="true"
-            />
-            <p className="text-body text-foreground">{error}</p>
-            <Button type="button" onClick={onDownload}>
-              <Download className="size-4" aria-hidden="true" />
-              下载原文件
-            </Button>
-          </>
-        ) : (
-          <Loader2 className="size-6 animate-spin text-muted-foreground" />
-        )}
-      </div>
+    <MediaOverlay onClose={onClose} fileName={fileName} card>
+      {error ? (
+        <PreviewNotice
+          fileName={fileName}
+          message={error}
+          onDownload={onDownload}
+        />
+      ) : (
+        <Loader2 className="size-6 animate-spin text-muted-foreground" />
+      )}
     </MediaOverlay>
   );
 }
@@ -545,6 +522,11 @@ export function WorkspaceFilePreview({
     filePath,
     baseJid,
     effectiveAgentId,
+  );
+
+  const { failure, onError } = useMediaFailure(
+    previewUrl,
+    '浏览器无法播放这个文件，请下载后查看',
   );
 
   const fileEntry: FileEntry = {
@@ -604,6 +586,18 @@ export function WorkspaceFilePreview({
     );
   }
 
+  if (kind === 'video' && failure) {
+    return (
+      <MediaOverlay onClose={onClose} fileName={fileName} card>
+        <PreviewNotice
+          fileName={fileName}
+          message={failure}
+          onDownload={onDownload}
+        />
+      </MediaOverlay>
+    );
+  }
+
   if (kind === 'video') {
     return (
       <MediaOverlay
@@ -625,6 +619,7 @@ export function WorkspaceFilePreview({
       >
         <video
           src={previewUrl}
+          onError={onError}
           controls
           autoPlay
           playsInline
@@ -667,13 +662,18 @@ export function WorkspaceFilePreview({
               className="text-muted-foreground"
             />
           </div>
-          <audio
-            src={previewUrl}
-            controls
-            autoPlay
-            tabIndex={0}
-            className="w-full"
-          />
+          {failure ? (
+            <p className="text-body text-foreground">{failure}</p>
+          ) : (
+            <audio
+              src={previewUrl}
+              onError={onError}
+              controls
+              autoPlay
+              tabIndex={0}
+              className="w-full"
+            />
+          )}
           <Button
             type="button"
             variant="outline"
@@ -710,27 +710,13 @@ export function WorkspaceFilePreview({
   }
 
   return (
-    <MediaOverlay onClose={onClose} fileName={fileName}>
-      <div
-        className="flex w-[min(90vw,24rem)] flex-col items-center gap-3 rounded-xl bg-surface-raised p-6 text-center shadow-floating"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <FileText className="size-8 text-muted-foreground" aria-hidden="true" />
-        <p className="max-w-full truncate text-body font-medium text-foreground">
-          {fileName}
-        </p>
-        <p className="text-caption text-muted-foreground">
-          此文件类型暂不支持在线预览，请直接下载查看。
-        </p>
-        <Button
-          type="button"
-          onClick={onDownload}
-          className="pointer-coarse:min-h-11"
-        >
-          <Download className="size-4" aria-hidden="true" />
-          下载原文件
-        </Button>
-      </div>
+    <MediaOverlay onClose={onClose} fileName={fileName} card>
+      <PreviewNotice
+        icon={FileText}
+        fileName={fileName}
+        message="此文件类型暂不支持在线预览，请直接下载查看。"
+        onDownload={onDownload}
+      />
     </MediaOverlay>
   );
 }
