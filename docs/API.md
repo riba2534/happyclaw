@@ -144,8 +144,15 @@ unavailable_reason, two_factor_enabled }`，`unavailable_reason` 说明当前页
 
 会话 Cookie 在 HTTPS 下名为 `__Host-happyclaw_session`，HTTP 下名为
 `happyclaw_session`；每次下发会话都会同时让另一个名称过期。`POST /api/auth/logout`
-让两个名称都过期，并删除该请求在两个名称下携带、且属于同一用户的全部会话；
-其他设备的会话不受影响。
+让两个名称都过期，并删除该请求在两个名称下及 `Authorization: Bearer` 中携带、且属于
+同一用户的全部会话；其他设备的会话不受影响。
+
+原生客户端（iOS / macOS / Android）在调用 `/api/auth/setup`、`/api/auth/login`、
+`/api/auth/login/2fa`、`/api/auth/passkey/login` 或 `/api/auth/register` 时携带请求头
+`X-HappyClaw-Client: ios`（也接受 `native`、`macos`、`android`），响应体将附带
+HMAC 签名的 `session_token`（响应带 `Cache-Control: private, no-store`）。后续 HTTP
+请求和 `/ws` 握手可使用 `Authorization: Bearer <session_token>` 认证；Bearer 方式只
+接受有效签名的 token，不接受未签名的历史 token。
 
 ## 访客账号
 
