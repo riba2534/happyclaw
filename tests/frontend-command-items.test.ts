@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'vitest';
-import { buildCommandGroups } from '../web/src/lib/command-items';
+import {
+  buildCommandGroups,
+  rankCommandGroups,
+} from '../web/src/lib/command-items';
 import type { AgentInfo, GroupInfo } from '../web/src/types';
 
 // Icons are opaque to the builder; any component stands in for lucide here.
@@ -117,6 +120,82 @@ describe('command palette items', () => {
       folder: 'main',
       sessionId: 'new',
     });
+  });
+
+  test('finds an old exact title before recent partial hits, only in visible workspaces', () => {
+    const at = '2026-01-01T00:00:00.000Z';
+    const groups = buildCommandGroups({
+      ...base,
+      agents: {
+        'web:main': Array.from({ length: 70 }, (_, n) =>
+          session(String(n), '2026-05-01T00:00:00.000Z', `重构 API ${n}`),
+        ),
+        'web:b': [
+          session('target', at, '重构 API'),
+          { ...session('worker', at, '重构 API'), kind: 'spawn' },
+        ],
+        'web:gone': [session('stale', at, '重构 API')],
+      },
+    });
+    const hits = rankCommandGroups(groups, '  重构 api  ')[0].items;
+    expect(hits).toHaveLength(71);
+    expect(hits[0].action).toEqual({
+      type: 'openSession',
+      jid: 'web:b',
+      folder: 'flow-b',
+      sessionId: 'target',
+    });
+    expect(rankCommandGroups(groups, '  ')).toBe(groups);
+  });
+
+  test('shows the matching preview in context without indexing private or system text', () => {
+    const latest = (content: string) => ({ content, timestamp: '' });
+    const groups = buildCommandGroups({
+      ...base,
+      agents: {
+        'web:main': [
+          {
+            ...session('opaque-123', '', '进度'),
+            prompt: '隐藏指令',
+            latest_message: latest(
+              'a'.repeat(12000) +
+                '已经\n核对月报<internal>隐藏内容</internal>。',
+            ),
+          },
+          {
+            ...session('handoff', ''),
+            latest_message: latest('[HAPPYCLAW_FRESH_WINDOW_HANDOFF] 隐藏摘要'),
+          },
+          {
+            ...session('cut', ''),
+            latest_message: latest('<process>隐藏过程'),
+          },
+        ],
+      },
+    });
+    const first = (query: string) =>
+      rankCommandGroups(groups, query)[0]?.items[0];
+    expect(first('核对月报')).toMatchObject({
+      label: '进度',
+      hint: 'HappyClaw',
+      excerpt: expect.stringContaining('已经 核对月报'),
+    });
+    expect(first('核对月报')?.excerpt).not.toContain('隐藏');
+    expect(first('核月报')?.excerpt).toBeTruthy();
+    expect(first('a'.repeat(10000))?.excerpt?.length).toBeLessThan(100);
+    expect(first('a'.repeat(10000) + 'b')).toBeUndefined();
+    expect(first('隐藏')).toBeUndefined();
+    expect(first('opaque-123')).toBeUndefined();
+  });
+
+  test('retains keyword and fuzzy navigation outside the session list', () => {
+    const groups = buildCommandGroups(base);
+    expect(rankCommandGroups(groups, '密码')[0].items[0].label).toBe(
+      '安全与设备',
+    );
+    expect(rankCommandGroups(groups, '前重')[0].items[0].label).toBe(
+      '前端重构',
+    );
   });
 
   test('respects permissions and omits the active theme and scheme', () => {

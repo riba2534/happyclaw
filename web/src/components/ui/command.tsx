@@ -19,7 +19,7 @@ function Command({
     <CommandPrimitive
       data-slot="command"
       className={cn(
-        'flex size-full flex-col overflow-hidden bg-surface-raised text-foreground',
+        'flex size-full flex-col overflow-hidden bg-surface-raised text-foreground [&_kbd]:text-foreground/75',
         className,
       )}
       {...props}
@@ -76,7 +76,7 @@ function CommandInput({
       <CommandPrimitive.Input
         data-slot="command-input"
         className={cn(
-          'h-full min-w-0 flex-1 bg-transparent text-body-lg outline-hidden phone:text-base placeholder:text-faint-foreground disabled:cursor-not-allowed disabled:opacity-50',
+          'h-full min-w-0 flex-1 bg-transparent text-body-lg outline-hidden phone:text-base placeholder:text-foreground/65 disabled:cursor-not-allowed disabled:opacity-50',
           className,
         )}
         {...props}
@@ -110,7 +110,7 @@ function CommandEmpty({
     <CommandPrimitive.Empty
       data-slot="command-empty"
       className={cn(
-        'py-10 text-center text-body text-muted-foreground',
+        'py-10 text-center text-body text-foreground/70',
         className,
       )}
       {...props}
@@ -126,7 +126,7 @@ function CommandGroup({
     <CommandPrimitive.Group
       data-slot="command-group"
       className={cn(
-        'overflow-hidden text-foreground not-first:mt-1.5 **:[[cmdk-group-heading]]:px-2.5 **:[[cmdk-group-heading]]:pt-1.5 **:[[cmdk-group-heading]]:pb-1 **:[[cmdk-group-heading]]:text-caption **:[[cmdk-group-heading]]:font-medium **:[[cmdk-group-heading]]:text-faint-foreground',
+        'overflow-hidden text-foreground not-first:mt-1.5 **:[[cmdk-group-heading]]:px-2.5 **:[[cmdk-group-heading]]:pt-1.5 **:[[cmdk-group-heading]]:pb-1 **:[[cmdk-group-heading]]:text-caption **:[[cmdk-group-heading]]:font-medium **:[[cmdk-group-heading]]:text-foreground/70',
         className,
       )}
       {...props}
