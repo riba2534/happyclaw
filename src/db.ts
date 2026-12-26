@@ -9868,15 +9868,7 @@ export function ensureUserHomeGroup(
 }
 
 export function deleteChatHistory(chatJid: string): void {
-  const tx = db.transaction((jid: string) => {
-    prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(jid);
-    prepareCached(
-      'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
-    ).run(jid);
-    prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(jid);
-    prepareCached('DELETE FROM chats WHERE jid = ?').run(jid);
-  });
-  tx(chatJid);
+  db.transaction(deleteMessagesForChatJid)(chatJid);
 }
 
 /**
@@ -9987,29 +9979,10 @@ export function rebuildWorkspacePersistentState(input: {
       }
 
       for (const siblingJid of siblingJids) {
-        prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(
-          siblingJid,
-        );
-        prepareCached(
-          'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
-        ).run(siblingJid);
-        prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(
-          siblingJid,
-        );
-        prepareCached('DELETE FROM chats WHERE jid = ?').run(siblingJid);
+        deleteMessagesForChatJid(siblingJid);
       }
       for (const agent of agents) {
-        const virtualJid = `${agent.chat_jid}#agent:${agent.id}`;
-        prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(
-          virtualJid,
-        );
-        prepareCached(
-          'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
-        ).run(virtualJid);
-        prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(
-          virtualJid,
-        );
-        prepareCached('DELETE FROM chats WHERE jid = ?').run(virtualJid);
+        deleteMessagesForChatJid(`${agent.chat_jid}#agent:${agent.id}`);
       }
 
       if (deletedAgentIds.length > 0) {
@@ -10080,12 +10053,7 @@ export function deleteImGroupRecord(jid: string): void {
       jid,
     );
     prepareCached('DELETE FROM registered_groups WHERE jid = ?').run(jid);
-    prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(jid);
-    prepareCached(
-      'DELETE FROM message_ingest_sequences WHERE chat_jid = ?',
-    ).run(jid);
-    prepareCached('DELETE FROM turn_traces WHERE chat_jid = ?').run(jid);
-    prepareCached('DELETE FROM chats WHERE jid = ?').run(jid);
+    deleteMessagesForChatJid(jid);
     prepareCached('DELETE FROM user_pinned_groups WHERE jid = ?').run(jid);
     prepareCached('DELETE FROM im_context_bindings WHERE source_jid = ?').run(
       jid,
@@ -12320,6 +12288,7 @@ export function listConversationAgentsByJids(
   return result;
 }
 
+/** Delete one chat: its row, messages, ingest sequences and turn traces. */
 export function deleteMessagesForChatJid(chatJid: string): void {
   prepareCached('DELETE FROM messages WHERE chat_jid = ?').run(chatJid);
   prepareCached('DELETE FROM message_ingest_sequences WHERE chat_jid = ?').run(

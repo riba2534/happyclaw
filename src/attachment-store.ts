@@ -87,7 +87,7 @@ function touchStoredImage(ref: StoredImageRef): boolean {
  * Store an image under its hash. The file is the only copy once the row is
  * written, so it is flushed before it gets its name.
  */
-export function storeImage(bytes: Buffer): StoredImageRef {
+function storeImage(bytes: Buffer): StoredImageRef {
   const ref = {
     sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
     bytes: bytes.length,
@@ -212,7 +212,7 @@ export function inlineStoredImages<T extends string | null | undefined>(
 }
 
 /** How long an image no row names is kept. */
-export const UNREFERENCED_IMAGE_GRACE_MS = 24 * 60 * 60 * 1000;
+const UNREFERENCED_IMAGE_GRACE_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Delete the files no message names any more. `collectReferenced` reads the
@@ -223,11 +223,10 @@ export const UNREFERENCED_IMAGE_GRACE_MS = 24 * 60 * 60 * 1000;
 export async function sweepUnreferencedImages(options: {
   collectReferenced: () => Promise<Set<string> | null>;
   shouldStop?: () => boolean;
-  now?: number;
 }): Promise<{ removed: number; bytes: number }> {
   const result = { removed: 0, bytes: 0 };
   const root = attachmentsRoot();
-  const cutoff = (options.now ?? Date.now()) - UNREFERENCED_IMAGE_GRACE_MS;
+  const cutoff = Date.now() - UNREFERENCED_IMAGE_GRACE_MS;
   const expired: Array<{ name: string; file: string }> = [];
   let prefixes: string[];
   try {

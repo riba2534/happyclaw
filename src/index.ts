@@ -1661,6 +1661,59 @@ function canDeliverTurnUtterance(
   });
 }
 
+/**
+ * Count a delivery as speech of its turn. Without this the turn looks silent,
+ * so a later runner error replays the input and the user receives the
+ * artifact twice.
+ */
+function recordTurnUtterance(
+  sourceGroup: string,
+  ipcAgentId: string,
+  inputTurnId: unknown,
+): void {
+  if (typeof inputTurnId !== 'string' || !inputTurnId) return;
+  activeTurnOutputs.recordDeliveredUtterance({
+    scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
+    inputTurnId,
+  });
+}
+
+/** Store what send_image or send_file sent on a chat message and show it. */
+function storeAgentAttachmentMessage(
+  chatJid: string,
+  content: string,
+  attachment: object,
+): void {
+  const attachments = JSON.stringify([attachment]);
+  const timestamp = new Date().toISOString();
+  ensureChatExists(chatJid);
+  const id = storeMessageDirect(
+    crypto.randomUUID(),
+    chatJid,
+    'happyclaw-agent',
+    ASSISTANT_NAME,
+    content,
+    timestamp,
+    true,
+    { attachments, meta: { sourceKind: 'sdk_send_message' } },
+  );
+  broadcastNewMessage(chatJid, {
+    id,
+    chat_jid: chatJid,
+    sender: 'happyclaw-agent',
+    sender_name: ASSISTANT_NAME,
+    content,
+    attachments,
+    timestamp,
+    is_from_me: true,
+    turn_id: null,
+    session_id: null,
+    sdk_message_uuid: null,
+    source_kind: 'sdk_send_message',
+    finalization_reason: null,
+  });
+}
+
 // Host-owned current-turn registry. Agent Builder authorization never trusts
 // turn/chat/task claims from the runner's writable IPC JSON.
 const activeAgentBuilderTurns = new AgentBuilderTurnRegistry();
@@ -8915,21 +8968,13 @@ function startIpcWatcher(): void {
                       'No IM route for send_image, skipped IM delivery',
                     );
                   }
-                  // An image is user-visible speech. Without this the turn
-                  // looks silent, so a later runner error replays the input
-                  // and the user receives the artifact twice.
-                  const recordImageDelivered = (): void => {
-                    if (
-                      typeof data.inputTurnId === 'string' &&
-                      data.inputTurnId
-                    ) {
-                      activeTurnOutputs.recordDeliveredUtterance({
-                        scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
-                        inputTurnId: data.inputTurnId,
-                      });
-                    }
-                  };
-                  if (regularImageDelivered) recordImageDelivered();
+                  if (regularImageDelivered) {
+                    recordTurnUtterance(
+                      sourceGroup,
+                      ipcAgentId,
+                      data.inputTurnId,
+                    );
+                  }
 
                   // Sessions store in their runtime JIDs.
                   // Shares the text path's resolver so images are attributed to
@@ -8945,42 +8990,13 @@ function startIpcWatcher(): void {
                   const displayText = caption
                     ? `[图片: ${fileName || 'image'}]\n${caption}`
                     : `[图片: ${fileName || 'image'}]`;
-                  // Keep the picture itself on the message so Web and the apps show it,
-                  // not only the "[图片: name]" placeholder (same shape as IM inbound images).
-                  const imgAttachments = JSON.stringify([
-                    { type: 'image', data: data.imageBase64, mimeType },
-                  ]);
                   try {
-                    const imgMsgId = crypto.randomUUID();
-                    const imgTimestamp = new Date().toISOString();
-                    ensureChatExists(imgChatJid);
-                    const persistedImgMsgId = storeMessageDirect(
-                      imgMsgId,
-                      imgChatJid,
-                      'happyclaw-agent',
-                      ASSISTANT_NAME,
-                      displayText,
-                      imgTimestamp,
-                      true,
-                      {
-                        attachments: imgAttachments,
-                        meta: { sourceKind: 'sdk_send_message' },
-                      },
-                    );
-                    broadcastNewMessage(imgChatJid, {
-                      id: persistedImgMsgId,
-                      chat_jid: imgChatJid,
-                      sender: 'happyclaw-agent',
-                      sender_name: ASSISTANT_NAME,
-                      content: displayText,
-                      attachments: imgAttachments,
-                      timestamp: imgTimestamp,
-                      is_from_me: true,
-                      turn_id: null,
-                      session_id: null,
-                      sdk_message_uuid: null,
-                      source_kind: 'sdk_send_message',
-                      finalization_reason: null,
+                    // The picture itself, not only the "[图片: name]"
+                    // placeholder; same shape as IM inbound images.
+                    storeAgentAttachmentMessage(imgChatJid, displayText, {
+                      type: 'image',
+                      data: data.imageBase64,
+                      mimeType,
                     });
                     broadcastToWebClients(imgChatJid, displayText);
                   } catch (err) {
@@ -8993,7 +9009,13 @@ function startIpcWatcher(): void {
                     );
                   }
                   // Without an IM route the Web conversation is the target.
-                  if (!imgImRoute) recordImageDelivered();
+                  if (!imgImRoute) {
+                    recordTurnUtterance(
+                      sourceGroup,
+                      ipcAgentId,
+                      data.inputTurnId,
+                    );
+                  }
 
                   messageResultWritten = writeIpcMessageResult(
                     messageResultsDir,
@@ -9674,14 +9696,10 @@ function reportedDelegationTurnOf(
 ): DelegationTurn | null {
   const ownerUserId = sourceGroupEntry?.created_by;
   if (!ownerUserId) return null;
-  const ownerIdentity = {
+  const ownerIdentity = buildWorkspaceOwnerIdentityLookup(
     ownerUserId,
-    workspaceFolder: sourceGroup,
-    homeFolder: getUserHomeGroup(ownerUserId)?.folder,
-    registration: (jid: string) =>
-      registeredGroups[jid] ?? getRegisteredGroup(jid),
-    ownerRegistrations: () => getGroupsByOwner(ownerUserId),
-  };
+    sourceGroup,
+  );
   return activeAgentBuilderTurns.delegationTurn(
     agentBuilderTurnScope(sourceGroup, ipcAgentId),
     inputTurnId,
@@ -10639,15 +10657,8 @@ async function processTaskIpc(
         // `send_card` is the only capability that emits new user-visible
         // content, so it is the only one that counts as speech for turn
         // settlement. Reactions, edits and recalls act on existing messages.
-        if (
-          request.operation === 'send_card' &&
-          typeof data.inputTurnId === 'string' &&
-          data.inputTurnId
-        ) {
-          activeTurnOutputs.recordDeliveredUtterance({
-            scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
-            inputTurnId: data.inputTurnId,
-          });
+        if (request.operation === 'send_card') {
+          recordTurnUtterance(sourceGroup, ipcAgentId, data.inputTurnId);
         }
         writeTaskResult(tasksDir, 'feishu_capability', data.requestId, {
           success: true,
@@ -11080,59 +11091,13 @@ async function processTaskIpc(
               agentChatJid: getAgent(ipcAgentId)?.chat_jid,
               resolveWorkspaceJid: resolveIpcOutputWorkspaceJid,
             });
-            const displayText = `[文件: ${imFileName}]`;
-            const fileAttachments = JSON.stringify([
-              {
-                type: 'file',
-                path: relativeFilePath,
-                name: imFileName,
-                size: fileStat.size,
-                ...(isWorktreeFile && ipcAgentId
-                  ? { agentId: ipcAgentId }
-                  : {}),
-              },
-            ]);
-            const fileMsgId = crypto.randomUUID();
-            const fileTimestamp = new Date().toISOString();
-            ensureChatExists(fileChatJid);
-            const persistedFileMsgId = storeMessageDirect(
-              fileMsgId,
-              fileChatJid,
-              'happyclaw-agent',
-              ASSISTANT_NAME,
-              displayText,
-              fileTimestamp,
-              true,
-              {
-                attachments: fileAttachments,
-                meta: { sourceKind: 'sdk_send_message' },
-              },
-            );
-            broadcastNewMessage(fileChatJid, {
-              id: persistedFileMsgId,
-              chat_jid: fileChatJid,
-              sender: 'happyclaw-agent',
-              sender_name: ASSISTANT_NAME,
-              content: displayText,
-              attachments: fileAttachments,
-              timestamp: fileTimestamp,
-              is_from_me: true,
-              turn_id: null,
-              session_id: null,
-              sdk_message_uuid: null,
-              source_kind: 'sdk_send_message',
-              finalization_reason: null,
+            storeAgentAttachmentMessage(fileChatJid, `[文件: ${imFileName}]`, {
+              type: 'file',
+              path: relativeFilePath,
+              name: imFileName,
+              size: fileStat.size,
+              ...(isWorktreeFile && ipcAgentId ? { agentId: ipcAgentId } : {}),
             });
-          };
-          // A delivered file is user-visible speech; record it so the turn
-          // is not treated as silent and replayed.
-          const recordFileDelivered = (): void => {
-            if (typeof data.inputTurnId === 'string' && data.inputTurnId) {
-              activeTurnOutputs.recordDeliveredUtterance({
-                scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
-                inputTurnId: data.inputTurnId,
-              });
-            }
           };
 
           const regularFileImRoute = resolveImRoute({
@@ -11168,7 +11133,7 @@ async function processTaskIpc(
               }
             }
             if (sent) {
-              recordFileDelivered();
+              recordTurnUtterance(sourceGroup, ipcAgentId, data.inputTurnId);
               try {
                 persistSentFileMessage();
               } catch (err) {
@@ -11194,7 +11159,7 @@ async function processTaskIpc(
               'No IM route for send_file, skipped IM delivery',
             );
             persistSentFileMessage();
-            recordFileDelivered();
+            recordTurnUtterance(sourceGroup, ipcAgentId, data.inputTurnId);
             finishSendFile(true);
           }
           logger.info(
@@ -19864,16 +19829,7 @@ async function main(): Promise<void> {
   const runDailyStorageRetention = (): void => {
     void runStorageRetention({
       shouldStop: () => shuttingDown,
-      hasRunnerOrQueuedWork: (laneJid) => {
-        const status = queue.getStatus();
-        return (
-          status.waitingGroupJids.includes(laneJid) ||
-          status.groups.some(
-            (lane) =>
-              lane.jid === laneJid && (lane.active || lane.pendingTasks > 0),
-          )
-        );
-      },
+      hasRunnerOrQueuedWork: (laneJid) => queue.hasRunnerOrQueuedWork(laneJid),
       hasUnprocessedInput: (laneJid) =>
         getMessagesSince(laneJid, lastCommittedCursor[laneJid] || EMPTY_CURSOR)
           .length > 0,

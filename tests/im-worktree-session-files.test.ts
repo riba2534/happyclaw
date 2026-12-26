@@ -117,6 +117,8 @@ for (const name of [
   'agentWorkingRoot',
   'imDownloadRoot',
   'extractLocalImImagePaths',
+  'recordTurnUtterance',
+  'storeAgentAttachmentMessage',
   'processTaskIpc',
 ]) {
   harness.install(name);

@@ -19,7 +19,10 @@ import type { DelegationTurn } from './agent-builder-turn-auth.js';
 import { checkBillingAccessFresh } from './billing.js';
 import { KeyedLockPool } from './capability-lock.js';
 import { channelConversationJid } from './channel-address.js';
-import { resolveChannelConversationKind } from './channel-conversation-kind.js';
+import {
+  isDirectChannelRoute,
+  resolveChannelConversationKind,
+} from './channel-conversation-kind.js';
 import {
   getAgent,
   getAgentBuilderInputMessage,
@@ -2231,12 +2234,10 @@ function chainDepthOf(item: WorkItem | undefined): number {
   return item?.mandate.delegationDepth ?? 0;
 }
 
-/** The Web, or a direct chat; a chat of unknown kind counts as a group. */
+/** The Web, or a direct chat. */
 function isPrivateRoute(jid: string): boolean {
-  if (jid.startsWith('web:')) return true;
-  const chat = channelConversationJid(jid);
   return (
-    resolveChannelConversationKind(chat, getRegisteredGroup(chat)) === 'direct'
+    jid.startsWith('web:') || isDirectChannelRoute(jid, getRegisteredGroup)
   );
 }
 
@@ -2863,11 +2864,32 @@ function handleWorkFollowup(
             : {}),
         })
       : item;
-  const admitted = injectTeamInput({
+  const admitted = injectWorkerFollowup(
+    item,
+    `work-followup-${item.id}-${eventId}`,
+    message,
+    steer,
+  );
+  broadcast(updated);
+  // A worker waiting out a usage limit takes no input until the reset.
+  const waiting =
+    getUsageLimitWait(laneJidOf(item.workspaceJid, item.agentId))?.state ===
+    'waiting';
+  return { delivery: waiting ? 'waiting' : (admitted ?? 'queued') };
+}
+
+/** Put a follow-up into the session of a delegated item's worker. */
+function injectWorkerFollowup(
+  item: WorkItem,
+  messageId: string,
+  content: string,
+  steer = false,
+) {
+  return injectTeamInput({
     workspaceJid: item.workspaceJid,
     agentId: item.agentId,
-    messageId: `work-followup-${item.id}-${eventId}`,
-    content: message,
+    messageId,
+    content,
     item: {
       tag: 'work_followup',
       attrs: [
@@ -2879,12 +2901,6 @@ function handleWorkFollowup(
     },
     ...(steer ? { mode: 'steer' as const } : {}),
   });
-  broadcast(updated);
-  // A worker waiting out a usage limit takes no input until the reset.
-  const waiting =
-    getUsageLimitWait(laneJidOf(item.workspaceJid, item.agentId))?.state ===
-    'waiting';
-  return { delivery: waiting ? 'waiting' : (admitted ?? 'queued') };
 }
 
 /**
@@ -3074,21 +3090,11 @@ export function failDelegatedWorkerRun(
  */
 function nudgeDelegatedWorker(item: WorkItem, lastWords: string): boolean {
   if (!billableOwner(getRegisteredGroup(item.workspaceJid))) return false;
-  const injected = injectTeamInput({
-    workspaceJid: item.workspaceJid,
-    agentId: item.agentId,
-    messageId: workerNudgeMessageId(item.id),
-    content: WORKER_NUDGE_TEXT,
-    item: {
-      tag: 'work_followup',
-      attrs: [
-        ['item', `#${item.seq}`],
-        ['id', item.id],
-        ['origin', 'delegated'],
-      ],
-      facts: { workItemId: item.id },
-    },
-  });
+  const injected = injectWorkerFollowup(
+    item,
+    workerNudgeMessageId(item.id),
+    WORKER_NUDGE_TEXT,
+  );
   if (!injected) return false;
   recordWorkEvent({
     workItemId: item.id,

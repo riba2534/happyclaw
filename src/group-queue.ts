@@ -3462,6 +3462,15 @@ export class GroupQueue {
     if (this.waitingGroups.size > 0) this.reclaimIdleContainerRunner();
   }
 
+  /** The lane holds a Runner, waits for a slot or has tasks queued. */
+  hasRunnerOrQueuedWork(groupJid: string): boolean {
+    const state = this.groups.get(groupJid);
+    return (
+      this.waitingGroups.has(groupJid) ||
+      (!!state && (state.active || state.pendingTasks.length > 0))
+    );
+  }
+
   getStatus(): {
     activeCount: number;
     activeContainerCount: number;

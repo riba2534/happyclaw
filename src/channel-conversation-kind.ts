@@ -1,3 +1,4 @@
+import { channelConversationJid } from './channel-address.js';
 import { isWhatsAppDirectProviderJid } from './whatsapp-jid.js';
 
 /**
@@ -103,6 +104,18 @@ export function resolveChannelConversationKind(
   }
 
   return 'unknown';
+}
+
+/**
+ * Whether an IM route leads to a one-to-one chat; a chat of unknown kind does
+ * not. `groupOf` reads the registration of the chat the route belongs to.
+ */
+export function isDirectChannelRoute(
+  routeJid: string,
+  groupOf: (chatJid: string) => ChannelConversationMetadata | undefined,
+): boolean {
+  const chatJid = channelConversationJid(routeJid);
+  return resolveChannelConversationKind(chatJid, groupOf(chatJid)) === 'direct';
 }
 
 export function conversationBindingPolicyError(

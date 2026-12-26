@@ -70,6 +70,8 @@ const harness = createRuntimeSourceHarness(globals);
 harness.install('SAFE_REQUEST_ID_RE');
 harness.install('writeIpcMessageResult');
 harness.install('cleanupStaleIpcMessageResults');
+harness.install('recordTurnUtterance');
+harness.install('storeAgentAttachmentMessage');
 harness.install('processGroupIpc', 'startIpcWatcher');
 
 /** Run one send_image request through the host and return the tool's result. */

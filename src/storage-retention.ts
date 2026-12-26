@@ -23,9 +23,9 @@ export interface StorageRetentionDeps extends SessionDirReclaimDeps {
 }
 
 /** Delete traces older than `days` in batches, yielding between them. */
-export async function pruneExpiredTurnTraces(
+async function pruneExpiredTurnTraces(
   days: number,
-  shouldStop: () => boolean = () => false,
+  shouldStop: () => boolean,
 ): Promise<number> {
   const before = new Date(Date.now() - days * DAY_MS).toISOString();
   let deleted = 0;

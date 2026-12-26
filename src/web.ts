@@ -2693,6 +2693,8 @@ export function broadcastFollowUpUpdate(
   chatJid: string,
   transition?: FollowUpTransition,
 ): void {
+  // The queue's images are read from their files: not for nobody.
+  if (wsClients.size === 0) return;
   let baseChatJid = chatJid;
   let agentId: string | undefined;
   if (chatJid.includes('#agent:')) {
