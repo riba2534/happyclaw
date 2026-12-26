@@ -50,6 +50,8 @@ const systemSettings = {
   loginLockoutMinutes: 15,
   fallbackModel: '',
   allowMemberGuests: false,
+  turnTraceRetentionDays: 90,
+  endedSessionRetentionDays: 30,
 };
 
 interface Backend {

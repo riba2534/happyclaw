@@ -5772,6 +5772,19 @@ export function deleteTurnTracesForChat(chatJid: string): number {
 }
 
 /**
+ * Drop up to `limit` traces of turns older than `before`, oldest first, and
+ * return how many went. Their messages stay and stop being flagged as having
+ * a trace. Callers repeat until it returns less than `limit`.
+ */
+export function deleteTurnTracesBefore(before: string, limit: number): number {
+  return prepareCached(`DELETE FROM turn_traces
+     WHERE rowid IN (
+       SELECT rowid FROM turn_traces
+       WHERE created_at < ? ORDER BY created_at LIMIT ?
+     )`).run(before, limit).changes;
+}
+
+/**
  * Drop traces whose turn no longer has any message (history cleared, messages
  * deleted, workspace removed). Safe to run at any time.
  */
@@ -11977,6 +11990,27 @@ export function archiveInactiveConversationAgents(
       beforeTimestamp,
     );
   return result.changes;
+}
+
+/**
+ * Sessions made for one automation run or work item that are over and have
+ * not been active since `before`: the ones whose runtime directories may go
+ * (session-dir-reclaim.ts, which checks each again before it removes them).
+ */
+export function listEndedTemporarySessions(before: string): SubAgent[] {
+  return (
+    prepareCached(`SELECT a.* FROM agents a
+       WHERE a.kind = 'conversation'
+         AND COALESCE(a.last_active_at, a.created_at) < @before
+         AND ((a.source_kind = 'automation' AND a.status = 'completed')
+           OR (a.source_kind = 'work_item' AND a.status != 'running'
+             AND EXISTS (
+               SELECT 1 FROM work_items w
+               WHERE w.agent_id = a.id AND w.status = 'ended'
+                 AND COALESCE(w.ended_at, w.updated_at) < @before
+             )))
+       ORDER BY a.created_at`).all({ before }) as Array<Record<string, unknown>>
+  ).map(mapAgentRow);
 }
 
 export function getRunningTaskAgentsByChat(chatJid: string): SubAgent[] {
