@@ -54,7 +54,20 @@ useGroupsStore.setState({
   loadGroups: async () => undefined,
 } as never);
 useSkillsStore.setState({ skills: [], loadSkills: async () => undefined });
-useMcpServersStore.setState({ loadServers: async () => undefined } as never);
+useMcpServersStore.setState({
+  servers: ['github', 'phone'].map((id) => ({
+    id,
+    source: 'user',
+    sourceKey: `user:${id}`,
+    readonly: false,
+    conflictSources: [],
+    effective: true,
+    command: id,
+    enabled: true,
+    addedAt: '2026-07-26T00:00:00.000Z',
+  })),
+  loadServers: async () => undefined,
+} as never);
 
 const group = {
   name: 'Alpha 工作区',
@@ -76,7 +89,15 @@ useChatStore.setState({
 
 // ─── Agents ──────────────────────────────────────────────────────
 
-function agentProfile(id: string, name: string, identity: string) {
+function agentProfile(
+  id: string,
+  name: string,
+  identity: string,
+  mcp: { mode: 'inherit' | 'custom'; ids: string[] } = {
+    mode: 'inherit',
+    ids: [],
+  },
+) {
   return {
     id,
     owner_user_id: 'pages-user',
@@ -100,7 +121,7 @@ function agentProfile(id: string, name: string, identity: string) {
         auto_compact_percentage: 80,
       },
       skills: { mode: 'inherit', ids: [], host: { mode: 'custom', ids: [] } },
-      mcp: { mode: 'inherit', ids: [] },
+      mcp,
     },
     identity_hash: `hash-${id}`,
     version: 1,
@@ -117,7 +138,10 @@ const profiles = [
     '调研智能体',
     '负责收集公开资料，整理成带出处的调研报告，并标出仍需核实的结论。',
   ),
-  agentProfile('billing', '账单助手', '核对每月账单和发票。'),
+  agentProfile('billing', '账单助手', '核对每月账单和发票。', {
+    mode: 'custom',
+    ids: ['user:github', 'user:phone'],
+  }),
   ...Array.from({ length: 8 }, (_, index) =>
     agentProfile(`extra-${index}`, `备用智能体 ${index + 1}`, ''),
   ),
