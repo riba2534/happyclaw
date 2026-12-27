@@ -129,6 +129,7 @@ function automationDefaults(): Record<string, unknown> {
     isDelegatedReportInput: () => false,
     isBlockedDelegatedWorker: () => false,
     restoreCancelledWorkerAnswer: () => {},
+    getUsageLimitWait: () => null,
     admitDelegatedWorkerInput: () => true,
     admitWorkerBatch: () => true,
     failDelegatedWorkerRun: () => {},

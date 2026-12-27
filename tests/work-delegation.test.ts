@@ -129,7 +129,7 @@ function capacityHost(realQueue?: InstanceType<typeof GroupQueue>) {
     cancelAutomationInputs: vi.fn(),
     closeRetryWaitTurnsForWithdrawnInputs: vi.fn(),
     channelTurnScopeForInput: vi.fn(),
-    endUsageLimitWait: vi.fn(),
+    endUsageLimitWait: usageWait.endUsageLimitWait,
     getChannelType: () => null,
     resolveTeamRole: service.resolveTeamRole,
     lastAgentTimestamp: {},
@@ -151,7 +151,7 @@ function capacityHost(realQueue?: InstanceType<typeof GroupQueue>) {
     'broadcastFollowUpBatchUpdate',
     'releaseQueuedFollowUpsToColdReader',
     'resumeDelegatedWorkerQueue',
-    'stopWorkItemLane',
+    'cancelReleasedWorkerAnswers',
     'cancelFollowUp',
     'settleCancelledFollowUp',
     'cancelQueuedInputsOfLane',
@@ -172,11 +172,18 @@ function capacityHost(realQueue?: InstanceType<typeof GroupQueue>) {
   return {
     queue,
     enqueueReleasedFollowUp,
+    cursors: globals.lastAgentTimestamp as Record<
+      string,
+      ReturnType<typeof db.getMessageCursor>
+    >,
     dispatch: globals.dispatchNextQueuedFollowUp as (
       lane: string,
     ) => Promise<void>,
     resume: globals.resumeDelegatedWorkerQueue as (lane: string) => void,
-    stop: globals.stopWorkItemLane as (lane: string) => void,
+    stop: globals.breakLane as (lane: string) => void,
+    cancelReleasedWorkerAnswers: globals.cancelReleasedWorkerAnswers as (
+      lane: string,
+    ) => void,
     cancel: globals.cancelFollowUp as (
       lane: string,
       id: string,
@@ -208,6 +215,7 @@ function installHooks(): void {
     wake,
     resumeWorker,
     workerAnswerCancelled: vi.fn(),
+    cancelReleasedWorkerAnswers: host.cancelReleasedWorkerAnswers,
     broadcastNewMessage: vi.fn(),
     stopLane: (laneJid) => {
       host.stop(laneJid);
@@ -1300,6 +1308,16 @@ describe('blocked worker admission', () => {
         expect(host.enqueueReleasedFollowUp).toHaveBeenCalledExactlyOnceWith(
           expect.objectContaining({ id: message.id }),
         );
+        // During the replay it is still the original input at the cursor.
+        // Withdrawing an unrelated queued answer must not release its slot.
+        host.queue.getActiveQueryId.mockReturnValue('replaying');
+        await answerDirectly(alpha);
+        const [answer] = db.listQueuedFollowUps(lane);
+        expect(host.cancel(lane, answer.id).ok).toBe(true);
+        expect(stateStore.getUsageLimitWait(lane)?.state).toBe('resumed');
+        expect(active()).toBe(1);
+        usageWait.settleUsageLimitWaitAfterSuccess(lane);
+        expect(stateStore.getUsageLimitWait(lane)).toBeNull();
       } finally {
         stateStore.clearUsageLimitWait(lane);
         usageWait.bindUsageLimitWaitHost(null);
@@ -1439,6 +1457,51 @@ describe('blocked worker admission', () => {
     service.stopWorkItem(alpha.id);
     expect(rows(lane).some((m) => m.content === '回答')).toBe(false);
     expect(active()).toBe(0);
+  });
+
+  test('a stop commits the cold-reader cutoff even if the host dies before stopLane', async () => {
+    const alpha = await delegateOk();
+    const lane = laneOf(alpha.agentId);
+    const timestamp = new Date().toISOString();
+    const release = (id: string) => {
+      db.storeMessageDirect(id, lane, OWNER, '主人', id, timestamp, false);
+      db.setMessageFollowUp(lane, id, { mode: 'queue', status: 'released' });
+    };
+    // Equal timestamps, deliberately reversed ids: only the ingest cursor
+    // distinguishes the already delivered input from its pending successor.
+    release('z-consumed');
+    host.cursors[lane] = db.getMessageCursor(lane, 'z-consumed');
+    release('a-pending');
+    const hooks = runtime.getWorkItemRuntimeHooks();
+    const cutoff = vi
+      .spyOn(hooks, 'cancelReleasedWorkerAnswers')
+      .mockImplementationOnce((jid) => {
+        host.cancelReleasedWorkerAnswers(jid);
+        throw new Error('abort stop');
+      });
+    const stop = vi.spyOn(hooks, 'stopLane').mockImplementation(() => {});
+    try {
+      expect(() => service.stopWorkItem(alpha.id)).toThrow('abort stop');
+      expect(store.getWorkItem(alpha.id)?.status).toBe('open');
+      expect(rows(lane).at(-1)?.id).toBe('a-pending');
+      expect(stop).not.toHaveBeenCalled();
+      service.stopWorkItem(alpha.id);
+      expect(stop).toHaveBeenCalledWith(lane);
+      db.closeDatabase();
+      db.initDatabase();
+      release('b-later');
+      host.recover();
+      service.reconcileDelegatedWorkItems();
+      expect(
+        rows(lane)
+          .filter((m) => m.delivery_status === 'released')
+          .map((m) => m.id),
+      ).toEqual(['z-consumed', 'b-later']);
+    } finally {
+      cutoff.mockRestore();
+      stop.mockRestore();
+      delete host.cursors[lane];
+    }
   });
 
   test('two simultaneous answers compete for one slot; a new delegation cannot jump the queue', async () => {
