@@ -25,6 +25,11 @@ export interface SystemStatus {
   dockerPullResult?: { success: boolean; error?: string } | null;
   groups: Array<{
     jid: string;
+    workspaceName: string | null;
+    workspaceFolder: string | null;
+    sessionId: string | null;
+    sessionName: string | null;
+    executionMode: 'host' | 'container';
     active: boolean;
     pendingMessages: boolean;
     pendingTasks: number;
@@ -36,6 +41,8 @@ export interface SystemStatus {
     selectedProviderName: string | null;
   }>;
 }
+
+export type MonitorGroupStatus = SystemStatus['groups'][number];
 
 interface MonitorState {
   status: SystemStatus | null;

@@ -1,19 +1,10 @@
+import { Link } from 'react-router-dom';
+import { chatHref } from '@/lib/chat-navigation';
+import type { MonitorGroupStatus } from '@/stores/monitor';
+import { formatMonitorGroup } from './formatMonitorGroup';
 import type { ReactNode } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { ProviderSwitcher } from './ProviderSwitcher';
-
-export interface MonitorGroupStatus {
-  jid: string;
-  active: boolean;
-  pendingMessages: boolean;
-  pendingTasks: number;
-  containerName: string | null;
-  displayName: string | null;
-  groupFolder: string | null;
-  ownerUsername: string | null;
-  selectedProviderId: string | null;
-  selectedProviderName: string | null;
-}
 
 interface GroupStatusCardProps {
   group: MonitorGroupStatus;
@@ -28,6 +19,47 @@ export function GroupRunBadge({ active }: { active: boolean }) {
     <Badge variant="outline" dot="muted">
       空闲
     </Badge>
+  );
+}
+
+export function GroupIdentity({ group }: GroupStatusCardProps) {
+  const { workspace, session, folder } = formatMonitorGroup(group);
+  const host = group.executionMode === 'host';
+  return (
+    <div className="min-w-0" title={group.jid}>
+      <div className="flex min-w-0 items-center gap-1.5 text-body font-medium text-foreground">
+        {folder ? (
+          <Link
+            className="min-w-0 truncate hover:text-primary-text hover:underline"
+            to={chatHref(folder, group.sessionId)}
+          >
+            {workspace}
+          </Link>
+        ) : (
+          <span className="truncate">{workspace}</span>
+        )}
+        <Badge variant={host ? 'info' : 'neutral'}>
+          {host ? 'Host' : '容器'}
+        </Badge>
+      </div>
+      {session && (
+        <div className="truncate text-caption text-muted-foreground">
+          {session}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ProcessName({ group }: GroupStatusCardProps) {
+  const processName = group.displayName || group.containerName;
+  return (
+    <span
+      className="block min-w-0 max-w-[160px] truncate font-mono text-micro"
+      title={processName ?? undefined}
+    >
+      {processName || '-'}
+    </span>
   );
 }
 
@@ -47,28 +79,22 @@ export function GroupStatusCard({ group }: GroupStatusCardProps) {
   return (
     <div role="listitem" className="px-4 py-3">
       <div className="flex items-center justify-between gap-2">
-        <span className="min-w-0 truncate text-body font-medium text-foreground">
-          {group.jid}
-        </span>
+        <GroupIdentity group={group} />
         <GroupRunBadge active={group.active} />
       </div>
 
       <dl className="mt-2 space-y-1 text-caption">
-        {group.ownerUsername && (
-          <Field label="账号">{group.ownerUsername}</Field>
-        )}
+        <Field label="账号">{group.ownerUsername || '-'}</Field>
         <Field label="队列">
           {group.pendingTasks} 个任务 /{' '}
           {group.pendingMessages ? '有新消息' : '无新消息'}
         </Field>
         <Field label="进程标识">
-          <span className="font-mono">
-            {group.displayName || group.containerName || '-'}
-          </span>
+          <ProcessName group={group} />
         </Field>
         <Field label="Provider">
           <ProviderSwitcher
-            groupFolder={group.groupFolder}
+            groupFolder={group.workspaceFolder || group.groupFolder}
             currentProviderId={group.selectedProviderId}
             currentProviderName={group.selectedProviderName}
           />

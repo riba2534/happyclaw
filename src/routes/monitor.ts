@@ -17,6 +17,7 @@ import type { GroupQueue } from '../group-queue.js';
 
 type QueueGroupStatus = ReturnType<GroupQueue['getStatus']>['groups'][number];
 import {
+  getAgentsByIds,
   getAllRegisteredGroups,
   getRegisteredGroup,
   getRouterState,
@@ -37,7 +38,7 @@ import {
 import { getSystemSettings, getProviders } from '../runtime-config.js';
 import { logger } from '../logger.js';
 import { singleUserHostRefusal } from '../single-user-host-guard.js';
-import { stripVirtualJidSuffix } from '../utils.js';
+import { agentIdOfJid, stripVirtualJidSuffix } from '../utils.js';
 import { createBuildInfoReader } from '../build-info.js';
 
 const execFileAsync = promisify(execFile);
@@ -353,13 +354,16 @@ monitorRoutes.get('/status', authMiddleware, async (c) => {
   const providerNameMap = new Map(providers.map((p) => [p.id, p.name]));
   const allRegistered = getAllRegisteredGroups();
 
-  // Collect unique creator IDs, then batch-resolve usernames
+  const sessionIds = new Set<string>();
   const creatorIds = new Set<string>();
   for (const g of filteredGroups) {
     const baseJid = stripVirtualJidSuffix(g.jid);
     const reg = allRegistered[baseJid];
+    const sessionId = agentIdOfJid(g.jid);
+    if (sessionId) sessionIds.add(sessionId);
     if (reg?.created_by) creatorIds.add(reg.created_by);
   }
+  const agents = getAgentsByIds([...sessionIds]);
   const userNameMap = new Map<string, string>();
   for (const uid of creatorIds) {
     const user = getUserById(uid);
@@ -369,8 +373,21 @@ monitorRoutes.get('/status', authMiddleware, async (c) => {
   const enrichedGroups = filteredGroups.map((g) => {
     const baseJid = stripVirtualJidSuffix(g.jid);
     const reg = allRegistered[baseJid];
+    const sessionId = agentIdOfJid(g.jid);
+    const agent = sessionId ? agents.get(sessionId) : undefined;
+    // Prefer the running process when the workspace configuration has changed.
+    const host = g.containerName
+      ? g.containerName.startsWith('host-')
+      : g.displayName?.startsWith('host-') ||
+        (reg && isHostExecutionGroup(reg));
     return {
       ...g,
+      workspaceName: reg?.name ?? null,
+      workspaceFolder: reg?.folder ?? null,
+      sessionId,
+      sessionName:
+        agent?.chat_jid === baseJid ? agent.name.trim() || null : null,
+      executionMode: host ? 'host' : 'container',
       ownerUsername: reg?.created_by
         ? (userNameMap.get(reg.created_by) ?? null)
         : null,

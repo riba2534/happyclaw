@@ -1,6 +1,7 @@
 import { PhoneBarButton } from '../components/layout/PhonePageHeader';
 import { useEffect, useRef, useState } from 'react';
-import { useMonitorStore } from '../stores/monitor';
+import { runPriority } from '../components/monitor/formatMonitorGroup';
+import { useMonitorStore, type MonitorGroupStatus } from '../stores/monitor';
 import { useAuthStore } from '../stores/auth';
 import { ContainerStatus } from '../components/monitor/ContainerStatus';
 import { QueueStatus } from '../components/monitor/QueueStatus';
@@ -8,7 +9,8 @@ import { SystemInfo } from '../components/monitor/SystemInfo';
 import {
   GroupRunBadge,
   GroupStatusCard,
-  type MonitorGroupStatus,
+  GroupIdentity,
+  ProcessName,
 } from '../components/monitor/GroupStatusCard';
 import { ProviderSwitcher } from '../components/monitor/ProviderSwitcher';
 import {
@@ -117,7 +119,10 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
         const response = await fetch(
           'https://status.claude.com/api/v2/status.json',
         );
-        if (!response.ok) return;
+        if (!response.ok) {
+          if (!cancelled) setClaudeStatus(null);
+          return;
+        }
         const data = (await response.json()) as {
           status?: { indicator?: string; description?: string };
         };
@@ -185,49 +190,60 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
     await pullDockerImage();
   };
 
+  const groups = [...(status?.groups ?? [])].sort(
+    (a, b) => runPriority(a) - runPriority(b),
+  );
   const groupColumns: DataTableColumn<MonitorGroupStatus>[] = [
     {
       key: 'jid',
-      header: '群组',
-      cell: (group) => (
-        <span className="font-medium text-foreground">{group.jid}</span>
-      ),
+      header: '工作区 / 会话',
+      cell: (group) => <GroupIdentity group={group} />,
     },
     {
       key: 'owner',
       header: '账号',
-      cell: (group) => group.ownerUsername || '-',
-      className: 'text-muted-foreground',
+      headerClassName: 'w-[11%]',
+      cell: (group) => (
+        <span
+          className="block min-w-0 truncate text-muted-foreground"
+          title={group.ownerUsername ?? undefined}
+        >
+          {group.ownerUsername || '-'}
+        </span>
+      ),
     },
     {
       key: 'queue',
       header: '队列',
+      headerClassName: 'w-24',
       cell: (group) => (
-        <>
-          {group.pendingTasks} 个任务 /{' '}
-          {group.pendingMessages ? '有新消息' : '无新消息'}
-        </>
+        <div className="min-w-0 truncate text-caption text-muted-foreground tabular-nums">
+          {group.pendingTasks} 个任务
+          {group.pendingMessages && <div>有新消息</div>}
+        </div>
       ),
-      className: 'text-muted-foreground',
     },
     {
       key: 'state',
-      header: '运行状态',
+      header: '状态',
+      headerClassName: 'w-24',
       cell: (group) => <GroupRunBadge active={group.active} />,
     },
     {
       key: 'process',
       header: '进程标识',
-      cell: (group) => group.displayName || group.containerName || '-',
-      className: 'font-mono text-caption text-muted-foreground',
+      headerClassName: 'w-[19%]',
+      cell: (group) => <ProcessName group={group} />,
+      className: 'text-muted-foreground',
     },
     {
       key: 'provider',
       header: 'Provider',
+      headerClassName: 'w-[14%]',
       cell: (group) =>
         group.active ? (
           <ProviderSwitcher
-            groupFolder={group.groupFolder}
+            groupFolder={group.workspaceFolder || group.groupFolder}
             currentProviderId={group.selectedProviderId}
             currentProviderName={group.selectedProviderName}
           />
@@ -242,7 +258,7 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
   const content = (
     <div className="space-y-6">
       {loading && !status && (
-        <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-3">
+        <div className="grid grid-cols-1 items-stretch gap-3 sm:grid-cols-3">
           {Array.from({ length: 3 }).map((_, index) => (
             <div
               key={index}
@@ -258,7 +274,7 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
 
       {status && (
         <>
-          <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 items-stretch gap-3 sm:grid-cols-3">
             <ContainerStatus status={status} hostOnly={hostOnly} />
             <QueueStatus status={status} />
             <SystemInfo status={status} hostOnly={hostOnly} />
@@ -267,6 +283,7 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
           <SettingsSection title="服务状态">
             <SettingsGroup>
               <SettingsRow
+                inline
                 label="Anthropic 服务状态"
                 description={
                   claudeStatus ? (
@@ -282,7 +299,7 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
                       {claudeStatus.description}
                     </Badge>
                   ) : (
-                    '暂时无法读取外部状态，请打开官方状态页确认。'
+                    '外部状态暂不可达'
                   )
                 }
                 control={
@@ -292,7 +309,7 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
                       target="_blank"
                       rel="noreferrer"
                     >
-                      官方状态页
+                      状态页
                       <ExternalLink />
                     </a>
                   </Button>
@@ -408,21 +425,32 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
             </SettingsGroup>
           </SettingsSection>
 
-          {/* 群组详情 */}
-          {status.groups && status.groups.length > 0 && (
-            <SettingsSection title="群组状态">
+          {/* 运行会话 */}
+          {groups.length > 0 && (
+            <SettingsSection
+              className="@container"
+              title={
+                <span className="flex items-center gap-2">
+                  运行会话
+                  <Badge variant="neutral" className="tabular-nums">
+                    {groups.filter((g) => g.active).length} 运行中 / 共{' '}
+                    {groups.length}
+                  </Badge>
+                </span>
+              }
+            >
               {/* 移动端：列表 */}
-              <ListGroup className="lg:hidden">
-                {status.groups.map((group) => (
+              <ListGroup className="@[720px]:hidden">
+                {groups.map((group) => (
                   <GroupStatusCard key={group.jid} group={group} />
                 ))}
               </ListGroup>
 
               {/* 桌面端：表格 */}
               <DataTable
-                className="hidden lg:block"
+                className="hidden min-w-0 @[720px]:block [&_table]:table-fixed"
                 columns={groupColumns}
-                rows={status.groups}
+                rows={groups}
                 rowKey={(group) => group.jid}
               />
             </SettingsSection>
@@ -437,11 +465,11 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
   return (
     <PageContainer size="wide" className="space-y-6">
       <PhonePageHeader
-        title="系统监控"
+        title="运行状态"
         action={<MonitorRefreshButton compact />}
       />
       <PageHeader
-        title="系统监控"
+        title="运行状态"
         subtitle="实时监控系统状态（10秒自动刷新）"
         actions={<MonitorRefreshButton />}
         className="phone:hidden"
