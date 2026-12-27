@@ -53,6 +53,8 @@ const web = await import('../src/web.js');
 const db = await import('../src/db.js');
 const runtimeConfig = await import('../src/runtime-config.js');
 const refresh = await import('../src/claude-oauth-refresh.js');
+const { bundledClaudeCodeVersion } =
+  await import('../src/provider-connectivity.js');
 
 const drainProviderRunnersForCredentialRefresh = vi.fn(() => 0);
 const app = web.createAppForTest({
@@ -249,8 +251,10 @@ describe('POST /claude/oauth/callback', () => {
     const profileRequest = requests.find(
       (request) => request.url === PROFILE_URL,
     )!;
-    expect(new Headers(profileRequest.init?.headers).get('Authorization')).toBe(
-      'Bearer login-access',
+    const profileHeaders = new Headers(profileRequest.init?.headers);
+    expect(profileHeaders.get('Authorization')).toBe('Bearer login-access');
+    expect(profileHeaders.get('User-Agent')).toBe(
+      `claude-code/${bundledClaudeCodeVersion()}`,
     );
 
     expect(body).toMatchObject({
