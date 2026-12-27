@@ -209,7 +209,7 @@ function MarkdownImage({
     return (
       <span className="inline-flex items-center gap-1 px-2 py-1 bg-muted text-muted-foreground rounded text-sm">
         <svg
-          className="w-4 h-4"
+          className="w-4 h-4 shrink-0"
           fill="none"
           viewBox="0 0 24 24"
           stroke="currentColor"
@@ -461,15 +461,15 @@ function CodeBlock({
 
   return (
     <div className="group/code my-4 overflow-hidden rounded-lg border border-surface-border bg-(--code-block-bg) font-sans">
-      <div className="flex h-8 items-center justify-between border-b border-surface-border px-3 text-caption text-muted-foreground select-none pointer-coarse:h-10">
-        <span className="font-mono text-micro tracking-wide lowercase">
+      <div className="flex h-8 items-center justify-between gap-2 border-b border-surface-border px-3 text-caption text-muted-foreground select-none pointer-coarse:h-10">
+        <span className="min-w-0 truncate font-mono text-micro tracking-wide lowercase">
           {lang || 'text'}
         </span>
         <button
           type="button"
           onClick={() => copy(codeString)}
           aria-label={copied ? '已复制代码' : '复制代码'}
-          className="-mr-1.5 inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:-mr-2.5 pointer-coarse:h-10 pointer-coarse:px-2.5"
+          className="-mr-1.5 inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:-mr-2.5 pointer-coarse:h-10 pointer-coarse:px-2.5"
         >
           {copied ? <Check size={13} /> : <Copy size={13} />}
           {copied ? '已复制' : '复制'}

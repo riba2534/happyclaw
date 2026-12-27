@@ -562,7 +562,7 @@ export function StreamingDisplay({
         size="sm"
         className="size-6"
       />
-      <span className="text-label font-medium text-foreground">
+      <span className="min-w-0 truncate text-label font-medium text-foreground">
         {senderName}
       </span>
     </div>
@@ -628,7 +628,7 @@ export function StreamingDisplay({
       return (
         <div className="mb-2 border-b border-surface-border pb-2">
           <div className="flex h-6 items-center gap-1.5">
-            <span className="text-caption font-medium text-foreground">
+            <span className="min-w-0 truncate text-caption font-medium text-foreground">
               {senderName}
             </span>
           </div>
@@ -664,7 +664,7 @@ export function StreamingDisplay({
           data-follow-sticky
           className="sticky top-0 z-10 mb-1 flex h-6 items-center gap-1.5 bg-background"
         >
-          <span className="text-caption font-medium text-foreground">
+          <span className="min-w-0 truncate text-caption font-medium text-foreground">
             {senderName}
           </span>
         </div>

@@ -99,16 +99,16 @@ export const TracePanel = memo(function TracePanel({
         onClick={() => setExpanded(!expanded)}
         aria-expanded={expanded}
         aria-controls={expanded ? panelId : undefined}
-        className="-ml-1.5 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-10"
+        className="-ml-1.5 inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-10"
       >
-        <ListTree className="size-3.5" aria-hidden="true" />
-        <span>执行详情</span>
-        <span className="tabular-nums text-faint-foreground">
+        <ListTree className="size-3.5 shrink-0" aria-hidden="true" />
+        <span className="shrink-0">执行详情</span>
+        <span className="min-w-0 truncate tabular-nums text-faint-foreground">
           {toolCount > 0 && `已使用 ${toolCount} 个工具 · `}
           {visibleTrace.length} 条
         </span>
         <ChevronRight
-          className={`size-3.5 transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
+          className={`size-3.5 shrink-0 transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
           aria-hidden="true"
         />
       </button>

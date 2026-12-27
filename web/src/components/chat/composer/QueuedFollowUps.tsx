@@ -118,8 +118,8 @@ export const QueuedFollowUpsPanel = memo(function QueuedFollowUpsPanel({
         </button>
       ) : (
         <div className="flex h-8 items-center gap-2 px-3 text-caption text-muted-foreground">
-          <Clock3 className="h-3.5 w-3.5" />
-          <span>{summary}</span>
+          <Clock3 className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 truncate">{summary}</span>
         </div>
       )}
       {open && (

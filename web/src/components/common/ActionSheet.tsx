@@ -92,7 +92,7 @@ export function ActionSheet({
                         aria-hidden="true"
                       />
                     )}
-                    {label}
+                    <span className="min-w-0 truncate">{label}</span>
                   </button>
                 ),
               )}

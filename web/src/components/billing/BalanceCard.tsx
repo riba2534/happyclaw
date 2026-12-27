@@ -129,7 +129,7 @@ export default function BalanceCard() {
             redeemMsg.ok ? 'text-success' : 'text-error',
           )}
         >
-          {redeemMsg.ok && <CheckCircle2 className="size-3.5" />}
+          {redeemMsg.ok && <CheckCircle2 className="size-3.5 shrink-0" />}
           <span>{redeemMsg.text}</span>
         </div>
       )}
