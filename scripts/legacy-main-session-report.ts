@@ -44,7 +44,12 @@ import {
 import { previewLegacyMainSessions } from '../src/legacy-main-session-plan.js';
 import { CURRENT_SCHEMA_VERSION } from '../src/schema-version.js';
 
-const DEFAULT_DB = path.join('data', 'db', 'messages.db');
+const configuredDataDir = (process.env.HAPPYCLAW_DATA_DIR || '').trim();
+const DEFAULT_DATA_DIR =
+  configuredDataDir && path.isAbsolute(configuredDataDir)
+    ? path.resolve(configuredDataDir)
+    : 'data';
+const DEFAULT_DB = path.join(DEFAULT_DATA_DIR, 'db', 'messages.db');
 
 function withReadOnly<T>(
   dbPath: string,

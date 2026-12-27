@@ -33,7 +33,21 @@ if (mountAllowlistOverride !== null && !mountAllowlistOverrideUsable) {
       `absolute path and is ignored; using ${MOUNT_ALLOWLIST_PATH}.`,
   );
 }
-export const DATA_DIR = path.resolve(PROJECT_ROOT, 'data');
+// Runtime data directory: data/ in the project, or wherever the deployment
+// keeps it outside the checkout. Absolute only for the same reason as
+// MOUNT_ALLOWLIST_PATH above.
+const dataDirOverride = process.env.HAPPYCLAW_DATA_DIR?.trim() || null;
+const dataDirOverrideUsable =
+  dataDirOverride !== null && path.isAbsolute(dataDirOverride);
+export const DATA_DIR = dataDirOverrideUsable
+  ? path.resolve(dataDirOverride)
+  : path.resolve(PROJECT_ROOT, 'data');
+if (dataDirOverride !== null && !dataDirOverrideUsable) {
+  console.warn(
+    `[happyclaw] HAPPYCLAW_DATA_DIR="${dataDirOverride}" is not an ` +
+      `absolute path and is ignored; using ${DATA_DIR}.`,
+  );
+}
 export const STORE_DIR = path.join(DATA_DIR, 'db');
 export const GROUPS_DIR = path.join(DATA_DIR, 'groups');
 export const MAIN_GROUP_FOLDER = 'main';

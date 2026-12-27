@@ -15,15 +15,23 @@ import { fileURLToPath } from 'url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(SCRIPT_DIR, '..');
-const USER_GLOBAL_DIR = path.join(PROJECT_ROOT, 'data', 'groups', 'user-global');
+const configuredDataDir = (process.env.HAPPYCLAW_DATA_DIR || '').trim();
+const DATA_DIR =
+  configuredDataDir && path.isAbsolute(configuredDataDir)
+    ? path.resolve(configuredDataDir)
+    : path.join(PROJECT_ROOT, 'data');
+const USER_GLOBAL_DIR = path.join(DATA_DIR, 'groups', 'user-global');
 
 function main(): void {
   if (!fs.existsSync(USER_GLOBAL_DIR)) {
-    console.log(`No user-global directory at ${USER_GLOBAL_DIR}, nothing to clean.`);
+    console.log(
+      `No user-global directory at ${USER_GLOBAL_DIR}, nothing to clean.`,
+    );
     return;
   }
 
-  const userIds = fs.readdirSync(USER_GLOBAL_DIR, { withFileTypes: true })
+  const userIds = fs
+    .readdirSync(USER_GLOBAL_DIR, { withFileTypes: true })
     .filter((e) => e.isDirectory())
     .map((e) => e.name);
 
@@ -46,7 +54,9 @@ function main(): void {
     }
   }
 
-  console.log(`\nDone: ${removedFiles} HEARTBEAT.md file(s), ${removedDirs} daily-summary dir(s) removed.`);
+  console.log(
+    `\nDone: ${removedFiles} HEARTBEAT.md file(s), ${removedDirs} daily-summary dir(s) removed.`,
+  );
 }
 
 main();
