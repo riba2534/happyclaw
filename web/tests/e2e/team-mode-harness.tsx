@@ -9,6 +9,7 @@ import {
   useLocation,
 } from 'react-router-dom';
 import { AppLayout } from '../../src/components/layout/AppLayout';
+import { ChatPage } from '../../src/pages/ChatPage';
 import { WorkItemsPage } from '../../src/pages/WorkItemsPage';
 import { TeamModeDialog } from '../../src/components/team/TeamModeDialog';
 import { Button } from '../../src/components/ui/button';
@@ -85,6 +86,7 @@ useChatStore.setState({
     'web:alpha': [
       session('router-1', '研发群路由', 'team_router'),
       session('worker-12', '修复登录页报错', 'work_item'),
+      session('worker-15', '核对接口字段', 'work_item'),
     ],
   },
   loadGroups: async () => undefined,
@@ -132,7 +134,8 @@ const router = createHashRouter([
     children: [
       { path: '/work/:itemId?', element: <WorkItemsPage /> },
       { path: '/team', element: <TeamSettingsPage /> },
-      { path: '/chat/:groupFolder?', element: <div>chat</div> },
+      { path: '/chat', element: <ChatPage /> },
+      { path: '/chat/:groupFolder', element: <div>chat</div> },
     ],
   },
 ]);

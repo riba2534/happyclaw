@@ -129,21 +129,32 @@ export interface AutomationSessionGroup {
   sessions: AgentInfo[];
 }
 
-/** A row of a session list: a session, or one automation's sessions. */
+export interface WorkItemSessionGroup {
+  sessions: AgentInfo[];
+}
 export type SessionListItem =
   | { kind: 'session'; session: AgentInfo }
-  | { kind: 'automation'; group: AutomationSessionGroup };
+  | { kind: 'automation'; group: AutomationSessionGroup }
+  | { kind: 'work_items'; group: WorkItemSessionGroup };
 
 /**
- * A list's rows from its ordered sessions. The sessions an automation opened
- * fold into one row, placed where its most recent one would be; a pinned
- * session stays a row of its own, with the other pinned ones on top.
+ * Each group takes the position of its newest session. Pinned sessions
+ * always keep their own rows.
  */
 export function sessionListItems(sessions: AgentInfo[]): SessionListItem[] {
   const items: SessionListItem[] = [];
   const groups = new Map<string, AutomationSessionGroup>();
+  let workers: WorkItemSessionGroup | undefined;
   for (const session of sessions) {
     const id = session.automation_id;
+    if (!session.pinned_at && !id && session.source_kind === 'work_item') {
+      if (!workers) {
+        workers = { sessions: [] };
+        items.push({ kind: 'work_items', group: workers });
+      }
+      workers.sessions.push(session);
+      continue;
+    }
     if (!id || session.pinned_at) {
       items.push({ kind: 'session', session });
       continue;
@@ -162,6 +173,34 @@ export function sessionListItems(sessions: AgentInfo[]): SessionListItem[] {
     items.push({ kind: 'automation', group: created });
   }
   return items;
+}
+
+/** Work items don't use a conversation slot. Reveal a selection or a
+ * matching worker even if its row falls beyond the current page. */
+export function visibleSessionItems(
+  items: SessionListItem[],
+  visibleCount: number,
+  activeSessionId?: string | null,
+  searching = false,
+): SessionListItem[] {
+  let slots = 0;
+  return items.filter((item) => {
+    if (item.kind === 'work_items') {
+      return (
+        slots <= visibleCount ||
+        searching ||
+        (!!activeSessionId &&
+          item.group.sessions.some((session) => session.id === activeSessionId))
+      );
+    }
+    slots++;
+    return (
+      slots <= visibleCount ||
+      (item.kind === 'session' &&
+        (item.session.id === activeSessionId ||
+          (searching && item.session.source_kind === 'work_item')))
+    );
+  });
 }
 
 /**

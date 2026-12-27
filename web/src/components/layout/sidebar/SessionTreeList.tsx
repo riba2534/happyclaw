@@ -26,6 +26,7 @@ import {
   sessionActivityAt,
   sessionDisplayName,
   sessionListItems,
+  visibleSessionItems,
   type AutomationSessionGroup,
 } from '../../../lib/session-presentation';
 import type { Automation } from '../../../lib/automation';
@@ -52,6 +53,7 @@ import {
   useSessionDelete,
   useSessionRowActions,
   useWorkspaceSessions,
+  WorkItemsGroupRow,
 } from './workspace-sessions';
 
 const INITIAL_VISIBLE = 8;
@@ -116,9 +118,14 @@ export const SessionTreeList = memo(function SessionTreeList({
         : sessions,
     [sessions, searchText, normalizedQuery],
   );
-  // Sessions an automation opened fold into its row, where its newest is.
   const items = useMemo(() => sessionListItems(filtered), [filtered]);
-  const visible = items.slice(0, visibleCount);
+  const selectedId = isCurrent ? activeSessionId : null;
+  const visible = visibleSessionItems(
+    items,
+    visibleCount,
+    selectedId,
+    searching,
+  );
 
   // Binding lives in ChatView: open the session so it can react.
   const openBinding = useCallback(
@@ -161,6 +168,12 @@ export const SessionTreeList = memo(function SessionTreeList({
     );
   };
 
+  const renderGroupedSession = (session: AgentInfo) => (
+    <li key={session.id} className="list-none">
+      {renderSession(session)}
+    </li>
+  );
+
   return (
     <div
       ref={containerRef}
@@ -190,7 +203,15 @@ export const SessionTreeList = memo(function SessionTreeList({
       <ul>
         <AnimatePresence initial={false}>
           {visible.map((item) =>
-            item.kind === 'automation' ? (
+            item.kind === 'work_items' ? (
+              <WorkItemsGroupRow
+                key="work_items"
+                sessions={item.group.sessions}
+                activeSessionId={selectedId}
+                searching={searching}
+                renderSession={renderGroupedSession}
+              />
+            ) : item.kind === 'automation' ? (
               <AutomationGroupRow
                 key={`automation:${item.group.automationId}`}
                 group={item.group}
@@ -204,11 +225,7 @@ export const SessionTreeList = memo(function SessionTreeList({
                 }
                 navigate={navigate}
               >
-                {item.group.sessions.map((session) => (
-                  <li key={session.id} className="list-none">
-                    {renderSession(session)}
-                  </li>
-                ))}
+                {item.group.sessions.map(renderGroupedSession)}
               </AutomationGroupRow>
             ) : (
               <m.li
@@ -227,13 +244,13 @@ export const SessionTreeList = memo(function SessionTreeList({
           )}
         </AnimatePresence>
       </ul>
-      {items.length > visibleCount && (
+      {items.length > visible.length && (
         <button
           type="button"
           onClick={() => setVisibleCount((n) => n + 30)}
           className={cn(sidebarRowClass, 'ml-2 h-7 w-auto text-caption')}
         >
-          显示更多（{items.length - visibleCount}）
+          显示更多（{items.length - visible.length}）
         </button>
       )}
       {normalizedQuery && filtered.length === 0 && (

@@ -979,6 +979,9 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   会移到前面已经取过的部分，仍要靠会话变化事件补上。`cursor` 是不透明字符串，不是服务端
   发出的返回 400 `{ "error": "Invalid cursor" }`。
 - `view=list` 省略每行的 `prompt` 与 `result_summary`，其余字段不变。
+- 两个会话列表中，`source_kind='work_item'` 的会话按当前页批量补充 `work_item_origin`：
+  `team` 表示团队工作项，`delegated` 表示派出的后台任务，已结束的也保留来源。只有能查看该工作项的
+  工作区主人能看到这个字段，访客只看到会话的 `source_kind`。
 
 - `PATCH /api/groups/:jid/sessions/:sessionId` 接受 `{ "pinned": true | false }`，返回
   `{ "success": true, "pinned_at": … }`；置顶按用户记录，访客不能置顶。
@@ -2014,7 +2017,8 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
   （`{ chatJid, agentId?, resumeAt, waitCount }`）列出正在等待用量重置的会话
 - `usage_limit_wait`，`{ chatJid, agentId?, resumeAt, waitCount? }`：会话开始等待
   用量重置；`resumeAt: null` 表示等待结束
-- `agent_status`
+- `agent_status`，会话状态更新带 `sourceKind`，对应列表中的 `source_kind`。删除通知或记录缺失时
+  省略；字段缺省不覆盖已有来源，显式 `null` 表示没有来源。
 - `terminal_output`
 - `terminal_started`
 - `terminal_stopped`
