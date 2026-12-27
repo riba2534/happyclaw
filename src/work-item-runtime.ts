@@ -33,7 +33,11 @@ import {
   withTeamInputAttachment,
   type TeamInputItem,
 } from './team-gate.js';
-import type { ChannelTurnContext, NewMessage } from './types.js';
+import type {
+  ChannelTurnContext,
+  NewMessage,
+  QueuedFollowUp,
+} from './types.js';
 import type { WorkItemWsEvent } from './work-items.js';
 
 /** Where a team reply is posted: quoted under one message of the group. */
@@ -73,6 +77,12 @@ export interface WorkItemRuntimeHooks {
   wake(workspaceJid: string, agentId: string): void;
   /** Dispatch the durable queue of a worker that got a slot back. */
   resumeWorker(laneJid: string): void;
+  /** Announce a queued input withdrawn atomically with its item's end. */
+  workerAnswerCancelled(
+    laneJid: string,
+    item: QueuedFollowUp,
+    at: string,
+  ): void;
   broadcastNewMessage(laneJid: string, message: NewMessage): void;
   /** Retire a lane's warm runner after its current turn. */
   drainLane(laneJid: string): void;

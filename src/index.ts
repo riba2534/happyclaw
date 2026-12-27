@@ -672,6 +672,7 @@ import {
 import {
   admitDelegatedWorkerInput,
   isBlockedDelegatedWorker,
+  restoreCancelledWorkerAnswer,
   countOpenWorkItems,
   followupCopyIdsOf,
   endDelegatingRequests,
@@ -2450,6 +2451,7 @@ function settleCancelledFollowUp(
   // Nothing left to resume: the lane no longer waits for a usage reset.
   if (listQueuedFollowUps(chatJid).length === 0) {
     endUsageLimitWait(chatJid, 'cancelled');
+    restoreCancelledWorkerAnswer(chatJid);
   }
   broadcastFollowUpUpdate(chatJid, {
     id: item.id,
@@ -2595,7 +2597,14 @@ function releaseQueuedFollowUpsToColdReader(
   chatJid: string,
   options: { enqueue?: boolean } = {},
 ): boolean {
-  if (isBlockedDelegatedWorker(chatJid)) return false;
+  // A usage-limit reset replays the parked turn itself, not a new answer.
+  // Take a slot now or keep the existing queue for the next release.
+  if (
+    isBlockedDelegatedWorker(chatJid) &&
+    (getUsageLimitWait(chatJid)?.state !== 'resumed' ||
+      !admitDelegatedWorkerInput(chatJid, []))
+  )
+    return false;
   withdrawQueuedInputsOutsideAudience(chatJid);
   withdrawQueuedInputsOfEndedRuns(chatJid);
   const recoveryRunId = `recovery:${crypto.randomUUID()}`;
@@ -2649,6 +2658,7 @@ function resumeDelegatedWorkerQueue(laneJid: string): void {
   if (
     shuttingDown ||
     queue.getActiveQueryId(laneJid) ||
+    queue.hasArmedRetry(laneJid) ||
     getUsageLimitWait(laneJid)?.state === 'waiting'
   )
     return;
@@ -18465,6 +18475,7 @@ function breakLane(
   closeRetryWaitTurnsOfInputs(targetJid, cancelled, reason);
   // The cutoff took the inputs a usage-limit wait had parked.
   endUsageLimitWait(targetJid, 'cancelled');
+  if (cancelled.length) restoreCancelledWorkerAnswer(targetJid);
 
   const run = interruptActiveSessionRun(targetJid, '/break');
   // Between failed attempts no query runs: the stop ends the armed retry.
@@ -20362,6 +20373,7 @@ async function main(): Promise<void> {
     wake: (workspaceJid, agentId) =>
       buildOnAgentMessage()(workspaceJid, agentId),
     resumeWorker: resumeDelegatedWorkerQueue,
+    workerAnswerCancelled: settleCancelledFollowUp,
     broadcastNewMessage: (laneJid, message) => {
       broadcastNewMessage(laneJid, message);
       if (message.delivery_status === 'queued')

@@ -759,15 +759,29 @@ export function hasWorkEvent(
   ).get(workItemId, kind, triggerMessageId);
 }
 
+/** The last input available to the worker, not one still in its queue.
+ * A blocked report records this boundary so cancelling a later answer can
+ * only undo an unused reservation, even after a restart. */
+export function lastWorkerInputId(laneJid: string): string | null {
+  const row = stmt(
+    `SELECT s.message_id FROM message_ingest_sequences s
+       JOIN messages m ON m.chat_jid = s.chat_jid AND m.id = s.message_id
+      WHERE s.chat_jid = ? AND m.is_from_me = 0
+        AND (m.delivery_status IS NULL OR m.delivery_status = 'released')
+      ORDER BY s.sequence DESC LIMIT 1`,
+  ).get(laneJid) as { message_id: string } | undefined;
+  return row?.message_id ?? null;
+}
+
 /** The item's last report that is not an undelivered marker, if any. */
-export function getLastWorkReport(
-  workItemId: string,
-): { id: number; state: string | null } | undefined {
+export function getLastWorkReport(workItemId: string) {
   return stmt(
-    `SELECT id, state FROM work_item_events
+    `SELECT id, state, trigger_message_id AS triggerMessageId FROM work_item_events
       WHERE work_item_id = ? AND kind = 'report' AND COALESCE(state, '') <> 'undelivered'
       ORDER BY id DESC LIMIT 1`,
-  ).get(workItemId) as { id: number; state: string | null } | undefined;
+  ).get(workItemId) as
+    | Pick<WorkEvent, 'id' | 'state' | 'triggerMessageId'>
+    | undefined;
 }
 
 export function listWorkEvents(workItemId: string, limit = 200): WorkEvent[] {

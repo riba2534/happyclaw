@@ -128,6 +128,7 @@ function automationDefaults(): Record<string, unknown> {
     // Multi-task mode: no delegated work item, so nothing to keep or fail.
     isDelegatedReportInput: () => false,
     isBlockedDelegatedWorker: () => false,
+    restoreCancelledWorkerAnswer: () => {},
     admitDelegatedWorkerInput: () => true,
     admitWorkerBatch: () => true,
     failDelegatedWorkerRun: () => {},

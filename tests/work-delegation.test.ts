@@ -81,6 +81,8 @@ const containerRunner = await import('../src/container-runner.js');
 const worktreeStore = await import('../src/session-worktree-store.js');
 const { createRuntimeSourceHarness } =
   await import('./helpers/runtime-source.js');
+const { GroupQueue } = await import('../src/group-queue.js');
+const usageWait = await import('../src/usage-limit-wait.js');
 
 import type { ChannelTurnContext, NewMessage } from '../src/types.js';
 import type { WorkItem } from '../src/work-items.js';
@@ -103,19 +105,32 @@ const broadcasts: string[] = [];
 const laneMessages: { laneJid: string; text: string; id: string }[] = [];
 const wake = vi.fn();
 /** The host's real queue handoff and startup recovery, without a live runner. */
-function capacityHost() {
+function capacityHost(realQueue?: InstanceType<typeof GroupQueue>) {
   const queue = {
-    getActiveQueryId: () => null,
+    getActiveQueryId: vi.fn((_lane: string): string | null => null),
+    hasArmedRetry: vi.fn(() => false),
     reserveNextQuery: vi.fn(() => null),
     hasPendingInputTask: () => false,
   };
   const enqueueReleasedFollowUp = vi.fn();
   const globals: Record<string, unknown> = {
-    queue,
+    queue: realQueue ?? queue,
+    queueMicrotask,
+    clearSteeringInterrupt: vi.fn(),
     shuttingDown: false,
     crypto: globalThis.crypto,
     isBlockedDelegatedWorker: service.isBlockedDelegatedWorker,
+    restoreCancelledWorkerAnswer: service.restoreCancelledWorkerAnswer,
+    admitDelegatedWorkerInput: service.admitDelegatedWorkerInput,
     breakLane: (lane: string) => db.cancelQueuedFollowUpsAtCutoff(lane),
+    cancelQueuedFollowUp: db.cancelQueuedFollowUp,
+    cancelQueuedFollowUpsAtCutoff: db.cancelQueuedFollowUpsAtCutoff,
+    listQueuedFollowUps: db.listQueuedFollowUps,
+    cancelAutomationInputs: vi.fn(),
+    closeRetryWaitTurnsForWithdrawnInputs: vi.fn(),
+    channelTurnScopeForInput: vi.fn(),
+    endUsageLimitWait: vi.fn(),
+    getChannelType: () => null,
     resolveTeamRole: service.resolveTeamRole,
     lastAgentTimestamp: {},
     EMPTY_CURSOR: { timestamp: '', id: '' },
@@ -137,9 +152,23 @@ function capacityHost() {
     'releaseQueuedFollowUpsToColdReader',
     'resumeDelegatedWorkerQueue',
     'stopWorkItemLane',
+    'cancelFollowUp',
+    'settleCancelledFollowUp',
+    'cancelQueuedInputsOfLane',
     'recoverDurableFollowUps',
   ])
     harness.install(name);
+  if (realQueue) {
+    harness.installCallArgument(
+      'onTeardown',
+      'main',
+      'queue.setOnRunnerQueryTeardown',
+      0,
+    );
+    realQueue.setOnRunnerQueryTeardown(
+      globals.onTeardown as (lane: string) => void,
+    );
+  }
   return {
     queue,
     enqueueReleasedFollowUp,
@@ -148,6 +177,13 @@ function capacityHost() {
     ) => Promise<void>,
     resume: globals.resumeDelegatedWorkerQueue as (lane: string) => void,
     stop: globals.stopWorkItemLane as (lane: string) => void,
+    cancel: globals.cancelFollowUp as (
+      lane: string,
+      id: string,
+    ) => { ok: boolean },
+    release: globals.releaseQueuedFollowUpsToColdReader as (
+      lane: string,
+    ) => boolean,
     recover: globals.recoverDurableFollowUps as () => void,
   };
 }
@@ -171,6 +207,7 @@ function installHooks(): void {
     },
     wake,
     resumeWorker,
+    workerAnswerCancelled: vi.fn(),
     broadcastNewMessage: vi.fn(),
     stopLane: (laneJid) => {
       host.stop(laneJid);
@@ -1082,7 +1119,11 @@ describe('blocked worker admission', () => {
     vi.stubEnv('DELEGATED_OPEN_PER_SESSION', '1');
     vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', '1');
   });
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    host.queue.getActiveQueryId.mockReset();
+    host.queue.hasArmedRetry.mockReset();
+  });
 
   const active = () =>
     store.countActiveDelegatedWorkItems({ workspaceJid: WORKSPACE });
@@ -1135,6 +1176,168 @@ describe('blocked worker admission', () => {
       laneOf(item.agentId),
     );
   }
+
+  test('withdrawing the last answer before handoff restores the question and wakes the next worker', async () => {
+    const alpha = await waitForAnswer();
+    const beta = await waitForAnswer();
+    const lane = laneOf(alpha.agentId);
+    host.queue.getActiveQueryId.mockImplementation((jid) =>
+      jid === lane ? 'finishing' : null,
+    );
+    await answerDirectly(alpha);
+    await answerDirectly(alpha);
+    await follow(beta);
+    const [first, second] = db.listQueuedFollowUps(lane);
+    expect(host.cancel(lane, first.id).ok).toBe(true);
+    expect(store.getWorkItem(alpha.id)?.lastReport).toBe('progress');
+    expect(resumeWorker).not.toHaveBeenCalled();
+    expect(host.cancel(lane, second.id).ok).toBe(true);
+    expect(store.getWorkItem(alpha.id)).toMatchObject({
+      lastReport: 'blocked',
+      attention: '请确认',
+    });
+    service.failDelegatedWorkerRun(alpha.agentId, null);
+    expect(
+      store.listWorkEvents(alpha.id).some((e) => e.kind === 'reminder'),
+    ).toBe(false);
+    expect(resumeWorker).toHaveBeenCalledExactlyOnceWith(laneOf(beta.agentId));
+    expect(active()).toBe(1);
+  });
+
+  test('a later cancellation never rolls back an answer already handed off', async () => {
+    const alpha = await waitForAnswer();
+    await follow(alpha);
+    const lane = laneOf(alpha.agentId);
+    host.queue.getActiveQueryId.mockReturnValue('answering');
+    await answerDirectly(alpha);
+    const [queued] = db.listQueuedFollowUps(lane);
+    expect(host.cancel(lane, queued.id).ok).toBe(true);
+    service.reconcileDelegatedWorkItems();
+    expect(store.getWorkItem(alpha.id)).toMatchObject({
+      lastReport: 'progress',
+      attention: null,
+    });
+    expect(active()).toBe(1);
+  });
+
+  test('restart restores an unanswered question after cancellation committed without a handoff', async () => {
+    const alpha = await waitForAnswer();
+    const lane = laneOf(alpha.agentId);
+    host.queue.getActiveQueryId.mockReturnValue('finishing');
+    await answerDirectly(alpha);
+    db.cancelQueuedFollowUpsAtCutoff(lane);
+    db.closeDatabase();
+    db.initDatabase();
+    service.reconcileDelegatedWorkItems();
+    expect(store.getWorkItem(alpha.id)).toMatchObject({
+      lastReport: 'blocked',
+      attention: '请确认',
+    });
+    expect(active()).toBe(0);
+  });
+
+  test.each(['ready', 'failed', 'run failure', 'stopped'])(
+    'an old turn ending in %s never replays parked direct or forwarded answers',
+    async (outcome) => {
+      const alpha = await waitForAnswer();
+      const beta = await delegateOk();
+      const lane = laneOf(alpha.agentId);
+      await answerDirectly(alpha);
+      await follow(alpha);
+      expect(db.listQueuedFollowUps(lane)).toHaveLength(2);
+      if (outcome === 'stopped') service.stopWorkItem(alpha.id);
+      else if (outcome === 'run failure')
+        service.failDelegatedWorkerRun(alpha.agentId, 'failed');
+      else expect(await report(alpha, outcome)).toMatchObject({ ok: true });
+      await report(beta, 'ready');
+      db.closeDatabase();
+      db.initDatabase();
+      host.recover();
+      service.reconcileDelegatedWorkItems();
+      expect(rows(lane).filter((m) => m.content === '回答')).toHaveLength(0);
+      expect(db.listQueuedFollowUps(lane)).toHaveLength(0);
+      expect(host.enqueueReleasedFollowUp).not.toHaveBeenCalledWith(
+        expect.objectContaining({ chat_jid: lane }),
+      );
+    },
+  );
+
+  test.each([false, true])(
+    'a usage reset readmits a blocked worker or waits for a slot (full: %s)',
+    async (full) => {
+      const alpha = await waitForAnswer();
+      const lane = laneOf(alpha.agentId);
+      const message = rows(lane)[0];
+      usageWait.bindUsageLimitWaitHost({
+        releaseLane: host.release,
+        hasQueuedInput: (jid) => db.listQueuedFollowUps(jid).length > 0,
+        discardQueuedInput: vi.fn(),
+        broadcast: vi.fn(),
+      });
+      try {
+        stateStore.reserveUsageLimitWait({
+          scopeKey: lane,
+          inputKey: message.id,
+          resetAt: new Date().toISOString(),
+          resumeAt: new Date().toISOString(),
+          maxWaits: 3,
+        });
+        db.setMessageFollowUp(lane, message.id, {
+          mode: 'queue',
+          status: 'queued',
+          runId: `usage-limit:${message.id}`,
+        });
+        service.reconcileDelegatedWorkItems();
+        expect(active()).toBe(0);
+        const beta = full ? await delegateOk() : null;
+        usageWait.resumeUsageLimitWait(lane);
+        if (beta) {
+          expect(host.enqueueReleasedFollowUp).not.toHaveBeenCalled();
+          expect(db.listQueuedFollowUps(lane)).toHaveLength(1);
+          await report(beta, 'ready');
+        }
+        expect(active()).toBe(1);
+        expect(host.enqueueReleasedFollowUp).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ id: message.id }),
+        );
+      } finally {
+        stateStore.clearUsageLimitWait(lane);
+        usageWait.bindUsageLimitWaitHost(null);
+      }
+    },
+  );
+
+  test('runner teardown leaves queued input behind the scheduled retry timer', async () => {
+    const alpha = await delegateOk();
+    const lane = laneOf(alpha.agentId);
+    const queue = new GroupQueue();
+    queue.setHostModeChecker(() => true);
+    vi.useFakeTimers();
+    try {
+      const retryHost = capacityHost(queue);
+      const turn = vi.fn(async () => {
+        if (turn.mock.calls.length > 1) return true;
+        const { messageId } = ownerInput(alpha.agentId);
+        db.setMessageFollowUp(lane, messageId, {
+          mode: 'queue',
+          status: 'queued',
+        });
+        return false;
+      });
+      queue.enqueueTask(lane, 'original-turn', turn);
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(queue.hasArmedRetry(lane)).toBe(true);
+      expect(retryHost.enqueueReleasedFollowUp).not.toHaveBeenCalled();
+      expect(db.listQueuedFollowUps(lane)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(turn).toHaveBeenCalledTimes(2);
+      expect(queue.hasArmedRetry(lane)).toBe(false);
+      expect(retryHost.enqueueReleasedFollowUp).toHaveBeenCalledOnce();
+    } finally {
+      await queue.shutdown(0);
+      vi.useRealTimers();
+    }
+  });
 
   test.each(['work_followup', 'Web'])(
     '%s: waiting behind another worker, then handed off exactly once',
