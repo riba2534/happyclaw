@@ -1998,6 +1998,12 @@ export class GroupQueue {
     );
   }
 
+  /** A failed turn owns the next attempt even before its retry is enqueued. */
+  hasArmedRetry(jid: string): boolean {
+    const state = this.groups.get(jid);
+    return !!(state?.retryTimer || state?.queuedRetry);
+  }
+
   /** Tasks queued for the lane of `jid` (its serialization key). */
   private laneHasQueuedTasks(jid: string): boolean {
     let key: string | undefined;

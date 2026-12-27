@@ -24,6 +24,8 @@ import {
   resolveChannelConversationKind,
 } from './channel-conversation-kind.js';
 import {
+  cancelQueuedFollowUpsAtCutoff,
+  runImmediateTransaction,
   getAgent,
   getAgentBuilderInputMessage,
   getChannelMount,
@@ -36,6 +38,7 @@ import {
   isInputStanding,
   markInputCalledOff,
   listChannelMountsByWorkspace,
+  listQueuedFollowUps,
   setMessageFollowUp,
 } from './db.js';
 import { getChannelType } from './im-channel.js';
@@ -97,6 +100,7 @@ import {
   isWorkItemReplyMessage,
   listPendingWorkItemReplies,
   getLastWorkReport,
+  lastWorkerInputId,
   listWorkDecisions,
   listWorkEvents,
   listWorkItems,
@@ -1983,6 +1987,10 @@ function recordReport(
     kind: 'report',
     state,
     text: summary,
+    triggerMessageId:
+      item.origin === 'delegated' && state === 'blocked'
+        ? lastWorkerInputId(laneJidOf(item.workspaceJid, item.agentId))
+        : null,
     now: now(),
   });
   void getWorkItemRuntimeHooks()
@@ -2307,6 +2315,38 @@ function resumeWorker(item: WorkItem): boolean {
   return true;
 }
 
+/** A slot was reserved for a queued answer but the worker has not received
+ * it yet. Only undo this synthetic progress, never progress the worker
+ * reported or a turn whose answer already left the queue. */
+function restoreUnansweredQuestion(item: WorkItem): boolean {
+  if (
+    item.origin !== 'delegated' ||
+    item.status !== 'open' ||
+    item.lastReport !== 'progress'
+  )
+    return false;
+  const report = getLastWorkReport(item.id);
+  if (report?.state !== 'blocked' || !report.triggerMessageId) return false;
+  const lane = laneJidOf(item.workspaceJid, item.agentId);
+  if (
+    listQueuedFollowUps(lane).length ||
+    lastWorkerInputId(lane) !== report.triggerMessageId ||
+    getUsageLimitWait(lane)?.state === 'resumed'
+  )
+    return false;
+  broadcast(
+    patchItem(item, { lastReport: 'blocked', attention: item.lastSummary }),
+  );
+  return true;
+}
+
+export function restoreCancelledWorkerAnswer(laneJid: string): void {
+  const agentId = agentIdOfJid(laneJid);
+  const item = agentId ? getWorkItemByAgent(agentId) : undefined;
+  if (item && restoreUnansweredQuestion(item))
+    resumeAnsweredWorkers(item.workspaceJid);
+}
+
 /** Hand slots to the oldest eligible answers before any fresh delegation.
  * A full origin session must not hold up another session in the workspace. */
 function resumeAnsweredWorkers(workspaceJid: string): void {
@@ -2324,12 +2364,16 @@ function resumeAnsweredWorkers(workspaceJid: string): void {
     const used =
       active.get(originAgentId) ?? delegatedCounts({ originAgentId }).active;
     active.set(originAgentId, used);
-    if (used >= perSession || !resumeWorker(item)) continue;
+    const laneJid = laneJidOf(workspaceJid, item.agentId);
+    if (
+      used >= perSession ||
+      getUsageLimitWait(laneJid)?.state === 'waiting' ||
+      !resumeWorker(item)
+    )
+      continue;
     available--;
     active.set(originAgentId, used + 1);
-    getWorkItemRuntimeHooks().resumeWorker(
-      laneJidOf(workspaceJid, item.agentId),
-    );
+    getWorkItemRuntimeHooks().resumeWorker(laneJid);
   }
 }
 
@@ -3067,6 +3111,38 @@ function injectWorkerFollowup(
   });
 }
 
+/** A worker can finish the very turn that asked a question. Withdraw only
+ * answers still in its queue at that cutoff, atomically with the terminal
+ * write so startup can never replay them. A later Web input is unrelated.
+ * Deletions can wrap the stop in a transaction: notify only after commit. */
+function finishWithQueuedAnswers<T>(item: WorkItem, finish: () => T) {
+  const lane = laneJidOf(item.workspaceJid, item.agentId);
+  const at = now();
+  const { result, cancelled } = runImmediateTransaction(() => ({
+    result: finish(),
+    cancelled: cancelQueuedFollowUpsAtCutoff(lane, at),
+  }));
+  return {
+    result,
+    notify: () => {
+      for (const input of cancelled)
+        getWorkItemRuntimeHooks().workerAnswerCancelled(lane, input, at);
+    },
+  };
+}
+
+function finishWorker(
+  item: WorkItem,
+  outcome: 'failed' | 'completed',
+  patch: WorkItemPatch,
+): WorkItem {
+  const { result, notify } = finishWithQueuedAnswers(item, () =>
+    endItem(item, outcome, patch),
+  );
+  notify();
+  return result;
+}
+
 /**
  * A delegated worker's report. `progress` only updates the item; `ready`
  * ends it completed and `failed` failed; `blocked` keeps it open with its
@@ -3096,10 +3172,11 @@ function handleDelegatedReport(
   }
   const patch: WorkItemPatch = { lastReport: state, lastSummary: summary };
   let updated: WorkItem;
-  if (state === 'ready') {
-    updated = endItem(item, 'completed', { ...patch, attention: null });
-  } else if (state === 'failed') {
-    updated = endItem(item, 'failed', { ...patch, attention: null });
+  if (state === 'ready' || state === 'failed') {
+    updated = finishWorker(item, state === 'ready' ? 'completed' : 'failed', {
+      ...patch,
+      attention: null,
+    });
   } else if (state === 'blocked') {
     updated = patchItem(item, { ...patch, attention: summary });
   } else {
@@ -3177,8 +3254,12 @@ function stopDelegatedItem(
   item: WorkItem,
   cause: DelegatedStopCause,
 ): () => WorkItemView {
-  const { stopped, eventId } = endStopped(item, cause);
+  const {
+    result: { stopped, eventId },
+    notify,
+  } = finishWithQueuedAnswers(item, () => endStopped(item, cause));
   return () => {
+    notify();
     if (cause !== 'session_deleted') stopWorkerLane(item);
     resumeAnsweredWorkers(item.workspaceJid);
     // The delegating session hears of a stop it did not make itself: one it
@@ -3213,7 +3294,7 @@ function failDelegatedItem(item: WorkItem, reason: string): void {
   const text = reminded
     ? `${reason}\n\n提醒它交回结果之前，${reminded}`
     : reason;
-  const failed = endItem(item, 'failed', { attention: null });
+  const failed = finishWorker(item, 'failed', { attention: null });
   const eventId = recordWorkEvent({
     workItemId: item.id,
     kind: 'report',
@@ -3305,7 +3386,10 @@ export function reconcileDelegatedWorkItems(): void {
       failDelegatedItem(item, WORKER_GONE_REPORT);
     } else if (!originSessionOf(item)) {
       stopDelegatedItem(item, 'origin_deleted')();
-    } else if (item.lastReport === 'blocked') {
+    } else if (
+      item.lastReport === 'blocked' ||
+      restoreUnansweredQuestion(item)
+    ) {
       waiting.add(item.workspaceJid);
     }
   }
