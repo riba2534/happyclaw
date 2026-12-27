@@ -80,6 +80,7 @@ import {
   getWorkItem,
   getWorkItemByAgent,
   getWorkItemBySource,
+  countActiveDelegatedWorkItems,
   countDelegatedWorkItemsOfInput,
   countOpenDelegatedWorkItems,
   countWorkItemsByChannel,
@@ -2212,7 +2213,8 @@ const DELEGATION_ERRORS = {
   singleTask: '当前工作区是单任务模式，不能派出后台任务；请在当前会话里完成。',
   notOwner:
     '只有工作区主人亲自发起的对话可以派出后台任务；请在当前会话里完成。',
-  limit: `后台任务已达上限（每个会话最多 ${DELEGATED_OPEN_PER_SESSION} 个、每个工作区最多 ${DELEGATED_OPEN_PER_WORKSPACE} 个同时进行）；请等已有任务完成，或在当前会话里完成。`,
+  limit: (perSession: number, perWorkspace: number) =>
+    `后台任务已达上限（每个会话最多 ${perSession} 个、每个工作区最多 ${perWorkspace} 个同时进行）；请等已有任务完成，或在当前会话里完成。`,
   billing: '当前额度不足，不能派出后台任务。',
   ended: '这个后台任务已经结束。',
   notFound: (item: string) => `没有找到这个后台任务：${item}。`,
@@ -2228,6 +2230,41 @@ const DELEGATION_ERRORS = {
 };
 
 const MAX_CONFIGURABLE_CHAIN_DEPTH = 20;
+const MAX_CONFIGURABLE_OPEN_PER_SESSION = 20;
+const MAX_CONFIGURABLE_OPEN_PER_WORKSPACE = 50;
+
+function parsePositiveIntEnv(
+  name: string,
+  fallback: number,
+  max: number,
+): number {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const value = Number(raw);
+  if (value < 1) return fallback;
+  return Math.min(value, max);
+}
+
+function delegatedOpenPerSession(): number {
+  return parsePositiveIntEnv(
+    'DELEGATED_OPEN_PER_SESSION',
+    DELEGATED_OPEN_PER_SESSION,
+    MAX_CONFIGURABLE_OPEN_PER_SESSION,
+  );
+}
+
+function delegatedOpenPerWorkspace(
+  perSession = delegatedOpenPerSession(),
+): number {
+  return Math.max(
+    parsePositiveIntEnv(
+      'DELEGATED_OPEN_PER_WORKSPACE',
+      DELEGATED_OPEN_PER_WORKSPACE,
+      MAX_CONFIGURABLE_OPEN_PER_WORKSPACE,
+    ),
+    perSession,
+  );
+}
 
 function delegatedMaxChainDepth(): number {
   const raw = process.env.DELEGATED_MAX_CHAIN_DEPTH?.trim();
@@ -2684,13 +2721,15 @@ async function delegate(
   /** Set when a turn answering a report continues the owner's request. */
   continues?: { depth: number; sourceRouteJid: string },
 ): Promise<WorkDelegateResult> {
+  const perSession = delegatedOpenPerSession();
+  const perWorkspace = delegatedOpenPerWorkspace(perSession);
   if (
-    countOpenDelegatedWorkItems({ originAgentId: lane.agentId }) >=
-      DELEGATED_OPEN_PER_SESSION ||
-    countOpenDelegatedWorkItems({ workspaceJid: lane.workspaceJid }) >=
-      DELEGATED_OPEN_PER_WORKSPACE
+    countActiveDelegatedWorkItems({ originAgentId: lane.agentId }) >=
+      perSession ||
+    countActiveDelegatedWorkItems({ workspaceJid: lane.workspaceJid }) >=
+      perWorkspace
   ) {
-    fail(DELEGATION_ERRORS.limit);
+    fail(DELEGATION_ERRORS.limit(perSession, perWorkspace));
   }
   if (
     countDelegatedWorkItemsOfInput(lane.agentId, origin.messageId) >=

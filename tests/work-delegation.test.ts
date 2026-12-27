@@ -766,6 +766,141 @@ describe('work_delegate', () => {
     await delegateOk(MAIN_2);
   });
 
+  test('blocked items do not occupy active concurrency slots until resumed', async () => {
+    const limit = {
+      ok: false,
+      error:
+        '后台任务已达上限（每个会话最多 3 个、每个工作区最多 5 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+    };
+    const a = await delegateOk(MAIN);
+    const b = await delegateOk(MAIN);
+    await delegateOk(MAIN);
+    expect(await delegate(callerOf(MAIN))).toEqual(limit);
+
+    // Waiting for a human answer frees the active slot while staying open.
+    await report(a, 'blocked', '预算上限是多少？');
+    expect(store.countOpenDelegatedWorkItems({ originAgentId: MAIN })).toBe(3);
+    expect(store.countActiveDelegatedWorkItems({ originAgentId: MAIN })).toBe(
+      2,
+    );
+    await delegateOk(MAIN);
+    expect(store.countOpenDelegatedWorkItems({ originAgentId: MAIN })).toBe(4);
+    expect(store.countActiveDelegatedWorkItems({ originAgentId: MAIN })).toBe(
+      3,
+    );
+    expect(await delegate(callerOf(MAIN))).toEqual(limit);
+
+    // Workspace active count excludes blocked items too.
+    await delegateOk(MAIN_2);
+    await delegateOk(MAIN_2);
+    expect(store.countOpenDelegatedWorkItems({ workspaceJid: WORKSPACE })).toBe(
+      6,
+    );
+    expect(
+      store.countActiveDelegatedWorkItems({ workspaceJid: WORKSPACE }),
+    ).toBe(5);
+    expect(await delegate(callerOf(MAIN_2))).toEqual(limit);
+
+    await report(b, 'blocked', '选哪个方案？');
+    expect(
+      store.countActiveDelegatedWorkItems({ workspaceJid: WORKSPACE }),
+    ).toBe(4);
+    await delegateOk(MAIN_2);
+    expect(
+      store.countActiveDelegatedWorkItems({ workspaceJid: WORKSPACE }),
+    ).toBe(5);
+
+    // Resuming a blocked item via work_followup counts it back as active.
+    expect(store.countActiveDelegatedWorkItems({ originAgentId: MAIN })).toBe(
+      2,
+    );
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN), {
+        type: 'work_followup',
+        item: a.id,
+        message: '一万以内',
+      }),
+    ).toEqual({ ok: true, data: { delivery: 'started' } });
+    expect(store.countActiveDelegatedWorkItems({ originAgentId: MAIN })).toBe(
+      3,
+    );
+    expect(await delegate(callerOf(MAIN))).toEqual(limit);
+  });
+
+  test('DELEGATED_OPEN_PER_SESSION and DELEGATED_OPEN_PER_WORKSPACE override active limits', async () => {
+    try {
+      vi.stubEnv('DELEGATED_OPEN_PER_SESSION', '2');
+      vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', '4');
+      const customLimit = {
+        ok: false,
+        error:
+          '后台任务已达上限（每个会话最多 2 个、每个工作区最多 4 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+      };
+      await delegateOk(MAIN);
+      await delegateOk(MAIN);
+      expect(await delegate(callerOf(MAIN))).toEqual(customLimit);
+      await delegateOk(MAIN_2);
+      await delegateOk(MAIN_2);
+      expect(await delegate(callerOf(MAIN_2))).toEqual(customLimit);
+
+      settleOpenItems();
+      // Workspace effective limit is at least the per-session limit.
+      vi.unstubAllEnvs();
+      vi.stubEnv('DELEGATED_OPEN_PER_SESSION', '6');
+      for (let i = 0; i < 6; i++) await delegateOk(MAIN);
+      expect(await delegate(callerOf(MAIN))).toEqual({
+        ok: false,
+        error:
+          '后台任务已达上限（每个会话最多 6 个、每个工作区最多 6 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+      });
+
+      vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', '4');
+      expect(await delegate(callerOf(MAIN))).toEqual({
+        ok: false,
+        error:
+          '后台任务已达上限（每个会话最多 6 个、每个工作区最多 6 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test('DELEGATED_OPEN_PER_SESSION and DELEGATED_OPEN_PER_WORKSPACE fall back on invalid values and clamp oversized values', async () => {
+    try {
+      const defaultLimit = {
+        ok: false,
+        error:
+          '后台任务已达上限（每个会话最多 3 个、每个工作区最多 5 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+      };
+      for (const bad of ['0', '-1', 'abc', '2.5', '']) {
+        settleOpenItems();
+        vi.stubEnv('DELEGATED_OPEN_PER_SESSION', bad);
+        vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', bad);
+        for (let i = 0; i < 3; i++) await delegateOk(MAIN);
+        expect(await delegate(callerOf(MAIN))).toEqual(defaultLimit);
+      }
+
+      settleOpenItems();
+      vi.stubEnv('DELEGATED_OPEN_PER_SESSION', '99');
+      vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', '999');
+      const clampedLimit = {
+        ok: false,
+        error:
+          '后台任务已达上限（每个会话最多 20 个、每个工作区最多 50 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+      };
+      for (let i = 0; i < 20; i++) await delegateOk(MAIN);
+      expect(await delegate(callerOf(MAIN))).toEqual(clampedLimit);
+
+      for (let i = 0; i < 20; i++) await delegateOk(MAIN_2);
+      const main3 = 'mt-main-clamp-3';
+      createSession(main3);
+      for (let i = 0; i < 10; i++) await delegateOk(main3);
+      expect(await delegate(callerOf(main3))).toEqual(clampedLimit);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   test('concurrent calls do not pass the limit together', async () => {
     const results = await Promise.all(
       [0, 1, 2, 3, 4].map(() => delegate(callerOf(MAIN))),
