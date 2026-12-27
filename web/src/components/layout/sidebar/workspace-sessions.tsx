@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link2, Pencil, Pin, PinOff, Timer, Trash2 } from 'lucide-react';
 import { PromptDialog } from '@/components/common/PromptDialog';
 import { isLiveStream, useChatStore } from '../../../stores/chat';
+import { useGroupsStore } from '../../../stores/groups';
 import { useIsGuest } from '../../../stores/auth';
 import { useAutomationsStore } from '../../../stores/automations';
 import { useSessionActions } from '../../../hooks/useSessionActions';
@@ -69,6 +70,58 @@ export function useWorkspaceSessions<T extends Element>(
   }, [agents, activeQueryIds]);
 
   return { containerRef, sessions };
+}
+
+export function useWorkItemsGroup(
+  jid: string,
+  sessions: AgentInfo[],
+  {
+    activeSessionId,
+    searching = false,
+    forceExpanded = false,
+  }: {
+    activeSessionId?: string | null;
+    searching?: boolean;
+    forceExpanded?: boolean;
+  } = {},
+) {
+  const activeIndex = sessions.findIndex((s) => s.id === activeSessionId);
+  const containsActive = activeIndex >= 0;
+  const [open, setOpen] = useState(containsActive);
+  const [limit, setLimit] = useState(10);
+  // Only entering the group reopens it after an explicit collapse.
+  useEffect(() => {
+    if (containsActive) setOpen(true);
+  }, [containsActive]);
+
+  const runnerStates = useGroupsStore((s) => s.runnerStates);
+  let runningCount = 0;
+  for (const session of sessions) {
+    if (
+      runnerStates[sessionJidOf(jid, session.id)] === 'running' ||
+      session.status === 'running'
+    )
+      runningCount++;
+  }
+  const visible = searching
+    ? sessions
+    : sessions.slice(0, Math.max(limit, activeIndex + 1));
+  return {
+    containsActive,
+    expanded: forceExpanded || open,
+    toggle: () => {
+      if (!forceExpanded) setOpen((value) => !value);
+    },
+    runningLabel:
+      runningCount > 1
+        ? `${runningCount} 个后台任务运行中`
+        : runningCount === 1
+          ? '后台任务运行中'
+          : undefined,
+    visible,
+    hidden: sessions.length - visible.length,
+    showMore: () => setLimit(visible.length + 20),
+  };
 }
 
 interface SessionMenuHandlers {

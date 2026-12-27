@@ -11,7 +11,7 @@ import {
 } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, m } from 'motion/react';
-import { ChevronRight, Folder, Link2, Pin, Timer } from 'lucide-react';
+import { ChevronRight, Folder, Layers, Link2, Pin, Timer } from 'lucide-react';
 import { useNewConversation } from '../../../hooks/useNewConversation';
 import type { NewSessionOptions } from '../../../hooks/useSessionActions';
 import { Spinner } from '@/components/ui/spinner';
@@ -33,6 +33,8 @@ import {
   sessionActivityAt,
   sessionDisplayName,
   sessionListItems,
+  visibleSessionItems,
+  type WorkItemSessionGroup,
   type AutomationSessionGroup,
 } from '../../../lib/session-presentation';
 import type { Automation } from '../../../lib/automation';
@@ -67,6 +69,7 @@ import {
   RenameSessionDialog,
   useSessionRowActions,
   useWorkspaceSessions,
+  useWorkItemsGroup,
 } from './workspace-sessions';
 
 const ImBindingDialog = lazyImBindingDialog.Component;
@@ -350,9 +353,9 @@ function WorkspaceSessions({
   // The session whose binding dialog is open.
   const [bindingTarget, setBindingTarget] = useState<AgentInfo | null>(null);
 
-  // Sessions an automation opened fold into its row, where its newest is.
   const items = useMemo(() => sessionListItems(sessions), [sessions]);
-  const hidden = items.length - visibleCount;
+  const visible = visibleSessionItems(items, visibleCount);
+  const hidden = items.length - visible.length;
   const open = (sessionId: string) =>
     openWorkspaceSession(navigate, group, sessionId);
   const menuFor = useSessionRowActions(group, {
@@ -393,8 +396,15 @@ function WorkspaceSessions({
 
   return (
     <ul ref={containerRef}>
-      {items.slice(0, visibleCount).map((item) =>
-        item.kind === 'automation' ? (
+      {visible.map((item) =>
+        item.kind === 'work_items' ? (
+          <PhoneWorkItemsGroup
+            key="work_items"
+            jid={group.jid}
+            group={item.group}
+            renderSession={renderSession}
+          />
+        ) : item.kind === 'automation' ? (
           <PhoneAutomationGroup
             key={`automation:${item.group.automationId}`}
             group={item.group}
@@ -616,6 +626,74 @@ function PhoneAutomationGroup({
       {expanded && (
         <ul id={contentId} className="pl-4">
           {children}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+function PhoneWorkItemsGroup({
+  jid,
+  group,
+  renderSession,
+}: {
+  jid: string;
+  group: WorkItemSessionGroup;
+  renderSession: (session: AgentInfo) => ReactNode;
+}) {
+  const contentId = useId();
+  const { expanded, toggle, runningLabel, visible, hidden, showMore } =
+    useWorkItemsGroup(jid, group.sessions);
+  return (
+    <li className="list-none">
+      <div className="flex h-14 items-center gap-2 border-b border-surface-border pr-2 pl-13">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-controls={contentId}
+          onClick={toggle}
+          className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+        >
+          <Layers
+            aria-hidden="true"
+            className="size-4 shrink-0 text-muted-foreground"
+          />
+          <span className="truncate text-body-lg font-medium text-foreground">
+            后台任务
+          </span>
+          <span className="shrink-0 text-label text-faint-foreground tabular-nums">
+            {group.sessions.length}
+          </span>
+          <ChevronRight
+            aria-hidden="true"
+            className={cn(
+              'size-4 shrink-0 text-faint-foreground transition-transform duration-150 motion-reduce:transition-none',
+              expanded && 'rotate-90',
+            )}
+          />
+        </button>
+
+        {runningLabel && (
+          <Spinner
+            className="size-3.5 shrink-0 text-muted-foreground"
+            aria-label={runningLabel}
+          />
+        )}
+      </div>
+      {expanded && (
+        <ul id={contentId} className="pl-4">
+          {visible.map(renderSession)}
+          {hidden > 0 && (
+            <li className="list-none">
+              <button
+                type="button"
+                onClick={showMore}
+                className="flex h-12 w-full cursor-pointer items-center pl-13 text-body-lg text-muted-foreground outline-none active:bg-surface-hover focus-visible:ring-2 focus-visible:ring-ring/40"
+              >
+                显示更多（{hidden}）
+              </button>
+            </li>
+          )}
         </ul>
       )}
     </li>
