@@ -127,6 +127,8 @@ function automationDefaults(): Record<string, unknown> {
     onTeamMessageStored: () => {},
     // Multi-task mode: no delegated work item, so nothing to keep or fail.
     isDelegatedReportInput: () => false,
+    isBlockedDelegatedWorker: () => false,
+    admitDelegatedWorkerInput: () => true,
     failDelegatedWorkerRun: () => {},
     endDelegatingRequests: () => {},
     // utils.ts reads config at import; tests mock config, so not imported.

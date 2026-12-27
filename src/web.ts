@@ -58,6 +58,7 @@ import memoryRoutes from './routes/memory.js';
 import configRoutes, { injectConfigDeps } from './routes/config.js';
 import type { AutomationWsEvent } from './automation-contract.js';
 import type { WorkItemWsEvent } from './work-items.js';
+import { admitDelegatedWorkerInput } from './work-item-service.js';
 import tasksRoutes from './routes/tasks.js';
 import automationRoutes from './routes/automations.js';
 import adminRoutes from './routes/admin.js';
@@ -1013,6 +1014,23 @@ async function handleAgentConversationMessage(
     }
   }
 
+  const ownerId = parentGroup?.created_by;
+  const owner = ownerId ? getUserById(ownerId) : undefined;
+  const billingAccess =
+    ownerId && owner && owner.role !== 'admin'
+      ? checkBillingAccess(ownerId, owner.role)
+      : null;
+  // A worker waiting for an answer handed back its slot. Mark this input
+  // queued before publishing it or trying to pipe into an idle runner.
+  const parked =
+    agent.source_kind === 'work_item' &&
+    (!billingAccess || billingAccess.allowed) &&
+    !admitDelegatedWorkerInput(
+      virtualChatJid,
+      [messageId],
+      effectiveFollowUpBehavior,
+    );
+
   // Broadcast new_message with agentId so frontend routes to agent tab
   broadcastNewMessage(
     virtualChatJid,
@@ -1026,20 +1044,14 @@ async function handleAgentConversationMessage(
       is_from_me: false,
       attachments: attachmentsStr,
       client_message_id: idempotency?.clientMessageId,
-      delivery_mode: activeRunId ? effectiveFollowUpBehavior : null,
-      delivery_status: deliveryStatus,
-      delivery_run_id: activeRunId,
-      delivery_updated_at: activeRunId ? timestamp : null,
+      delivery_mode: queueForLater || parked ? effectiveFollowUpBehavior : null,
+      delivery_status: parked ? 'queued' : deliveryStatus,
+      delivery_run_id: parked ? null : activeRunId,
+      delivery_updated_at: queueForLater || parked ? timestamp : null,
     },
     agentId,
   );
 
-  const ownerId = parentGroup?.created_by;
-  const owner = ownerId ? getUserById(ownerId) : undefined;
-  const billingAccess =
-    ownerId && owner && owner.role !== 'admin'
-      ? checkBillingAccess(ownerId, owner.role)
-      : null;
   if (billingAccess && !billingAccess.allowed) {
     if (queueForLater) {
       // The input gets its terminal billing answer now: it belongs in the
@@ -1087,9 +1099,9 @@ async function handleAgentConversationMessage(
     };
   }
 
-  if (queueForLater) {
+  if (queueForLater || parked) {
     broadcastFollowUpUpdate(virtualChatJid);
-    if (effectiveFollowUpBehavior === 'steer') {
+    if (!parked && effectiveFollowUpBehavior === 'steer') {
       const steerResult = await deps.promoteFollowUp?.(
         virtualChatJid,
         messageId,
@@ -1110,7 +1122,7 @@ async function handleAgentConversationMessage(
       timestamp,
       ingestSequence: agentMessageCursor.sequence,
       disposition: 'queued',
-      runId: activeRunId,
+      runId: parked ? undefined : (activeRunId ?? undefined),
     };
   }
 

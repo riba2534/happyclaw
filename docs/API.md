@@ -1658,6 +1658,13 @@ Worker 最后的文字（含提醒之前那一轮的）。`work_followup` 默认
 `steer: true` 中断那一轮（Worker 还没开始作答时，等它开始后再中断），返回
 `{ delivery }`：`steered`、`started`、`queued`，或在等用量上限重置时为 `waiting`。
 
+`work_delegate` 默认限制每个派出会话 3 个、每个工作区 5 个活跃任务（分别用
+`DELEGATED_OPEN_PER_SESSION`、`DELEGATED_OPEN_PER_WORKSPACE` 配置），未结束总数分别为
+各自生效上限的两倍（默认 6、10），一条输入累计最多派出 10 个，含已结束的任务。
+`blocked` 等回答时只占未结束总数。通过 `work_followup` 或在 Web 直接回答 Worker 时，
+活跃名额不足则返回 `queued`，回答保留在 Worker 的消息队列，`steer` 也不越过上限。
+名额释放后，按最早一条仍在排队的回答顺序恢复符合两个上限的任务，服务重启后仍有效。
+
 ## Web Push
 
 系统通知：Web 来源的回复完成或运行出错时，如果主人没有正在看该会话的可见页面，服务端

@@ -109,7 +109,11 @@ describe('delegated task cards', () => {
   test('each task shows its number, title, status and latest summary', async () => {
     await render([
       item(1, { lastSummary: '已读完接口定义，正在补示例。' }),
-      item(2, { stage: 'answer', attention: '要不要覆盖旧文档？' }),
+      item(2, {
+        stage: 'answer',
+        lastReport: 'blocked',
+        attention: '要不要覆盖旧文档？',
+      }),
       ended(3, 'completed'),
       ended(4, 'failed'),
       ended(5, 'stopped'),
@@ -117,7 +121,8 @@ describe('delegated task cards', () => {
       item(7, { originAgentId: 'other' }),
     ]);
     expect(section()?.getAttribute('aria-label')).toBe('后台任务');
-    expect(section()?.textContent).toContain('2 个进行中');
+    expect(section()?.textContent).toContain('1 个进行中');
+    expect(section()?.textContent).toContain('1 个等待中');
     expect(rows().map((row) => row.textContent)).toEqual([
       expect.stringMatching(/^#1 任务 1进行中已读完接口定义/),
       expect.stringMatching(/^#2 任务 2等你回答要不要覆盖旧文档？/),

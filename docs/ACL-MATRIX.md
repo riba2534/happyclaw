@@ -332,8 +332,13 @@ admin。admin 没有跨 owner bypass，不存在与无权限都返回 404。
 工作区里普通会话（不是团队路由或执行会话，也不是 spawn 或独立 worktree 会话）中由工作区
 主人亲自发起的轮次，判定与 `install_skill` 相同（执行中和已排队的每条输入都必须是主人本人
 的人工输入；处理回报的 `work_item_input` 轮次和自动化轮次都不算），请求还必须用
-`inputTurnId` 指明这一轮，过期的请求不借用当前轮次；另有每会话 3 个、每工作区 5 个
-未结束派发、主人一条输入累计 10 个（含已结束的）的上限和计费闸门。
+`inputTurnId` 指明这一轮，过期的请求不借用当前轮次。派发受计费闸门和三组上限约束：
+
+- 活跃任务：默认每个派出会话 3 个、每个工作区 5 个；`DELEGATED_OPEN_PER_SESSION`（1–20）
+  和 `DELEGATED_OPEN_PER_WORKSPACE`（1–50）可覆盖。工作区未指定有效值时取 5 和会话上限的较大值，
+  显式设置可低于会话上限。`blocked` 等待回答不计入，恢复前必须同时取得两级名额。
+- 未结束任务：分别为对应活跃上限的两倍，默认每会话 6 个、每工作区 10 个，含 `blocked`。
+- 主人一条输入累计 10 个，含已结束的任务。给同一个 Worker 跟进不算新派发。
 
 `work_delegate` 对处理 Worker 回报的轮次有一个例外，其他同闸门的能力（`install_skill`、
 Workspace Memory 直写、自动化、Agent Builder、Owner Profile、`work_stop`、`work_followup`）
