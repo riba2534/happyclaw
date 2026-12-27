@@ -168,15 +168,23 @@ function StreamingContent({
   );
 
   const systemStatus = showSystemStatus && (
-    <div className="mb-2 flex h-7 items-center gap-2 font-sans text-label text-muted-foreground">
-      <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-      <span>{showSystemStatus}</span>
+    <div className="mb-2 flex min-h-7 items-start gap-2 py-1 font-sans text-label leading-5 text-muted-foreground">
+      <Loader2
+        className="mt-0.5 size-3.5 shrink-0 animate-spin"
+        aria-hidden="true"
+      />
+      <span className="min-w-0 flex-1 break-words">{showSystemStatus}</span>
     </div>
   );
   const hook = streaming.activeHook && (
-    <div className="mb-2 flex h-7 items-center gap-2 font-sans text-label text-muted-foreground">
-      <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-      <span>Hook: {streaming.activeHook.hookName}</span>
+    <div className="mb-2 flex min-h-7 items-start gap-2 py-1 font-sans text-label leading-5 text-muted-foreground">
+      <Loader2
+        className="mt-0.5 size-3.5 shrink-0 animate-spin"
+        aria-hidden="true"
+      />
+      <span className="min-w-0 flex-1 break-words">
+        Hook: {streaming.activeHook.hookName}
+      </span>
     </div>
   );
   const todos = streaming.todos && streaming.todos.length > 0 && (
