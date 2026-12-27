@@ -1,3 +1,4 @@
+import { sessionIdOf, workspaceJidOf } from '@/lib/session-jid';
 import type { MonitorGroupStatus } from '@/stores/monitor';
 
 const states = {
@@ -16,7 +17,8 @@ export function runState(group: MonitorGroupStatus) {
 export function formatMonitorGroup(group: MonitorGroupStatus) {
   // Only the server's authorized workspaceFolder may be used for navigation.
   const folder = group.workspaceFolder;
-  const [jid, laneId] = group.jid.split('#agent:');
+  const jid = workspaceJidOf(group.jid);
+  const laneId = sessionIdOf(group.jid);
   const workspace =
     group.workspaceName?.trim() ||
     folder ||

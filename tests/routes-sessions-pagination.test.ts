@@ -619,7 +619,7 @@ describe('pagination at scale, under activity changes, and for outsiders', () =>
     '%s batches only the page’s workers, including old ended ones, for the owner only',
     async (key) => {
       const path = `/${encodeURIComponent(LARGE_JID)}/${key}?view=list&limit=2`;
-      const lookup = vi.spyOn(workItems, 'getWorkItemsByAgents');
+      const lookup = vi.spyOn(workItems, 'getWorkItemOrigins');
       await getJson(path);
       expect(lookup).not.toHaveBeenCalled();
       const oldest = `${path}&offset=${LARGE_COUNT - 2}`;
@@ -633,7 +633,7 @@ describe('pagination at scale, under activity changes, and for outsiders', () =>
         { id: largeId(0), source_kind: 'work_item', work_item_origin: 'team' },
       ]);
       expect(lookup).toHaveBeenCalledTimes(1);
-      expect(lookup).toHaveBeenCalledWith([largeId(1), largeId(0)]);
+      expect(lookup).toHaveBeenCalledWith(LARGE_JID, [largeId(1), largeId(0)]);
 
       lookup.mockClear();
       asUser(GUEST_ID, 'guest');

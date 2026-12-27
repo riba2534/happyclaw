@@ -81,7 +81,7 @@ import {
   getWorkItem,
   getWorkItemByAgent,
   getWorkItemBySource,
-  countActiveDelegatedWorkItems,
+  delegatedCounts,
   countDelegatedWorkItemsOfInput,
   countOpenDelegatedWorkItems,
   countWorkItemsByChannel,
@@ -2267,16 +2267,19 @@ function delegatedOpenPerWorkspace(
   );
 }
 
-function hasDelegatedSlot(
-  workspaceJid: string,
-  originAgentId: string,
-  perSession = delegatedOpenPerSession(),
-  perWorkspace = delegatedOpenPerWorkspace(perSession),
-): boolean {
-  return (
-    countActiveDelegatedWorkItems({ originAgentId }) < perSession &&
-    countActiveDelegatedWorkItems({ workspaceJid }) < perWorkspace
-  );
+function delegatedCapacity(workspaceJid: string, originAgentId: string) {
+  const perSession = delegatedOpenPerSession();
+  const perWorkspace = delegatedOpenPerWorkspace(perSession);
+  const session = delegatedCounts({ originAgentId });
+  const workspace = delegatedCounts({ workspaceJid });
+  return {
+    perSession,
+    perWorkspace,
+    activeFull:
+      session.active >= perSession || workspace.active >= perWorkspace,
+    openFull:
+      session.open >= 2 * perSession || workspace.open >= 2 * perWorkspace,
+  };
 }
 
 function blockedWorker(laneJid: string): WorkItem | undefined {
@@ -2299,14 +2302,7 @@ export function isBlockedDelegatedWorker(laneJid: string): boolean {
 /** Same synchronous check-and-write as delegate's insert, before any wake
  * or await. An already open item never needs a second open/request slot. */
 function resumeWorker(item: WorkItem): boolean {
-  if (
-    !item.originAgentId ||
-    !hasDelegatedSlot(item.workspaceJid, item.originAgentId) ||
-    !originSessionOf(item) ||
-    !hasWorkerSession(item)
-  ) {
-    return false;
-  }
+  if (!originSessionOf(item) || !hasWorkerSession(item)) return false;
   broadcast(patchItem(item, { lastReport: 'progress', attention: null }));
   return true;
 }
@@ -2314,12 +2310,26 @@ function resumeWorker(item: WorkItem): boolean {
 /** Hand slots to the oldest eligible answers before any fresh delegation.
  * A full origin session must not hold up another session in the workspace. */
 function resumeAnsweredWorkers(workspaceJid: string): void {
-  for (const item of listAnsweredDelegatedWorkers(workspaceJid)) {
-    if (resumeWorker(item)) {
-      getWorkItemRuntimeHooks().resumeWorker(
-        laneJidOf(workspaceJid, item.agentId),
-      );
-    }
+  const waiting = listAnsweredDelegatedWorkers(workspaceJid);
+  if (!waiting.length) return;
+  const perSession = delegatedOpenPerSession();
+  let available =
+    delegatedOpenPerWorkspace(perSession) -
+    delegatedCounts({ workspaceJid }).active;
+  const active = new Map<string, number>();
+  for (const item of waiting) {
+    if (available <= 0) break;
+    const originAgentId = item.originAgentId;
+    if (!originAgentId) continue;
+    const used =
+      active.get(originAgentId) ?? delegatedCounts({ originAgentId }).active;
+    active.set(originAgentId, used);
+    if (used >= perSession || !resumeWorker(item)) continue;
+    available--;
+    active.set(originAgentId, used + 1);
+    getWorkItemRuntimeHooks().resumeWorker(
+      laneJidOf(workspaceJid, item.agentId),
+    );
   }
 }
 
@@ -2331,7 +2341,13 @@ export function admitDelegatedWorkerInput(
   mode: 'queue' | 'steer' = 'queue',
 ): boolean {
   const item = blockedWorker(laneJid);
-  if (!item || resumeWorker(item)) return true;
+  if (!item) return true;
+  if (
+    item.originAgentId &&
+    !delegatedCapacity(item.workspaceJid, item.originAgentId).activeFull &&
+    resumeWorker(item)
+  )
+    return true;
   for (const id of messageIds) {
     setMessageFollowUp(laneJid, id, { mode, status: 'queued' });
   }
@@ -2793,20 +2809,15 @@ async function delegate(
   /** Set when a turn answering a report continues the owner's request. */
   continues?: { depth: number; sourceRouteJid: string },
 ): Promise<WorkDelegateResult> {
-  const perSession = delegatedOpenPerSession();
-  const perWorkspace = delegatedOpenPerWorkspace(perSession);
   resumeAnsweredWorkers(lane.workspaceJid);
-  if (
-    !hasDelegatedSlot(lane.workspaceJid, lane.agentId, perSession, perWorkspace)
-  ) {
+  const { perSession, perWorkspace, activeFull, openFull } = delegatedCapacity(
+    lane.workspaceJid,
+    lane.agentId,
+  );
+  if (activeFull) {
     fail(DELEGATION_ERRORS.limit(perSession, perWorkspace));
   }
-  if (
-    countOpenDelegatedWorkItems({ originAgentId: lane.agentId }) >=
-      2 * perSession ||
-    countOpenDelegatedWorkItems({ workspaceJid: lane.workspaceJid }) >=
-      2 * perWorkspace
-  ) {
+  if (openFull) {
     fail(DELEGATION_ERRORS.openLimit(2 * perSession, 2 * perWorkspace));
   }
   if (

@@ -225,24 +225,18 @@ export function isImRoute(jid: string | null | undefined): jid is string {
   return !!jid && !jid.startsWith('web:');
 }
 
-function summarize(
-  text: string | null,
-  max: number = AUTOMATION_LIMITS.noticeSummaryMax,
-): string | null {
-  const trimmed = text?.trim();
-  if (!trimmed) return null;
-  return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
+function summarize(text: string): string {
+  const max = AUTOMATION_LIMITS.noticeSummaryMax;
+  return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
 /** WeChat spends one reply credit per chunk. Keep the pointer in the first
  * message even when the chat has only one credit left. */
 function fullNoticeText(
-  text: string | null,
+  trimmed: string,
   routeJid: string,
   prefix: string,
-): string | null {
-  const trimmed = text?.trim();
-  if (!trimmed) return null;
+): string {
   const budget =
     getChannelFromJid(routeJid) === 'wechat'
       ? WECHAT_TEXT_CHUNK_LIMIT - prefix.length
@@ -1097,16 +1091,17 @@ export class AutomationEngine implements AutomationScheduler {
       automation.execution === 'agent' &&
       sessionRoute !== null;
     if (deliveredInChat || answeredInChat || run.silenced) return;
+    const text = run.resultText?.trim();
+    if (!text && automation.execution === 'script') return;
+    if (!text || withholdDetails) {
+      await send(imRoute, `自动化「${automation.name}」已完成，结果见会话`);
+      return;
+    }
     const prefix = `自动化「${automation.name}」已完成：`;
     const result = automation.noticeFullText
-      ? fullNoticeText(run.resultText, imRoute, prefix)
-      : summarize(run.resultText);
-    if (result && !withholdDetails) {
-      await send(imRoute, prefix + result);
-    } else if (result || automation.execution === 'agent') {
-      // A script that printed nothing has nothing to tell.
-      await send(imRoute, `自动化「${automation.name}」已完成，结果见会话`);
-    }
+      ? fullNoticeText(text, imRoute, prefix)
+      : summarize(text);
+    await send(imRoute, prefix + result);
   }
 
   readonly runSink: AutomationRunSink = {

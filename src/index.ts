@@ -2188,8 +2188,10 @@ function withdrawQueuedInputsOfEndedRuns(chatJid: string): void {
 }
 
 async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
-  if (isBlockedDelegatedWorker(chatJid)) return;
-  const reservedRunId = queue.reserveNextQuery(chatJid);
+  const reservedRunId = queue.reserveNextQuery(
+    chatJid,
+    isBlockedDelegatedWorker,
+  );
   if (!reservedRunId) return;
   withdrawQueuedInputsOutsideAudience(chatJid);
   withdrawQueuedInputsOfEndedRuns(chatJid);
@@ -2617,6 +2619,30 @@ function releaseQueuedFollowUpsToColdReader(
   return released;
 }
 
+/** A warm or cold reader can find an answer stored before the host went down
+ * but not yet admitted. Leave its cursor alone while it waits for a slot. */
+function admitWorkerBatch(
+  jid: string,
+  role: TeamRole | null,
+  messages: readonly { id: string }[],
+): boolean {
+  if (
+    !messages.length ||
+    role?.role !== 'worker' ||
+    role.origin !== 'delegated'
+  )
+    return true;
+  if (
+    admitDelegatedWorkerInput(
+      jid,
+      messages.map((m) => m.id),
+    )
+  )
+    return true;
+  broadcastFollowUpUpdate(jid);
+  return false;
+}
+
 /** A worker regained capacity. An active turn hands off at query idle;
  * an idle runner reserves synchronously, otherwise start a cold reader. */
 function resumeDelegatedWorkerQueue(laneJid: string): void {
@@ -2646,10 +2672,7 @@ function stopWorkItemLane(laneJid: string): void {
     lastAgentTimestamp[laneJid] || EMPTY_CURSOR,
   )) {
     if (input.delivery_status !== 'released') continue;
-    setMessageFollowUp(laneJid, input.id, {
-      mode: input.delivery_mode ?? 'queue',
-      status: 'cancelled',
-    });
+    cancelPendingInboundMessage(laneJid, input.id);
   }
 }
 
@@ -11633,19 +11656,7 @@ async function processAgentConversation(
     return;
   }
   const teamRole = teamLaneOf(agent);
-  // Recovery can find an answer stored just before the host went down,
-  // before it was admitted or marked queued. Never advance its cursor here.
-  if (
-    teamRole?.role === 'worker' &&
-    teamRole.origin === 'delegated' &&
-    !admitDelegatedWorkerInput(
-      virtualChatJid,
-      missedMessages.map((m) => m.id),
-    )
-  ) {
-    broadcastFollowUpUpdate(virtualChatJid);
-    return;
-  }
+  if (!admitWorkerBatch(virtualChatJid, teamRole, missedMessages)) return;
   const interactionBatch = selectRuntimeInteractionBatch(
     missedMessages,
     effectiveGroup,
@@ -17421,18 +17432,8 @@ function buildOnAgentMessage(): (baseChatJid: string, agentId: string) => void {
     );
     const { effectiveGroup } = resolveEffectiveGroup(group);
     const warmTeamRole = teamLaneOf(agent);
-    if (
-      warmTeamRole?.role === 'worker' &&
-      warmTeamRole.origin === 'delegated' &&
-      allPendingMessages.length > 0 &&
-      !admitDelegatedWorkerInput(
-        virtualChatJid,
-        allPendingMessages.map((m) => m.id),
-      )
-    ) {
-      broadcastFollowUpUpdate(virtualChatJid);
+    if (!admitWorkerBatch(virtualChatJid, warmTeamRole, allPendingMessages))
       return;
-    }
     const interactionBatch = selectRuntimeInteractionBatch(
       allPendingMessages,
       effectiveGroup,

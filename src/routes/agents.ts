@@ -71,7 +71,8 @@ import {
   deliverCarriedInputs,
 } from '../session-factory.js';
 import { getAutomationService } from '../automation-run-ledger.js';
-import { getWorkItemsByAgents } from '../work-item-store.js';
+import { getWorkItemOrigins } from '../work-item-store.js';
+import { canReadWorkItems } from '../work-item-access.js';
 import type { WorkItemOrigin } from '../work-items.js';
 import {
   buildSessionMountUpdate,
@@ -252,21 +253,11 @@ function workItemOriginsFor(
   group: RegisteredGroup & { jid: string },
   sessions: SubAgent[],
 ): Map<string, WorkItemOrigin> {
-  const origins = new Map<string, WorkItemOrigin>();
-  if (user.role === 'guest' || !group.jid.startsWith('web:')) return origins;
+  if (!canReadWorkItems(user, group)) return new Map();
   const ids = sessions
     .filter((s) => s.source_kind === 'work_item')
     .map((s) => s.id);
-  if (
-    !ids.length ||
-    !canModifyGroup(user, group) ||
-    (isHostExecutionGroup(group) && !hasHostExecutionPermission(user))
-  )
-    return origins;
-  for (const [id, item] of getWorkItemsByAgents(ids)) {
-    if (item.workspaceJid === group.jid) origins.set(id, item.origin);
-  }
-  return origins;
+  return ids.length ? getWorkItemOrigins(group.jid, ids) : new Map();
 }
 
 /** Sessions in the shared list order, each with the viewer's pin time. */

@@ -9,22 +9,8 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { maintenanceDataDir } from '../src/data-dir.mjs';
 import { validateCatalog } from './builtin-skill-catalog.mjs';
+import { MANAGED_BACKUP_COMPONENTS } from './backup-manifest.mjs';
 
-const MANAGED_BACKUP_COMPONENTS = [
-  'config',
-  'groups',
-  'sessions',
-  'skills',
-  'mcp-servers',
-  'plugins',
-  'memory',
-  'avatars',
-  'extra',
-  'builtin-skills',
-  'attachments',
-  'brand-assets',
-  'db',
-];
 // Older format-2 archives omit these. Restoring one leaves the corresponding
 // live directories alone.
 const COMPONENTS_ADDED_LATER = ['attachments', 'brand-assets'];

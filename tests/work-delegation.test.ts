@@ -120,7 +120,7 @@ function capacityHost() {
     lastAgentTimestamp: {},
     EMPTY_CURSOR: { timestamp: '', id: '' },
     getMessagesSince: db.getMessagesSince,
-    setMessageFollowUp: db.setMessageFollowUp,
+    cancelPendingInboundMessage: db.cancelPendingInboundMessage,
     getUsageLimitWait: stateStore.getUsageLimitWait,
     withdrawQueuedInputsOutsideAudience: vi.fn(),
     listQueuedAutomationFollowUps: db.listQueuedAutomationFollowUps,
@@ -1156,7 +1156,11 @@ describe('blocked worker admission', () => {
       expect(rows(lane).some((m) => m.content === '回答')).toBe(false);
       // Neither an idle warm runner nor a late report can bypass capacity.
       await host.dispatch(lane);
-      expect(host.queue.reserveNextQuery).not.toHaveBeenCalled();
+      expect(host.queue.reserveNextQuery).toHaveBeenCalledWith(
+        lane,
+        service.isBlockedDelegatedWorker,
+      );
+      expect(service.isBlockedDelegatedWorker(lane)).toBe(true);
       expect(await report(alpha, 'progress')).toMatchObject({ ok: false });
       expect(active()).toBe(1);
       expect(await report(beta, 'ready')).toMatchObject({ ok: true });

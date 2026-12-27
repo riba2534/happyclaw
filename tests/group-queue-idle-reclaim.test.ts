@@ -86,6 +86,21 @@ describe('reclaiming idle warm container runners', () => {
     expect(queue.getStatus().activeContainerCount).toBe(1);
   });
 
+  test('only a ready runner checks capacity, before committing the reservation', async () => {
+    const { queue, idle } = harness();
+    const lane = 'web:a#agent:s';
+    const blocked = vi.fn(() => true);
+    expect(queue.reserveNextQuery(lane, blocked)).toBeNull();
+    expect(blocked).not.toHaveBeenCalled();
+    await idle(lane);
+    expect(queue.reserveNextQuery(lane, blocked)).toBeNull();
+    expect(blocked).toHaveBeenCalledExactlyOnceWith(lane);
+    blocked.mockReturnValue(false);
+    expect(queue.reserveNextQuery(lane, blocked)).not.toBeNull();
+    expect(queue.reserveNextQuery(lane, blocked)).toBeNull();
+    expect(blocked).toHaveBeenCalledTimes(2);
+  });
+
   test('a runner stays reclaimable after its idle follow-up check finds nothing', async () => {
     const { queue, started, closed, enqueue, idle } = harness();
     await idle('web:a#agent:s');

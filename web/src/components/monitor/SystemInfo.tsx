@@ -19,17 +19,6 @@ function extractVersion(raw: string | null | undefined): string | null {
   return match ? match[1] : null;
 }
 
-/** Check if a version string is outdated compared to latest */
-function isOutdated(
-  current: string | null | undefined,
-  latest: string | null | undefined,
-): boolean {
-  const cv = extractVersion(current);
-  const lv = extractVersion(latest);
-  if (!cv || !lv) return false;
-  return cv !== lv;
-}
-
 function VersionBadge({
   current,
   latest,
@@ -37,8 +26,10 @@ function VersionBadge({
   current: string | null | undefined;
   latest: string | null | undefined;
 }) {
-  if (!extractVersion(current) || !extractVersion(latest)) return null;
-  return isOutdated(current, latest) ? (
+  const installed = extractVersion(current);
+  const available = extractVersion(latest);
+  if (!installed || !available) return null;
+  return installed !== available ? (
     <Badge variant="warning">可更新</Badge>
   ) : (
     <Badge variant="success">最新</Badge>

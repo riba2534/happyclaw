@@ -269,7 +269,8 @@ backup: ## 备份运行时数据到 happyclaw-backup-{date}.tar.gz
 	node scripts/sqlite-snapshot.mjs \
 	  "$$DATA_DIR/db/messages.db" \
 	  "$$TMP_ROOT/data/db/messages.db"; \
-	for DIR in config groups sessions skills mcp-servers plugins memory avatars extra builtin-skills attachments brand-assets; do \
+	COMPONENTS=$$(node scripts/backup-manifest.mjs --directories); \
+	for DIR in $$COMPONENTS; do \
 	  if [ -L "$$DATA_DIR/$$DIR" ]; then echo "运行数据组件不能是符号链接：$$DATA_DIR/$$DIR"; exit 1; fi; \
 	  if [ -d "$$DATA_DIR/$$DIR" ]; then \
 	    SOURCE_HARDLINK=$$(find "$$DATA_DIR/$$DIR" -type f -links +1 -print -quit); \

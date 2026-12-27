@@ -10,16 +10,12 @@
 import { Hono } from 'hono';
 
 import { getGroupsByOwner, getRegisteredGroup } from '../db.js';
-import { canModifyGroup } from '../group-acl.js';
+import { canReadWorkItems } from '../work-item-access.js';
 import { GUEST_READ_ONLY_ERROR } from '../guest-access.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { TeamSettingsBodySchema } from '../schemas.js';
 import type { AuthUser, RegisteredGroup } from '../types.js';
-import {
-  hasHostExecutionPermission,
-  isHostExecutionGroup,
-  type Variables,
-} from '../web-context.js';
+import type { Variables } from '../web-context.js';
 import {
   errorBoundary,
   param,
@@ -61,10 +57,7 @@ function ownedWorkspace(
   const group = getRegisteredGroup(jid);
   if (!group) return null;
   const workspace = { ...group, jid };
-  if (!canModifyGroup(user, workspace)) return null;
-  if (isHostExecutionGroup(group) && !hasHostExecutionPermission(user))
-    return null;
-  return workspace;
+  return canReadWorkItems(user, workspace) ? workspace : null;
 }
 
 function actorOf(user: AuthUser): WorkItemActor {

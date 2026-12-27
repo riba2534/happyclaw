@@ -265,6 +265,24 @@ export function useWorkItemSubscription(): void {
   }, []);
 }
 
+// Session rows share one index per immutable store snapshot. Old snapshots
+// (including before logout) need not be retained by the index.
+const workerIndexes = new WeakMap<
+  Record<string, WorkItemView>,
+  Map<string, WorkItemView>
+>();
+function byWorker(items: Record<string, WorkItemView>) {
+  let index = workerIndexes.get(items);
+  if (!index) {
+    index = new Map<string, WorkItemView>();
+    for (const item of Object.values(items)) {
+      if (!index.has(item.agentId)) index.set(item.agentId, item);
+    }
+    workerIndexes.set(items, index);
+  }
+  return index;
+}
+
 /** The work item a worker session runs, once its workspace is loaded. */
 export function useWorkItemForSession(
   workspaceJid: string,
@@ -276,9 +294,7 @@ export function useWorkItemForSession(
     if (enabled) ensureWorkspace(workspaceJid);
   }, [enabled, workspaceJid, ensureWorkspace]);
   return useWorkItemsStore((s) =>
-    enabled
-      ? Object.values(s.items).find((item) => item.agentId === agentId)
-      : undefined,
+    enabled ? byWorker(s.items).get(agentId) : undefined,
   );
 }
 

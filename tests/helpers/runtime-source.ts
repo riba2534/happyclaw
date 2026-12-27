@@ -129,6 +129,7 @@ function automationDefaults(): Record<string, unknown> {
     isDelegatedReportInput: () => false,
     isBlockedDelegatedWorker: () => false,
     admitDelegatedWorkerInput: () => true,
+    admitWorkerBatch: () => true,
     failDelegatedWorkerRun: () => {},
     endDelegatingRequests: () => {},
     // utils.ts reads config at import; tests mock config, so not imported.

@@ -435,6 +435,28 @@ export function getWorkItemByAgent(agentId: string): WorkItem | undefined {
   return row ? mapItem(row) : undefined;
 }
 
+/** Session lists only need the origin, not the mandate, summary or report. */
+export function getWorkItemOrigins(
+  workspaceJid: string,
+  agentIds: string[],
+): Map<string, WorkItemOrigin> {
+  const origins = new Map<string, WorkItemOrigin>();
+  if (!agentIds.length) return origins;
+  const rows = stmt(
+    `SELECT agent_id, origin FROM work_items
+       WHERE workspace_jid = ? AND agent_id IN (SELECT value FROM json_each(?))
+       ORDER BY rowid`,
+  ).all(workspaceJid, JSON.stringify(agentIds)) as Pick<
+    WorkItemRow,
+    'agent_id' | 'origin'
+  >[];
+  for (const { agent_id, origin } of rows) {
+    if (agent_id && !origins.has(agent_id))
+      origins.set(agent_id, origin === 'delegated' ? 'delegated' : 'team');
+  }
+  return origins;
+}
+
 /** The work item of each of these sessions that has one, in one read. */
 export function getWorkItemsByAgents(
   agentIds: string[],
@@ -520,40 +542,28 @@ export function hasDelegatedWorkItems(originAgentId: string): boolean {
   ).get(originAgentId);
 }
 
-/** Open delegated items of a session, or of a whole workspace. */
-export function countOpenDelegatedWorkItems(
-  scope: { originAgentId: string } | { workspaceJid: string },
-): number {
-  const row = (
-    'originAgentId' in scope
-      ? stmt(
-          "SELECT COUNT(*) AS n FROM work_items WHERE origin_agent_id = ? AND status = 'open' AND origin = 'delegated'",
-        ).get(scope.originAgentId)
-      : stmt(
-          "SELECT COUNT(*) AS n FROM work_items WHERE workspace_jid = ? AND status = 'open' AND origin = 'delegated'",
-        ).get(scope.workspaceJid)
-  ) as { n: number };
-  return row.n;
+type DelegationScope = { originAgentId: string } | { workspaceJid: string };
+
+/** Count both limits in one pass. An unreported worker is already active. */
+export function delegatedCounts(scope: DelegationScope) {
+  const session = 'originAgentId' in scope;
+  const column = session ? 'origin_agent_id' : 'workspace_jid';
+  return stmt(
+    `SELECT COUNT(*) AS open,
+            COUNT(*) FILTER (WHERE last_report IS NOT 'blocked') AS active
+       FROM work_items WHERE ${column} = ? AND status = 'open' AND origin = 'delegated'`,
+  ).get(session ? scope.originAgentId : scope.workspaceJid) as {
+    open: number;
+    active: number;
+  };
 }
 
-/**
- * Active (non-blocked) open delegated items of a session, or of a whole
- * workspace. Items waiting on a person (`last_report = 'blocked'`) are idle
- * and do not occupy concurrency slots.
- */
-export function countActiveDelegatedWorkItems(
-  scope: { originAgentId: string } | { workspaceJid: string },
-): number {
-  const row = (
-    'originAgentId' in scope
-      ? stmt(
-          "SELECT COUNT(*) AS n FROM work_items WHERE origin_agent_id = ? AND status = 'open' AND origin = 'delegated' AND COALESCE(last_report, '') <> 'blocked'",
-        ).get(scope.originAgentId)
-      : stmt(
-          "SELECT COUNT(*) AS n FROM work_items WHERE workspace_jid = ? AND status = 'open' AND origin = 'delegated' AND COALESCE(last_report, '') <> 'blocked'",
-        ).get(scope.workspaceJid)
-  ) as { n: number };
-  return row.n;
+export function countOpenDelegatedWorkItems(scope: DelegationScope): number {
+  return delegatedCounts(scope).open;
+}
+
+export function countActiveDelegatedWorkItems(scope: DelegationScope): number {
+  return delegatedCounts(scope).active;
 }
 
 /** One place per waiting worker, ordered by its oldest surviving answer.
