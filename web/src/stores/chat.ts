@@ -5361,13 +5361,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } catch (err) {
       if (!currentScope()) {
         if (storedDespiteError(err)) return true;
-        // Do not re-offer an unconfirmed send after its idempotency key is gone.
-        if (
-          sendMayHaveLanded(err) ||
-          typeof (err as ApiError)?.status !== 'number'
-        )
-          return undefined;
-        return false;
+        // A truncated 500 may have lost its stored:true confirmation.
+        const error = err as ApiError | null;
+        if (!error || sendMayHaveLanded(err)) return undefined;
+        return error.body?.stored === false ||
+          (error.status >= 400 && error.status < 500)
+          ? false
+          : undefined;
       }
       settleFailedSend(runtimeJid, err);
       if (storedDespiteError(err)) {
