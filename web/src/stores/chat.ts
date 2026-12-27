@@ -9,6 +9,7 @@ import {
 } from '../lib/session-jid';
 import { useFileStore } from './files';
 import { useAuthStore } from './auth';
+import { captureUserScope, registerUserScopedReset } from './user-scope';
 import {
   showToast,
   notifyIfHidden,
@@ -2329,6 +2330,10 @@ class RunToolCalls {
 
   constructor(private readonly max: number) {}
 
+  clear(): void {
+    this.byRuntime.clear();
+  }
+
   of(runtimeJid: string, runId?: string): ReadonlySet<string> {
     const entry = this.byRuntime.get(runtimeJid);
     return entry && entry.runId === (runId ?? '') ? entry.calls : NO_CALLS;
@@ -3514,12 +3519,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
   loadGroups: async () => {
     // 桌面端（侧边栏 + ChatPage）会各触发一次；同一时刻只发一个请求。
     if (loadGroupsInFlight) return loadGroupsInFlight;
+    const current = captureUserScope();
     loadGroupsInFlight = (async () => {
       set({ loading: true });
       try {
-        const data =
-          (await takeGroupsPrewarm()) ??
-          (await api.get<GroupsResponse>('/api/groups'));
+        const prewarm = await takeGroupsPrewarm();
+        if (!current()) return;
+        const data = prewarm ?? (await api.get<GroupsResponse>('/api/groups'));
+        if (!current()) return;
         const groups = Object.fromEntries(
           Object.entries(data.groups).map(([jid, group]) => [
             jid,
@@ -3560,6 +3567,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           };
         });
       } catch (err) {
+        if (!current()) return;
         set({
           loading: false,
           groupsLoaded: true,
@@ -3567,7 +3575,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         });
       }
     })().finally(() => {
-      loadGroupsInFlight = null;
+      if (current()) loadGroupsInFlight = null;
     });
     return loadGroupsInFlight;
   },
@@ -3577,13 +3585,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   loadContextUsage: async (jid, agentId) => {
+    const current = captureUserScope();
     const key = sessionJidOf(jid, agentId);
     const revision = contextUsageRevisions.get(key) ?? 0;
     try {
       const data = await api.get<Partial<ContextUsage>>(
         `/api/groups/${encodeURIComponent(jid)}/context-usage?${new URLSearchParams({ agentId })}`,
       );
-      if ((contextUsageRevisions.get(key) ?? 0) !== revision) return;
+      if (!current() || (contextUsageRevisions.get(key) ?? 0) !== revision)
+        return;
       set((s) => ({
         contextUsage: { ...s.contextUsage, [key]: toContextUsage(data) },
       }));
@@ -3601,10 +3611,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   loadFollowUps: async (chatJid) => {
+    const current = captureUserScope();
     try {
       const data = await api.get<{ items: QueuedFollowUp[] }>(
         `/api/follow-ups?${new URLSearchParams({ chatJid })}`,
       );
+      if (!current()) return;
       const before = get();
       set((s) => ({
         followUps: { ...s.followUps, [chatJid]: data.items },
@@ -3866,6 +3878,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   createFlow: async (name: string, options?: CreateWorkspaceOptions) => {
+    const current = captureUserScope();
     try {
       const body: Record<string, unknown> = { name };
       if (options?.execution_mode) body.execution_mode = options.execution_mode;
@@ -3890,6 +3903,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         jid: string;
         group: GroupInfo;
       }>('/api/groups', body, needsLongTimeout ? 120_000 : undefined);
+      if (!current()) throw new DOMException('登录状态已变更', 'AbortError');
       if (!data.success) {
         throw new Error('服务器未能创建工作区');
       }
@@ -3902,17 +3916,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       return { jid: data.jid, folder: group.folder };
     } catch (err) {
-      set({ error: extractErrorMessage(err) });
+      if (current()) set({ error: extractErrorMessage(err) });
       throw err;
     }
   },
 
   renameFlow: async (jid: string, name: string) => {
+    const current = captureUserScope();
     try {
       await api.patch<{ success: boolean }>(
         `/api/groups/${encodeURIComponent(jid)}`,
         { name },
       );
+      if (!current()) return;
       set((s) => {
         const group = s.groups[jid];
         if (!group) return s;
@@ -3928,7 +3944,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         };
       });
     } catch (err) {
-      set({ error: extractErrorMessage(err) });
+      if (current()) set({ error: extractErrorMessage(err) });
     }
   },
 
@@ -4890,6 +4906,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // one request instead of fetching it twice.
     const inFlight = loadAgentsInFlight.get(jid);
     if (inFlight && !opts?.force) return inFlight;
+    const current = captureUserScope();
     const before = new Map(
       get().agents[jid]?.map((a) => [a.id, a.latest_message]),
     );
@@ -4905,8 +4922,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         );
         // A refresh after cancellation or deletion supersedes this list,
         // unless it fails: then this one is the best there is.
-        for (let newer; (newer = newerRequest()); ) await newer;
-        if ((landedAgentList.get(jid) ?? 0) > order) return;
+        for (let newer; current() && (newer = newerRequest()); ) await newer;
+        if (!current() || (landedAgentList.get(jid) ?? 0) > order) return;
         landedAgentList.set(jid, order);
         set((s) => {
           // title_generating comes only with status updates; a reload keeps
@@ -5049,6 +5066,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   // -- Conversation agent actions --
 
   createConversation: async (jid, name, description?, options?) => {
+    const current = captureUserScope();
     try {
       const data = await api.post<{ session?: AgentInfo; agent?: AgentInfo }>(
         `/api/groups/${encodeURIComponent(jid)}/sessions`,
@@ -5067,6 +5085,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             : {}),
         },
       );
+      if (!current()) return null;
       const created = data.session ?? data.agent;
       if (!created) throw new Error('创建会话失败');
       // WS agent_status broadcast may have already added it, without the
@@ -5084,17 +5103,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }));
       return created;
     } catch (err) {
-      set({ error: extractErrorMessage(err) });
+      if (current()) set({ error: extractErrorMessage(err) });
       return null;
     }
   },
 
   renameConversation: async (jid, agentId, name) => {
+    const current = captureUserScope();
     try {
       await api.patch(
         `/api/groups/${encodeURIComponent(jid)}/sessions/${agentId}`,
         { name },
       );
+      if (!current()) return false;
       set((s) => ({
         agents: withSessionList(s, jid, (sessions) =>
           sessions.map((a) => (a.id === agentId ? { ...a, name } : a)),
@@ -5107,6 +5128,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   loadAgentMessages: async (jid, agentId, loadMore = false) => {
+    const currentScope = captureUserScope();
     const existing = get().agentMessages[agentId] || [];
     const announced = loadMore
       ? null
@@ -5141,6 +5163,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
         ),
       );
+      if (!currentScope()) return false;
       forgetSendsSeenIn(sessionJidOf(jid, agentId), data.messages);
       const sorted = [...data.messages].reverse();
       let snapshotMessages = sorted;
@@ -5182,10 +5205,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
       return true;
     } catch (err) {
-      set({ error: extractErrorMessage(err) });
+      if (currentScope()) set({ error: extractErrorMessage(err) });
       return false;
     } finally {
-      if (announced && --announced.loads === 0) {
+      if (currentScope() && announced && --announced.loads === 0) {
         announcedDuringLoad.delete(agentId);
       }
     }
@@ -5203,11 +5226,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (Object.prototype.hasOwnProperty.call(get().agentMessages, agentId)) {
       return;
     }
+    const current = captureUserScope();
     const snapshot = await readHistory(
       sessionJidOf(jid, agentId),
       loadAgentMessageSnapshot(jid, agentId),
     );
-    if (!snapshot || snapshot.messages.length === 0) return;
+    if (!current() || !snapshot || snapshot.messages.length === 0) return;
     // Re-check after the async IDB read: clearHistory, network load, or delete
     // may have run while we were awaiting.
     if (get().clearing[jid]) return;
@@ -5241,6 +5265,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     attachments?,
     followUpBehavior = 'queue',
   ) => {
+    const currentScope = captureUserScope();
     const normalizedAttachments =
       attachments && attachments.length > 0
         ? attachments.map((att) => ({ type: 'image' as const, ...att }))
@@ -5268,6 +5293,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         },
         attachmentTimeoutMs(normalizedAttachments),
       );
+      if (!currentScope()) return false;
       unconfirmedSends.delete(runtimeJid);
       // /clear and /fresh were handled by the server: no message was stored
       // and no reply is coming, so the session must not wait for one.
@@ -5332,6 +5358,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       });
       return true;
     } catch (err) {
+      if (!currentScope()) return false;
       settleFailedSend(runtimeJid, err);
       if (storedDespiteError(err)) {
         showStoredButFailed();
@@ -5352,6 +5379,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   refreshAgentMessages: async (jid, agentId) => {
+    const currentScope = captureUserScope();
     const existing = get().agentMessages[agentId];
     // Newer messages extend a loaded history; without one, load it (unless
     // a load is under way).
@@ -5381,6 +5409,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
         ),
       );
+      if (!currentScope()) return;
       forgetSendsSeenIn(sessionJidOf(jid, agentId), data.messages);
 
       if (data.messages.length > 0) {
@@ -5462,7 +5491,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       }
     } catch (err) {
-      set({ error: extractErrorMessage(err) });
+      if (currentScope()) set({ error: extractErrorMessage(err) });
     }
   },
 
@@ -5515,6 +5544,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // /api/status is not readable by read-only guests; their run state comes
     // from the WebSocket active_run_snapshot instead.
     if (useAuthStore.getState().user?.role === 'guest') return;
+    const current = captureUserScope();
     try {
       const data = await api.get<{
         groups: Array<{
@@ -5525,6 +5555,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           queryId?: string | null;
         }>;
       }>('/api/status/groups');
+      if (!current()) return;
       const activeAgentIds = new Set(
         data.groups
           .map((g) => sessionIdOf(g.jid))
@@ -5545,6 +5576,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }),
       );
 
+      if (!current()) return;
       set((s) => {
         const nextAgentWaiting = { ...s.agentWaiting };
         const nextAgentStreaming = { ...s.agentStreaming };
@@ -5927,6 +5959,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
     });
   },
 }));
+
+registerUserScopedReset(() => {
+  // A new account may be granted the very same workspace. It needs fresh
+  // lists, not the previous user's data, in-flight promises or pending deltas.
+  loadGroupsInFlight = null;
+  loadAgentsInFlight.clear();
+  landedAgentList.clear();
+  viewedConversations.clear();
+  announcedDuringLoad.clear();
+  historyReads.clear();
+  unconfirmedSends.clear();
+  contextUsageRevisions.clear();
+  turnTraceRequests.clear();
+  pendingTraceMarks.clear();
+  speechToolCalls.clear();
+  memoryWriteCalls.clear();
+  for (const id of pendingDeltas.keys()) cancelPendingDelta(id);
+  for (const id of dbTaskAgentCleanupTimers.keys())
+    clearDbTaskAgentCleanupTimer(id);
+  useChatStore.setState(useChatStore.getInitialState(), true);
+});
 
 // What the replies a tab holds were read at is the view their workspace had
 // then. Whoever changes it (this tab, another one, the settings page, a load

@@ -3,6 +3,7 @@ import { create } from 'zustand';
 
 import { api, type ApiError } from '../api/client';
 import { wsManager } from '../api/ws';
+import { captureUserScope, registerUserScopedReset } from './user-scope';
 import {
   WORK_RECENT_LIMIT,
   type TeamMountView,
@@ -87,24 +88,24 @@ const REFRESH_DELAY_MS = 120;
 const pendingRefresh = new Map<string, ReturnType<typeof setTimeout>>();
 
 export const useWorkItemsStore = create<WorkItemsState>((set, get) => {
-  const fetchScope = (jid: string, scope: FetchScope) =>
-    (scope === 'recent'
-      ? fetchRecentItems(jid)
-      : fetchItems(jid, 'status=open')
-    )
-      .then((fetched) =>
-        set((state) => {
-          const items = { ...state.items };
-          for (const item of fetched) {
-            // An update the socket delivered meanwhile is newer: keep it.
-            const known = items[item.id];
-            if (!known || known.updatedAt <= item.updatedAt)
-              items[item.id] = item;
-          }
-          return { items };
-        }),
-      )
-      .catch(() => undefined);
+  const fetchScope = async (jid: string, scope: FetchScope) => {
+    const current = captureUserScope();
+    const fetched = await (
+      scope === 'recent'
+        ? fetchRecentItems(jid)
+        : fetchItems(jid, 'status=open')
+    ).catch(() => undefined);
+    if (!current() || !fetched) return;
+    set((state) => {
+      const items = { ...state.items };
+      for (const item of fetched) {
+        // An update the socket delivered meanwhile is newer: keep it.
+        const known = items[item.id];
+        if (!known || known.updatedAt <= item.updatedAt) items[item.id] = item;
+      }
+      return { items };
+    });
+  };
 
   const putItem = (item: WorkItemView) =>
     set((state) => ({
@@ -115,21 +116,25 @@ export const useWorkItemsStore = create<WorkItemsState>((set, get) => {
     }));
 
   const act = async (id: string, action: 'stop' | 'approve') => {
+    const current = captureUserScope();
     set((state) => ({ busy: { ...state.busy, [id]: true } }));
     try {
       const data = await api.post<{ item: WorkItemView }>(
         `/api/work-items/${enc(id)}/${action}`,
       );
+      if (!current()) return;
       putItem(data.item);
       void get()
         .loadDetail(id)
         .catch(() => undefined);
     } finally {
-      set((state) => {
-        const busy = { ...state.busy };
-        delete busy[id];
-        return { busy };
-      });
+      if (current()) {
+        set((state) => {
+          const busy = { ...state.busy };
+          delete busy[id];
+          return { busy };
+        });
+      }
     }
   };
 
@@ -145,6 +150,7 @@ export const useWorkItemsStore = create<WorkItemsState>((set, get) => {
     busy: {},
 
     load: async (workspaceJids) => {
+      const current = captureUserScope();
       set({ loading: true, pageWorkspaces: workspaceJids });
       const results = await Promise.allSettled(
         workspaceJids.map(async (jid) => ({
@@ -152,6 +158,7 @@ export const useWorkItemsStore = create<WorkItemsState>((set, get) => {
           ...(await fetchWorkspace(jid)),
         })),
       );
+      if (!current()) return;
       // A workspace this user cannot run team mode in answers 404: skip it.
       const failure = results.find(
         (result): result is PromiseRejectedResult =>
@@ -204,15 +211,18 @@ export const useWorkItemsStore = create<WorkItemsState>((set, get) => {
     },
 
     loadDetail: async (id) => {
+      const current = captureUserScope();
       try {
         const detail = await api.get<WorkItemDetail>(
           `/api/work-items/${enc(id)}`,
         );
+        if (!current()) return;
         set((state) => ({
           items: { ...state.items, [id]: detail.item },
           details: { ...state.details, [id]: detail },
         }));
       } catch (err) {
+        if (!current()) return;
         if ((err as ApiError).status !== 404) throw err;
         set((state) => {
           const items = { ...state.items };
@@ -243,6 +253,12 @@ export const useWorkItemsStore = create<WorkItemsState>((set, get) => {
       );
     },
   };
+});
+
+registerUserScopedReset(() => {
+  for (const timer of pendingRefresh.values()) clearTimeout(timer);
+  pendingRefresh.clear();
+  useWorkItemsStore.setState(useWorkItemsStore.getInitialState(), true);
 });
 
 /** Keep work items current; mount once for the signed-in app. */

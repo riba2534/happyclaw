@@ -9,6 +9,7 @@
  * evicted first. Storage failures (private mode, quota) are ignored.
  */
 import type { JSONContent } from '@tiptap/core';
+import { registerUserScopedReset } from '../../../stores/user-scope';
 
 interface PersistedDraft {
   text: string;
@@ -27,6 +28,8 @@ export const MAX_ENTRIES = 50;
 // to persist, so a remounted composer restores chips without a reload.
 // Least recently written first; capped like the stored drafts.
 const docs = new Map<string, PersistedDraft>();
+// Only the in-memory documents lack an owner prefix. Leave saved drafts alone.
+registerUserScopedReset(() => docs.clear());
 
 function storage(): Storage | null {
   try {

@@ -5,11 +5,20 @@
  * it.
  */
 const resets = new Set<() => void>();
+let generation = 0;
+
+/** Call before an async read and check again before publishing its result.
+ * Even signing back into the same account starts a fresh scope. */
+export function captureUserScope(): () => boolean {
+  const started = generation;
+  return () => started === generation;
+}
 
 export function registerUserScopedReset(reset: () => void): void {
   resets.add(reset);
 }
 
 export function resetUserScopedStores(): void {
+  generation++;
   for (const reset of resets) reset();
 }
