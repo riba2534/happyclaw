@@ -58,6 +58,7 @@ vi.mock('../src/web.js', () => ({
 }));
 
 const db = await import('../src/db.js');
+const workItems = await import('../src/work-item-store.js');
 const agentRoutes = (await import('../src/routes/agents.js')).default;
 const webContext = await import('../src/web-context.js');
 
@@ -81,7 +82,12 @@ function isoAt(minute: number): string {
 function seedConversation(
   id: string,
   minute: number,
-  options?: { chatJid?: string; folder?: string; message?: string },
+  options?: {
+    chatJid?: string;
+    folder?: string;
+    message?: string;
+    worker?: boolean;
+  },
 ): void {
   const chatJid = options?.chatJid ?? GROUP_JID;
   const folder = options?.folder ?? GROUP_FOLDER;
@@ -94,6 +100,7 @@ function seedConversation(
     prompt: '',
     status: 'idle',
     kind: 'conversation',
+    source_kind: options?.worker ? 'work_item' : null,
     created_by: OWNER_ID,
     created_at: ts,
     completed_at: null,
@@ -566,14 +573,86 @@ describe('pagination at scale, under activity changes, and for outsiders', () =>
       created_by: OWNER_ID,
       is_home: false,
     } as any);
+    db.replaceGuestWorkspaceGrants(GUEST_ID, OWNER_ID, [GROUP_JID, LARGE_JID]);
     for (let i = 0; i < LARGE_COUNT; i++) {
       seedConversation(largeId(i), 100 + i, {
         chatJid: LARGE_JID,
         folder: LARGE_FOLDER,
         message: `hello from ${largeId(i)}`,
+        worker: i < 250,
       });
+      // More historical workers than fit in the work-item page or one session page.
+      if (i >= 250) continue;
+      const now = isoAt(100 + i);
+      const item = workItems.insertWorkItem({
+        id: `work-${i}`,
+        workspaceJid: LARGE_JID,
+        workspaceFolder: LARGE_FOLDER,
+        channelJid: 'feishu:oc_team',
+        agentId: largeId(i),
+        title: `Work ${i}`,
+        sourceMessageId: `input-${i}`,
+        sourceRouteJid: LARGE_JID,
+        now,
+        mandate: {
+          strength: 'explicit',
+          requesterImId: null,
+          requesterName: null,
+          requesterListed: true,
+          requesterIsOwner: true,
+          matchedRules: [],
+          settingsVersion: 1,
+          writable: true,
+        },
+        delegatedBy:
+          i % 2 ? { agentId: largeId(300), inputId: null } : undefined,
+      });
+      workItems.updateWorkItem(
+        item.id,
+        { status: 'ended', outcome: 'completed', endedAt: now },
+        now,
+      );
     }
   });
+
+  test.each(['sessions', 'agents'] as const)(
+    '%s batches only the page’s workers, including old ended ones, for the owner only',
+    async (key) => {
+      const path = `/${encodeURIComponent(LARGE_JID)}/${key}?view=list&limit=2`;
+      const lookup = vi.spyOn(workItems, 'getWorkItemOrigins');
+      await getJson(path);
+      expect(lookup).not.toHaveBeenCalled();
+      const oldest = `${path}&offset=${LARGE_COUNT - 2}`;
+      const rows = async () => (await getJson(oldest)).body[key];
+      expect(await rows()).toMatchObject([
+        {
+          id: largeId(1),
+          source_kind: 'work_item',
+          work_item_origin: 'delegated',
+        },
+        { id: largeId(0), source_kind: 'work_item', work_item_origin: 'team' },
+      ]);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(lookup).toHaveBeenCalledWith(LARGE_JID, [largeId(1), largeId(0)]);
+
+      lookup.mockClear();
+      asUser(GUEST_ID, 'guest');
+      const guestRows = await rows();
+      expect(guestRows).toHaveLength(2);
+      for (const row of guestRows) {
+        expect(row.source_kind).toBe('work_item');
+        expect(row).not.toHaveProperty('work_item_origin');
+      }
+      expect(lookup).not.toHaveBeenCalled();
+
+      vi.spyOn(webContext, 'isHostExecutionGroup').mockReturnValue(true);
+      asUser(OWNER_ID, 'member');
+      expect((await rows())[0]).not.toHaveProperty('work_item_origin');
+      expect(lookup).not.toHaveBeenCalled();
+      asUser(OWNER_ID, 'admin');
+      expect((await rows())[0]).toHaveProperty('work_item_origin', 'delegated');
+    },
+  );
 
   async function walk(path: string, key: 'sessions' | 'agents') {
     const ids: string[] = [];

@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { api, apiFetch, computeUploadTimeoutMs } from '../api/client';
 import { workspaceJidOf } from '../lib/session-jid';
 import { showToast } from '../utils/toast';
+import { captureUserScope, registerUserScopedReset } from './user-scope';
 
 /**
  * 上传重试。慢速或不稳定链路上单次上传失败非常常见（反代读请求体超时 → 408，
@@ -228,6 +229,8 @@ export const useFileStore = create<FileState>((set, get) => ({
   cancelUpload: () => activeUploadController?.abort(),
 
   loadFiles: async (jid: string, path?: string) => {
+    const current = captureUserScope();
+    const scope = get().fileScope[jid];
     set((s) => ({
       loading: true,
       error: null,
@@ -236,10 +239,9 @@ export const useFileStore = create<FileState>((set, get) => ({
     try {
       const targetPath =
         path !== undefined ? path : get().currentPath[jid] || '';
-      const scope = get().fileScope[jid];
       const data = await listWorkspaceFiles(jid, targetPath);
-      // The listing belongs to a scope the panel already left.
-      if (get().fileScope[jid] !== scope) return;
+      // A guest may have the same workspace and file scope as its owner.
+      if (!current() || get().fileScope[jid] !== scope) return;
 
       set((s) => ({
         files: { ...s.files, [jid]: data.files },
@@ -247,6 +249,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         loading: false,
       }));
     } catch (err) {
+      if (!current() || get().fileScope[jid] !== scope) return;
       const msg = err instanceof Error ? err.message : 'Failed to load files';
       console.error('Failed to load files:', err);
       set({ loading: false, error: msg });
@@ -256,6 +259,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   uploadFiles: async (jid: string, files: File[], basePath?: string) => {
     if (files.length === 0 || get().uploading) return false;
 
+    const current = captureUserScope();
     const uploadController = new AbortController();
     activeUploadController = uploadController;
 
@@ -390,8 +394,11 @@ export const useFileStore = create<FileState>((set, get) => ({
       set({ uploadProgress: null });
       // Reload file list
       await get().loadFiles(jid, targetBase);
-      return true;
+      return current();
     } catch (err) {
+      // An account reset aborts uploads too, but unlike explicit cancellation
+      // it must not refresh the original directory using the next account.
+      if (!current()) return false;
       if (err === UPLOAD_CANCELLED || uploadController.signal.aborted) {
         if (requestStarted) await get().loadFiles(jid, targetBase);
         return false;
@@ -410,14 +417,16 @@ export const useFileStore = create<FileState>((set, get) => ({
   },
 
   deleteFile: async (jid: string, filePath: string) => {
+    const current = captureUserScope();
     try {
       const encoded = toBase64Url(filePath);
       await api.delete(workspaceFilesUrl(jid, `files/${encoded}`));
-
+      if (!current()) return false;
       const currentPath = get().currentPath[jid] || '';
       await get().loadFiles(jid, currentPath);
-      return true;
+      return current();
     } catch (err) {
+      if (!current()) return false;
       const msg = err instanceof Error ? err.message : 'Failed to delete file';
       console.error('Failed to delete file:', err);
       set({ error: msg });
@@ -426,14 +435,15 @@ export const useFileStore = create<FileState>((set, get) => ({
   },
 
   createDirectory: async (jid: string, parentPath: string, name: string) => {
+    const current = captureUserScope();
     try {
       await api.post(workspaceFilesUrl(jid, 'directories'), {
         path: parentPath,
         name,
       });
-
-      await get().loadFiles(jid, parentPath);
+      if (current()) await get().loadFiles(jid, parentPath);
     } catch (err) {
+      if (!current()) return;
       const msg =
         err instanceof Error ? err.message : 'Failed to create directory';
       console.error('Failed to create directory:', err);
@@ -450,13 +460,15 @@ export const useFileStore = create<FileState>((set, get) => ({
   },
 
   getFileContent: async (jid: string, filePath: string) => {
+    const current = captureUserScope();
     try {
       const encoded = toBase64Url(filePath);
       const data = await api.get<{ content: string }>(
         workspaceFilesUrl(jid, `files/content/${encoded}`),
       );
-      return data.content;
+      return current() ? data.content : null;
     } catch (err) {
+      if (!current()) return null;
       const msg = err instanceof Error ? err.message : 'Failed to read file';
       console.error('Failed to read file content:', err);
       set({ error: msg });
@@ -480,13 +492,15 @@ export const useFileStore = create<FileState>((set, get) => ({
   },
 
   saveFileContent: async (jid: string, filePath: string, content: string) => {
+    const current = captureUserScope();
     try {
       const encoded = toBase64Url(filePath);
       await api.put(workspaceFilesUrl(jid, `files/content/${encoded}`), {
         content,
       });
-      return true;
+      return current();
     } catch (err) {
+      if (!current()) return false;
       const msg = err instanceof Error ? err.message : 'Failed to save file';
       console.error('Failed to save file content:', err);
       set({ error: msg });
@@ -494,3 +508,9 @@ export const useFileStore = create<FileState>((set, get) => ({
     }
   },
 }));
+
+registerUserScopedReset(() => {
+  activeUploadController?.abort();
+  activeUploadController = null;
+  useFileStore.setState(useFileStore.getInitialState(), true);
+});

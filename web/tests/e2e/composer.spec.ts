@@ -236,6 +236,71 @@ async function simulateKeyboard(page: Page, height: number) {
   }, height);
 }
 
+test.describe('IME composer', () => {
+  test.skip(({ browserName }) => browserName !== 'chromium', 'requires CDP');
+
+  async function startTyping(page: Page) {
+    await openHarness(page);
+    await composer(page).click();
+    const cdp = await page.context().newCDPSession(page);
+    return (text: string) =>
+      cdp.send('Input.imeSetComposition', {
+        text,
+        selectionStart: text.length,
+        selectionEnd: text.length,
+      });
+  }
+
+  test('clicking send does not submit uncommitted composition text', async ({
+    page,
+    isMobile,
+  }) => {
+    const compose = await startTyping(page);
+    const button = page.getByRole('button', { name: '发送消息' });
+    const send = () => (isMobile ? button.tap() : button.click());
+    const prefix = '需要用我的会话隔离验证，然后隔离上下文';
+    await page.keyboard.insertText(prefix);
+    await compose('jiaozhun');
+    await send();
+    expect((await harnessState(page)).sent).toEqual([]);
+    await expect(composer(page)).toHaveText(`${prefix}jiaozhun`);
+
+    await page.keyboard.insertText('校准');
+    await send();
+    await expect(composer(page)).toHaveText('');
+    expect((await harnessState(page)).sent).toEqual([
+      { to: 'm0', content: `${prefix}校准`, images: 0 },
+    ]);
+    await page.reload();
+    await expect(composer(page)).toHaveText('');
+  });
+
+  test('a send completing during composition keeps the next draft intact', async ({
+    page,
+  }) => {
+    await page.clock.install();
+    const compose = await startTyping(page);
+    await page.evaluate(() => {
+      (
+        window as unknown as { composerHarness: { sendDelayMs: number } }
+      ).composerHarness.sendDelayMs = 1500;
+    });
+    await page.keyboard.insertText('第一条');
+    await page.getByRole('button', { name: '发送消息' }).click();
+    await compose('cao');
+    await expect(composer(page)).toHaveText('第一条cao');
+    await page.clock.fastForward(1500);
+    await compose('caogao');
+    await page.keyboard.insertText('草稿');
+    await expect(composer(page)).toHaveText('草稿');
+    expect((await harnessState(page)).sent).toEqual([
+      { to: 'm0', content: '第一条', images: 0 },
+    ]);
+    await page.reload();
+    await expect(composer(page)).toHaveText('草稿');
+  });
+});
+
 test.describe('desktop composer', () => {
   // Narrower than the 1024px layout breakpoint, but a mouse and keyboard.
   test.use({

@@ -49,6 +49,7 @@ vi.mock('../utils/messageSnapshotCache', () => ({
 }));
 
 const { useChatStore } = await import('./chat');
+const { resetUserScopedStores } = await import('./user-scope');
 
 const JID = 'web:idempotent';
 const SESSION = 'session-1';
@@ -87,6 +88,29 @@ beforeEach(() => {
     agentWaiting: {},
     activeRuns: {},
   });
+});
+
+describe('send settlement after sign-out', () => {
+  it.each([
+    [accepted, true],
+    [{ success: false }, false],
+    [{ status: 403 }, false],
+    [{ status: 500, body: { stored: true } }, true],
+    [{ status: 500, body: {} }, undefined],
+    [timeout, undefined],
+  ] as const)(
+    'reports the old send outcome without repopulating the store: %o',
+    async (result, expected) => {
+      if ('status' in result) apiPostMock.mockRejectedValueOnce(result);
+      else apiPostMock.mockResolvedValueOnce(result);
+      const old = send(JID, 'old');
+      resetUserScopedStores();
+      const fresh = useChatStore.getState();
+      expect(await old).toBe(expected);
+      expect(useChatStore.getState()).toBe(fresh);
+      expect(showToastMock).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('send idempotency keys', () => {

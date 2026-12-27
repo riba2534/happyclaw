@@ -35,6 +35,187 @@ function close(server: net.Server): Promise<void> {
 }
 
 describe('runtime backup and restore safety', () => {
+  test('Make uses the configured directory and leaves legacy siblings and unrelated trees alone', async () => {
+    const cwd = path.join(tmp, 'checkout');
+    const source = path.join(tmp, 'source $data');
+    const target = path.join(tmp, 'restored instance');
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(cwd);
+    fs.mkdirSync(home);
+    fs.symlinkSync(path.join(root, 'scripts'), path.join(cwd, 'scripts'));
+    fs.symlinkSync(path.join(root, 'src'), path.join(cwd, 'src'));
+    fs.copyFileSync(path.join(root, 'Makefile'), path.join(cwd, 'Makefile'));
+    const env = { PATH: process.env.PATH, HOME: home, TMPDIR: tmp };
+    const probe = net.createServer();
+    const port = await listen(probe);
+    await close(probe);
+    const make = (command: string, ...args: string[]) =>
+      execFileAsync('make', [command, `PORT=${port}`, ...args], { cwd, env });
+    const configure = (data: string) =>
+      fs.writeFileSync(
+        path.join(cwd, '.env'),
+        `export HAPPYCLAW_DATA_DIR="${data}" # local\n`,
+      );
+    fs.mkdirSync(path.join(source, 'db'), { recursive: true });
+    const db = path.join('db', 'messages.db');
+    new Database(path.join(source, db))
+      .exec('CREATE TABLE router_state (key TEXT PRIMARY KEY, value TEXT)')
+      .close();
+    for (const name of ['data', 'groups', 'store']) {
+      fs.writeFileSync(path.join(cwd, name), 'mine');
+    }
+    configure(source);
+    await make('backup');
+    configure(target);
+    await make('restore');
+    expect(fs.existsSync(path.join(target, db))).toBe(true);
+    fs.writeFileSync(path.join(target, 'notes'), 'keep');
+    await make('reset-init');
+    expect(fs.readdirSync(target)).toEqual(['notes']);
+    expect(fs.existsSync(path.join(source, db))).toBe(true);
+    for (const name of ['data', 'groups', 'store']) {
+      expect(fs.readFileSync(path.join(cwd, name), 'utf8')).toBe('mine');
+    }
+    const link = path.join(tmp, 'link-to-runtime');
+    fs.symlinkSync(source, link);
+    // All destructive attempts target fixtures, including the simulated HOME.
+    for (const invalid of [home, cwd, tmp, target, link, 'relative']) {
+      configure(invalid);
+      await expect(make('reset-init')).rejects.toThrow();
+    }
+    const archive = fs
+      .readdirSync(cwd)
+      .find((file) => file.endsWith('.tar.gz'))!;
+    for (const invalid of [home, cwd, target, link]) {
+      await expect(
+        execFileAsync(
+          process.execPath,
+          [
+            'scripts/restore-backup.mjs',
+            'restore',
+            archive,
+            invalid,
+            String(port),
+          ],
+          { cwd, env },
+        ),
+      ).rejects.toThrow(
+        /protected data directory|Not a HappyClaw|Not a real directory/,
+      );
+    }
+    expect(fs.readFileSync(path.join(target, 'notes'), 'utf8')).toBe('keep');
+    expect(fs.existsSync(path.join(source, db))).toBe(true);
+  }, 30_000);
+
+  test.each(['store/messages.db', 'store/messages.db-wal', 'groups/old/file'])(
+    'default reset refuses to reimport %s, even if data is absent',
+    async (legacy) => {
+      const cwd = fs.mkdtempSync(path.join(tmp, 'legacy-reset-'));
+      const env = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp };
+      const probe = net.createServer();
+      const port = await listen(probe);
+      await close(probe);
+      const reset = (dir?: string) =>
+        execFileAsync(
+          process.execPath,
+          [
+            path.join(root, 'scripts/restore-backup.mjs'),
+            'reset',
+            String(port),
+          ],
+          { cwd, env: { ...env, HAPPYCLAW_DATA_DIR: dir } },
+        );
+      const old = path.join(cwd, legacy);
+      fs.mkdirSync(path.dirname(old), { recursive: true });
+      fs.writeFileSync(old, 'old');
+      const init = (name: string) => {
+        const file = path.join(cwd, name, 'db', 'messages.db');
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        new Database(file)
+          .exec('CREATE TABLE router_state (key TEXT PRIMARY KEY, value TEXT)')
+          .close();
+        return file;
+      };
+      const live = init('data');
+      await expect(reset()).rejects.toThrow(/legacy.*(store|groups)/i);
+      expect(fs.existsSync(live)).toBe(true);
+      fs.renameSync(path.join(cwd, 'data'), path.join(cwd, 'moved'));
+      await expect(reset()).rejects.toThrow(/legacy.*(store|groups)/i);
+      await reset(path.join(cwd, 'moved'));
+      expect(fs.existsSync(path.join(cwd, 'moved', 'db', 'messages.db'))).toBe(
+        false,
+      );
+      expect(fs.readFileSync(old, 'utf8')).toBe('old');
+    },
+  );
+
+  test.each(['missing-home', 'reset-leftovers'])(
+    'restores with %s but refuses foreign entries',
+    async (scenario) => {
+      const cwd = fs.mkdtempSync(path.join(tmp, 'restore-edge-'));
+      const target = path.join(cwd, 'data');
+      const home = scenario === 'missing-home' ? path.join(tmp, 'absent') : tmp;
+      const env = { PATH: process.env.PATH, HOME: home, TMPDIR: tmp };
+      const probe = net.createServer();
+      const port = await listen(probe);
+      await close(probe);
+      fs.symlinkSync(path.join(root, 'scripts'), path.join(cwd, 'scripts'));
+      fs.copyFileSync(path.join(root, 'Makefile'), path.join(cwd, 'Makefile'));
+      const db = path.join(target, 'db', 'messages.db');
+      fs.mkdirSync(path.dirname(db), { recursive: true });
+      new Database(db)
+        .exec('CREATE TABLE router_state (key TEXT PRIMARY KEY, value TEXT)')
+        .close();
+      await execFileAsync('make', ['backup'], { cwd, env });
+      if (scenario === 'reset-leftovers') {
+        fs.mkdirSync(path.join(target, 'worktrees'));
+        fs.writeFileSync(path.join(target, '.DS_Store'), 'metadata');
+      }
+      await execFileAsync('make', ['reset-init', `PORT=${port}`], { cwd, env });
+      expect(fs.existsSync(db)).toBe(false);
+      const restore = () => {
+        const child = execFileAsync('make', ['restore', `PORT=${port}`], {
+          cwd,
+          env,
+        });
+        child.child.stdin?.end();
+        return child;
+      };
+      await restore();
+      expect(fs.existsSync(db)).toBe(true);
+      if (scenario === 'missing-home') {
+        expect(fs.existsSync(home)).toBe(false);
+        await expect(
+          execFileAsync(
+            process.execPath,
+            ['scripts/restore-backup.mjs', 'target-state', home],
+            { cwd, env },
+          ),
+        ).rejects.toThrow(/protected data directory/);
+      }
+      await execFileAsync('make', ['reset-init', `PORT=${port}`], { cwd, env });
+      fs.mkdirSync(path.join(target, 'worktrees'), { recursive: true });
+      fs.writeFileSync(path.join(target, 'worktrees', 'mine'), 'keep');
+      const archive = fs
+        .readdirSync(cwd)
+        .find((name) => name.endsWith('.tar.gz'))!;
+      await expect(
+        execFileAsync(
+          process.execPath,
+          [
+            'scripts/restore-backup.mjs',
+            'restore',
+            archive,
+            target,
+            String(port),
+          ],
+          { cwd, env },
+        ),
+      ).rejects.toThrow(/Not a HappyClaw/);
+    },
+    15_000,
+  );
+
   test('omits generated session .claude links but preserves the surrounding session', async () => {
     const sourceData = path.join(tmp, 'generated-link-source-data');
     const backupDir = path.join(tmp, 'generated-link-backups');
@@ -277,6 +458,11 @@ describe('runtime backup and restore safety', () => {
     const orphan = fs.mkdtempSync(
       path.join(restoreParent, '.happyclaw-restore-'),
     );
+    const other = fs.mkdtempSync(
+      path.join(restoreParent, '.happyclaw-restore-'),
+    );
+    fs.writeFileSync(path.join(other, 'target'), 'another-instance');
+    fs.writeFileSync(path.join(orphan, 'target'), path.basename(restoreData));
     fs.mkdirSync(path.join(orphan, 'rollback', 'db'), { recursive: true });
     fs.writeFileSync(
       path.join(orphan, 'rollback', 'db', 'messages.db'),
@@ -300,11 +486,7 @@ describe('runtime backup and restore safety', () => {
     );
 
     expect(fs.existsSync(orphan)).toBe(false);
-    expect(
-      fs
-        .readdirSync(restoreParent)
-        .filter((name) => name.startsWith('.happyclaw-restore-')),
-    ).toHaveLength(0);
+    expect(fs.existsSync(other)).toBe(true);
     expect(fs.existsSync(path.join(restoreData, 'db', 'messages.db'))).toBe(
       true,
     );
@@ -686,6 +868,7 @@ fs.mkdtempSync = function (prefix, ...args) {
       ['plugins', 'users', 'user-1.json'],
       ['memory', 'workspace-1', 'memory.md'],
       ['avatars', 'agent-1.txt'],
+      ['brand-assets', 'brand-icon.png'],
       ['builtin-skills', 'catalog.json'],
       ['attachments', 'ab', 'ab'.repeat(32)],
     ];
@@ -705,7 +888,7 @@ fs.mkdtempSync = function (prefix, ...args) {
       writer.pragma('journal_mode = WAL');
       writer.pragma('wal_autocheckpoint = 0');
       writer.exec(
-        'CREATE TABLE audit_rows (id INTEGER PRIMARY KEY, value TEXT)',
+        'CREATE TABLE router_state (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE audit_rows (id INTEGER PRIMARY KEY, value TEXT)',
       );
       writer.prepare('INSERT INTO audit_rows(value) VALUES (?)').run('main');
       writer.pragma('wal_checkpoint(TRUNCATE)');
@@ -759,6 +942,10 @@ fs.mkdtempSync = function (prefix, ...args) {
         await close(activeServer);
       }
 
+      fs.mkdirSync(path.join(restoreData, 'db'), { recursive: true });
+      new Database(path.join(restoreData, 'db', 'messages.db'))
+        .exec('CREATE TABLE router_state (key TEXT PRIMARY KEY, value TEXT)')
+        .close();
       const staleExtra = path.join(restoreData, 'extra', 'stale.txt');
       fs.mkdirSync(path.dirname(staleExtra), { recursive: true });
       fs.writeFileSync(staleExtra, 'must be removed by authoritative restore');
@@ -811,13 +998,14 @@ fs.mkdtempSync = function (prefix, ...args) {
       expect(manifest.presentComponents).toContain('attachments');
       for (const key of ['managedComponents', 'presentComponents']) {
         manifest[key] = manifest[key].filter(
-          (component: string) => component !== 'attachments',
+          (component: string) =>
+            !['attachments', 'brand-assets'].includes(component),
         );
       }
       fs.writeFileSync(manifestPath, JSON.stringify(manifest));
-      fs.rmSync(path.join(oldStage, 'data', 'attachments'), {
-        recursive: true,
-      });
+      for (const component of ['attachments', 'brand-assets']) {
+        fs.rmSync(path.join(oldStage, 'data', component), { recursive: true });
+      }
       const oldArchive = path.join(tmp, 'old.tar.gz');
       await execFileAsync('tar', ['-czf', oldArchive, '-C', oldStage, 'data']);
       const restoreArchive = (file: string) =>
@@ -837,6 +1025,9 @@ fs.mkdtempSync = function (prefix, ...args) {
         true,
       );
 
+      expect(
+        fs.existsSync(path.join(restoreData, 'brand-assets', 'brand-icon.png')),
+      ).toBe(true);
       // Any other missing component is still a malformed manifest.
       manifest.managedComponents = manifest.managedComponents.filter(
         (component: string) => component !== 'plugins',

@@ -57,6 +57,9 @@ function installHooks(): void {
   runtime.setWorkItemRuntimeHooks({
     admitInput: () => 'started',
     wake: vi.fn(),
+    resumeWorker: vi.fn(),
+    workerAnswerCancelled: vi.fn(),
+    cancelReleasedWorkerAnswers: vi.fn(),
     broadcastNewMessage: vi.fn(),
     stopLane: (laneJid) => stopped.push(laneJid),
     drainLane: (laneJid) => drained.push(laneJid),

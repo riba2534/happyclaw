@@ -14,12 +14,12 @@ import {
   vi,
 } from 'vitest';
 
-// Everything under one temp dir: the install (data/), and two workspace roots
-// outside it, so changing the root can be observed.
+// Independent install, runtime and workspace roots under a temporary home.
 const tmp = fs.realpathSync(
   fs.mkdtempSync(path.join(os.tmpdir(), 'ws-backend-root-dir-')),
 );
-const dataDir = path.join(tmp, 'install', 'data');
+const installDir = path.join(tmp, 'install');
+const dataDir = path.join(tmp, 'external', 'runtime');
 const storeDir = path.join(dataDir, 'db');
 const groupsDir = path.join(dataDir, 'groups');
 const rootA = path.join(tmp, 'root-a');
@@ -28,6 +28,7 @@ for (const dir of [storeDir, groupsDir]) fs.mkdirSync(dir, { recursive: true });
 
 vi.mock('../src/config.js', async (importOriginal) => ({
   ...((await importOriginal()) as Record<string, unknown>),
+  PROJECT_ROOT: installDir,
   DATA_DIR: dataDir,
   STORE_DIR: storeDir,
   GROUPS_DIR: groupsDir,
@@ -374,7 +375,7 @@ describe('removing a recorded directory', () => {
   });
 
   test('a directory inside the install is refused', () => {
-    currentRoot = path.join(dataDir, 'roots');
+    currentRoot = path.join(installDir, 'roots');
     const workdir = dir.assignWorkspaceRootDir('flow-install');
     const file = withFile(workdir);
     expectKept(
@@ -382,6 +383,25 @@ describe('removing a recorded directory', () => {
       'install_dir',
       file,
     );
+  });
+
+  test('a recorded directory overlapping relocated runtime data is protected', () => {
+    const workdir = path.join(dataDir, 'flow-existing');
+    const file = withFile(workdir);
+    const record = forge('flow-existing', workdir, dataDir);
+    expectKept(record, 'data_dir', file);
+    expect(() => dir.assertRecordedWorkdirRemovable(record)).toThrow(
+      dir.UnsafeWorkdirError,
+    );
+    for (const workdir of [dataDir, path.dirname(dataDir)]) {
+      expect(
+        dir.checkRecordedWorkdirRemoval({
+          folder: path.basename(workdir),
+          workdir,
+          root: path.dirname(workdir),
+        }),
+      ).toBe('data_dir');
+    }
   });
 
   test('assertRecordedWorkdirRemovable throws UnsafeWorkdirError', () => {
@@ -455,6 +475,31 @@ describe('the root never lands inside an existing workspace', () => {
     process.env.HOME = savedHome;
     if (savedRoot === undefined) delete process.env.HAPPYCLAW_WORKSPACE_ROOT;
     else process.env.HAPPYCLAW_WORKSPACE_ROOT = savedRoot;
+  });
+
+  test('data under home permits sibling workspaces but neither tree can overlap it', () => {
+    const context = { home: path.dirname(dataDir), installDir, dataDir };
+    expect(workspaceRoot.workspaceRootContext()).toMatchObject({
+      installDir,
+      dataDir,
+    });
+    const resolution = workspaceRoot.resolveWorkspaceRoot({
+      configured: '',
+      env: undefined,
+      context,
+    });
+    expect(resolution.effective).toBe(path.join(context.home, 'happyclaw'));
+    expect(resolution.fallbackReason).toBeNull();
+    const alias = path.join(tmp, 'runtime-link');
+    fs.symlinkSync(dataDir, alias);
+    for (const candidate of [dataDir, path.join(alias, 'new-root')]) {
+      expect(
+        workspaceRoot.validateWorkspaceRootSetting(candidate, {}, context),
+      ).toBe('overlaps_data_dir');
+    }
+    expect(
+      workspaceRoot.validateWorkspaceRootSetting(installDir, {}, context),
+    ).toBe('inside_install_dir');
   });
 
   test('occupancy lists custom directories, mounts, workdirs and roots', () => {

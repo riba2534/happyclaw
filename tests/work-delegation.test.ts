@@ -79,6 +79,10 @@ const webContext = await import('../src/web-context.js');
 const stateStore = await import('../src/runtime-state-store.js');
 const containerRunner = await import('../src/container-runner.js');
 const worktreeStore = await import('../src/session-worktree-store.js');
+const { createRuntimeSourceHarness } =
+  await import('./helpers/runtime-source.js');
+const { GroupQueue } = await import('../src/group-queue.js');
+const usageWait = await import('../src/usage-limit-wait.js');
 
 import type { ChannelTurnContext, NewMessage } from '../src/types.js';
 import type { WorkItem } from '../src/work-items.js';
@@ -100,6 +104,99 @@ const stopped: string[] = [];
 const broadcasts: string[] = [];
 const laneMessages: { laneJid: string; text: string; id: string }[] = [];
 const wake = vi.fn();
+/** The host's real queue handoff and startup recovery, without a live runner. */
+function capacityHost(realQueue?: InstanceType<typeof GroupQueue>) {
+  const queue = {
+    getActiveQueryId: vi.fn((_lane: string): string | null => null),
+    hasArmedRetry: vi.fn(() => false),
+    reserveNextQuery: vi.fn(() => null),
+    hasPendingInputTask: () => false,
+  };
+  const enqueueReleasedFollowUp = vi.fn();
+  const globals: Record<string, unknown> = {
+    queue: realQueue ?? queue,
+    queueMicrotask,
+    clearSteeringInterrupt: vi.fn(),
+    shuttingDown: false,
+    crypto: globalThis.crypto,
+    isBlockedDelegatedWorker: service.isBlockedDelegatedWorker,
+    restoreCancelledWorkerAnswer: service.restoreCancelledWorkerAnswer,
+    admitDelegatedWorkerInput: service.admitDelegatedWorkerInput,
+    breakLane: (lane: string) => db.cancelQueuedFollowUpsAtCutoff(lane),
+    cancelQueuedFollowUp: db.cancelQueuedFollowUp,
+    cancelQueuedFollowUpsAtCutoff: db.cancelQueuedFollowUpsAtCutoff,
+    listQueuedFollowUps: db.listQueuedFollowUps,
+    cancelAutomationInputs: vi.fn(),
+    closeRetryWaitTurnsForWithdrawnInputs: vi.fn(),
+    channelTurnScopeForInput: vi.fn(),
+    endUsageLimitWait: usageWait.endUsageLimitWait,
+    getChannelType: () => null,
+    resolveTeamRole: service.resolveTeamRole,
+    lastAgentTimestamp: {},
+    EMPTY_CURSOR: { timestamp: '', id: '' },
+    getMessagesSince: db.getMessagesSince,
+    cancelPendingInboundMessage: db.cancelPendingInboundMessage,
+    getUsageLimitWait: stateStore.getUsageLimitWait,
+    withdrawQueuedInputsOutsideAudience: vi.fn(),
+    listQueuedAutomationFollowUps: db.listQueuedAutomationFollowUps,
+    getQueuedFollowUpChatJids: db.getQueuedFollowUpChatJids,
+    claimNextQueuedFollowUpBatch: db.claimNextQueuedFollowUpBatch,
+    releaseQueuedFollowUpBatch: db.releaseQueuedFollowUpBatch,
+    broadcastFollowUpUpdate: vi.fn(),
+    enqueueReleasedFollowUp,
+  };
+  const harness = createRuntimeSourceHarness(globals);
+  for (const name of [
+    'dispatchNextQueuedFollowUp',
+    'broadcastFollowUpBatchUpdate',
+    'releaseQueuedFollowUpsToColdReader',
+    'resumeDelegatedWorkerQueue',
+    'cancelReleasedWorkerAnswers',
+    'cancelFollowUp',
+    'settleCancelledFollowUp',
+    'cancelQueuedInputsOfLane',
+    'recoverDurableFollowUps',
+  ])
+    harness.install(name);
+  if (realQueue) {
+    harness.installCallArgument(
+      'onTeardown',
+      'main',
+      'queue.setOnRunnerQueryTeardown',
+      0,
+    );
+    realQueue.setOnRunnerQueryTeardown(
+      globals.onTeardown as (lane: string) => void,
+    );
+  }
+  return {
+    queue,
+    enqueueReleasedFollowUp,
+    cursors: globals.lastAgentTimestamp as Record<
+      string,
+      ReturnType<typeof db.getMessageCursor>
+    >,
+    dispatch: globals.dispatchNextQueuedFollowUp as (
+      lane: string,
+    ) => Promise<void>,
+    resume: globals.resumeDelegatedWorkerQueue as (lane: string) => void,
+    stop: globals.breakLane as (lane: string) => void,
+    cancelReleasedWorkerAnswers: globals.cancelReleasedWorkerAnswers as (
+      lane: string,
+    ) => void,
+    cancel: globals.cancelFollowUp as (
+      lane: string,
+      id: string,
+    ) => { ok: boolean },
+    release: globals.releaseQueuedFollowUpsToColdReader as (
+      lane: string,
+    ) => boolean,
+    recover: globals.recoverDurableFollowUps as () => void,
+  };
+}
+
+const host = capacityHost();
+const resumeWorker = vi.fn(host.resume);
 const admitModes: (string | undefined)[] = [];
 /** How the lane takes the next inputs. */
 let admission: 'started' | 'queued' | 'steered' = 'started';
@@ -116,8 +213,14 @@ function installHooks(): void {
       return admission;
     },
     wake,
+    resumeWorker,
+    workerAnswerCancelled: vi.fn(),
+    cancelReleasedWorkerAnswers: host.cancelReleasedWorkerAnswers,
     broadcastNewMessage: vi.fn(),
-    stopLane: (laneJid) => stopped.push(laneJid),
+    stopLane: (laneJid) => {
+      host.stop(laneJid);
+      stopped.push(laneJid);
+    },
     drainLane: vi.fn(),
     postReply: async () => ({ ok: true, providerMessageId: null }),
     postLaneMessage: async (laneJid, text, id) => {
@@ -318,6 +421,9 @@ beforeEach(() => {
   db.setWorkspaceWorkMode(FOLDER, 'multi');
   createSessionWorktree.mockClear();
   wake.mockClear();
+  resumeWorker.mockClear();
+  host.enqueueReleasedFollowUp.mockClear();
+  host.queue.reserveNextQuery.mockClear();
 });
 
 afterAll(() => {
@@ -766,6 +872,177 @@ describe('work_delegate', () => {
     await delegateOk(MAIN_2);
   });
 
+  test('blocked items do not occupy active concurrency slots until resumed', async () => {
+    const limit = {
+      ok: false,
+      error:
+        '后台任务已达上限（每个会话最多 3 个、每个工作区最多 5 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+    };
+    const a = await delegateOk(MAIN);
+    const b = await delegateOk(MAIN);
+    await delegateOk(MAIN);
+    expect(await delegate(callerOf(MAIN))).toEqual(limit);
+
+    // Waiting for a human answer frees the active slot while staying open.
+    await report(a, 'blocked', '预算上限是多少？');
+    expect(store.countOpenDelegatedWorkItems({ originAgentId: MAIN })).toBe(3);
+    expect(store.countActiveDelegatedWorkItems({ originAgentId: MAIN })).toBe(
+      2,
+    );
+    await delegateOk(MAIN);
+    expect(store.countOpenDelegatedWorkItems({ originAgentId: MAIN })).toBe(4);
+    expect(store.countActiveDelegatedWorkItems({ originAgentId: MAIN })).toBe(
+      3,
+    );
+    expect(await delegate(callerOf(MAIN))).toEqual(limit);
+
+    // Workspace active count excludes blocked items too.
+    await delegateOk(MAIN_2);
+    await delegateOk(MAIN_2);
+    expect(store.countOpenDelegatedWorkItems({ workspaceJid: WORKSPACE })).toBe(
+      6,
+    );
+    expect(
+      store.countActiveDelegatedWorkItems({ workspaceJid: WORKSPACE }),
+    ).toBe(5);
+    expect(await delegate(callerOf(MAIN_2))).toEqual(limit);
+
+    await report(b, 'blocked', '选哪个方案？');
+    expect(
+      store.countActiveDelegatedWorkItems({ workspaceJid: WORKSPACE }),
+    ).toBe(4);
+    await delegateOk(MAIN_2);
+    expect(
+      store.countActiveDelegatedWorkItems({ workspaceJid: WORKSPACE }),
+    ).toBe(5);
+
+    // The session has space but the workspace does not. Keep the answer
+    // until another worker releases its place.
+    expect(store.countActiveDelegatedWorkItems({ originAgentId: MAIN })).toBe(
+      2,
+    );
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN), {
+        type: 'work_followup',
+        item: a.id,
+        message: '一万以内',
+      }),
+    ).toEqual({ ok: true, data: { delivery: 'queued' } });
+    expect(store.countActiveDelegatedWorkItems({ originAgentId: MAIN })).toBe(
+      2,
+    );
+    expect(
+      store.countActiveDelegatedWorkItems({ workspaceJid: WORKSPACE }),
+    ).toBe(5);
+    await report(store.listOpenDelegatedWorkItems(MAIN_2)[0], 'ready');
+    expect(resumeWorker).toHaveBeenCalledExactlyOnceWith(laneOf(a.agentId));
+    expect(
+      store.countActiveDelegatedWorkItems({ workspaceJid: WORKSPACE }),
+    ).toBe(5);
+    expect(store.countActiveDelegatedWorkItems({ originAgentId: MAIN })).toBe(
+      3,
+    );
+    expect(await delegate(callerOf(MAIN))).toEqual(limit);
+  });
+
+  test('DELEGATED_OPEN_PER_SESSION and DELEGATED_OPEN_PER_WORKSPACE override active limits', async () => {
+    try {
+      vi.stubEnv('DELEGATED_OPEN_PER_SESSION', '2');
+      vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', '4');
+      const customLimit = {
+        ok: false,
+        error:
+          '后台任务已达上限（每个会话最多 2 个、每个工作区最多 4 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+      };
+      await delegateOk(MAIN);
+      await delegateOk(MAIN);
+      expect(await delegate(callerOf(MAIN))).toEqual(customLimit);
+      await delegateOk(MAIN_2);
+      await delegateOk(MAIN_2);
+      expect(await delegate(callerOf(MAIN_2))).toEqual(customLimit);
+
+      settleOpenItems();
+      // Only an unconfigured workspace limit follows a larger session limit.
+      vi.unstubAllEnvs();
+      vi.stubEnv('DELEGATED_OPEN_PER_SESSION', '6');
+      for (let i = 0; i < 6; i++) await delegateOk(MAIN);
+      expect(await delegate(callerOf(MAIN))).toEqual({
+        ok: false,
+        error:
+          '后台任务已达上限（每个会话最多 6 个、每个工作区最多 6 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+      });
+
+      settleOpenItems();
+      vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', '4');
+      for (let i = 0; i < 4; i++) await delegateOk(MAIN);
+      expect(await delegate(callerOf(MAIN))).toEqual({
+        ok: false,
+        error:
+          '后台任务已达上限（每个会话最多 6 个、每个工作区最多 4 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test('DELEGATED_OPEN_PER_SESSION and DELEGATED_OPEN_PER_WORKSPACE fall back on invalid values and clamp oversized values', async () => {
+    try {
+      const defaultLimit = {
+        ok: false,
+        error:
+          '后台任务已达上限（每个会话最多 3 个、每个工作区最多 5 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+      };
+      for (const bad of ['0', '-1', 'abc', '2.5', '']) {
+        settleOpenItems();
+        vi.stubEnv('DELEGATED_OPEN_PER_SESSION', bad);
+        vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', bad);
+        for (let i = 0; i < 3; i++) await delegateOk(MAIN);
+        expect(await delegate(callerOf(MAIN))).toEqual(defaultLimit);
+      }
+
+      settleOpenItems();
+      vi.stubEnv('DELEGATED_OPEN_PER_SESSION', '99');
+      vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', '999');
+      const clampedLimit = {
+        ok: false,
+        error:
+          '后台任务已达上限（每个会话最多 20 个、每个工作区最多 50 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+      };
+      for (let i = 0; i < 20; i++) await delegateOk(MAIN);
+      expect(await delegate(callerOf(MAIN))).toEqual(clampedLimit);
+
+      for (let i = 0; i < 20; i++) await delegateOk(MAIN_2);
+      const main3 = 'mt-main-clamp-3';
+      createSession(main3);
+      for (let i = 0; i < 10; i++) await delegateOk(main3);
+      expect(await delegate(callerOf(main3))).toEqual(clampedLimit);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test('blocked items still count toward the doubled session and workspace limits', async () => {
+    for (let i = 0; i < 6; i++) await report(await delegateOk(), 'blocked');
+    expect(await delegate(callerOf(MAIN))).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('未结束的后台任务已达上限'),
+    });
+    for (let i = 0; i < 4; i++)
+      await report(await delegateOk(MAIN_2), 'blocked');
+    expect(await delegate(callerOf(MAIN_2))).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('每个工作区最多 10 个'),
+    });
+    expect(store.countOpenDelegatedWorkItems({ workspaceJid: WORKSPACE })).toBe(
+      10,
+    );
+    expect(
+      store.countActiveDelegatedWorkItems({ workspaceJid: WORKSPACE }),
+    ).toBe(0);
+    service.stopWorkItem(store.listOpenDelegatedWorkItems(MAIN)[0].id);
+    await delegateOk();
+  });
+
   test('concurrent calls do not pass the limit together', async () => {
     const results = await Promise.all(
       [0, 1, 2, 3, 4].map(() => delegate(callerOf(MAIN))),
@@ -842,6 +1119,467 @@ describe('work_delegate', () => {
         error,
       });
     }
+  });
+});
+
+describe('blocked worker admission', () => {
+  beforeEach(() => {
+    vi.stubEnv('DELEGATED_OPEN_PER_SESSION', '1');
+    vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', '1');
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    host.queue.getActiveQueryId.mockReset();
+    host.queue.hasArmedRetry.mockReset();
+  });
+
+  const active = () =>
+    store.countActiveDelegatedWorkItems({ workspaceJid: WORKSPACE });
+  const follow = (item: WorkItem, message = '回答') =>
+    service.handleWorkIpc(callerOf(item.originAgentId!), {
+      type: 'work_followup',
+      item: item.id,
+      message,
+      steer: true,
+    });
+
+  async function waitForAnswer(origin = MAIN) {
+    const item = await delegateOk(origin);
+    expect(await report(item, 'blocked', '请确认')).toMatchObject({ ok: true });
+    return item;
+  }
+
+  /** The Web handler with a real stored message and an otherwise idle lane. */
+  async function answerDirectly(item: WorkItem) {
+    const globals: Record<string, unknown> = {
+      deps: { queue: host.queue, getRegisteredGroups: () => ({}) },
+      crypto: globalThis.crypto,
+      normalizeImageAttachments: () => [],
+      getAgent: db.getAgent,
+      getRegisteredGroup: db.getRegisteredGroup,
+      getUserById: db.getUserById,
+      ensureChatExists: db.ensureChatExists,
+      storeMessageDirect: db.storeMessageDirect,
+      getMessageCursor: db.getMessageCursor,
+      updateAgentContextInfo: db.updateAgentContextInfo,
+      broadcastNewMessage: vi.fn(),
+      broadcastFollowUpUpdate: vi.fn(),
+      checkBillingAccess: () => ({ allowed: true }),
+      admitDelegatedWorkerInput: service.admitDelegatedWorkerInput,
+    };
+    createRuntimeSourceHarness(
+      globals,
+      new URL('../src/web.ts', import.meta.url),
+    ).install('handleAgentConversationMessage');
+    const send = globals.handleAgentConversationMessage as (
+      ...args: string[]
+    ) => Promise<unknown>;
+    expect(
+      await send(WORKSPACE, item.agentId, '回答', OWNER, '主人'),
+    ).toMatchObject({
+      ok: true,
+      disposition: 'queued',
+    });
+    expect(globals.broadcastFollowUpUpdate).toHaveBeenCalledWith(
+      laneOf(item.agentId),
+    );
+  }
+
+  test('withdrawing the last answer before handoff restores the question and wakes the next worker', async () => {
+    const alpha = await waitForAnswer();
+    const beta = await waitForAnswer();
+    const lane = laneOf(alpha.agentId);
+    host.queue.getActiveQueryId.mockImplementation((jid) =>
+      jid === lane ? 'finishing' : null,
+    );
+    await answerDirectly(alpha);
+    await answerDirectly(alpha);
+    await follow(beta);
+    const [first, second] = db.listQueuedFollowUps(lane);
+    expect(host.cancel(lane, first.id).ok).toBe(true);
+    expect(store.getWorkItem(alpha.id)?.lastReport).toBe('progress');
+    expect(resumeWorker).not.toHaveBeenCalled();
+    expect(host.cancel(lane, second.id).ok).toBe(true);
+    expect(store.getWorkItem(alpha.id)).toMatchObject({
+      lastReport: 'blocked',
+      attention: '请确认',
+    });
+    service.failDelegatedWorkerRun(alpha.agentId, null);
+    expect(
+      store.listWorkEvents(alpha.id).some((e) => e.kind === 'reminder'),
+    ).toBe(false);
+    expect(resumeWorker).toHaveBeenCalledExactlyOnceWith(laneOf(beta.agentId));
+    expect(active()).toBe(1);
+  });
+
+  test('a later cancellation never rolls back an answer already handed off', async () => {
+    const alpha = await waitForAnswer();
+    await follow(alpha);
+    const lane = laneOf(alpha.agentId);
+    host.queue.getActiveQueryId.mockReturnValue('answering');
+    await answerDirectly(alpha);
+    const [queued] = db.listQueuedFollowUps(lane);
+    expect(host.cancel(lane, queued.id).ok).toBe(true);
+    service.reconcileDelegatedWorkItems();
+    expect(store.getWorkItem(alpha.id)).toMatchObject({
+      lastReport: 'progress',
+      attention: null,
+    });
+    expect(active()).toBe(1);
+  });
+
+  test('restart restores an unanswered question after cancellation committed without a handoff', async () => {
+    const alpha = await waitForAnswer();
+    const lane = laneOf(alpha.agentId);
+    host.queue.getActiveQueryId.mockReturnValue('finishing');
+    await answerDirectly(alpha);
+    db.cancelQueuedFollowUpsAtCutoff(lane);
+    db.closeDatabase();
+    db.initDatabase();
+    service.reconcileDelegatedWorkItems();
+    expect(store.getWorkItem(alpha.id)).toMatchObject({
+      lastReport: 'blocked',
+      attention: '请确认',
+    });
+    expect(active()).toBe(0);
+  });
+
+  test.each(['ready', 'failed', 'run failure', 'stopped'])(
+    'an old turn ending in %s never replays parked direct or forwarded answers',
+    async (outcome) => {
+      const alpha = await waitForAnswer();
+      const beta = await delegateOk();
+      const lane = laneOf(alpha.agentId);
+      await answerDirectly(alpha);
+      await follow(alpha);
+      expect(db.listQueuedFollowUps(lane)).toHaveLength(2);
+      if (outcome === 'stopped') service.stopWorkItem(alpha.id);
+      else if (outcome === 'run failure')
+        service.failDelegatedWorkerRun(alpha.agentId, 'failed');
+      else expect(await report(alpha, outcome)).toMatchObject({ ok: true });
+      await report(beta, 'ready');
+      db.closeDatabase();
+      db.initDatabase();
+      host.recover();
+      service.reconcileDelegatedWorkItems();
+      expect(rows(lane).filter((m) => m.content === '回答')).toHaveLength(0);
+      expect(db.listQueuedFollowUps(lane)).toHaveLength(0);
+      expect(host.enqueueReleasedFollowUp).not.toHaveBeenCalledWith(
+        expect.objectContaining({ chat_jid: lane }),
+      );
+    },
+  );
+
+  test.each([false, true])(
+    'a usage reset readmits a blocked worker or waits for a slot (full: %s)',
+    async (full) => {
+      const alpha = await waitForAnswer();
+      const lane = laneOf(alpha.agentId);
+      const message = rows(lane)[0];
+      usageWait.bindUsageLimitWaitHost({
+        releaseLane: host.release,
+        hasQueuedInput: (jid) => db.listQueuedFollowUps(jid).length > 0,
+        discardQueuedInput: vi.fn(),
+        broadcast: vi.fn(),
+      });
+      try {
+        stateStore.reserveUsageLimitWait({
+          scopeKey: lane,
+          inputKey: message.id,
+          resetAt: new Date().toISOString(),
+          resumeAt: new Date().toISOString(),
+          maxWaits: 3,
+        });
+        db.setMessageFollowUp(lane, message.id, {
+          mode: 'queue',
+          status: 'queued',
+          runId: `usage-limit:${message.id}`,
+        });
+        service.reconcileDelegatedWorkItems();
+        expect(active()).toBe(0);
+        const beta = full ? await delegateOk() : null;
+        usageWait.resumeUsageLimitWait(lane);
+        if (beta) {
+          expect(host.enqueueReleasedFollowUp).not.toHaveBeenCalled();
+          expect(db.listQueuedFollowUps(lane)).toHaveLength(1);
+          await report(beta, 'ready');
+        }
+        expect(active()).toBe(1);
+        expect(host.enqueueReleasedFollowUp).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ id: message.id }),
+        );
+        // During the replay it is still the original input at the cursor.
+        // Withdrawing an unrelated queued answer must not release its slot.
+        host.queue.getActiveQueryId.mockReturnValue('replaying');
+        await answerDirectly(alpha);
+        const [answer] = db.listQueuedFollowUps(lane);
+        expect(host.cancel(lane, answer.id).ok).toBe(true);
+        expect(stateStore.getUsageLimitWait(lane)?.state).toBe('resumed');
+        expect(active()).toBe(1);
+        usageWait.settleUsageLimitWaitAfterSuccess(lane);
+        expect(stateStore.getUsageLimitWait(lane)).toBeNull();
+      } finally {
+        stateStore.clearUsageLimitWait(lane);
+        usageWait.bindUsageLimitWaitHost(null);
+      }
+    },
+  );
+
+  test('runner teardown leaves queued input behind the scheduled retry timer', async () => {
+    const alpha = await delegateOk();
+    const lane = laneOf(alpha.agentId);
+    const queue = new GroupQueue();
+    queue.setHostModeChecker(() => true);
+    vi.useFakeTimers();
+    try {
+      const retryHost = capacityHost(queue);
+      const turn = vi.fn(async () => {
+        if (turn.mock.calls.length > 1) return true;
+        const { messageId } = ownerInput(alpha.agentId);
+        db.setMessageFollowUp(lane, messageId, {
+          mode: 'queue',
+          status: 'queued',
+        });
+        return false;
+      });
+      queue.enqueueTask(lane, 'original-turn', turn);
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(queue.hasArmedRetry(lane)).toBe(true);
+      expect(retryHost.enqueueReleasedFollowUp).not.toHaveBeenCalled();
+      expect(db.listQueuedFollowUps(lane)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(turn).toHaveBeenCalledTimes(2);
+      expect(queue.hasArmedRetry(lane)).toBe(false);
+      expect(retryHost.enqueueReleasedFollowUp).toHaveBeenCalledOnce();
+    } finally {
+      await queue.shutdown(0);
+      vi.useRealTimers();
+    }
+  });
+
+  test.each(['work_followup', 'Web'])(
+    '%s: waiting behind another worker, then handed off exactly once',
+    async (source) => {
+      const alpha = await waitForAnswer();
+      const beta = await delegateOk();
+      const lane = laneOf(alpha.agentId);
+      wake.mockClear();
+      if (source === 'Web') await answerDirectly(alpha);
+      else
+        expect(await follow(alpha)).toEqual({
+          ok: true,
+          data: { delivery: 'queued' },
+        });
+      expect(wake).not.toHaveBeenCalled();
+      expect(db.listQueuedFollowUps(lane).map((m) => m.content)).toEqual([
+        '回答',
+      ]);
+      expect(rows(lane).some((m) => m.content === '回答')).toBe(false);
+      // Neither an idle warm runner nor a late report can bypass capacity.
+      await host.dispatch(lane);
+      expect(host.queue.reserveNextQuery).toHaveBeenCalledWith(
+        lane,
+        service.isBlockedDelegatedWorker,
+      );
+      expect(service.isBlockedDelegatedWorker(lane)).toBe(true);
+      expect(await report(alpha, 'progress')).toMatchObject({ ok: false });
+      expect(active()).toBe(1);
+      expect(await report(beta, 'ready')).toMatchObject({ ok: true });
+      service.reconcileDelegatedWorkItems();
+      expect(active()).toBe(1);
+      expect(resumeWorker).toHaveBeenCalledExactlyOnceWith(lane);
+      expect(host.enqueueReleasedFollowUp).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ chat_jid: lane, content: '回答' }),
+      );
+      expect(db.listQueuedFollowUps(lane)).toHaveLength(0);
+      expect(rows(lane).filter((m) => m.content === '回答')).toHaveLength(1);
+      expect(store.getWorkItem(alpha.id)).toMatchObject({
+        lastReport: 'progress',
+        attention: null,
+      });
+    },
+  );
+
+  test('a restart keeps a full lane parked and recovers a committed release without any new input', async () => {
+    const alpha = await waitForAnswer();
+    const beta = await delegateOk();
+    const lane = laneOf(alpha.agentId);
+    await follow(alpha);
+    db.closeDatabase();
+    db.initDatabase();
+    const restarted = capacityHost();
+    restarted.recover();
+    service.reconcileDelegatedWorkItems();
+    expect(db.listQueuedFollowUps(lane)).toHaveLength(1);
+    expect(resumeWorker).not.toHaveBeenCalled();
+    // The old process ended beta, but died before it could wake alpha.
+    store.updateWorkItem(
+      beta.id,
+      { status: 'ended', outcome: 'completed' },
+      new Date().toISOString(),
+    );
+    db.closeDatabase();
+    db.initDatabase();
+    restarted.recover();
+    service.reconcileDelegatedWorkItems();
+    service.reconcileDelegatedWorkItems();
+    expect(resumeWorker).toHaveBeenCalledExactlyOnceWith(lane);
+    expect(rows(lane).filter((m) => m.content === '回答')).toHaveLength(1);
+    expect(active()).toBe(1);
+  });
+
+  test('stopping a parked worker cancels its queued answer and never wakes it', async () => {
+    const alpha = await waitForAnswer();
+    const beta = await delegateOk();
+    await follow(alpha);
+    service.stopWorkItem(alpha.id);
+    await report(beta, 'ready');
+    host.recover();
+    service.reconcileDelegatedWorkItems();
+    expect(db.listQueuedFollowUps(laneOf(alpha.agentId))).toHaveLength(0);
+    expect(rows(laneOf(alpha.agentId)).some((m) => m.content === '回答')).toBe(
+      false,
+    );
+    expect(resumeWorker).not.toHaveBeenCalled();
+    expect(active()).toBe(0);
+  });
+
+  test('a stop after grant but before the cold reader runs also cancels the answer', async () => {
+    const alpha = await waitForAnswer();
+    const beta = await delegateOk();
+    const lane = laneOf(alpha.agentId);
+    await follow(alpha);
+    await report(beta, 'ready');
+    expect(rows(lane).at(-1)).toMatchObject({
+      content: '回答',
+      delivery_status: 'released',
+    });
+    service.stopWorkItem(alpha.id);
+    expect(rows(lane).some((m) => m.content === '回答')).toBe(false);
+    expect(active()).toBe(0);
+  });
+
+  test('a stop commits the cold-reader cutoff even if the host dies before stopLane', async () => {
+    const alpha = await delegateOk();
+    const lane = laneOf(alpha.agentId);
+    const timestamp = new Date().toISOString();
+    const release = (id: string) => {
+      db.storeMessageDirect(id, lane, OWNER, '主人', id, timestamp, false);
+      db.setMessageFollowUp(lane, id, { mode: 'queue', status: 'released' });
+    };
+    // Equal timestamps, deliberately reversed ids: only the ingest cursor
+    // distinguishes the already delivered input from its pending successor.
+    release('z-consumed');
+    host.cursors[lane] = db.getMessageCursor(lane, 'z-consumed');
+    release('a-pending');
+    const hooks = runtime.getWorkItemRuntimeHooks();
+    const cutoff = vi
+      .spyOn(hooks, 'cancelReleasedWorkerAnswers')
+      .mockImplementationOnce((jid) => {
+        host.cancelReleasedWorkerAnswers(jid);
+        throw new Error('abort stop');
+      });
+    const stop = vi.spyOn(hooks, 'stopLane').mockImplementation(() => {});
+    try {
+      expect(() => service.stopWorkItem(alpha.id)).toThrow('abort stop');
+      expect(store.getWorkItem(alpha.id)?.status).toBe('open');
+      expect(rows(lane).at(-1)?.id).toBe('a-pending');
+      expect(stop).not.toHaveBeenCalled();
+      service.stopWorkItem(alpha.id);
+      expect(stop).toHaveBeenCalledWith(lane);
+      db.closeDatabase();
+      db.initDatabase();
+      release('b-later');
+      host.recover();
+      service.reconcileDelegatedWorkItems();
+      expect(
+        rows(lane)
+          .filter((m) => m.delivery_status === 'released')
+          .map((m) => m.id),
+      ).toEqual(['z-consumed', 'b-later']);
+    } finally {
+      cutoff.mockRestore();
+      stop.mockRestore();
+      delete host.cursors[lane];
+    }
+  });
+
+  test('two simultaneous answers compete for one slot; a new delegation cannot jump the queue', async () => {
+    const a = await waitForAnswer();
+    const b = await waitForAnswer();
+    expect(await delegate(callerOf(MAIN))).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('未结束'),
+    });
+    expect(await Promise.all([follow(b), follow(a)])).toEqual([
+      { ok: true, data: { delivery: 'started' } },
+      { ok: true, data: { delivery: 'queued' } },
+    ]);
+    expect(active()).toBe(1);
+    const competing = delegate(callerOf(MAIN));
+    service.stopWorkItem(b.id);
+    expect(await competing).toMatchObject({ ok: false });
+    expect(resumeWorker).toHaveBeenCalledExactlyOnceWith(laneOf(a.agentId));
+    expect(active()).toBe(1);
+  });
+
+  test('when both are eligible, the oldest surviving answer wins even when a worker asks again', async () => {
+    vi.stubEnv('DELEGATED_OPEN_PER_SESSION', '2');
+    vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', '2');
+    const a = await waitForAnswer();
+    const b = await waitForAnswer();
+    const c = await delegateOk();
+    await delegateOk();
+    await follow(a, '撤回');
+    const lane = laneOf(a.agentId);
+    const [withdrawn] = db.listQueuedFollowUps(lane);
+    db.cancelQueuedFollowUp(lane, withdrawn.id);
+    await Promise.all([follow(b), follow(a, '仍然需要')]);
+    await report(c, 'ready');
+    expect(resumeWorker).toHaveBeenCalledExactlyOnceWith(laneOf(b.agentId));
+    expect(active()).toBe(2);
+    // B already has a new answer queued as it asks again. It cannot keep A out.
+    const incoming = ownerInput(b.agentId);
+    db.setMessageFollowUp(incoming.chatJid, incoming.messageId, {
+      mode: 'queue',
+      status: 'queued',
+    });
+    await report(b, 'blocked');
+    expect(resumeWorker.mock.calls).toEqual([[laneOf(b.agentId)], [lane]]);
+    expect(rows(lane).at(-1)?.content).toBe('仍然需要');
+    expect(active()).toBe(2);
+    await report(a, 'ready');
+    expect(resumeWorker).toHaveBeenLastCalledWith(laneOf(b.agentId));
+    expect(active()).toBe(2);
+  });
+
+  test('waiters skip a full session and coalesce repeated answers', async () => {
+    vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', '2');
+    const a = await waitForAnswer();
+    const b = await waitForAnswer(MAIN_2);
+    const first = await delegateOk();
+    const second = await delegateOk(MAIN_2);
+    await follow(a, '一');
+    await follow(b);
+    await follow(a, '二');
+    expect(
+      store.listAnsweredDelegatedWorkers(WORKSPACE).map((item) => item.id),
+    ).toEqual([a.id, b.id]);
+    // A is older but its own session is full. B may still take the free slot.
+    await report(second, 'blocked');
+    expect(resumeWorker).toHaveBeenCalledExactlyOnceWith(laneOf(b.agentId));
+    expect(active()).toBe(2);
+    service.failDelegatedWorkerRun(first.agentId, 'failed');
+    expect(resumeWorker.mock.calls).toEqual([
+      [laneOf(b.agentId)],
+      [laneOf(a.agentId)],
+    ]);
+    expect(
+      rows(laneOf(a.agentId))
+        .slice(-2)
+        .map((m) => m.content),
+    ).toEqual(['一', '二']);
+    expect(active()).toBe(2);
   });
 });
 

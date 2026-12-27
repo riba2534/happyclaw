@@ -33,6 +33,7 @@ import {
   sessionActivityAt,
   sessionDisplayName,
   sessionListItems,
+  visibleSessionItems,
   type AutomationSessionGroup,
 } from '../../../lib/session-presentation';
 import type { Automation } from '../../../lib/automation';
@@ -67,6 +68,7 @@ import {
   RenameSessionDialog,
   useSessionRowActions,
   useWorkspaceSessions,
+  WorkItemsGroupRow,
 } from './workspace-sessions';
 
 const ImBindingDialog = lazyImBindingDialog.Component;
@@ -350,9 +352,14 @@ function WorkspaceSessions({
   // The session whose binding dialog is open.
   const [bindingTarget, setBindingTarget] = useState<AgentInfo | null>(null);
 
-  // Sessions an automation opened fold into its row, where its newest is.
   const items = useMemo(() => sessionListItems(sessions), [sessions]);
-  const hidden = items.length - visibleCount;
+  // The list stays mounted behind the conversation. A worker opened from
+  // search or a direct link should be visible when returning to the list.
+  const selectedId = useChatStore((s) =>
+    s.currentGroup === group.jid ? (s.activeAgentTab[group.jid] ?? null) : null,
+  );
+  const visible = visibleSessionItems(items, visibleCount, selectedId);
+  const hidden = items.length - visible.length;
   const open = (sessionId: string) =>
     openWorkspaceSession(navigate, group, sessionId);
   const menuFor = useSessionRowActions(group, {
@@ -393,8 +400,16 @@ function WorkspaceSessions({
 
   return (
     <ul ref={containerRef}>
-      {items.slice(0, visibleCount).map((item) =>
-        item.kind === 'automation' ? (
+      {visible.map((item) =>
+        item.kind === 'work_items' ? (
+          <WorkItemsGroupRow
+            key="work_items"
+            phone
+            sessions={item.group.sessions}
+            activeSessionId={selectedId}
+            renderSession={renderSession}
+          />
+        ) : item.kind === 'automation' ? (
           <PhoneAutomationGroup
             key={`automation:${item.group.automationId}`}
             group={item.group}

@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { DATA_DIR } from './config.js';
+import { DATA_DIR, PROJECT_ROOT } from './config.js';
 import { getSystemSettings } from './runtime-config.js';
 import {
   canonicalizePath,
@@ -41,6 +41,7 @@ export type WorkspaceRootSource = 'settings' | 'env' | 'default';
 export interface WorkspaceRootContext {
   home: string;
   installDir: string;
+  dataDir?: string;
 }
 
 export interface WorkspaceRootResolution {
@@ -134,6 +135,12 @@ export function checkWorkspaceRootCandidate(
   const installDir = canonicalizePath(context.installDir);
   if (isPathInside(resolved, installDir)) return 'inside_install_dir';
   if (isPathInside(installDir, resolved)) return 'contains_install_dir';
+  if (
+    context.dataDir &&
+    pathsOverlap(canonicalizePath(context.dataDir), resolved)
+  ) {
+    return 'overlaps_data_dir';
+  }
   const state = workspaceRootDirState(resolved);
   // A link to nowhere is "present" for lstat but no directory to use.
   if (state === 'not_directory' || (state === 'missing' && exists(resolved))) {
@@ -241,7 +248,7 @@ export function resolveWorkspaceRoot(input: {
 }
 
 export function workspaceRootContext(): WorkspaceRootContext {
-  return { home: os.homedir(), installDir: path.dirname(DATA_DIR) };
+  return { home: os.homedir(), installDir: PROJECT_ROOT, dataDir: DATA_DIR };
 }
 
 /**

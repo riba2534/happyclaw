@@ -22,6 +22,7 @@ import { useStableCallback } from '@/hooks/useStableCallback';
 import { successTap } from '../../hooks/useHaptic';
 import { useShellStore } from '../../stores/shell';
 import { useAuthStore } from '../../stores/auth';
+import { captureUserScope } from '../../stores/user-scope';
 import { cn } from '@/lib/utils';
 import { EASE_SNAPPY } from '@/lib/motion';
 import { ImageLightbox } from './ImageLightbox';
@@ -81,7 +82,9 @@ import { ComposerPalette, paletteOptionId } from './composer/ComposerPalette';
 import { ComposerToolbar } from './composer/ComposerToolbar';
 import {
   draftDocFor,
+  noteDraftEdit,
   readPersistedDraft,
+  reserveDraftRestore,
   writePersistedDraft,
 } from './composer/draftStorage';
 import { QueuedFollowUpsPanel } from './composer/QueuedFollowUps';
@@ -112,12 +115,13 @@ interface MessageInputProps {
    * 发送回调。返回 boolean 表示发送是否成功：
    * - true：MessageInput 清空本次发出的内容和附件（发送期间新输入的保留）
    * - false：保留输入框内容和附件，用户可重试（弱网/断网场景）
+   * - undefined：已切换账号且发送结果不明，不恢复可能已经发出的文字
    */
   onSend: (
     content: string,
     attachments?: Array<{ data: string; mimeType: string }>,
     followUpBehavior?: FollowUpMode,
-  ) => Promise<boolean> | boolean;
+  ) => Promise<boolean | undefined> | boolean;
   groupJid?: string;
   /**
    * Conversation the draft and pending attachments belong to: the session
@@ -179,6 +183,23 @@ const DOCK_SLIDE_MS = 280;
 let focusHandoffAt = Number.NEGATIVE_INFINITY;
 let handledFocusRequest = { nonce: 0, at: Number.NEGATIVE_INFINITY };
 let handledDraftRequestNonce = 0;
+
+/** Let ProseMirror see the final IME input before replacing the document. */
+function waitForCompositionEnd(editor: Editor): Promise<void> {
+  return new Promise((resolve) => {
+    const { dom } = editor.view;
+    const finish = () => {
+      dom.removeEventListener('compositionend', finish);
+      dom.removeEventListener('blur', finish);
+      editor.off('destroy', finish);
+      setTimeout(resolve, 0);
+    };
+    // Losing focus or switching conversations can skip compositionend.
+    dom.addEventListener('compositionend', finish);
+    dom.addEventListener('blur', finish);
+    editor.on('destroy', finish);
+  });
+}
 
 /** The draft a composer for `key` opens with, chips included when known. */
 function initialDraft(
@@ -297,10 +318,12 @@ export const MessageInput = memo(function MessageInput({
   const { pendingFiles, pendingImages } = attachments;
 
   const saveDraft = useChatStore((s) => s.saveDraft);
+  // A send or an unmount flush can settle after sign-out cleared this tab.
+  const [currentScope] = useState(captureUserScope);
   /** Store `text` as the draft of `key`, minus a send still in flight. */
   const persistDraft = useCallback(
     (key: string | undefined, text: string, editor?: Editor) => {
-      if (!key) return;
+      if (!key || !currentScope()) return;
       const inFlight = inFlightSendRef.current;
       const value = (
         inFlight?.key === key
@@ -320,7 +343,7 @@ export const MessageInput = memo(function MessageInput({
           : undefined;
       writePersistedDraft(userIdRef.current ?? null, key, value, doc);
     },
-    [saveDraft],
+    [currentScope, saveDraft],
   );
   const { mode: displayMode } = useDisplayMode();
   const isCompact = displayMode === 'compact';
@@ -394,6 +417,7 @@ export const MessageInput = memo(function MessageInput({
           recallRef.current = null;
         }
         if (replacingRef.current) return;
+        noteDraftEdit(userIdRef.current, draftTargetRef.current);
         noteComposerInput();
         debouncedSaveDraft(current);
       },
@@ -627,6 +651,12 @@ export const MessageInput = memo(function MessageInput({
   }
 
   const handleSend = async (modeOverride?: FollowUpMode) => {
+    // The send button keeps focus in the editor, so unlike Enter its click
+    // can reach us with uncommitted preedit text still in the document.
+    if (editor.view.composing) {
+      showSendError('请先完成输入法选字，再发送');
+      return;
+    }
     // Snapshot what this send carries. The composer stays editable while the
     // request is in flight; only this snapshot leaves it on success.
     const sentText = serializeEditorContent(editor).text;
@@ -655,15 +685,23 @@ export const MessageInput = memo(function MessageInput({
     setSending(true);
     setSendError(null);
     if (target) {
+      // This save supersedes the pending debounce. A later edit schedules its own.
+      clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = undefined;
       inFlightSendRef.current = { key: target, text: sentText };
       persistDraft(target, sentText);
     }
+    const sentDoc = editor.state.doc;
+    const settleDraft =
+      target && userId && trimmed && !recallRef.current
+        ? reserveDraftRestore(userId, target)
+        : undefined;
     const attachmentsPayload =
       sentImages.length > 0
         ? sentImages.map((img) => ({ data: img.data, mimeType: img.mimeType }))
         : undefined;
 
-    let ok = false;
+    let ok: boolean | undefined;
     try {
       ok = await onSend(
         message,
@@ -671,9 +709,29 @@ export const MessageInput = memo(function MessageInput({
         modeOverride ?? (isRunning ? followUpMode : undefined),
       );
     } catch {
-      ok = false;
+      ok = undefined;
+    }
+    settleDraft?.(
+      !currentScope() && ok === false
+        ? { text: trimmed, doc: sentDoc.toJSON() }
+        : undefined,
+    );
+
+    // Replacing the document during the next draft's composition detaches
+    // the IME range: committing 草稿 would then append it to the preedit cao.
+    // Keep the sent prefix out of saved drafts until it is safe to remove.
+    while (
+      ok &&
+      sentText &&
+      attachments.isCurrentTarget(target) &&
+      !editor.isDestroyed &&
+      editor.view.composing &&
+      editor.view.hasFocus()
+    ) {
+      await waitForCompositionEnd(editor);
     }
 
+    if (!currentScope()) return;
     // Switched away mid-flight: this instance's state is gone or belongs to
     // another conversation; only the stored draft of `target` is fixed up.
     const stillHere =

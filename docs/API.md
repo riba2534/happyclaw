@@ -979,6 +979,9 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   会移到前面已经取过的部分，仍要靠会话变化事件补上。`cursor` 是不透明字符串，不是服务端
   发出的返回 400 `{ "error": "Invalid cursor" }`。
 - `view=list` 省略每行的 `prompt` 与 `result_summary`，其余字段不变。
+- 两个会话列表中，`source_kind='work_item'` 的会话按当前页批量补充 `work_item_origin`：
+  `team` 表示团队工作项，`delegated` 表示派出的后台任务，已结束的也保留来源。只有能查看该工作项的
+  工作区主人能看到这个字段，访客只看到会话的 `source_kind`。
 
 - `PATCH /api/groups/:jid/sessions/:sessionId` 接受 `{ "pinned": true | false }`，返回
   `{ "success": true, "pinned_at": … }`；置顶按用户记录，访客不能置顶。
@@ -1615,6 +1618,13 @@ Legacy 渠道 facade 位于 `/api/config/user-im/*`，涵盖飞书、Telegram、
 选择。选择者已停用或不存在时按没有任何权限校验。Agent 的 `automation_*` 工具不能设置或
 修改它。
 
+`noticeFullText` 默认 `false`，发到聊天的完成通知最多带结果的前 300 字。创建运行和结算时都已
+开启才发全文。主动模式下，启用全文的非静默运行成功后，`resultText` 优先保存已确认送达的
+`send_message(final)` 正文。送达后、结算前重启仍能恢复，临时回执不对外返回。完成通知只带结果文本，
+不附带本地图片。通知正文最多 12000 字，微信连同标题和提示限一条（2000 字），超出会提示回会话
+查看，运行记录里的结果不受通知长度限制。安静运行和已直接收到回复的聊天不发完成通知，改绑群聊
+的详情保护不变。创建和 PATCH 可设置此项，PATCH 不带时不变。Agent 的 `automation_*` 工具不能修改它。
+
 旧的 `/api/tasks*` 全部返回 410，提示改用 `/api/automations`。
 
 ## 团队模式与多任务模式
@@ -1648,6 +1658,13 @@ Web 停止不会取消队列里尚未处理的派发回报；Worker 一轮结束
 Worker 最后的文字（含提醒之前那一轮的）。`work_followup` 默认排在 Worker 当前这一轮之后，
 `steer: true` 中断那一轮（Worker 还没开始作答时，等它开始后再中断），返回
 `{ delivery }`：`steered`、`started`、`queued`，或在等用量上限重置时为 `waiting`。
+
+`work_delegate` 默认限制每个派出会话 3 个、每个工作区 5 个活跃任务（分别用
+`DELEGATED_OPEN_PER_SESSION`、`DELEGATED_OPEN_PER_WORKSPACE` 配置），未结束总数分别为
+各自生效上限的两倍（默认 6、10），一条输入累计最多派出 10 个，含已结束的任务。
+`blocked` 等回答时只占未结束总数。通过 `work_followup` 或在 Web 直接回答 Worker 时，
+活跃名额不足则返回 `queued`，回答保留在 Worker 的消息队列，`steer` 也不越过上限。
+名额释放后，按最早一条仍在排队的回答顺序恢复符合两个上限的任务，服务重启后仍有效。
 
 ## Web Push
 
@@ -1955,10 +1972,24 @@ Web 和 Runtime 不再把它们当作第二个可写真相源。
   的内容哈希，同一份前端源码重新构建时不变，不含版本号或提交。已打开的页面在
   WS 连接/重连、回到前台和每 30 分钟比较一次，`id` 不同且服务端 `builtAt` 更新
   时提示刷新
-- `GET /api/status`：带 `deploymentMode`；单人宿主机模式下不做任何 Docker 探测，Docker 相关
-  字段为 `null`
-- `GET /api/status/groups`：只返回队列运行状态，供聊天页恢复运行态；可见范围与
-  `/api/status` 相同，不做 Docker 与版本探测
+- `GET /api/status` 返回系统和会话状态。`deploymentMode` 为 `single_user_host`（单人宿主机）或
+  `multi_user`（多人）。前者跳过 Docker 探测，`dockerRequired` 和 `dockerImageExists` 为 `null`。
+  多人模式下没有容器工作区时 `dockerRequired` 为 `false`。
+  - `groups[]` 中 `queryInFlight` 表示正在执行一轮。`active` 表示有运行进程，包括保温中的进程。
+    页面按运行中、排队中、保温中、空闲的顺序展示。运行中的会话也可以有排队任务。
+  - `pendingTasks` 是该会话排队的任务数。`pendingMessages` 是兼容字段，等于 `pendingTasks > 0`。
+    `queueLength` 是调度器等待集合的大小，按可见范围过滤。页面按 `pendingTasks > 0` 的可见行数
+    展示有排队任务的会话数，包括运行中又有后续任务的会话。
+  - `executionMode` 为 `host` 或 `container`，优先取进程实际模式。`activeContainers`、
+    `activeHostProcesses`（仅管理员）和 `activeTotal` 统计进程，包含保温进程。
+    容器并发按 `executionMode='container'` 且 `queryInFlight=true` 的会话数与 `maxConcurrentContainers` 比较。
+  - `workspaceName`、`workspaceFolder`、`sessionId` 和 `sessionName` 仅在有工作区访问权时提供。
+    只有 `kind='conversation'` 且工作区标识和目录匹配的会话才提供跳转。工作区自身、`spawn`、
+    `task` 和失配记录的会话字段与跳转目录为 `null`。空标题返回 `null`。
+    仅在 `workspaceFolder` 和 `sessionId` 都存在时生成聊天链接。无权访问时 `groupFolder` 也为 `null`，
+    `containerName` 和 `displayName` 中的目录段以 `…` 代替。
+- `GET /api/status/groups` 供聊天页恢复运行态，按相同权限返回 `jid`、`active`、`pendingMessages`、
+  `queryInFlight` 和 `queryId`，不查询名称，不做 Docker 与版本探测。
 - `POST /api/status/groups/:folder/switch-provider`
 - `GET /api/status/channel-outbox/uncertain`
 - `POST /api/status/channel-outbox/:id/resolve`
@@ -2014,7 +2045,8 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
   （`{ chatJid, agentId?, resumeAt, waitCount }`）列出正在等待用量重置的会话
 - `usage_limit_wait`，`{ chatJid, agentId?, resumeAt, waitCount? }`：会话开始等待
   用量重置；`resumeAt: null` 表示等待结束
-- `agent_status`
+- `agent_status`，会话状态更新带 `sourceKind`，对应列表中的 `source_kind`。删除通知或记录缺失时
+  省略；字段缺省不覆盖已有来源，显式 `null` 表示没有来源。
 - `terminal_output`
 - `terminal_started`
 - `terminal_stopped`

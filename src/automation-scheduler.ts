@@ -28,6 +28,7 @@ import {
   type AutomationRunTrigger,
 } from './automation.js';
 import type {
+  AutomationDeliveredReply,
   AutomationRunOutcome,
   AutomationRunSink,
   AutomationRuntimeDeps,
@@ -40,26 +41,36 @@ import {
 } from './automation-precheck.js';
 import {
   claimUsageLimitReminder,
+  clearAutomationDelivery,
   clearAutomationFailure,
   getAutomation,
   getAutomationRun,
+  getAutomationRunNotice,
   getLiveAutomationRun,
   getNextAutomationWakeAt,
   inAutomationTransaction,
   insertAutomationRun,
+  listAcknowledgedAutomationRuns,
   listActiveAutomations,
   listDueAutomations,
   listEndedAutomationIds,
   listLiveAutomationRuns,
+  recordAutomationDelivery,
   recordAutomationFailure,
   saveAutomation,
   saveAutomationRun,
   trimAutomationRuns,
 } from './automation-store.js';
-import { channelConversationJid } from './channel-address.js';
+import {
+  channelConversationJid,
+  parseChannelAddress,
+} from './channel-address.js';
+import { getChannelFromJid } from './channel-prefixes.js';
 import { TIMEZONE } from './config.js';
 import { logger } from './logger.js';
+import { splitMarkdownWithCodeFences } from './markdown-fence-split.js';
 import { formatUsageLimitResumeTime } from './usage-limit-wait.js';
+import { WECHAT_TEXT_CHUNK_LIMIT } from './wechat-outbound.js';
 
 const RECONCILE_INTERVAL_MS = 60_000;
 const OVERDUE_RETRY_MS = 1_000;
@@ -221,14 +232,73 @@ export function isImRoute(jid: string | null | undefined): jid is string {
   return !!jid && !jid.startsWith('web:');
 }
 
-function summarize(text: string | null, max = 300): string | null {
-  const trimmed = text?.trim();
-  if (!trimmed) return null;
-  return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
+function summarize(text: string): string {
+  const max = AUTOMATION_LIMITS.noticeSummaryMax;
+  if (text.length <= max) return text;
+  return text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
+
+/** Fragment order and escaping can differ for the same account and topic. */
+function sameNoticeRoute(delivered: string | null, target: string): boolean {
+  if (!delivered) return false;
+  if (delivered === target) return true;
+  const a = parseChannelAddress(delivered);
+  const b = parseChannelAddress(target);
+  return (
+    !!a &&
+    !!b &&
+    a.provider === b.provider &&
+    a.channelAccountId === b.channelAccountId &&
+    a.externalChatId === b.externalChatId &&
+    a.threadId === b.threadId &&
+    (a.threadId !== null || a.rootMessageId === b.rootMessageId)
+  );
+}
+
+/** WeChat spends one reply credit per chunk. Keep the pointer in the first
+ * message even when the chat has only one credit left. */
+function fullNoticeText(
+  trimmed: string,
+  routeJid: string,
+  prefix: string,
+): string {
+  const budget =
+    getChannelFromJid(routeJid) === 'wechat'
+      ? WECHAT_TEXT_CHUNK_LIMIT - prefix.length
+      : Infinity;
+  const separator = '\n\n';
+  const body = trimmed.includes('\n') ? separator + trimmed : trimmed;
+  if (
+    trimmed.length <= AUTOMATION_LIMITS.noticeFullTextMax &&
+    body.length <= budget
+  ) {
+    return body;
+  }
+
+  const suffix = '\n\n…（全文见会话）';
+  const limit = Math.min(
+    AUTOMATION_LIMITS.noticeFullTextMax,
+    budget - separator.length - suffix.length,
+  );
+  // Only the first piece is sent. Close a code fence at the cut and avoid
+  // splitting a UTF-16 surrogate pair, including just before that fence.
+  const [head] = splitMarkdownWithCodeFences(
+    trimmed.slice(0, limit + 1),
+    limit,
+  );
+  const excerpt = head
+    .slice(0, limit)
+    .trimEnd()
+    .replace(/[\uD800-\uDBFF](?=\n|$)/g, '');
+  return separator + excerpt + suffix;
 }
 
 export interface AutomationEngineOptions {
   now?: () => Date;
+  /** Snapshot taken before any runner can start in this process. */
+  acknowledgedAtStartup?: ReadonlySet<string>;
+  /** Check the exact account used by sendMessage, including transport health. */
+  isChannelAvailableForJid?: (routeJid: string) => boolean;
   /** No-output watchdog for scripts; CONTAINER_TIMEOUT by default. */
   scriptIdleTimeoutMs?: () => number;
 }
@@ -260,7 +330,7 @@ export class AutomationEngine implements AutomationScheduler {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
   private stopped = false;
-  /** Pre-run checks and scripts in flight, by run id. */
+  /** Cancellable checks, scripts and startup connection waits, by run id. */
   private readonly commands = new Map<string, AbortController>();
   private readonly inFlight = new Set<Promise<void>>();
   readonly now: () => Date;
@@ -268,7 +338,7 @@ export class AutomationEngine implements AutomationScheduler {
 
   constructor(
     private readonly deps: AutomationRuntimeDeps,
-    options: AutomationEngineOptions = {},
+    private readonly options: AutomationEngineOptions = {},
   ) {
     this.now = options.now ?? (() => new Date());
     this.scriptIdleTimeoutMs = options.scriptIdleTimeoutMs ?? (() => 1_800_000);
@@ -357,8 +427,15 @@ export class AutomationEngine implements AutomationScheduler {
    * fire (migrated ones) one computed from now.
    */
   private recover(): void {
+    const acknowledged =
+      this.options.acknowledgedAtStartup ??
+      new Set(listAcknowledgedAutomationRuns().map(({ id }) => id));
     const liveRuns = listLiveAutomationRuns();
     for (const run of liveRuns) {
+      if (acknowledged.has(run.id)) {
+        this.finishRun(run.id, 'success');
+        continue;
+      }
       const pending =
         getAutomation(run.automationId)?.execution === 'agent' &&
         !!run.inputMessageId &&
@@ -501,7 +578,7 @@ export class AutomationEngine implements AutomationScheduler {
         nowIso,
         scheduledFor,
       );
-      insertAutomationRun(run);
+      insertAutomationRun(run, automation.noticeFullText);
       automation.lastFiredAt = nowIso;
       // interval counts from the finish and once ends with its run; both
       // get their next fire (if any) when the run settles.
@@ -530,7 +607,7 @@ export class AutomationEngine implements AutomationScheduler {
       const automation = getAutomation(automationId);
       if (!automation || getLiveAutomationRun(automation.id)) return null;
       const run = this.newRun(automation, 'manual', 'queued', nowIso, nowIso);
-      insertAutomationRun(run);
+      insertAutomationRun(run, automation.noticeFullText);
       automation.lastFiredAt = nowIso;
       saveAutomation(automation);
       return { automation, run };
@@ -847,6 +924,7 @@ export class AutomationEngine implements AutomationScheduler {
     status: AutomationRunStatus,
     fields: {
       resultText?: string | null;
+      deliveredReply?: AutomationDeliveredReply;
       error?: string | null;
       /** A success the agent ended without a visible answer: a quiet run. */
       silent?: boolean;
@@ -871,7 +949,20 @@ export class AutomationEngine implements AutomationScheduler {
       )
         run.silenced = false;
       run.finishedAt = nowIso;
-      run.resultText = fields.resultText ?? run.resultText;
+      // Proactive runs can finish with a control-plane tail or no SDK text
+      // after send_message. Only opt-in runs substitute the confirmed final.
+      const notice = getAutomationRunNotice(runId);
+      const fullText = notice.fullText && !!automation?.noticeFullText;
+      const deliveredRoute =
+        notice.routeJid ?? fields.deliveredReply?.routeJid ?? null;
+      const proactiveFinal =
+        notice.proactiveFinal ?? fields.deliveredReply?.proactiveFinal;
+      if (notice.proactiveFinal !== null || notice.routeJid)
+        clearAutomationDelivery(runId);
+      run.resultText =
+        status === 'success' && fullText && !run.silenced && proactiveFinal
+          ? proactiveFinal
+          : (fields.resultText ?? run.resultText);
       run.error = fields.error ?? run.error;
       if (
         status === 'skipped' ||
@@ -893,19 +984,26 @@ export class AutomationEngine implements AutomationScheduler {
       }
       saveAutomation(automation);
       trimAutomationRuns(automation.id, RUNS_KEPT);
-      return { run, automation };
+      return { run, automation, fullText, deliveredRoute };
     });
     if (!settled) return null;
     const { run, automation } = settled;
     if (automation) {
       this.emitChanged(automation);
       this.emitRun(automation, run);
-      void this.notify(automation, run).catch((error) => {
+      const notice = this.notify(
+        automation,
+        run,
+        settled.fullText,
+        settled.deliveredRoute,
+      ).catch((error) => {
         logger.warn(
           { err: error, automationId: automation.id },
           'Sending an automation notice failed',
         );
       });
+      this.inFlight.add(notice);
+      void notice.finally(() => this.inFlight.delete(notice));
     }
     this.poke();
     return run;
@@ -989,15 +1087,46 @@ export class AutomationEngine implements AutomationScheduler {
     }
   }
 
+  /** WeChat's poller starts before its first successful getUpdates. Only a
+   * recovered notice waits for that first poll, within the stop/cancel fence. */
+  private waitForWeChat(runId: string, ready: () => boolean): Promise<boolean> {
+    return this.withCommand(runId, async (signal) => {
+      const deadline = Date.now() + 45_000;
+      while (!signal.aborted && Date.now() < deadline) {
+        await new Promise<void>((resolve) => {
+          const wake = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', wake);
+            resolve();
+          };
+          const timer = setTimeout(
+            wake,
+            Math.min(1_000, deadline - Date.now()),
+          );
+          signal.addEventListener('abort', wake);
+        });
+        if (!signal.aborted && ready()) return true;
+      }
+      if (!signal.aborted)
+        logger.warn(
+          { runId },
+          'WeChat unavailable for recovered automation notice',
+        );
+      return false;
+    });
+  }
+
   private async notify(
     automation: Automation,
     run: AutomationRun,
+    fullText: boolean,
+    deliveredRoute: string | null,
   ): Promise<void> {
     const { imRoute, sessionRoute } = this.noticeRouteOf(automation, run);
     // The stored route of a bound run whose session has no chat may lead to a
     // group that belongs to another session by now: its members learn that
     // the run ended, not what it found or how it failed.
-    const withholdDetails =
+    const withholdDetails = () =>
       automation.sessionMode === 'bound' &&
       sessionRoute === null &&
       imRoute !== null &&
@@ -1019,7 +1148,7 @@ export class AutomationEngine implements AutomationScheduler {
       if (notify && imRoute)
         await send(
           imRoute,
-          withholdDetails
+          withholdDetails()
             ? `自动化「${automation.name}」运行失败，原因见运行记录`
             : `自动化「${automation.name}」运行失败：${error}`,
         );
@@ -1028,28 +1157,71 @@ export class AutomationEngine implements AutomationScheduler {
     if (run.status !== 'success') return;
     const recovered = clearAutomationFailure(automation.id);
     if (!imRoute) return;
+    // A bound agent's direct answer is its own delivery.
+    const needsResult = () =>
+      !run.silenced &&
+      !(
+        automation.sessionMode === 'bound' &&
+        automation.execution === 'agent' &&
+        sessionRoute !== null
+      ) &&
+      !sameNoticeRoute(deliveredRoute, imRoute);
+    if (!recovered && !needsResult()) return;
+    const available = this.options.isChannelAvailableForJid;
+    const startupWeChat =
+      available &&
+      this.options.acknowledgedAtStartup?.has(run.id) &&
+      getChannelFromJid(imRoute) === 'wechat';
+    // Waiting grants no new destination or permission to quote the full text.
+    const refresh = () => {
+      const current = getAutomation(automation.id);
+      const latest = getAutomationRun(run.id);
+      if (
+        this.stopped ||
+        !current ||
+        latest?.status !== 'success' ||
+        current.sessionMode !== automation.sessionMode ||
+        current.targetSessionJid !== automation.targetSessionJid
+      )
+        return false;
+      const route = this.noticeRouteOf(current, latest);
+      if (
+        !sameNoticeRoute(route.imRoute, imRoute) ||
+        route.sessionRoute !== sessionRoute
+      )
+        return false;
+      automation = current;
+      run = latest;
+      fullText &&= current.noticeFullText;
+      return true;
+    };
+    if (startupWeChat && !available(imRoute)) {
+      if (this.stopped) return;
+      const connected = await this.waitForWeChat(run.id, () =>
+        available(imRoute),
+      );
+      if (!connected || !refresh()) return;
+    }
     if (recovered) {
       await send(imRoute, `自动化「${automation.name}」已恢复正常`);
+      if (startupWeChat && !refresh()) return;
     }
-    // Only a bound agent run answers on an IM route, and only when its
-    // session has a chat: that answer is its own delivery. Any other result
-    // is told here; a script's output in particular is only ever posted into
-    // its session.
-    const answeredInChat =
-      automation.sessionMode === 'bound' &&
-      automation.execution === 'agent' &&
-      sessionRoute !== null;
-    if (answeredInChat || run.silenced) return;
-    const summary = summarize(run.resultText);
-    if (summary && !withholdDetails) {
-      await send(imRoute, `自动化「${automation.name}」已完成：${summary}`);
-    } else if (summary || automation.execution === 'agent') {
-      // A script that printed nothing has nothing to tell.
+    if (!needsResult()) return;
+    const text = run.resultText?.trim();
+    if (!text && automation.execution === 'script') return;
+    if (!text || withholdDetails()) {
       await send(imRoute, `自动化「${automation.name}」已完成，结果见会话`);
+      return;
     }
+    const prefix = `自动化「${automation.name}」已完成：`;
+    const result = fullText
+      ? fullNoticeText(text, imRoute, prefix)
+      : summarize(text);
+    await send(imRoute, prefix + result);
   }
 
   readonly runSink: AutomationRunSink = {
+    onRunDelivery: recordAutomationDelivery,
     onRunInputStarted: (runId) => {
       const run = getAutomationRun(runId);
       if (!run || run.status !== 'queued') return;
@@ -1063,6 +1235,7 @@ export class AutomationEngine implements AutomationScheduler {
         case 'success':
           this.finishRun(runId, 'success', {
             resultText: outcome.resultText,
+            deliveredReply: outcome.deliveredReply,
             silent: outcome.silent,
           });
           break;
@@ -1140,7 +1313,7 @@ export class AutomationEngine implements AutomationScheduler {
     });
   }
 
-  /** Test helper: wait for run executions started so far. */
+  /** Wait for run executions and their notices, including shutdown finals. */
   async idle(): Promise<void> {
     while (this.inFlight.size > 0) {
       await Promise.allSettled([...this.inFlight]);

@@ -14,6 +14,7 @@ import type {
   AutomationRunStatus,
   AutomationRunTrigger,
 } from './automation.js';
+import type { AutomationDeliveredReply } from './automation-contract.js';
 import { ensureColumn } from './sqlite-columns.js';
 
 interface SqliteRunResult {
@@ -76,6 +77,7 @@ export function initAutomationStore(db: SqliteDatabase | null): void {
       reasoning_effort TEXT,
       delivery_route_jid TEXT,
       silent_when_idle INTEGER NOT NULL DEFAULT 0,
+      notice_full_text INTEGER NOT NULL DEFAULT 0,
       pre_run_check_command TEXT,
       pre_run_check_timeout_ms INTEGER,
       execution TEXT NOT NULL DEFAULT 'agent',
@@ -107,6 +109,9 @@ export function initAutomationStore(db: SqliteDatabase | null): void {
       fired_at TEXT,
       finished_at TEXT,
       result_text TEXT,
+      notice_full_text INTEGER NOT NULL DEFAULT 0,
+      delivered_route_jid TEXT,
+      proactive_final TEXT,
       error TEXT,
       pre_check_json TEXT,
       silenced INTEGER NOT NULL DEFAULT 0,
@@ -137,6 +142,22 @@ export function initAutomationStore(db: SqliteDatabase | null): void {
   ensureColumn(db, 'automations', 'model_config_id', 'TEXT');
   ensureColumn(db, 'automations', 'model', 'TEXT');
   ensureColumn(db, 'automations', 'reasoning_effort', 'TEXT');
+  // v94 -> v95: completion notices with the whole result. Automations made
+  // before it keep the summary.
+  ensureColumn(
+    db,
+    'automations',
+    'notice_full_text',
+    'INTEGER NOT NULL DEFAULT 0',
+  );
+  ensureColumn(
+    db,
+    'automation_runs',
+    'notice_full_text',
+    'INTEGER NOT NULL DEFAULT 0',
+  );
+  ensureColumn(db, 'automation_runs', 'delivered_route_jid', 'TEXT');
+  ensureColumn(db, 'automation_runs', 'proactive_final', 'TEXT');
 }
 
 export function inAutomationTransaction<T>(fn: () => T): T {
@@ -183,6 +204,7 @@ function toAutomation(row: Record<string, unknown>): Automation {
       : null,
     deliveryRouteJid: str(row.delivery_route_jid),
     silentWhenIdle: Number(row.silent_when_idle) === 1,
+    noticeFullText: Number(row.notice_full_text) === 1,
     preRunCheck: preRunCommand
       ? {
           command: preRunCommand,
@@ -224,6 +246,7 @@ function automationColumns(a: Automation): Record<string, unknown> {
     reasoning_effort: a.model?.effort ?? null,
     delivery_route_jid: a.deliveryRouteJid,
     silent_when_idle: a.silentWhenIdle ? 1 : 0,
+    notice_full_text: a.noticeFullText ? 1 : 0,
     pre_run_check_command: a.preRunCheck?.command ?? null,
     pre_run_check_timeout_ms: a.preRunCheck?.timeoutMs ?? null,
     execution: a.execution,
@@ -240,10 +263,15 @@ function automationColumns(a: Automation): Record<string, unknown> {
 }
 
 /** INSERT and full-row UPDATE statements for a column mapping. */
-function rowStatements(table: string, columns: string[]) {
+function rowStatements(
+  table: string,
+  columns: string[],
+  insertOnly: string[] = [],
+) {
+  const inserted = [...columns, ...insertOnly];
   return {
-    insert: `INSERT INTO ${table} (${columns.join(', ')})
-      VALUES (${columns.map((name) => `@${name}`).join(', ')})`,
+    insert: `INSERT INTO ${table} (${inserted.join(', ')})
+      VALUES (${inserted.map((name) => `@${name}`).join(', ')})`,
     update: `UPDATE ${table} SET ${columns
       .filter((name) => name !== 'id')
       .map((name) => `${name} = @${name}`)
@@ -444,11 +472,69 @@ function runColumns(run: AutomationRun): Record<string, unknown> {
 const RUN_SQL = rowStatements(
   'automation_runs',
   Object.keys(runColumns({ preCheck: null } as unknown as AutomationRun)),
+  ['notice_full_text'],
 );
 
 /** Throws on a second live run of the same automation (unique index). */
-export function insertAutomationRun(run: AutomationRun): void {
-  stmt(RUN_SQL.insert).run(runColumns(run));
+export function insertAutomationRun(
+  run: AutomationRun,
+  noticeFullText = false,
+): void {
+  stmt(RUN_SQL.insert).run({
+    ...runColumns(run),
+    notice_full_text: noticeFullText ? 1 : 0,
+  });
+}
+
+/** Private until success. An empty final records an ACK without retaining text
+ * for a quiet or summary-only run. Ordinary run updates never touch these fields. */
+export function recordAutomationDelivery(
+  runId: string,
+  reply: AutomationDeliveredReply,
+): void {
+  stmt(`UPDATE automation_runs SET
+      delivered_route_jid = COALESCE(@route, delivered_route_jid),
+      proactive_final = CASE
+        WHEN @final IS NULL THEN NULL
+        WHEN notice_full_text = 1 AND silenced = 0 AND
+          (SELECT notice_full_text FROM automations WHERE id = automation_id) = 1
+          THEN @final ELSE '' END
+    WHERE id = @id AND status IN ('queued', 'running') AND proactive_final IS NULL`).run(
+    { id: runId, route: reply.routeJid, final: reply.proactiveFinal ?? null },
+  );
+}
+
+export function getAutomationRunNotice(runId: string) {
+  const row =
+    stmt(`SELECT notice_full_text, delivered_route_jid, proactive_final
+    FROM automation_runs WHERE id = ?`).get(runId) as {
+      notice_full_text: number;
+      delivered_route_jid: string | null;
+      proactive_final: string | null;
+    };
+  return {
+    fullText: row.notice_full_text === 1,
+    routeJid: row.delivered_route_jid,
+    proactiveFinal: row.proactive_final,
+  };
+}
+
+export function listAcknowledgedAutomationRuns() {
+  return stmt(`SELECT id, session_jid AS sessionJid, input_message_id AS inputId,
+      delivered_route_jid AS routeJid FROM automation_runs
+    WHERE status IN ('queued', 'running') AND proactive_final IS NOT NULL`).all() as Array<{
+    id: string;
+    sessionJid: string | null;
+    inputId: string | null;
+    routeJid: string | null;
+  }>;
+}
+
+/** Remove private delivery state in the same transaction as settlement. */
+export function clearAutomationDelivery(runId: string): void {
+  stmt(
+    'UPDATE automation_runs SET delivered_route_jid = NULL, proactive_final = NULL WHERE id = ?',
+  ).run(runId);
 }
 
 export function saveAutomationRun(run: AutomationRun): void {
@@ -844,6 +930,7 @@ export function migrateLegacyScheduledTasks(options: {
       model: null,
       deliveryRouteJid,
       silentWhenIdle: false,
+      noticeFullText: false,
       preRunCheck: null,
       execution,
       scriptCommand: execution === 'script' ? scriptCommand : null,

@@ -1199,9 +1199,12 @@ describe('v88 legacy main session migration', () => {
       fs.mkdirSync(path.join(checkout, 'data', 'sessions', 'main', '.claude'), {
         recursive: true,
       });
+      const before = fileState(databasePath);
       const result = runReport([], checkout, {
         HAPPYCLAW_MIGRATION_BACKUP_DIR: path.join(root, 'nope'),
+        HAPPYCLAW_DATA_DIR: root,
       });
+      expect(fileState(databasePath)).toEqual(before);
       return { result, checkout };
     };
 
@@ -1248,6 +1251,21 @@ describe('v88 legacy main session migration', () => {
         .map((c: { id: string }) => c.id),
     ).toEqual(['I2_bindings_target_sessions']);
   }, 60_000);
+  test('a symlink or hard link to the real database is not a rehearsal copy', () => {
+    buildV87(seedRich);
+    const before = fileState(databasePath);
+    for (const link of ['symlink', 'hardlink']) {
+      const checkout = path.join(root, link);
+      const file = path.join(checkout, 'data', 'db', 'messages.db');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      if (link === 'symlink') fs.symlinkSync(databasePath, file);
+      else fs.linkSync(databasePath, file);
+      const result = runReport([], checkout, { HAPPYCLAW_DATA_DIR: root });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('private rehearsal copy');
+      expect(fileState(databasePath)).toEqual(before);
+    }
+  });
   test('READ_ONLY_OPEN refuses writes', () => {
     const file = path.join(root, 'readonly-probe.db');
     new Database(file).exec('CREATE TABLE IF NOT EXISTS t (x)').close();

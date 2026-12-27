@@ -31,7 +31,7 @@ async function loadWithProxy(): Promise<void> {
   process.env.HTTPS_PROXY = 'http://127.0.0.1:7890';
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(process, 'loadEnvFile').mockImplementation(() => {
-    throw new Error('no .env');
+    throw Object.assign(new Error('no .env'), { code: 'ENOENT' });
   });
   await import('../src/load-env.js');
 }

@@ -3,32 +3,179 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 import Database from 'better-sqlite3';
+import { maintenanceDataDir } from '../src/data-dir.mjs';
+import { validateCatalog } from './builtin-skill-catalog.mjs';
+import { MANAGED_BACKUP_COMPONENTS } from './backup-manifest.mjs';
 
-const MANAGED_BACKUP_COMPONENTS = [
-  'config',
-  'groups',
-  'sessions',
-  'skills',
-  'mcp-servers',
-  'plugins',
-  'memory',
-  'avatars',
-  'extra',
-  'builtin-skills',
-  'attachments',
-  'db',
-];
-// Added after the first format-2 archives: one made before then does not list
-// it, and restoring that archive leaves the live directory alone.
-const COMPONENTS_ADDED_LATER = ['attachments'];
+// Older format-2 archives omit these. Restoring one leaves the corresponding
+// live directories alone.
+const COMPONENTS_ADDED_LATER = ['attachments', 'brand-assets'];
 const TAR_LISTING_BUFFER_LIMIT = 64 * 1024 * 1024;
+
+// Make's historical override is for maintenance, not a service setting.
+// Read it from the environment instead of interpolating paths into shell code.
+function makeDataDir() {
+  const legacy = process.env.RUNTIME_DATA_DIR;
+  if (legacy === undefined) return maintenanceDataDir();
+  if (!legacy.trim() || /[\r\n]/.test(legacy)) {
+    throw new Error('Invalid RUNTIME_DATA_DIR');
+  }
+  return path.resolve(legacy);
+}
+
+// Never move/delete arbitrary directories merely because they are named
+// "config" or "groups". A fresh install may only have its pinned skills.
+function checkTargetPath(dataDir) {
+  const stat = fs.lstatSync(dataDir, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory())
+    throw new Error(`Not a real directory: ${dataDir}`);
+  const real = stat ? fs.realpathSync(dataDir) : path.resolve(dataDir);
+  for (const protectedDir of [process.cwd(), os.homedir()]) {
+    // A service account can have a nonexistent home (e.g. /nonexistent).
+    // Keep the lexical guard in that case; other lookup errors fail closed.
+    let target;
+    try {
+      target = fs.realpathSync(protectedDir);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      target = path.resolve(protectedDir);
+    }
+    if (
+      real === path.parse(real).root ||
+      target === real ||
+      target.startsWith(real + path.sep)
+    ) {
+      throw new Error(`Refusing protected data directory: ${dataDir}`);
+    }
+  }
+}
+
+// Reset leaves an empty worktrees directory in place, and Finder creates
+// .DS_Store. Use the same emptiness test for the prompt and for replacement.
+function targetEntries(dataDir) {
+  checkTargetPath(dataDir);
+  if (!fs.existsSync(dataDir)) return [];
+  return fs
+    .readdirSync(dataDir, { withFileTypes: true })
+    .filter((entry) => {
+      if (entry.name === '.DS_Store' && entry.isFile()) return false;
+      if (entry.name === 'worktrees' && entry.isDirectory()) {
+        return fs.readdirSync(path.join(dataDir, entry.name)).length !== 0;
+      }
+      return true;
+    })
+    .map((entry) => entry.name);
+}
+
+function checkTarget(dataDir, components) {
+  const entries = targetEntries(dataDir);
+  if (!entries.length) return;
+  const real = fs.realpathSync(dataDir);
+  const device = fs.statSync(real).dev;
+  for (const component of components) {
+    if (!entries.includes(component)) continue;
+    const stat = fs.lstatSync(path.join(dataDir, component));
+    if (!stat.isDirectory() || stat.dev !== device) {
+      throw new Error(`Unsafe runtime component: ${component}`);
+    }
+  }
+  if (
+    entries.length === 1 &&
+    entries[0] === 'builtin-skills' &&
+    validateCatalog(path.join(real, 'builtin-skills'))
+  )
+    return;
+  const file = path.join(real, 'db', 'messages.db');
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`Not a HappyClaw data directory: ${dataDir}`);
+  }
+  const db = new Database(file, { readonly: true, fileMustExist: true });
+  try {
+    if (
+      !db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='router_state'",
+        )
+        .get()
+    ) {
+      throw new Error(`Not a HappyClaw database: ${file}`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+// Startup migrates checkout-local store/ and groups/ only for the default
+// instance. Its next boot must not undo a reset by importing an older DB.
+function checkLegacyResetSources(dataDir) {
+  if (
+    path.basename(dataDir) !== 'data' ||
+    !fs.existsSync(path.dirname(dataDir)) ||
+    fs.realpathSync(path.dirname(dataDir)) !== fs.realpathSync(process.cwd())
+  )
+    return;
+  const groups = fs.lstatSync('groups', { throwIfNoEntry: false });
+  const hasGroups =
+    groups && (!groups.isDirectory() || fs.readdirSync('groups').length > 0);
+  const hasStore = ['messages.db', 'messages.db-wal', 'messages.db-shm'].some(
+    (name) => fs.lstatSync(path.join('store', name), { throwIfNoEntry: false }),
+  );
+  if (hasGroups || hasStore) {
+    throw new Error(
+      'Refusing reset: move legacy store/messages.db* and groups/ data out of the installation first; startup would import them again.',
+    );
+  }
+}
+
+async function reset(port) {
+  await assertPortFree(port);
+  const dataDir = makeDataDir();
+  checkTargetPath(dataDir);
+  checkLegacyResetSources(dataDir);
+  if (!fs.existsSync(dataDir)) return;
+  const lock = acquireRestoreLock(path.dirname(dataDir));
+  try {
+    const components = [
+      ...MANAGED_BACKUP_COMPONENTS,
+      'ipc',
+      'env',
+      'logs',
+      'streaming-buffer',
+      'cache',
+      'thumbnails',
+      'agent-profile-runtime',
+    ];
+    checkTarget(dataDir, components);
+    // Never recursively remove a configured path itself, unrelated files,
+    // legacy checkout siblings, or live git worktrees.
+    const worktrees = path.join(dataDir, 'worktrees');
+    if (fs.existsSync(worktrees) && fs.readdirSync(worktrees).length) {
+      throw new Error(
+        `Resolve existing worktrees before resetting: ${worktrees}`,
+      );
+    }
+    for (const component of components) {
+      fs.rmSync(path.join(dataDir, component), {
+        recursive: true,
+        force: true,
+      });
+    }
+    console.log(`Reset HappyClaw data: ${dataDir}`);
+  } finally {
+    releaseRestoreLock(lock);
+  }
+}
 
 function usage() {
   console.error(
     'Usage:\n' +
+      '  node scripts/restore-backup.mjs data-dir\n' +
+      '  node scripts/restore-backup.mjs target-state <data-dir>\n' +
+      '  node scripts/restore-backup.mjs reset <port>\n' +
       '  node scripts/restore-backup.mjs assert-port-free <port>\n' +
       '  node scripts/restore-backup.mjs restore <archive.tar.gz> <data-dir> <port>',
   );
@@ -354,22 +501,10 @@ function replaceComponents(stagedDataDir, dataDir, stageRoot, manifest) {
   }
 }
 
-// A `.happyclaw-restore-*` staging directory (holding the pre-restore
-// rollback copy, i.e. real user secrets/DB) only survives past a restore
-// invocation if that invocation was killed hard enough to skip the
-// `finally` cleanup below (SIGKILL, OOM kill, host crash — not a normal
-// thrown error, which is already caught and cleaned up). Such a leaked
-// directory's `rollback/` subtree may be the ONLY surviving copy of good
-// pre-restore data (e.g. if that prior run was killed between moving the
-// live component out to rollback and moving the new one into place). It
-// must only be swept AFTER the current restore has proven the new backup
-// is valid and successfully applied to `dataDir` — sweeping it up front,
-// before this run's own archive/manifest/integrity validation, would
-// destroy the last recoverable copy if THIS run's archive later turns out
-// to be corrupt and the restore aborts, compounding data loss instead of
-// fixing it. `excludeStageRoot` skips the current run's own staging dir
-// (still in use; its own `finally` cleans it up separately).
-function cleanupOrphanedRestoreStagingDirs(parentDir, excludeStageRoot) {
+// After a crash or a rollback failure this may be the only good copy of the
+// previous DB. Sweep only after a successful restore to the same target.
+function cleanupOrphanedRestoreStagingDirs(dataDir, excludeStageRoot) {
+  const parentDir = path.dirname(dataDir);
   let entries;
   try {
     entries = fs.readdirSync(parentDir, { withFileTypes: true });
@@ -380,7 +515,19 @@ function cleanupOrphanedRestoreStagingDirs(parentDir, excludeStageRoot) {
     if (!entry.isDirectory() || !entry.name.startsWith('.happyclaw-restore-'))
       continue;
     const orphan = path.join(parentDir, entry.name);
-    if (excludeStageRoot && orphan === excludeStageRoot) continue;
+    if (orphan === excludeStageRoot || orphan === dataDir) continue;
+    // Multiple installations may share this parent. Never sweep another
+    // target's rollback, or legacy staging whose owner cannot be proven.
+    const marker = path.join(orphan, 'target');
+    try {
+      if (
+        !fs.lstatSync(marker).isFile() ||
+        fs.readFileSync(marker, 'utf8') !== path.basename(dataDir)
+      )
+        continue;
+    } catch {
+      continue;
+    }
     try {
       fs.rmSync(orphan, { recursive: true, force: true });
       console.warn(
@@ -467,7 +614,9 @@ async function restore(archiveArg, dataDirArg, port) {
   await assertPortFree(port);
 
   const archivePath = path.resolve(archiveArg);
+  if (!dataDirArg.trim()) throw new Error('Missing restore directory');
   const dataDir = path.resolve(dataDirArg);
+  checkTargetPath(dataDir);
   if (!fs.statSync(archivePath, { throwIfNoEntry: false })?.isFile()) {
     throw new Error(`Backup archive does not exist: ${archivePath}`);
   }
@@ -475,6 +624,14 @@ async function restore(archiveArg, dataDirArg, port) {
 
   const parentDir = path.dirname(dataDir);
   fs.mkdirSync(parentDir, { recursive: true });
+  if (
+    fs.existsSync(dataDir) &&
+    fs.statSync(dataDir).dev !== fs.statSync(parentDir).dev
+  ) {
+    throw new Error(
+      `Restore needs a data directory on the same filesystem as its parent: ${dataDir}`,
+    );
+  }
   const lockPath = acquireRestoreLock(parentDir);
   let stageRoot;
   try {
@@ -482,6 +639,7 @@ async function restore(archiveArg, dataDirArg, port) {
     // permissions). Keep it inside the lock's try/finally so such an early
     // failure does not strand a stale lock that blocks every later restore.
     stageRoot = fs.mkdtempSync(path.join(parentDir, '.happyclaw-restore-'));
+    fs.writeFileSync(path.join(stageRoot, 'target'), path.basename(dataDir));
     runTar(
       [
         '-xzf',
@@ -513,12 +671,23 @@ async function restore(archiveArg, dataDirArg, port) {
     fs.rmSync(`${stagedDbPath}-wal`, { force: true });
     fs.rmSync(`${stagedDbPath}-shm`, { force: true });
     restoreRecordedSymlinks(stagedDataDir);
-    replaceComponents(stagedDataDir, dataDir, stageRoot, manifest);
-    // Only sweep leftover staging dirs from previous crashed attempts once
-    // THIS restore's archive has been fully validated and successfully
-    // applied — see the function's doc comment for why sweeping earlier is
-    // unsafe.
-    cleanupOrphanedRestoreStagingDirs(parentDir, stageRoot);
+    // Only open the destination database after the archive is proven good:
+    // even readonly SQLite can create WAL and SHM sidecars.
+    checkTarget(dataDir, MANAGED_BACKUP_COMPONENTS);
+    try {
+      replaceComponents(stagedDataDir, dataDir, stageRoot, manifest);
+    } catch (error) {
+      // A failure of the rollback itself must not destroy its only copy.
+      const rollback = path.join(stageRoot, 'rollback');
+      if (fs.existsSync(rollback) && fs.readdirSync(rollback).length) {
+        console.error(
+          `Rollback incomplete; recover the previous data from ${rollback}`,
+        );
+        stageRoot = undefined;
+      }
+      throw error;
+    }
+    cleanupOrphanedRestoreStagingDirs(dataDir, stageRoot);
   } finally {
     if (stageRoot) {
       fs.rmSync(stageRoot, { recursive: true, force: true });
@@ -528,7 +697,13 @@ async function restore(archiveArg, dataDirArg, port) {
 }
 
 const [, , command, ...args] = process.argv;
-if (command === 'assert-port-free' && args.length === 1) {
+if (command === 'data-dir' && !args.length) {
+  process.stdout.write(makeDataDir());
+} else if (command === 'target-state' && args.length === 1) {
+  process.stdout.write(targetEntries(args[0]).length ? 'populated' : 'empty');
+} else if (command === 'reset' && args.length === 1) {
+  await reset(parsePort(args[0]));
+} else if (command === 'assert-port-free' && args.length === 1) {
   await assertPortFree(parsePort(args[0]));
 } else if (command === 'restore' && args.length === 3) {
   await restore(args[0], args[1], parsePort(args[2]));

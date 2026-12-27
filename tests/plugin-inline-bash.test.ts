@@ -102,7 +102,11 @@ function makeSpawnStub() {
 // --- Tests -----------------------------------------------------------------
 
 describe('executeInlineBashHost', () => {
-  test('builds argv with bash -c <cmd> -- ...posArgs and injects env', async () => {
+  test('builds argv with bash -c <cmd> -- ...posArgs and injects env', async ({
+    onTestFinished,
+  }) => {
+    vi.stubEnv('RUNTIME_DATA_DIR', process.env.HAPPYCLAW_DATA_DIR);
+    onTestFinished(() => vi.unstubAllEnvs());
     const stub = makeSpawnStub();
     const promise = executeInlineBashHost(
       'echo "$ARGUMENTS"',
@@ -129,6 +133,9 @@ describe('executeInlineBashHost', () => {
       'main',
     ]);
     expect(stub.calls[0].options.cwd).toBe('/cwd/path');
+    expect(process.env.HAPPYCLAW_DATA_DIR).toBeTruthy();
+    expect(stub.calls[0].options.env.HAPPYCLAW_DATA_DIR).toBeUndefined();
+    expect(stub.calls[0].options.env.RUNTIME_DATA_DIR).toBeUndefined();
     expect(stub.calls[0].options.env.CLAUDE_PLUGIN_ROOT).toBe('/plugin/root');
     expect(stub.calls[0].options.env.ARGUMENTS).toBe('--base main');
 

@@ -30,6 +30,7 @@ function item(
 ) {
   return {
     id: `wi-${seq}`,
+    origin: 'team',
     seq,
     workspaceJid: WS,
     workspaceFolder: 'alpha',
@@ -73,6 +74,13 @@ const items = [
     }),
   }),
   item(14, '整理周报', 'working'),
+  item(15, '核对接口字段', 'working', {
+    origin: 'delegated',
+    channelJid: `${WS}#agent:main`,
+    channelName: null,
+    originAgentId: 'main',
+    originSessionName: '接口设计',
+  }),
   item(9, '升级依赖', 'ended'),
 ];
 
@@ -273,18 +281,40 @@ test('工作项: needs me first, then running, ended and the recorded decisions'
   });
 });
 
-test('the session tree names the router and the worker sessions', async ({
+test('the session list folds workers, keeps the router visible and links each origin', async ({
   page,
   isMobile,
 }) => {
-  test.skip(isMobile, 'the desktop sidebar tree');
-  await open(page, '/work');
-  const sidebar = page.getByRole('navigation', { name: '主导航' });
-  await sidebar.getByRole('button', { name: /^展开 .* 的会话$/ }).click();
-  await expect(sidebar.getByText('团队路由', { exact: true })).toBeVisible();
-  await sidebar.getByRole('button', { name: '打开工作项 #12' }).click();
-  await expect(page.getByTestId('route')).toHaveText('/work/wi-12');
-  await page.screenshot({ path: '/tmp/web/session-tree-tags.png' });
+  await open(page, isMobile ? '/chat' : '/work');
+  const list = isMobile
+    ? page.locator('[data-phone-workspace="alpha"]')
+    : page.getByRole('navigation', { name: '主导航' });
+  if (!isMobile)
+    await list.getByRole('button', { name: /^展开 .* 的会话$/ }).click();
+  const toggle = list.getByRole('button', { name: /^工作项\s*2$/ });
+  const team = list.getByRole('button', { name: '打开工作项 #12' });
+  const delegated = list.getByRole('button', { name: '打开后台任务 #15' });
+  await expect(list.getByText('团队路由', { exact: true })).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(list.getByText('修复登录页报错', { exact: true })).toBeHidden();
+  if (isMobile) {
+    await expectFingerSized(toggle);
+    await toggle.tap();
+  } else {
+    await toggle.press('Enter');
+  }
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(team).toHaveText('#12 工作项');
+  await expect(delegated).toHaveText('#15 后台任务');
+  await expectNoSidewaysOverflow(page);
+  if (isMobile) {
+    await delegated.tap();
+    await expect(page.getByTestId('route')).toHaveText('/work/wi-15');
+  } else {
+    await team.click();
+    await expect(page.getByTestId('route')).toHaveText('/work/wi-12');
+    await page.screenshot({ path: '/tmp/web/session-tree-tags.png' });
+  }
 });
 
 test('a read-only item explains its grounds and is approved after a confirm', async ({

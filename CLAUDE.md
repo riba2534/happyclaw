@@ -83,8 +83,12 @@ Agent Profile（身份、四段 Prompt、能力策略）
   先处理它。Worker 还没开始作答时（冷启动，或刚取走一条跟进），等模型对这一轮产出内容后再中断，否则
   这一轮的输入会被消费掉而没进 SDK 会话；Worker 在等用量上限时跟进排到重置之后。
   派发、停止和跟进都只接受工作区主人亲自发起的轮次（与 `install_skill` 同一闸门；派发请求不带
-  `inputTurnId` 时按非主人拒绝），并受计费闸门约束；每个会话最多 3 个、每个工作区最多 5 个未结束，
-  主人的一条输入（`originInputId`）累计最多派出 10 个。处理回报的那一轮不算主人亲自发起，只有
+  `inputTurnId` 时按非主人拒绝），并受计费闸门约束；默认每个会话最多 3 个、每个工作区最多 5 个活跃进行中
+  （`blocked` 等待回答不占活跃名额，可用 `DELEGATED_OPEN_PER_SESSION` / `DELEGATED_OPEN_PER_WORKSPACE`
+  覆盖）；未结束总数（含 `blocked`）分别为两级活跃上限的两倍，默认每会话 6 个、每工作区 10 个。
+  `work_followup` 或直接回答 Worker 都要重新取得两级活跃名额，满额时回答留在 Worker 的消息队列。
+  释放名额或重启后按最早的排队回答优先恢复符合条件的 Worker。主人的一条输入（`originInputId`）
+  累计最多派出 10 个（含已结束的任务）。处理回报的那一轮不算主人亲自发起，只有
   `work_delegate` 例外：各任务的最后一条回报都是正常完成（`ready`）、来源是 Web 或主人私聊、没有别人的
   输入、主人也没有停止那一轮或撤回原消息（`/steer` 与「发送」不算停止；记在原输入的
   `messages.finalization_reason` 上，重启后仍有效）时，可以接着派下一阶段，沿用原请求的来源，最多连续
@@ -323,7 +327,15 @@ Web UI 约定：
   恢复）发出：运行自己的会话有聊天时发到那里，否则发到创建时的来源路由，前提是它仍通向
   本工作区的会话。这包括每次新建和持续会话的运行、绑定会话没有聊天的运行，以及脚本的
   输出；没有输出的脚本不发完成通知。绑定运行发到来源路由时，那个聊天可能已改绑给别的会话：
-  只在私聊里带结果摘要和错误原文，群里只说已完成或失败。
+  只在私聊里带结果和错误原文，群里只说已完成或失败。
+- 完成通知默认带结果的前 300 字。创建运行和结算时都打开 `noticeFullText` 才发全文。开关只能在
+  Web 设置，`automation_*` 工具不能改。通知只带文本，不附带本地图片，最多 12000 字
+  （`AUTOMATION_LIMITS`），微信连同标题和提示限一条，超出注明全文见会话。
+- 主动模式确认送达 `send_message(final)` 时在 `automation_runs` 记下回执和实际路由。安静运行和
+  未启用全文时不暂存正文。成功结算时优先取回执正文作为 `resultText`，所有终态都清除临时回执。
+  正常关停时，已确认正式回复且没有失败或中断的运行按成功结算。异常重启时先修复已确认回复的
+  渠道轮次和游标，等渠道就绪后再结算。完成通知按渠道账号、聊天和话题去重，实际投递到的路由
+  仅用于去重，不用它选通知目标。
 - 后台子代理未结清时 Runner 扣住本轮结果，游标不前进，重启后整轮重跑。子代理（Task）
   的启动、终态和最终答复按发起它的输入写入 `subagent_checkpoints`；重跑同一输入时
   这些断点作为上下文回注给主 Agent：已完成的直接汇总，未完成的标明中断，部署、迁移、
@@ -761,7 +773,12 @@ cancelled 结束且游标前进。批次含其他输入时不中断。回复锚�
 
 ## 7. 数据与目录
 
-运行时数据默认位于 `data/`，不进入 Git。新建的 Host 工作区（未指定自定义目录）在工作区
+运行时数据默认位于 `data/`，不进入 Git。文中的 `data/` 均指实际的 `DATA_DIR`，可用进程环境或
+安装根 `.env` 的 `HAPPYCLAW_DATA_DIR` 指定专用绝对路径。安装根 `PROJECT_ROOT` 独立于数据目录；
+两者不可从彼此的父目录推断。服务与维护脚本共用 `src/data-dir.mjs`，只读报告不得导入会写入
+会话密钥的 `config.ts`。迁移演练固定使用当前工作目录内的 `data/` 副本，不接受外部目录覆盖。
+
+新建的 Host 工作区（未指定自定义目录）在工作区
 根目录下：`<workspaceRoot>/<folder>`，默认 `~/happyclaw`（`src/workspace-root.ts`：系统
 设置 > `HAPPYCLAW_WORKSPACE_ROOT` > 默认；位于安装目录内、上层有 `CLAUDE.md`、位于别的 git
 仓库内或不可写时回退到 `~/happyclaw-workspaces`，它也不能用时新工作区留在
@@ -937,12 +954,15 @@ Web 持久设置 > 环境变量 > 代码默认值
 | `MAX_CONCURRENT_CONTAINERS`          | `20`                              | Docker 并发                                                           |
 | `CONTAINER_MEMORY_LIMIT`             | 不限制                            | 单个容器内存上限，须带单位，同设 swap                                 |
 | `MAX_FILE_SIZE_MB`                   | `50`                              | Web/IM 入站文件上限                                                   |
+| `DELEGATED_OPEN_PER_SESSION`         | `3`                               | 多任务模式单会话同时进行的活跃后台任务上限（1–20，`blocked` 不计入）  |
+| `DELEGATED_OPEN_PER_WORKSPACE`       | `5`                               | 工作区活跃上限（1–50，缺省取 5 和会话上限的较大值，可显式调低）       |
 | `DELEGATED_MAX_CHAIN_DEPTH`          | `4`                               | 多任务模式处理回报的轮次连续续派的上限；0 关闭，最大 20               |
 | `CORS_ALLOWED_ORIGINS`               | 仅 localhost                      | WebSocket Origin 白名单                                               |
 | `TRUST_PROXY`                        | `false`                           | 是否信任反向代理来源头                                                |
 | `TZ`                                 | 系统时区                          | 调度时区；无效值回退并告警                                            |
 | `HAPPYCLAW_DEPLOYMENT_MODE`          | `multi_user`                      | 部署方式；Web 设置保存过的值优先（逐键）                              |
 | `HAPPYCLAW_WORKSPACE_ROOT`           | `~/happyclaw`                     | 新建 Host 工作区的根目录；Web 设置保存过的值优先（逐键）              |
+| `HAPPYCLAW_DATA_DIR`                 | `data`                            | 运行数据专用绝对路径；服务忽略相对值并告警，维护命令拒绝执行          |
 | `MOUNT_ALLOWLIST_PATH`               | `config/mount-allowlist.json`     | 挂载白名单文件，须为绝对路径；相对路径告警并忽略                      |
 | `OFFICE_PREVIEW_STIRLING_URL`        | 未设置                            | Office 预览转换服务（Stirling-PDF 兼容），设置后优先使用              |
 | `OFFICE_PREVIEW_SOFFICE_BIN`         | 未设置                            | 本机 soffice 绝对路径；只有显式设置才启用，在宿主机以服务身份解析文档 |

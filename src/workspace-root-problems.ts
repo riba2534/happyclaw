@@ -10,6 +10,7 @@ export type WorkspaceRootProblem =
   | 'contains_home'
   | 'inside_install_dir'
   | 'contains_install_dir'
+  | 'overlaps_data_dir'
   | 'not_directory'
   | 'not_empty'
   | 'overlaps_workspace_paths'
@@ -28,6 +29,7 @@ export const WORKSPACE_ROOT_PROBLEM_MESSAGES: Record<
   inside_install_dir:
     '工作区根目录不能放在 HappyClaw 安装目录里，否则 Agent 会读到项目自己的 CLAUDE.md。',
   contains_install_dir: '工作区根目录不能是 HappyClaw 安装目录的上层目录。',
+  overlaps_data_dir: '工作区根目录不能和 HappyClaw 运行数据目录重叠。',
   not_directory: '这个路径已存在，但不是目录（或是指向不存在位置的链接）。',
   not_empty:
     '这个目录已有不是 HappyClaw 创建的内容；请选择一个空目录或新目录。',

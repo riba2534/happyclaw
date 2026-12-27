@@ -16,7 +16,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { DATA_DIR, GROUPS_DIR } from './config.js';
+import { DATA_DIR, GROUPS_DIR, PROJECT_ROOT } from './config.js';
 import { logger } from './logger.js';
 import { isValidWorkspaceFolderName } from './workspace-folder.js';
 import type { WorkspaceRootOccupancy } from './workspace-root.js';
@@ -378,8 +378,12 @@ export function checkRecordedWorkdirRemoval(
   }
   if (realParent !== realRoot) return 'root_mismatch';
 
-  const installDir = canonicalizePath(path.dirname(DATA_DIR));
-  if (pathsOverlap(installDir, realWorkdir)) return 'install_dir';
+  // A relocated data directory and its siblings no longer share an install
+  // root. Protect both trees independently, including pre-existing records.
+  if (pathsOverlap(canonicalizePath(PROJECT_ROOT), realWorkdir)) {
+    return 'install_dir';
+  }
+  if (pathsOverlap(canonicalizePath(DATA_DIR), realWorkdir)) return 'data_dir';
 
   // Another workspace's directory inside this one (or around it) would go
   // with it.

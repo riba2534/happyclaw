@@ -72,6 +72,9 @@ import {
   type SessionModelChooser,
 } from './session-model-service.js';
 
+/** Startup reads only delivery identities, never the pending reply text. */
+export { listAcknowledgedAutomationRuns } from './automation-store.js';
+
 export interface AutomationCore {
   service: AutomationService;
   scheduler: AutomationScheduler;
@@ -298,6 +301,7 @@ export function createAutomationCore(
         ? new Date(Date.parse(draft.endAt)).toISOString()
         : null,
       silentWhenIdle: draft.silentWhenIdle ?? false,
+      noticeFullText: draft.noticeFullText ?? false,
       preRunCheck: draft.preRunCheck
         ? {
             command: draft.preRunCheck.command.trim(),
@@ -488,6 +492,9 @@ export function createAutomationCore(
       silentWhenIdle: has('silentWhenIdle')
         ? patch.silentWhenIdle
         : current.silentWhenIdle,
+      noticeFullText: has('noticeFullText')
+        ? patch.noticeFullText
+        : current.noticeFullText,
       preRunCheck: has('preRunCheck') ? patch.preRunCheck : current.preRunCheck,
       execution: current.execution,
       scriptCommand: has('scriptCommand')
@@ -734,7 +741,11 @@ export function createAutomationCore(
       const run = getAutomationRun(runId);
       if (!run || run.automationId !== automationId)
         throw new AutomationError(404, '运行记录不存在');
-      if (AUTOMATION_TERMINAL_RUN_STATUSES.includes(run.status)) return;
+      if (AUTOMATION_TERMINAL_RUN_STATUSES.includes(run.status)) {
+        // A recovered success can still be waiting for WeChat to connect.
+        engine.abortCommand(run.id);
+        return;
+      }
       await cancelLiveRun(run, MANUAL_CANCEL_ERROR);
     },
 
@@ -920,9 +931,14 @@ export function createAutomationCore(
         return { automation };
       }
       case 'automation_update': {
-        // The agent tools carry no model: it is chosen in the Web only, so a
-        // stray field in a request leaves it as it is.
-        const { model: _model, ...patch } = request.patch as AutomationPatch;
+        // The agent tools carry neither a model nor the notice length: both
+        // are chosen in the Web only, so a stray field in a request leaves
+        // them as they are.
+        const {
+          model: _model,
+          noticeFullText: _noticeFullText,
+          ...patch
+        } = request.patch as AutomationPatch;
         return {
           automation: update(
             actor,

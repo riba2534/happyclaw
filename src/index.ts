@@ -332,6 +332,7 @@ import {
 import {
   cancelChannelTurnRunById,
   cancelRetryWaitChannelTurnsForInputs,
+  completeRecoveredChannelTurnRun,
   EXPLICIT_STOP_REASON,
   finalizeStreamingCardRecord,
   getStreamingCardRecord,
@@ -535,7 +536,10 @@ import {
   type MessageRetrySnapshot,
   type IpcPrePublishAdmission,
 } from './group-queue.js';
-import { createAutomationCore } from './automation-service.js';
+import {
+  createAutomationCore,
+  listAcknowledgedAutomationRuns,
+} from './automation-service.js';
 import { setAutomationService } from './routes/automations.js';
 import {
   AutomationError,
@@ -558,6 +562,7 @@ import {
   automationCardTitle,
   isAutomationRunLive,
   isEndedAutomationInput,
+  rememberRecoveredAutomationRun,
   setAutomationRuntimeService,
   settleAutomationRun,
   withAutomationRunContext,
@@ -670,6 +675,9 @@ import {
   type TeamInboundDecision,
 } from './team-gate.js';
 import {
+  admitDelegatedWorkerInput,
+  isBlockedDelegatedWorker,
+  restoreCancelledWorkerAnswer,
   countOpenWorkItems,
   followupCopyIdsOf,
   endDelegatingRequests,
@@ -2186,7 +2194,10 @@ function withdrawQueuedInputsOfEndedRuns(chatJid: string): void {
 }
 
 async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
-  const reservedRunId = queue.reserveNextQuery(chatJid);
+  const reservedRunId = queue.reserveNextQuery(
+    chatJid,
+    isBlockedDelegatedWorker,
+  );
   if (!reservedRunId) return;
   withdrawQueuedInputsOutsideAudience(chatJid);
   withdrawQueuedInputsOfEndedRuns(chatJid);
@@ -2442,9 +2453,12 @@ function settleCancelledFollowUp(
     [item.id],
     'Queued input cancelled',
   );
-  // Nothing left to resume: the lane no longer waits for a usage reset.
+  // A resumed turn still owns its slot and wait count until settlement.
   if (listQueuedFollowUps(chatJid).length === 0) {
-    endUsageLimitWait(chatJid, 'cancelled');
+    if (getUsageLimitWait(chatJid)?.state === 'waiting') {
+      endUsageLimitWait(chatJid, 'cancelled');
+    }
+    restoreCancelledWorkerAnswer(chatJid);
   }
   broadcastFollowUpUpdate(chatJid, {
     id: item.id,
@@ -2590,6 +2604,14 @@ function releaseQueuedFollowUpsToColdReader(
   chatJid: string,
   options: { enqueue?: boolean } = {},
 ): boolean {
+  // A usage-limit reset replays the parked turn itself, not a new answer.
+  // Take a slot now or keep the existing queue for the next release.
+  if (
+    isBlockedDelegatedWorker(chatJid) &&
+    (getUsageLimitWait(chatJid)?.state !== 'resumed' ||
+      !admitDelegatedWorkerInput(chatJid, []))
+  )
+    return false;
   withdrawQueuedInputsOutsideAudience(chatJid);
   withdrawQueuedInputsOfEndedRuns(chatJid);
   const recoveryRunId = `recovery:${crypto.randomUUID()}`;
@@ -2611,6 +2633,60 @@ function releaseQueuedFollowUpsToColdReader(
     enqueueReleasedFollowUp(items[items.length - 1]);
   }
   return released;
+}
+
+/** A warm or cold reader can find an answer stored before the host went down
+ * but not yet admitted. Leave its cursor alone while it waits for a slot. */
+function admitWorkerBatch(
+  jid: string,
+  role: TeamRole | null,
+  messages: readonly { id: string }[],
+): boolean {
+  if (
+    !messages.length ||
+    role?.role !== 'worker' ||
+    role.origin !== 'delegated'
+  )
+    return true;
+  if (
+    admitDelegatedWorkerInput(
+      jid,
+      messages.map((m) => m.id),
+    )
+  )
+    return true;
+  broadcastFollowUpUpdate(jid);
+  return false;
+}
+
+/** A worker regained capacity. An active turn hands off at query idle;
+ * an idle runner reserves synchronously, otherwise start a cold reader. */
+function resumeDelegatedWorkerQueue(laneJid: string): void {
+  if (
+    shuttingDown ||
+    queue.getActiveQueryId(laneJid) ||
+    queue.hasArmedRetry(laneJid) ||
+    getUsageLimitWait(laneJid)?.state === 'waiting'
+  )
+    return;
+  void dispatchNextQueuedFollowUp(laneJid);
+  if (!queue.getActiveQueryId(laneJid)) {
+    releaseQueuedFollowUpsToColdReader(laneJid, {
+      enqueue: !queue.hasPendingInputTask(laneJid),
+    });
+  }
+}
+
+/** Fence off answers released to a cold reader that has not taken them yet.
+ * Runs in the delegated item's stop transaction, before any lane callback. */
+function cancelReleasedWorkerAnswers(laneJid: string): void {
+  for (const input of getMessagesSince(
+    laneJid,
+    lastAgentTimestamp[laneJid] || EMPTY_CURSOR,
+  )) {
+    if (input.delivery_status !== 'released') continue;
+    cancelPendingInboundMessage(laneJid, input.id);
+  }
 }
 
 /** `waitingLanes` resume on their own usage-limit timers instead. */
@@ -8426,6 +8502,13 @@ function startIpcWatcher(): void {
               const openHeldRoute = heldImRoute?.open
                 ? heldImRoute.routeJid
                 : null;
+              const ipcImRoute =
+                openHeldRoute ??
+                resolveImRoute({
+                  inputTurnId: data.inputTurnId,
+                  ipcAgentId,
+                  sourceGroup,
+                });
               const hostOutputRoute = routeHostIpcOutput(
                 {
                   sourceGroup,
@@ -8445,16 +8528,16 @@ function startIpcWatcher(): void {
                           data.inputTurnId,
                         )
                       : undefined,
-                  imRouteAvailable:
-                    !!openHeldRoute ||
-                    !!resolveImRoute({
-                      inputTurnId: data.inputTurnId,
-                      ipcAgentId,
-                      sourceGroup,
-                    }),
+                  imRouteAvailable: !!ipcImRoute,
                 },
                 activeTurnOutputs,
               );
+              // The Web transcript and completion notices use the same text,
+              // including when replay deduplication skips the physical send.
+              const webText =
+                hostOutputRoute.path === 'separate_provider'
+                  ? extractFeishuCardText(data.text) || data.text
+                  : data.text;
               const stagingAttempted =
                 hostOutputRoute.path === 'primary_projection';
               if (hostOutputRoute.path === 'primary_projection') {
@@ -8529,22 +8612,12 @@ function startIpcWatcher(): void {
                   agentChatJid: getAgent(ipcAgentId)?.chat_jid,
                   resolveWorkspaceJid: resolveIpcOutputWorkspaceJid,
                 });
-                // Feishu card JSON: store extracted markdown for web, send raw JSON to IM
-                const cardText = extractFeishuCardText(data.text);
-                const webText = cardText || data.text;
 
                 // Every native send, including conversation agents, resolves
                 // its input source and uses the Turn Outbox.
                 // DB/Web stores markdown extracted from a Feishu card; the
                 // connector receives the original JSON/text payload.
                 {
-                  const ipcImRoute =
-                    openHeldRoute ??
-                    resolveImRoute({
-                      inputTurnId: data.inputTurnId,
-                      ipcAgentId,
-                      sourceGroup,
-                    });
                   if (ipcImRoute) {
                     if (
                       typeof data.inputTurnId !== 'string' ||
@@ -8915,7 +8988,8 @@ function startIpcWatcher(): void {
                   scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
                   inputTurnId: data.inputTurnId,
                   role: hostOutputRoute.deliveryRole ?? undefined,
-                  text: data.text,
+                  text: webText,
+                  routeJid: ipcImRoute,
                 });
               }
               if (
@@ -11595,6 +11669,7 @@ async function processAgentConversation(
     return;
   }
   const teamRole = teamLaneOf(agent);
+  if (!admitWorkerBatch(virtualChatJid, teamRole, missedMessages)) return;
   const interactionBatch = selectRuntimeInteractionBatch(
     missedMessages,
     effectiveGroup,
@@ -12681,6 +12756,12 @@ async function processAgentConversation(
     const existing = agentTurnOutputCoordinators.get(inputTurnId);
     if (existing) return existing;
     const heldRouteJid = automationTurns.heldRouteOf(inputTurnId);
+    const replyImJid = resolveOutputChannelReplySource({
+      inputTurnId,
+      initialInputTurnId: lastProcessed.id,
+      initialSourceJid: initialAgentReplySourceImJid,
+      admittedInput: admittedWarmAgentInputs.get(inputTurnId),
+    });
     const coordinator = activeTurnOutputs.bind(agentAdmissionKey, inputTurnId, {
       ...(heldRouteJid
         ? {
@@ -12691,14 +12772,7 @@ async function processAgentConversation(
           }
         : {}),
       // Where this input came from: a Web admission owns a null source.
-      source: resolveOutputChannelReplySource({
-        inputTurnId,
-        initialInputTurnId: lastProcessed.id,
-        initialSourceJid: initialAgentReplySourceImJid,
-        admittedInput: admittedWarmAgentInputs.get(inputTurnId),
-      })
-        ? 'im'
-        : 'web',
+      source: replyImJid ? 'im' : 'web',
       onProgress: (text) => {
         const projection = agentStreamingSessionsByInput.get(inputTurnId);
         if (projection?.session.isActive()) {
@@ -12729,10 +12803,25 @@ async function processAgentConversation(
         }
         return true;
       },
-      onUtteranceDelivered: () => {
+      onUtteranceDelivered: (delivery) => {
         if (interactionMode !== 'proactive') return;
         agentPhysicalDeliveryAckByInput.set(inputTurnId, true);
         agentReplySentByInput.set(inputTurnId, true);
+        if (!automationTurns.runOf(inputTurnId)) return;
+        // A failed native attempt preserved in Web never reaches this hook.
+        // Only an explicit final supplies text, never an artifact or progress.
+        const routeJid =
+          delivery.routeJid === undefined
+            ? (replyImJid ?? heldRouteJid)
+            : delivery.routeJid;
+        if (delivery.role === 'final' && delivery.text) {
+          automationTurns.recordDelivery(inputTurnId, {
+            routeJid,
+            proactiveFinal: stripAgentInternalTags(delivery.text),
+          });
+        } else if (routeJid) {
+          automationTurns.recordDelivery(inputTurnId, { routeJid });
+        }
       },
       onNonTerminalDelivered: () => {
         if (interactionMode !== 'proactive') return;
@@ -13080,6 +13169,7 @@ async function processAgentConversation(
   let parkedForUsageLimitWait = false;
   let agentDeliveryNeedsManualReconciliation = false;
   let agentDeterministicTerminalError: string | null = null;
+  let cleanShutdownExit = false;
   let hadError = false;
   let lastError = '';
   let lastAgentReplyText: string | undefined;
@@ -14087,9 +14177,9 @@ async function processAgentConversation(
         output.inputTurnCompleted === true &&
         automationTurns.runOf(proactiveInputId)
       ) {
-        // The run's result is the agent's own final text, archived on the
-        // run (the native messages it sent are the delivery). A final of
-        // nothing but <internal> blocks is no result: the run ends quietly.
+        // Keep the SDK result for the run record and default summary. A
+        // full-text notice can use the acknowledged send_message final even
+        // when this SDK tail is empty or contains only <internal> blocks.
         const runFinalText = (
           output.proactiveFinalCandidate ??
           output.result ??
@@ -14783,8 +14873,13 @@ async function processAgentConversation(
           !outputAgentReplySourceJid && !holdReason && isFirstReply
             ? automationTurns.takeEscalatedRoute(outputAgentScope.inputId)
             : null;
-        if (escalatedImRoute) {
-          await sendImWithRetry(escalatedImRoute, text, localImagePaths);
+        if (
+          escalatedImRoute &&
+          (await sendImWithRetry(escalatedImRoute, text, localImagePaths))
+        ) {
+          automationTurns.recordDelivery(outputAgentScope.inputId, {
+            routeJid: escalatedImRoute,
+          });
         }
 
         if (
@@ -14884,6 +14979,11 @@ async function processAgentConversation(
               agentNonTerminalDeliveryAckByInput.set(inputId, true);
             } else {
               agentPhysicalDeliveryAckByInput.set(inputId, true);
+              if (outputAgentReplySourceJid) {
+                automationTurns.recordDelivery(inputId, {
+                  routeJid: outputAgentReplySourceJid,
+                });
+              }
             }
             // 挂起中的进度消息（后台任务未完成）不占用首条回复名额；
             // 否则无流式卡片的渠道（Telegram/QQ 等）会丢掉后续最终汇总。
@@ -15263,6 +15363,12 @@ async function processAgentConversation(
     }
 
     const stopDisposition = queue.getRecentStopDisposition(virtualChatJid);
+    cleanShutdownExit =
+      shuttingDown &&
+      stopDisposition === 'none' &&
+      output.status !== 'error' &&
+      !output.providerFailure &&
+      !runnerClosedBySteer;
     if (stopDisposition === 'discard') {
       automationTurns.settle(activeAgentInputTurnId, {
         status: 'cancelled',
@@ -15367,6 +15473,44 @@ async function processAgentConversation(
     if (idleTimer) clearTimeout(idleTimer);
     // A recall stop this run never observed must not outlive it.
     recallStoppedSessions.delete(virtualChatJid);
+
+    // Shutdown may close the runner between the final send_message ACK and
+    // the SDK tail. A real error, a stop or an attachment alone never qualifies.
+    if (
+      cleanShutdownExit &&
+      !hadError &&
+      !agentStreamInterrupted &&
+      automationTurns.hasConfirmedFinal(activeAgentInputTurnId)
+    ) {
+      const inputId = activeAgentInputTurnId;
+      const runtime = agentChannelTurnRuntimes.get(inputId);
+      if (
+        !runtime ||
+        (!getFailedChannelOutboxForTurn(runtime.runId) &&
+          !getUncertainChannelOutboxForTurn(runtime.runId) &&
+          runtime.markFinalizing() &&
+          runtime.complete({
+            cursorCommitted: true,
+            replyDelivered: true,
+            inputTurnId: inputId,
+          }))
+      ) {
+        runtime?.dispose();
+        agentChannelTurnRuntimes.delete(inputId);
+        healthyAgentCompletedInputTurns.add(inputId);
+        automationTurns.settleSuccess(inputId);
+        commitCursor(inputId);
+        const messageId = admittedWarmAgentInputs.get(inputId)?.inputMessageId;
+        const cursor = messageId && getMessageCursor(virtualChatJid, messageId);
+        if (cursor)
+          queue.acknowledgeIpcDeliveries(
+            virtualChatJid,
+            [{ deliveryId: inputId, chatJid: virtualChatJid, cursor }],
+            commitIpcDeliveryReceipts,
+          );
+        retryUnfinishedTurn = false;
+      }
+    }
 
     // A committed cursor means the input was already settled by a reply, a
     // stop or a terminal failure. The clean steer close is the exception: it
@@ -16055,6 +16199,46 @@ async function recoverStuckPendingGroups(): Promise<void> {
       );
     });
   }
+}
+
+/** A proactive final was acknowledged just before a crash. Fence its input
+ * before any reader starts, and close its exact channel Turn before generic
+ * recovery treats delivered effects as uncertain. Notices wait for IM startup. */
+function repairDeliveredAutomationInputs(): Set<string> {
+  const replies = listAcknowledgedAutomationRuns();
+  const recovered = new Set<string>();
+  if (!replies.length) return recovered;
+  const byInput = new Map(replies.map((reply) => [reply.inputId, reply]));
+  for (const turn of listNonterminalChannelTurnRuns()) {
+    const reply = turn.correlationId && byInput.get(turn.correlationId);
+    if (
+      !reply ||
+      !reply.sessionJid ||
+      reply.routeJid !== turn.sourceJid ||
+      agentIdOfJid(reply.sessionJid) !== turn.agentId
+    )
+      continue;
+    if (
+      getFailedChannelOutboxForTurn(turn.id) ||
+      getUncertainChannelOutboxForTurn(turn.id)
+    ) {
+      byInput.delete(reply.inputId);
+      continue;
+    }
+    completeRecoveredChannelTurnRun(turn.id);
+  }
+  for (const reply of replies) {
+    if (!byInput.has(reply.inputId)) continue;
+    rememberRecoveredAutomationRun(reply.id);
+    recovered.add(reply.id);
+    if (!reply.sessionJid || !reply.inputId) continue;
+    const cursor = getMessageCursor(reply.sessionJid, reply.inputId);
+    // Earlier work must run first. Its normal reader will skip this input.
+    if (cursor && !hasEarlierPendingMessage(reply.sessionJid, cursor)) {
+      advanceCursors(reply.sessionJid, cursor);
+    }
+  }
+  return recovered;
 }
 
 /**
@@ -17352,6 +17536,8 @@ function buildOnAgentMessage(): (baseChatJid: string, agentId: string) => void {
     );
     const { effectiveGroup } = resolveEffectiveGroup(group);
     const warmTeamRole = teamLaneOf(agent);
+    if (!admitWorkerBatch(virtualChatJid, warmTeamRole, allPendingMessages))
+      return;
     const interactionBatch = selectRuntimeInteractionBatch(
       allPendingMessages,
       effectiveGroup,
@@ -17610,6 +17796,17 @@ function handleIncomingFollowUp(input: {
 }): import('./types.js').FollowUpDisposition {
   const activeRunId = queue.getActiveQueryId(input.targetJid);
   if (!activeRunId) return { disposition: 'started' };
+  // The worker may have reported blocked while this turn is still winding
+  // down. Such inputs bypass the usual warm and cold started paths.
+  if (
+    !admitDelegatedWorkerInput(
+      input.targetJid,
+      [input.messageId],
+      input.requestedMode,
+    )
+  ) {
+    return { disposition: 'queued', runId: activeRunId };
+  }
   const hasEarlierBundleComment = input.coalesceBundleId
     ? listQueuedFollowUps(input.targetJid).some((item) => {
         if (item.id === input.messageId) return false;
@@ -18372,6 +18569,7 @@ function breakLane(
   closeRetryWaitTurnsOfInputs(targetJid, cancelled, reason);
   // The cutoff took the inputs a usage-limit wait had parked.
   endUsageLimitWait(targetJid, 'cancelled');
+  if (cancelled.length) restoreCancelledWorkerAnswer(targetJid);
 
   const run = interruptActiveSessionRun(targetJid, '/break');
   // Between failed attempts no query runs: the stop ends the armed retry.
@@ -19272,6 +19470,9 @@ function movePathWithFallback(src: string, dst: string): void {
  */
 function migrateDataDirectories(): void {
   const projectRoot = process.cwd();
+  // A non-default data directory may belong to a different instance. Never
+  // mix in an old checkout's database, WAL, or workspace files.
+  if (DATA_DIR !== path.join(projectRoot, 'data')) return;
 
   // 1. Migrate store/ → data/db/
   const oldStoreDir = path.join(projectRoot, 'store');
@@ -19431,6 +19632,7 @@ async function main(): Promise<void> {
   // Before follow-up recovery or any Runner can claim a Turn: withdrawn
   // inputs must be settled, never fenced, replayed or re-run.
   const withdrawnTurnCardCleanups = repairWithdrawnChannelTurnsOnStartup();
+  const acknowledgedAtStartup = repairDeliveredAutomationInputs();
   const interruptedLanes = resetInterruptedSessions();
 
   // Plugin catalog scan: one shot 5s after startup + every 1h thereafter.
@@ -19554,6 +19756,9 @@ async function main(): Promise<void> {
       logger.warn({ err }, 'Error aborting streaming sessions'),
     );
 
+    // The queue drain can settle an acknowledged automation final after the
+    // scheduler stopped. Keep the transports open through its notice.
+    await automationScheduler?.idle();
     // Phase 3: only after card finalization has settled may transports release
     // their clients/tokens.
     await imManager
@@ -20067,6 +20272,15 @@ async function main(): Promise<void> {
     // after queryInFlight is synchronously fenced off, so a companion arriving
     // during lengthy async finalizers cannot recreate an uncleared transition.
     clearSteeringInterrupt(chatJid);
+    // A retiring worker may exit without an idle hand-off. Finish teardown
+    // before starting another reader on the same lane.
+    const role = resolveTeamRole(agentIdOfJid(chatJid));
+    if (role?.role === 'worker' && role.origin === 'delegated') {
+      queueMicrotask(() => {
+        if (listQueuedFollowUps(chatJid).length > 0)
+          resumeDelegatedWorkerQueue(chatJid);
+      });
+    }
   });
   queue.setOnQueryIdle((chatJid) => {
     dispatchQueuedFollowUpFamily(chatJid);
@@ -20086,7 +20300,9 @@ async function main(): Promise<void> {
   queue.setIdleRunnerReclaimBlocker(
     (jid) =>
       (runningSubagentTasksByLane.get(jid)?.size ?? 0) > 0 ||
-      listQueuedFollowUps(jid).length > 0,
+      // A parked answer is not runnable. The worker that can free its
+      // delegation slot may itself be waiting for this container.
+      (listQueuedFollowUps(jid).length > 0 && !isBlockedDelegatedWorker(jid)),
   );
   // IM attachments must land where the Agent's cwd resolves the relative
   // path it is given: a worktree session's worktree, a Host workspace's
@@ -20243,7 +20459,12 @@ async function main(): Promise<void> {
       },
       broadcastAutomationEvent,
     }),
-    { scriptIdleTimeoutMs: () => getSystemSettings().containerTimeout },
+    {
+      acknowledgedAtStartup,
+      isChannelAvailableForJid: (jid) =>
+        imManager.isChannelAvailableForJid(jid),
+      scriptIdleTimeoutMs: () => getSystemSettings().containerTimeout,
+    },
   );
   setAutomationRuntimeService(automationCore.service);
   setAutomationService(automationCore.service);
@@ -20254,13 +20475,19 @@ async function main(): Promise<void> {
     admitInput: admitComposedLaneInput,
     wake: (workspaceJid, agentId) =>
       buildOnAgentMessage()(workspaceJid, agentId),
-    broadcastNewMessage: (laneJid, message) =>
-      broadcastNewMessage(laneJid, message),
+    resumeWorker: resumeDelegatedWorkerQueue,
+    workerAnswerCancelled: settleCancelledFollowUp,
+    broadcastNewMessage: (laneJid, message) => {
+      broadcastNewMessage(laneJid, message);
+      if (message.delivery_status === 'queued')
+        broadcastFollowUpUpdate(laneJid);
+    },
     // An approved worker's warm runner still has the read-only tool set:
     // it takes no new turn, and the approval starts a fresh one.
     drainLane: (laneJid) => {
       queue.retireRunnerAfterQuery(laneJid);
     },
+    cancelReleasedWorkerAnswers,
     stopLane: (laneJid) => {
       breakLane(laneJid, 'Input cancelled: work item stopped');
     },

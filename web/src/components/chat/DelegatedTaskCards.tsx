@@ -127,7 +127,9 @@ export const DelegatedTaskCards = memo(function DelegatedTaskCards({
       sessionDelegations(Object.values(s.items), sessionId, personWroteAt),
     ),
   );
-  const running = items.filter((item) => item.status === 'open').length;
+  const open = items.filter((item) => item.status === 'open');
+  const waiting = open.filter((item) => item.lastReport === 'blocked').length;
+  const running = open.length - waiting;
 
   return (
     <AnimatePresence initial={false}>
@@ -146,6 +148,9 @@ export const DelegatedTaskCards = memo(function DelegatedTaskCards({
             后台任务
             {running > 0 && (
               <span className="tabular-nums">· {running} 个进行中</span>
+            )}
+            {waiting > 0 && (
+              <span className="tabular-nums">· {waiting} 个等待中</span>
             )}
           </h2>
           <ListGroup>

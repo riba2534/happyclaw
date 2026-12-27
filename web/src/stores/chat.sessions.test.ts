@@ -61,6 +61,8 @@ vi.mock('../utils/messageSnapshotCache', () => ({
 
 const snapshots = await import('../utils/messageSnapshotCache');
 const { useChatStore } = await import('./chat');
+const { useGroupsStore } = await import('./groups');
+const { resetUserScopedStores } = await import('./user-scope');
 const initialState = useChatStore.getState();
 
 const JID = 'web:sessions';
@@ -462,6 +464,109 @@ describe('a held reply replaced while its frame was lost', () => {
   });
 });
 
+/** The next GET answers when the test says so. */
+function deferGet() {
+  let answer!: (value: unknown) => void;
+  apiGetMock.mockImplementationOnce(
+    () => new Promise((resolve) => (answer = resolve)),
+  );
+  return (value: unknown) => answer(value);
+}
+
+describe('account changes', () => {
+  it('detaches both workspace lists, including pending requests and their cleanup', async () => {
+    const group = useChatStore.getState().groups[JID];
+    const first = deferGet();
+    const oldSidebar = useChatStore.getState().loadGroups();
+    await Promise.resolve(); // takeGroupsPrewarm
+    const other = deferGet();
+    const oldGroups = useGroupsStore.getState().loadGroups();
+    resetUserScopedStores();
+    const second = deferGet();
+    const nextSidebar = useChatStore.getState().loadGroups();
+    await Promise.resolve();
+    expect(apiGetMock).toHaveBeenCalledTimes(3);
+    first({ groups: { [JID]: group }, workspace_root: 'private' });
+    other({ groups: { [JID]: group } });
+    await Promise.all([oldSidebar, oldGroups]);
+    expect(useGroupsStore.getState().groups).toEqual({});
+    expect(useChatStore.getState()).toMatchObject({
+      groups: {},
+      workspaceRoot: null,
+      loading: true,
+    });
+    const duplicate = useChatStore.getState().loadGroups();
+    second({ groups: { [JID]: { ...group, name: 'New' } } });
+    await Promise.all([nextSidebar, duplicate]);
+    expect(apiGetMock).toHaveBeenCalledTimes(3);
+    expect(useChatStore.getState().groups[JID].name).toBe('New');
+  });
+
+  it('does not cache the old owner’s task list before or over a guest refresh', async () => {
+    const owner = deferGet();
+    const prior = useChatStore.getState().loadAgents(JID, { force: true });
+    resetUserScopedStores();
+    const guest = deferGet();
+    const fresh = useChatStore.getState().loadAgents(JID);
+    expect(apiGetMock).toHaveBeenCalledTimes(2);
+    owner({ agents: [session('s1', { work_item_origin: 'delegated' })] });
+    await prior;
+    expect(useChatStore.getState().agents).toEqual({});
+    guest({ agents: [session('s1')] });
+    await fresh;
+    expect(useChatStore.getState().agents[JID]).toEqual([session('s1')]);
+  });
+
+  it('ignores old session, workspace and message updates after switching users', async () => {
+    const chat = useChatStore.getState();
+    const group = chat.groups[JID];
+    useChatStore.setState({ agentMessages: { s1: [] } });
+    apiGetMock.mockResolvedValueOnce({ messages: [reply('old', 's1')] });
+    const refresh = chat.refreshAgentMessages(JID, 's1');
+    apiPostMock.mockResolvedValueOnce({ success: true, jid: 'web:old', group });
+    const workspace = chat.createFlow('Private');
+    apiPostMock.mockResolvedValueOnce({ session: session('old') });
+    const created = chat.createConversation(JID, 'Private');
+    apiPatchMock.mockResolvedValue({ success: true });
+    const rename = chat.renameConversation(JID, 's1', 'Private');
+    const change = chat.renameFlow(JID, 'Private');
+    resetUserScopedStores();
+    useChatStore.setState({
+      groups: { [JID]: group },
+      agents: { [JID]: [session('s1')] },
+      agentMessages: { s1: [] },
+    });
+    const expected = useChatStore.getState();
+    await expect(workspace).rejects.toMatchObject({ name: 'AbortError' });
+    await Promise.all([refresh, created, rename, change]);
+    expect(useChatStore.getState()).toBe(expected);
+    expect(snapshots.saveAgentMessageSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('ignores old history and cached snapshots without losing new announcements', async () => {
+    const owner = deferGet();
+    const oldPage = useChatStore.getState().loadAgentMessages(JID, 's1');
+    vi.mocked(snapshots.loadAgentMessageSnapshot).mockResolvedValueOnce({
+      messages: [reply('old-cache', 's1')],
+      hasMore: false,
+    });
+    const hydration = useChatStore.getState().hydrateAgentMessages(JID, 's1');
+    resetUserScopedStores();
+    const guest = deferGet();
+    const newPage = useChatStore.getState().loadAgentMessages(JID, 's1');
+    owner({ messages: [reply('old', 's1')], hasMore: false });
+    await Promise.all([oldPage, hydration]);
+    expect(useChatStore.getState().agentMessages).toEqual({});
+    expect(snapshots.saveAgentMessageSnapshot).not.toHaveBeenCalled();
+    useChatStore.getState().handleWsNewMessage(JID, reply('new', 's1'), 's1');
+    guest({ messages: [], hasMore: false });
+    await newPage;
+    expect(useChatStore.getState().agentMessages.s1.map((m) => m.id)).toEqual([
+      'new',
+    ]);
+  });
+});
+
 describe('a session whose history is not loaded', () => {
   const at = (minute: number) =>
     `2026-01-01T00:${String(minute).padStart(2, '0')}:00.000Z`;
@@ -475,14 +580,6 @@ describe('a session whose history is not loaded', () => {
     messages: [...rows].reverse(),
     hasMore,
   });
-  /** The next GET answers when the test says so. */
-  const deferGet = () => {
-    let answer!: (value: unknown) => void;
-    apiGetMock.mockImplementationOnce(
-      () => new Promise((resolve) => (answer = resolve)),
-    );
-    return (value: unknown) => answer(value);
-  };
   const ids = () =>
     useChatStore.getState().agentMessages.s3?.map((message) => message.id);
 
@@ -612,5 +709,54 @@ describe('a session whose history is not loaded', () => {
       useChatStore.getState().agentMessages.s3?.find((m) => m.id === 'q1')
         ?.delivery_status,
     ).toBe('released');
+  });
+});
+
+describe('session source updates', () => {
+  const source = () =>
+    useChatStore.getState().agents[JID].find((a) => a.id === 'worker')
+      ?.source_kind;
+  function update(sourceKind?: 'work_item' | null) {
+    useChatStore
+      .getState()
+      .handleAgentStatus(
+        JID,
+        'worker',
+        'idle',
+        'Worker',
+        '',
+        undefined,
+        'conversation',
+        undefined,
+        undefined,
+        undefined,
+        sourceKind,
+      );
+  }
+
+  it('sets the source on arrival, preserves an omitted source and accepts explicit null', () => {
+    update('work_item');
+    expect(source()).toBe('work_item');
+    update();
+    expect(source()).toBe('work_item');
+    update(null);
+    expect(source()).toBeNull();
+  });
+
+  it('keeps a concurrent status source when a list lacks it and accepts later server values', async () => {
+    const refresh = () =>
+      useChatStore.getState().loadAgents(JID, { force: true });
+    apiGetMock.mockResolvedValueOnce({ agents: [session('worker')] });
+    const pending = refresh();
+    update('work_item');
+    await pending;
+    expect(source()).toBe('work_item');
+    for (const source_kind of ['manual', null]) {
+      apiGetMock.mockResolvedValueOnce({
+        agents: [session('worker', { source_kind })],
+      });
+      await refresh();
+      expect(source()).toBe(source_kind);
+    }
   });
 });

@@ -265,7 +265,7 @@ test('a multi-task session lists its delegated tasks after the transcript', asyn
 }) => {
   await open(page, '/chat/alpha?agent=main');
   await expect(tasks(page)).toBeVisible();
-  await expect(tasks(page)).toContainText('后台任务· 2 个进行中');
+  await expect(tasks(page)).toContainText('后台任务· 1 个进行中· 1 个等待中');
   await expect(tasks(page).getByRole('listitem')).toHaveText([
     /#2 升级依赖已完成依赖已升级/,
     /#3 整理接口文档进行中已读完 12 个接口定义/,

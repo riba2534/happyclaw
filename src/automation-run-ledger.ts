@@ -8,6 +8,7 @@
  * the runs of a lane they reset.
  */
 import type {
+  AutomationDeliveredReply,
   AutomationRunOutcome,
   AutomationService,
 } from './automation-contract.js';
@@ -58,6 +59,12 @@ function rememberBounded(
   }
 }
 
+/** Block replay while channel accounts connect. The scheduler then settles
+ * these acknowledged runs using their durable receipts. */
+export function rememberRecoveredAutomationRun(runId: string): void {
+  rememberBounded(settledRuns, runId);
+}
+
 /** The run's input started executing in a turn (reported once). */
 export function noteAutomationRunStarted(runId: string): void {
   if (startedRuns.has(runId) || settledRuns.has(runId)) return;
@@ -85,7 +92,10 @@ export function settleAutomationRun(
   try {
     automationService?.runSink.onRunInputSettled(runId, outcome);
   } catch (err) {
-    logger.warn({ err, runId, outcome }, 'Automation run settle report failed');
+    logger.warn(
+      { err, runId, status: outcome.status },
+      'Automation run settle report failed',
+    );
   }
   return true;
 }
@@ -275,6 +285,9 @@ export class AutomationTurnTracker {
   private readonly settledTurns = new Set<string>();
   private readonly heldRoutes = new Map<string, string>();
   private readonly resultTexts = new Map<string, string>();
+  private readonly confirmedFinals = new Set<string>();
+  /** Keep an in-process fallback only when saving an ACK failed. */
+  private readonly unsavedReplies = new Map<string, AutomationDeliveredReply>();
   private readonly silentTurns = new Set<string>();
 
   /** Remember the run among the inputs of `inputTurnId` and report it started. */
@@ -345,6 +358,22 @@ export class AutomationTurnTracker {
     }
   }
 
+  /** A direct answer stays delivered even if the chat is rebound before settlement. */
+  recordDelivery(inputTurnId: string, reply: AutomationDeliveredReply): void {
+    const runId = this.runOf(inputTurnId);
+    if (!runId) return;
+    if (reply.proactiveFinal !== undefined)
+      this.confirmedFinals.add(inputTurnId);
+    try {
+      automationService?.runSink.onRunDelivery(runId, reply);
+    } catch (err) {
+      // The user already received it. Never turn a store failure into a
+      // negative tool result that could repeat the physical send.
+      logger.warn({ err, runId }, 'Saving an automation reply receipt failed');
+      this.unsavedReplies.set(inputTurnId, reply);
+    }
+  }
+
   /**
    * The turn's final was nothing but `<internal>` blocks: the agent chose to
    * say nothing, so its run succeeds as a quiet one.
@@ -353,11 +382,17 @@ export class AutomationTurnTracker {
     if (this.runOfTurn.has(inputTurnId)) this.silentTurns.add(inputTurnId);
   }
 
+  hasConfirmedFinal(inputTurnId: string): boolean {
+    return this.confirmedFinals.has(inputTurnId);
+  }
+
   /** The input went back to the queue (usage-limit wait): not settled here. */
   forget(inputTurnId: string): void {
     this.runOfTurn.delete(inputTurnId);
     this.heldRoutes.delete(inputTurnId);
     this.resultTexts.delete(inputTurnId);
+    this.unsavedReplies.delete(inputTurnId);
+    this.confirmedFinals.delete(inputTurnId);
     this.silentTurns.delete(inputTurnId);
   }
 
@@ -377,13 +412,13 @@ export class AutomationTurnTracker {
 
   /** The turn completed healthily: its run succeeds with the recorded text. */
   settleSuccess(inputTurnId: string): void {
-    const resultText = this.resultTexts.get(inputTurnId) ?? null;
-    this.settle(
-      inputTurnId,
-      this.silentTurns.has(inputTurnId)
-        ? { status: 'success', resultText, silent: true }
-        : { status: 'success', resultText },
-    );
+    const deliveredReply = this.unsavedReplies.get(inputTurnId);
+    this.settle(inputTurnId, {
+      status: 'success',
+      resultText: this.resultTexts.get(inputTurnId) ?? null,
+      ...(deliveredReply && { deliveredReply }),
+      ...(this.silentTurns.has(inputTurnId) && { silent: true }),
+    });
   }
 
   /**

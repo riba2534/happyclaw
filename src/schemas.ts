@@ -146,6 +146,7 @@ const AutomationDraftFields = {
   schedule: AutomationScheduleSchema,
   endAt: z.string().max(64).nullable().optional(),
   silentWhenIdle: z.boolean().optional(),
+  noticeFullText: z.boolean().optional(),
   preRunCheck: AutomationPreRunCheckSchema.nullable().optional(),
   scriptCommand: z
     .string()

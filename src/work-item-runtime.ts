@@ -33,7 +33,11 @@ import {
   withTeamInputAttachment,
   type TeamInputItem,
 } from './team-gate.js';
-import type { ChannelTurnContext, NewMessage } from './types.js';
+import type {
+  ChannelTurnContext,
+  NewMessage,
+  QueuedFollowUp,
+} from './types.js';
 import type { WorkItemWsEvent } from './work-items.js';
 
 /** Where a team reply is posted: quoted under one message of the group. */
@@ -71,6 +75,16 @@ export interface WorkItemRuntimeHooks {
   }): 'started' | 'queued' | 'steered';
   /** Start processing an idle Runtime Session. */
   wake(workspaceJid: string, agentId: string): void;
+  /** Dispatch the durable queue of a worker that got a slot back. */
+  resumeWorker(laneJid: string): void;
+  /** Within the stop transaction: withdraw released inputs past the pull cursor. */
+  cancelReleasedWorkerAnswers(laneJid: string): void;
+  /** Announce a queued input withdrawn atomically with its item's end. */
+  workerAnswerCancelled(
+    laneJid: string,
+    item: QueuedFollowUp,
+    at: string,
+  ): void;
   broadcastNewMessage(laneJid: string, message: NewMessage): void;
   /** Retire a lane's warm runner after its current turn. */
   drainLane(laneJid: string): void;
@@ -135,6 +149,8 @@ export function injectTeamInput(input: {
   channelContext?: ChannelTurnContext | null;
   /** `steer`: interrupt the lane's current turn so this input runs next. */
   mode?: 'queue' | 'steer';
+  /** After storage, a blocked worker must regain capacity before admission. */
+  admitWorkerInput?: (laneJid: string, messageId: string) => boolean;
 }): 'started' | 'queued' | 'steered' | null {
   const runtime = getWorkItemRuntimeHooks();
   const laneJid = laneJidOf(input.workspaceJid, input.agentId);
@@ -171,14 +187,23 @@ export function injectTeamInput(input: {
       meta: { sourceKind: 'work_item_input' },
     },
   );
-  const disposition = runtime.admitInput({
-    laneJid,
-    messageId: row.id,
-    sourceJid,
-    ...(input.mode ? { mode: input.mode } : {}),
-  });
+  const parked = input.admitWorkerInput?.(laneJid, row.id) === false;
+  const disposition = parked
+    ? 'queued'
+    : runtime.admitInput({
+        laneJid,
+        messageId: row.id,
+        sourceJid,
+        ...(input.mode ? { mode: input.mode } : {}),
+      });
   // The header is for the agent: the Web shows the content alone.
-  runtime.broadcastNewMessage(laneJid, { ...row, attachments: undefined });
+  runtime.broadcastNewMessage(laneJid, {
+    ...row,
+    attachments: undefined,
+    ...(parked
+      ? { delivery_status: 'queued', delivery_mode: input.mode ?? 'queue' }
+      : {}),
+  });
   if (disposition === 'started')
     runtime.wake(input.workspaceJid, input.agentId);
   return disposition;

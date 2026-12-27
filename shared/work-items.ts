@@ -515,9 +515,15 @@ export const DELEGATED_REPORT_STATES = [
 /** A `work_report.summary`, in characters. */
 export const WORK_SUMMARY_CHAR_LIMIT = 4000;
 
-/** Open delegated items one session may have at a time. */
+/**
+ * Default of the DELEGATED_OPEN_PER_SESSION variable: active (non-blocked)
+ * delegated items one session may run at a time.
+ */
 export const DELEGATED_OPEN_PER_SESSION = 3;
-/** Open delegated items one workspace may have at a time. */
+/**
+ * Default of the DELEGATED_OPEN_PER_WORKSPACE variable: active (non-blocked)
+ * delegated items one workspace may run at a time.
+ */
 export const DELEGATED_OPEN_PER_WORKSPACE = 5;
 /** Items one input of the owner may lead to in all, ended ones included. */
 export const DELEGATED_PER_REQUEST = 10;

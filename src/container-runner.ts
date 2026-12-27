@@ -4531,6 +4531,10 @@ export async function runHostAgent(
   // Otherwise disabled/custom MCP can inherit servers from an earlier wrapper
   // environment even when this run intentionally resolves to an empty set.
   delete hostEnv['HAPPYCLAW_USER_MCP_SERVERS_JSON'];
+  // A different checkout's maintenance command must not target the server.
+  // Explicit workspace overrides are applied below, after inherited values.
+  delete hostEnv['HAPPYCLAW_DATA_DIR'];
+  delete hostEnv['RUNTIME_DATA_DIR'];
   // Provider selection is authoritative. Do not let API settings inherited
   // from the HappyClaw parent process leak into a host-mode child after the
   // user switches providers (especially third-party -> official OAuth).

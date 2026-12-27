@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { maintenanceDataDir } from '../src/data-dir.mjs';
 
 export const CATALOG_SCHEMA_VERSION = 1;
 export const FEISHU_CLI_VERSION = 'v1.35.0';
@@ -94,7 +95,9 @@ export function validateCatalog(root) {
 
 const [action, rootArg] = process.argv.slice(2);
 if (action === 'write' || action === 'validate') {
-  const root = path.resolve(rootArg || 'data/builtin-skills');
+  const root = rootArg
+    ? path.resolve(rootArg)
+    : path.join(maintenanceDataDir(), 'builtin-skills');
   if (action === 'write') {
     writeCatalog(root);
   } else if (!validateCatalog(root)) {

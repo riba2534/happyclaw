@@ -325,14 +325,20 @@ admin。admin 没有跨 owner bypass，不存在与无权限都返回 404。
 
 访客拒绝是 403：guest guard 的放行清单不含这些路由，处理器也再拒绝一次。工作项事件
 `work_item_updated` 只推给工作区主人。多任务模式的派发型工作项（`origin='delegated'`）
-走同一组路由和同一张表，访客同样看不到，也不能停止。
+走同一组路由和同一张表，访客同样看不到，也不能停止。会话列表中的 `work_item_origin` 也按上述
+主人和 Host 权限返回；获授权的访客能看到会话类型 `source_kind='work_item'`，不返回工作项来源。
 
 派发由 Agent 工具发起，不经过 HTTP，宿主在 IPC 侧把关：`work_delegate` 只接受多任务
 工作区里普通会话（不是团队路由或执行会话，也不是 spawn 或独立 worktree 会话）中由工作区
 主人亲自发起的轮次，判定与 `install_skill` 相同（执行中和已排队的每条输入都必须是主人本人
 的人工输入；处理回报的 `work_item_input` 轮次和自动化轮次都不算），请求还必须用
-`inputTurnId` 指明这一轮，过期的请求不借用当前轮次；另有每会话 3 个、每工作区 5 个
-未结束派发、主人一条输入累计 10 个（含已结束的）的上限和计费闸门。
+`inputTurnId` 指明这一轮，过期的请求不借用当前轮次。派发受计费闸门和三组上限约束：
+
+- 活跃任务：默认每个派出会话 3 个、每个工作区 5 个；`DELEGATED_OPEN_PER_SESSION`（1–20）
+  和 `DELEGATED_OPEN_PER_WORKSPACE`（1–50）可覆盖。工作区未指定有效值时取 5 和会话上限的较大值，
+  显式设置可低于会话上限。`blocked` 等待回答不计入，恢复前必须同时取得两级名额。
+- 未结束任务：分别为对应活跃上限的两倍，默认每会话 6 个、每工作区 10 个，含 `blocked`。
+- 主人一条输入累计 10 个，含已结束的任务。给同一个 Worker 跟进不算新派发。
 
 `work_delegate` 对处理 Worker 回报的轮次有一个例外，其他同闸门的能力（`install_skill`、
 Workspace Memory 直写、自动化、Agent Builder、Owner Profile、`work_stop`、`work_followup`）
@@ -385,12 +391,20 @@ Workspace Memory 直写、自动化、Agent Builder、Owner Profile、`work_stop
 | 邀请码                                                  | `manage_invites`                                    |
 | 审计日志和导出                                          | `view_audit_log`                                    |
 | `/api/billing/admin/*`                                  | `manage_billing`                                    |
-| `/api/docker/pull`、运行监控管理                        | `manage_system_config`                              |
+| `/api/docker/pull`、运行监控页面                        | `manage_system_config`                              |
+| `GET /api/status`、`GET /api/status/groups`             | 已登录的非访客，按下述规则返回                      |
 | `/api/status/channel-outbox/*` 人工裁决                 | `manage_system_config`                              |
 | 系统外观读写（`GET/PUT /api/config/appearance`）        | `manage_system_config`                              |
 | 品牌资源上传/删除（图标、横幅头像文件写入）             | admin（`adminRoleMiddleware`）                      |
 | 存储源（`/api/config/storage-sources*`）                | admin（`adminRoleMiddleware`）；密码只写不读        |
 | `POST /api/groups/:jid/reset-owner`                     | admin break-glass，同时仍验证目标资源               |
+
+两个状态接口都拒绝访客（403），即使已获工作区查看授权。成员只看到自己可访问的容器工作区，
+进程和排队统计也只计这个范围。admin 可查看全局排障状态，包括会话 JID、账号、执行模式、
+进程标识和模型连接。`GET /api/status` 展示名称和提供跳转仍需 `canAccessGroup` 通过，
+Host 工作区还要求 admin。对他人或已失效的工作区，`workspaceName`、`workspaceFolder`、
+`groupFolder`、`sessionId` 和 `sessionName` 均为 `null`，进程标识里的目录段也会隐藏。
+轻量接口 `/api/status/groups` 不带名称和目录。
 
 系统 MCP 默认仅 admin 可用；只有显式设置为 shared 后，普通成员的 Agent 才能进入
 有效能力清单。API 不回传 Secret 明文。

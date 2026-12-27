@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetUserScopedStores } from '../../../stores/user-scope';
 
 import {
   draftDocFor,
@@ -40,6 +41,16 @@ describe('persisted composer drafts', () => {
     expect(readPersistedDraft('u1', 'web:g1')).toEqual({ text: 'hello', doc });
     expect(readPersistedDraft('u2', 'web:g1')).toBeNull();
     expect(readPersistedDraft('u1', 'web:g2')).toBeNull();
+  });
+
+  it('drops the tab’s document on account changes without deleting either saved draft', () => {
+    writePersistedDraft('u1', 'web:g1', 'first', doc);
+    writePersistedDraft('u2', 'web:g1', 'second', doc);
+    expect(draftDocFor('web:g1', 'second')).toEqual(doc);
+    resetUserScopedStores();
+    expect(draftDocFor('web:g1', 'second')).toBeNull();
+    expect(readPersistedDraft('u1', 'web:g1')?.text).toBe('first');
+    expect(readPersistedDraft('u2', 'web:g1')?.text).toBe('second');
   });
 
   it('removes the draft when it is emptied', () => {

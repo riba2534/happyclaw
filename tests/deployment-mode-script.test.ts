@@ -17,7 +17,11 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
 function run(env: Record<string, string> = {}): string {
-  const { HAPPYCLAW_DEPLOYMENT_MODE: _ignored, ...base } = process.env;
+  const {
+    HAPPYCLAW_DEPLOYMENT_MODE: _ignored,
+    HAPPYCLAW_DATA_DIR: _data,
+    ...base
+  } = process.env;
   return execFileSync(process.execPath, [script, root], {
     env: { ...base, ...env },
     encoding: 'utf8',

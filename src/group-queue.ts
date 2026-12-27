@@ -1841,13 +1841,18 @@ export class GroupQueue {
   /** Reserve the next logical query before asynchronous prompt expansion.
    * This closes the idle race where a newly-arriving message could bypass a
    * durable queued follow-up while it is being prepared for IPC injection. */
-  reserveNextQuery(groupJid: string): string | null {
+  reserveNextQuery(
+    groupJid: string,
+    isBlocked?: (jid: string) => boolean,
+  ): string | null {
     const state = this.resolveActiveState(groupJid);
     if (
       !state?.active ||
       state.queryInFlight ||
       state.closing ||
-      state.activeTask?.acceptsInput === false
+      state.activeTask?.acceptsInput === false ||
+      // The caller's check can need SQLite. Only ask for a ready runner.
+      isBlocked?.(groupJid)
     ) {
       return null;
     }
@@ -1991,6 +1996,12 @@ export class GroupQueue {
       this.groups.get(jid)?.pendingTasks.some((task) => task.acceptsInput) ??
       false
     );
+  }
+
+  /** A failed turn owns the next attempt even before its retry is enqueued. */
+  hasArmedRetry(jid: string): boolean {
+    const state = this.groups.get(jid);
+    return !!(state?.retryTimer || state?.queuedRetry);
   }
 
   /** Tasks queued for the lane of `jid` (its serialization key). */

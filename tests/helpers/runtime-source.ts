@@ -103,6 +103,8 @@ function automationDefaults(): Record<string, unknown> {
     canDeleteAcknowledgedIpcSource,
     automationTurns: new automationLedger.AutomationTurnTracker(),
     coldImRouteHeld: false,
+    cleanShutdownExit: false,
+    acknowledgedAtStartup: new Set<string>(),
     rememberAutomationRuns: () => {},
     settleCurrentAutomationRun: () => {},
     UNSETTLED_RUN_OUTCOME: { status: 'interrupted', error: 'unsettled' },
@@ -127,6 +129,11 @@ function automationDefaults(): Record<string, unknown> {
     onTeamMessageStored: () => {},
     // Multi-task mode: no delegated work item, so nothing to keep or fail.
     isDelegatedReportInput: () => false,
+    isBlockedDelegatedWorker: () => false,
+    restoreCancelledWorkerAnswer: () => {},
+    getUsageLimitWait: () => null,
+    admitDelegatedWorkerInput: () => true,
+    admitWorkerBatch: () => true,
     failDelegatedWorkerRun: () => {},
     endDelegatingRequests: () => {},
     // utils.ts reads config at import; tests mock config, so not imported.

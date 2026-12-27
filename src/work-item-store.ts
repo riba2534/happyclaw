@@ -435,6 +435,28 @@ export function getWorkItemByAgent(agentId: string): WorkItem | undefined {
   return row ? mapItem(row) : undefined;
 }
 
+/** Session lists only need the origin, not the mandate, summary or report. */
+export function getWorkItemOrigins(
+  workspaceJid: string,
+  agentIds: string[],
+): Map<string, WorkItemOrigin> {
+  const origins = new Map<string, WorkItemOrigin>();
+  if (!agentIds.length) return origins;
+  const rows = stmt(
+    `SELECT agent_id, origin FROM work_items
+       WHERE workspace_jid = ? AND agent_id IN (SELECT value FROM json_each(?))
+       ORDER BY rowid`,
+  ).all(workspaceJid, JSON.stringify(agentIds)) as Pick<
+    WorkItemRow,
+    'agent_id' | 'origin'
+  >[];
+  for (const { agent_id, origin } of rows) {
+    if (agent_id && !origins.has(agent_id))
+      origins.set(agent_id, origin === 'delegated' ? 'delegated' : 'team');
+  }
+  return origins;
+}
+
 /** The work item of each of these sessions that has one, in one read. */
 export function getWorkItemsByAgents(
   agentIds: string[],
@@ -520,20 +542,43 @@ export function hasDelegatedWorkItems(originAgentId: string): boolean {
   ).get(originAgentId);
 }
 
-/** Open delegated items of a session, or of a whole workspace. */
-export function countOpenDelegatedWorkItems(
-  scope: { originAgentId: string } | { workspaceJid: string },
-): number {
-  const row = (
-    'originAgentId' in scope
-      ? stmt(
-          "SELECT COUNT(*) AS n FROM work_items WHERE origin_agent_id = ? AND status = 'open' AND origin = 'delegated'",
-        ).get(scope.originAgentId)
-      : stmt(
-          "SELECT COUNT(*) AS n FROM work_items WHERE workspace_jid = ? AND status = 'open' AND origin = 'delegated'",
-        ).get(scope.workspaceJid)
-  ) as { n: number };
-  return row.n;
+type DelegationScope = { originAgentId: string } | { workspaceJid: string };
+
+/** Count both limits in one pass. An unreported worker is already active. */
+export function delegatedCounts(scope: DelegationScope) {
+  const session = 'originAgentId' in scope;
+  const column = session ? 'origin_agent_id' : 'workspace_jid';
+  return stmt(
+    `SELECT COUNT(*) AS open,
+            COUNT(*) FILTER (WHERE last_report IS NOT 'blocked') AS active
+       FROM work_items WHERE ${column} = ? AND status = 'open' AND origin = 'delegated'`,
+  ).get(session ? scope.originAgentId : scope.workspaceJid) as {
+    open: number;
+    active: number;
+  };
+}
+
+export function countOpenDelegatedWorkItems(scope: DelegationScope): number {
+  return delegatedCounts(scope).open;
+}
+
+export function countActiveDelegatedWorkItems(scope: DelegationScope): number {
+  return delegatedCounts(scope).active;
+}
+
+/** One place per waiting worker, ordered by its oldest surviving answer.
+ * Queue edits, cancellation and restart all use the same durable rows. */
+export function listAnsweredDelegatedWorkers(workspaceJid: string): WorkItem[] {
+  const rows = stmt(
+    `SELECT w.* FROM work_items w
+       JOIN messages m ON m.chat_jid = w.workspace_jid || '#agent:' || w.agent_id
+         AND m.delivery_status = 'queued'
+       JOIN message_ingest_sequences s ON s.chat_jid = m.chat_jid AND s.message_id = m.id
+      WHERE w.workspace_jid = ? AND w.origin = 'delegated'
+        AND w.status = 'open' AND w.last_report = 'blocked'
+      GROUP BY w.id ORDER BY MIN(s.sequence)`,
+  ).all(workspaceJid) as WorkItemRow[];
+  return rows.map(mapItem);
 }
 
 /** Every item one input of a session led to delegate, ended ones included. */
@@ -714,15 +759,29 @@ export function hasWorkEvent(
   ).get(workItemId, kind, triggerMessageId);
 }
 
+/** The last input available to the worker, not one still in its queue.
+ * A blocked report records this boundary so cancelling a later answer can
+ * only undo an unused reservation, even after a restart. */
+export function lastWorkerInputId(laneJid: string): string | null {
+  const row = stmt(
+    `SELECT s.message_id FROM message_ingest_sequences s
+       JOIN messages m ON m.chat_jid = s.chat_jid AND m.id = s.message_id
+      WHERE s.chat_jid = ? AND m.is_from_me = 0
+        AND (m.delivery_status IS NULL OR m.delivery_status = 'released')
+      ORDER BY s.sequence DESC LIMIT 1`,
+  ).get(laneJid) as { message_id: string } | undefined;
+  return row?.message_id ?? null;
+}
+
 /** The item's last report that is not an undelivered marker, if any. */
-export function getLastWorkReport(
-  workItemId: string,
-): { id: number; state: string | null } | undefined {
+export function getLastWorkReport(workItemId: string) {
   return stmt(
-    `SELECT id, state FROM work_item_events
+    `SELECT id, state, trigger_message_id AS triggerMessageId FROM work_item_events
       WHERE work_item_id = ? AND kind = 'report' AND COALESCE(state, '') <> 'undelivered'
       ORDER BY id DESC LIMIT 1`,
-  ).get(workItemId) as { id: number; state: string | null } | undefined;
+  ).get(workItemId) as
+    | Pick<WorkEvent, 'id' | 'state' | 'triggerMessageId'>
+    | undefined;
 }
 
 export function listWorkEvents(workItemId: string, limit = 200): WorkEvent[] {

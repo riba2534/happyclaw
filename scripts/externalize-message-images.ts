@@ -22,12 +22,7 @@ import { parseArgs } from 'node:util';
 
 import Database from 'better-sqlite3';
 
-import {
-  externalizeImages,
-  inlineImageBytes,
-  inlineStoredImages,
-} from '../src/attachment-store.js';
-import { STORE_DIR } from '../src/config.js';
+import { maintenanceDataDir } from '../src/data-dir.mjs';
 
 interface Row {
   row_id: number;
@@ -40,7 +35,15 @@ const { values: args } = parseArgs({
 });
 const apply = args.apply === true;
 
-const db = new Database(path.join(STORE_DIR, 'messages.db'), {
+const dataDir = maintenanceDataDir();
+const dbPath = path.join(dataDir, 'db', 'messages.db');
+const attachments = path.join(dataDir, 'attachments');
+// This offline tool never signs cookies. Keep even a dry run from creating a
+// session secret when attachment-store imports config.ts.
+process.env.WEB_SESSION_SECRET ||= 'offline-image-migration';
+const { externalizeImages, inlineImageBytes, inlineStoredImages } =
+  await import('../src/attachment-store.js');
+const db = new Database(dbPath, {
   readonly: !apply,
   fileMustExist: true,
 });
@@ -106,8 +109,8 @@ db.close();
 
 console.log(
   apply
-    ? `完成：${total.rows} 条消息的 ${total.images} 张图片（${mb(total.bytes)}）已移到 data/attachments，数据库内容减少 ${mb(total.freed)}。`
-    : `预演：${total.rows} 条消息的 ${total.images} 张图片（${mb(total.bytes)}）可以移到 data/attachments。没有改动任何数据，加 --apply 才会执行。`,
+    ? `完成：${total.rows} 条消息的 ${total.images} 张图片（${mb(total.bytes)}）已移到 ${attachments}，数据库内容减少 ${mb(total.freed)}。`
+    : `预演：${total.rows} 条消息的 ${total.images} 张图片（${mb(total.bytes)}）可以移到 ${attachments}。没有改动任何数据，加 --apply 才会执行。`,
 );
 if (total.skipped > 0) {
   console.log(`跳过 ${total.skipped} 条，可以再运行一次。`);
@@ -115,6 +118,6 @@ if (total.skipped > 0) {
 }
 if (apply && total.rows > 0) {
   console.log(
-    '数据库文件本身不会变小，腾出的空间会被后续写入复用；要缩小文件，停止服务后对 data/db/messages.db 执行 VACUUM。',
+    `数据库文件本身不会变小，腾出的空间会被后续写入复用；要缩小文件，停止服务后对 ${dbPath} 执行 VACUUM。`,
   );
 }

@@ -21,6 +21,7 @@ import { resolveScopedIpcRoots } from '../src/ipc-watcher-manager.js';
 import { preserveUnacknowledgedProactiveFinal } from '../src/proactive-final-recovery.js';
 import { ActiveTurnOutputRegistry } from '../src/turn-output-coordinator.js';
 import { acknowledgeIpcReplyTurn } from '../src/reply-delivery.js';
+import { stripAgentInternalTags } from '../src/utils.js';
 import * as interactionRuntime from '../src/workspace-interaction-runtime.js';
 import { createRuntimeSourceHarness } from './helpers/runtime-source.js';
 
@@ -48,12 +49,20 @@ type Mode = 'assistant' | 'proactive';
 type Start = 'cold' | 'warm';
 
 /** An automation input from IM, bound cold or warm; quiet unless told not. */
-function lane(mode: Mode, start: Start, options: { quiet?: boolean } = {}) {
+function lane(
+  mode: Mode,
+  start: Start,
+  options: { quiet?: boolean; web?: boolean } = {},
+) {
   const inputTurnId = start === 'cold' ? MESSAGE : DELIVERY;
+  const sourceJid = options.web ? LANE : IM;
   const run = { silenced: options.quiet !== false };
   const settled: AutomationRunOutcome[] = [];
+  const deliveries: unknown[] = [];
   ledger.setAutomationRuntimeService({
     runSink: {
+      onRunDelivery: (_id: string, delivery: unknown) =>
+        deliveries.push(delivery),
       onRunInputStarted: () => {},
       onRunInputSettled: (_id: string, outcome: AutomationRunOutcome) =>
         settled.push(outcome),
@@ -69,7 +78,11 @@ function lane(mode: Mode, start: Start, options: { quiet?: boolean } = {}) {
     },
   ];
   automationTurns.remember(inputTurnId, inputs);
-  const replyRoute = automationTurns.holdReplyRoute(inputTurnId, inputs, IM);
+  const replyRoute = automationTurns.holdReplyRoute(
+    inputTurnId,
+    inputs,
+    options.web ? null : IM,
+  );
 
   const sendImWithRetry = vi.fn(async (..._args: unknown[]) => true);
   const sendMessageWithOutcome = vi.fn(async (..._args: unknown[]) => ({
@@ -101,6 +114,7 @@ function lane(mode: Mode, start: Start, options: { quiet?: boolean } = {}) {
     resolveIpcOutputWorkspaceJid: () => WORKSPACE,
     channelTurnScope,
     preserveUnacknowledgedProactiveFinal,
+    stripAgentInternalTags,
     acknowledgeIpcReplyTurn,
     activeIpcReplyTurnTrackers: new Map(),
     // The held route has no channel Turn: no Outbox scope exists for it.
@@ -109,7 +123,7 @@ function lane(mode: Mode, start: Start, options: { quiet?: boolean } = {}) {
     channelOutboxRefForInput: () => ({ scopeToken: `missing:${inputTurnId}` }),
     // Only a message id finds the stored input; a delivery id does not.
     getAgentBuilderInputMessage: (_jid: string, id: string) =>
-      id === MESSAGE ? { source_jid: IM } : null,
+      id === MESSAGE ? { source_jid: sourceJid } : null,
     extractLocalImImagePaths: () => [],
     isRetryDuplicateIpcSend: () => false,
     recordSuccessfulIpcSend,
@@ -123,7 +137,7 @@ function lane(mode: Mode, start: Start, options: { quiet?: boolean } = {}) {
     agentAdmissionKey: SCOPE,
     agentTurnOutputCoordinators: new Map(),
     admittedWarmAgentInputs: new Map([
-      [DELIVERY, { sourceJid: IM, imJid: replyRoute }],
+      [DELIVERY, { sourceJid, imJid: replyRoute }],
     ]),
     lastProcessed: { id: MESSAGE },
     initialAgentReplySourceImJid: start === 'cold' ? replyRoute : null,
@@ -169,7 +183,7 @@ function lane(mode: Mode, start: Start, options: { quiet?: boolean } = {}) {
       path.join(messages, `${requests}.json`),
       JSON.stringify({
         type: 'message',
-        chatJid: IM,
+        chatJid: sourceJid,
         text,
         deliveryRole,
         interactionMode: mode,
@@ -200,6 +214,7 @@ function lane(mode: Mode, start: Start, options: { quiet?: boolean } = {}) {
     inputTurnId,
     run,
     settled,
+    deliveries,
     automationTurns,
     coordinator,
     physicalAck,
@@ -216,6 +231,54 @@ const CASES = (['cold', 'warm'] as const).flatMap((start) => [
   { start, mode: 'proactive' as const, role: 'final' as const },
   { start, mode: 'proactive' as const, role: 'separate' as const },
 ]);
+
+describe('proactive completion notices', () => {
+  test.each(['cold', 'warm'] as const)(
+    'only the confirmed final of a %s Web turn supplies the text',
+    async (start) => {
+      const l = lane('proactive', start, { web: true, quiet: false });
+      const report = '本周项目进展\n'.repeat(80).trim();
+      expect((await l.send('旁路消息', 'separate')).success).toBe(true);
+      expect(
+        (await l.send(`<internal>内部内容</internal>${report}`, 'final'))
+          .success,
+      ).toBe(true);
+      expect((await l.send('另一份结果', 'final')).success).toBe(false);
+      expect(l.sendImWithRetry).not.toHaveBeenCalled();
+      expect(l.settled).toEqual([]);
+      l.automationTurns.settleSuccess(l.inputTurnId);
+      l.automationTurns.settleSuccess(l.inputTurnId);
+      expect(l.deliveries).toEqual([
+        { routeJid: null, proactiveFinal: report },
+      ]);
+      expect(l.settled).toEqual([{ status: 'success', resultText: null }]);
+    },
+  );
+
+  test('a chat ACK stands if the run is silenced while its final is in flight', async () => {
+    const l = lane('proactive', 'warm');
+    l.run.silenced = false;
+    l.sendImWithRetry.mockImplementationOnce(async () => {
+      l.run.silenced = true;
+      return true;
+    });
+    expect((await l.send('本周摘要', 'final')).success).toBe(true);
+    l.run.silenced = false;
+    l.automationTurns.settleSuccess(l.inputTurnId);
+    expect(l.deliveries).toEqual([
+      { routeJid: IM, proactiveFinal: '本周摘要' },
+    ]);
+  });
+
+  test('a failed Web write cannot turn attempted text into a delivered final', async () => {
+    const l = lane('proactive', 'cold', { web: true, quiet: false });
+    l.sendMessageWithOutcome.mockResolvedValue({ targetDelivered: false });
+    expect((await l.send('未送达的结果', 'final')).success).toBe(false);
+    expect(l.deliveries).toEqual([]);
+    l.automationTurns.settleSuccess(l.inputTurnId);
+    expect(l.settled).toEqual([{ status: 'success', resultText: null }]);
+  });
+});
 
 describe('before the run escalates', () => {
   test.each(CASES)(
@@ -243,6 +306,9 @@ describe('before the run escalates', () => {
       expect(l.physicalAck.get(l.inputTurnId) === true).toBe(role === 'final');
       expect(l.run.silenced).toBe(true);
       l.automationTurns.settleSuccess(l.inputTurnId);
+      expect(l.deliveries).toEqual(
+        role === 'final' ? [{ routeJid: null, proactiveFinal: '无变化' }] : [],
+      );
       expect(l.settled).toEqual([{ status: 'success', resultText: null }]);
     },
   );
@@ -272,6 +338,13 @@ describe('after the run escalated', () => {
       expect(outbox).toBeUndefined();
       expect(l.sendMessageWithOutcome).toHaveBeenCalledTimes(1);
       expect(l.recordSuccessfulIpcSend).toHaveBeenCalledTimes(1);
+      l.automationTurns.settleSuccess(l.inputTurnId);
+      expect(l.deliveries).toEqual(
+        role === 'final'
+          ? [{ routeJid: IM, proactiveFinal: '发现 2 处异常' }]
+          : [],
+      );
+      expect(l.settled).toEqual([{ status: 'success', resultText: null }]);
     },
   );
 
@@ -284,6 +357,10 @@ describe('after the run escalated', () => {
       expect((await l.send('发现 2 处异常', role)).success).toBe(false);
       expect(l.physicalAck.get(l.inputTurnId)).not.toBe(true);
       expect(l.recordSuccessfulIpcSend).not.toHaveBeenCalled();
+      // A preserved Web projection after a native refusal is not a receipt.
+      expect(l.deliveries).toEqual([]);
+      l.automationTurns.settleSuccess(l.inputTurnId);
+      expect(l.settled).toEqual([{ status: 'success', resultText: null }]);
     },
   );
 

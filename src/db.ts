@@ -400,7 +400,7 @@ function assertSchema(
   if (missing.length > 0 || forbidden.length > 0) {
     throw new Error(
       `Incompatible DB schema in table "${tableName}". Missing: [${missing.join(', ')}], forbidden: [${forbidden.join(', ')}]. ` +
-        'Please remove data/db/messages.db (or legacy store/messages.db) and restart.',
+        `Check the database at ${db.name} and the installed HappyClaw version before restarting.`,
     );
   }
 }
@@ -2627,6 +2627,8 @@ export function initDatabase(
   // v91 -> v92: automations.model_config_id / model / reasoning_effort, the
   // model an automation's run sessions use (automation-store.ts); every
   // existing automation has none and keeps its sessions' default.
+  // v94 -> v95: full-text notice opt-in, its per-run snapshot and the
+  // acknowledged reply awaiting settlement. Existing runs keep summaries.
   initAutomationStore(db);
   // v86 -> v87: team mode (团队模式). work-item-store.ts owns its tables
   // (team_mounts, work_items, work_item_subscriptions, work_item_events,
@@ -11916,6 +11918,19 @@ export function getAgentStatusMap(): Map<string, string> {
     status: string;
   }>;
   return new Map(rows.map((row) => [row.id, row.status]));
+}
+
+type AgentNameRow = Pick<
+  SubAgent,
+  'id' | 'chat_jid' | 'group_folder' | 'name' | 'kind'
+>;
+
+export function getAgentsByIds(ids: string[]): Map<string, AgentNameRow> {
+  if (!ids.length) return new Map();
+  const rows = prepareCached(
+    'SELECT id, chat_jid, group_folder, name, kind FROM agents WHERE id IN (SELECT value FROM json_each(?))',
+  ).all(JSON.stringify(ids)) as AgentNameRow[];
+  return new Map(rows.map((row) => [row.id, row]));
 }
 
 export function getAgent(id: string): SubAgent | undefined {
