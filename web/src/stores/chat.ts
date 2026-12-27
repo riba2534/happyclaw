@@ -1496,7 +1496,7 @@ interface ChatState {
     content: string,
     attachments?: Array<{ data: string; mimeType: string }>,
     followUpBehavior?: FollowUpMode,
-  ) => Promise<boolean>;
+  ) => Promise<boolean | undefined>;
   refreshAgentMessages: (jid: string, agentId: string) => Promise<void>;
   // Run lifecycle
   handleRunStarted: (chatJid: string, runId?: string | null) => void;
@@ -5293,7 +5293,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         },
         attachmentTimeoutMs(normalizedAttachments),
       );
-      if (!currentScope()) return false;
+      // The old composer only needs the outcome to settle its owner's draft.
+      if (!currentScope()) return data.success;
       unconfirmedSends.delete(runtimeJid);
       // /clear and /fresh were handled by the server: no message was stored
       // and no reply is coming, so the session must not wait for one.
@@ -5358,7 +5359,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
       });
       return true;
     } catch (err) {
-      if (!currentScope()) return false;
+      if (!currentScope()) {
+        if (storedDespiteError(err)) return true;
+        // Do not re-offer an unconfirmed send after its idempotency key is gone.
+        if (
+          sendMayHaveLanded(err) ||
+          typeof (err as ApiError)?.status !== 'number'
+        )
+          return undefined;
+        return false;
+      }
       settleFailedSend(runtimeJid, err);
       if (storedDespiteError(err)) {
         showStoredButFailed();

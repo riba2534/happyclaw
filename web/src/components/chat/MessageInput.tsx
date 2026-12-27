@@ -82,7 +82,9 @@ import { ComposerPalette, paletteOptionId } from './composer/ComposerPalette';
 import { ComposerToolbar } from './composer/ComposerToolbar';
 import {
   draftDocFor,
+  noteDraftEdit,
   readPersistedDraft,
+  reserveDraftRestore,
   writePersistedDraft,
 } from './composer/draftStorage';
 import { QueuedFollowUpsPanel } from './composer/QueuedFollowUps';
@@ -113,12 +115,13 @@ interface MessageInputProps {
    * 发送回调。返回 boolean 表示发送是否成功：
    * - true：MessageInput 清空本次发出的内容和附件（发送期间新输入的保留）
    * - false：保留输入框内容和附件，用户可重试（弱网/断网场景）
+   * - undefined：已切换账号且发送结果不明，不恢复可能已经发出的文字
    */
   onSend: (
     content: string,
     attachments?: Array<{ data: string; mimeType: string }>,
     followUpBehavior?: FollowUpMode,
-  ) => Promise<boolean> | boolean;
+  ) => Promise<boolean | undefined> | boolean;
   groupJid?: string;
   /**
    * Conversation the draft and pending attachments belong to: the session
@@ -414,6 +417,7 @@ export const MessageInput = memo(function MessageInput({
           recallRef.current = null;
         }
         if (replacingRef.current) return;
+        noteDraftEdit(userIdRef.current, draftTargetRef.current);
         noteComposerInput();
         debouncedSaveDraft(current);
       },
@@ -681,15 +685,23 @@ export const MessageInput = memo(function MessageInput({
     setSending(true);
     setSendError(null);
     if (target) {
+      // This save supersedes the pending debounce. A later edit schedules its own.
+      clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = undefined;
       inFlightSendRef.current = { key: target, text: sentText };
       persistDraft(target, sentText);
     }
+    const sentDoc = editor.state.doc;
+    const settleDraft =
+      target && userId && trimmed && !recallRef.current
+        ? reserveDraftRestore(userId, target)
+        : undefined;
     const attachmentsPayload =
       sentImages.length > 0
         ? sentImages.map((img) => ({ data: img.data, mimeType: img.mimeType }))
         : undefined;
 
-    let ok = false;
+    let ok: boolean | undefined;
     try {
       ok = await onSend(
         message,
@@ -697,8 +709,13 @@ export const MessageInput = memo(function MessageInput({
         modeOverride ?? (isRunning ? followUpMode : undefined),
       );
     } catch {
-      ok = false;
+      ok = undefined;
     }
+    settleDraft?.(
+      !currentScope() && ok === false
+        ? { text: trimmed, doc: sentDoc.toJSON() }
+        : undefined,
+    );
 
     // Replacing the document during the next draft's composition detaches
     // the IME range: committing 草稿 would then append it to the preedit cao.
