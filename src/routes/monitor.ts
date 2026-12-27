@@ -6,17 +6,15 @@ import { promisify } from 'util';
 import { Hono } from 'hono';
 import type { Variables } from '../web-context.js';
 import { authMiddleware, systemConfigMiddleware } from '../middleware/auth.js';
-import type { AuthUser } from '../types.js';
+import type { AuthUser, RegisteredGroup } from '../types.js';
 import {
   isHostExecutionGroup,
   hasHostExecutionPermission,
   getWebDeps,
 } from '../web-context.js';
 import { canAccessGroup } from '../group-acl.js';
-import type { GroupQueue } from '../group-queue.js';
-
-type QueueGroupStatus = ReturnType<GroupQueue['getStatus']>['groups'][number];
 import {
+  getAgentsByIds,
   getAllRegisteredGroups,
   getRegisteredGroup,
   getRouterState,
@@ -37,7 +35,7 @@ import {
 import { getSystemSettings, getProviders } from '../runtime-config.js';
 import { logger } from '../logger.js';
 import { singleUserHostRefusal } from '../single-user-host-guard.js';
-import { stripVirtualJidSuffix } from '../utils.js';
+import { agentIdOfJid, stripVirtualJidSuffix } from '../utils.js';
 import { createBuildInfoReader } from '../build-info.js';
 
 const execFileAsync = promisify(execFile);
@@ -278,18 +276,29 @@ async function checkDockerImageExists(): Promise<boolean> {
   return Boolean(await getDockerImageId());
 }
 
-/** Whether a queue lane (a session's `<ws>#agent:<id>`) is the user's to see. */
-function canSeeLane(authUser: AuthUser, laneJid: string): boolean {
-  const group = getRegisteredGroup(stripVirtualJidSuffix(laneJid));
-  if (!group) return false;
-  if (isHostExecutionGroup(group)) return false;
-  return canAccessGroup({ id: authUser.id, role: authUser.role }, group);
+/** Admin diagnostics cover all lanes, but labels and links require workspace access. */
+function canReadWorkspace(user: AuthUser, group: RegisteredGroup, jid: string) {
+  return (
+    (!isHostExecutionGroup(group) || hasHostExecutionPermission(user)) &&
+    canAccessGroup(user, { ...group, jid })
+  );
 }
 
-/** Queue groups the user may see; admins see every group (monitor scope). */
-function visibleQueueGroups(authUser: AuthUser, groups: QueueGroupStatus[]) {
-  if (hasHostExecutionPermission(authUser)) return groups;
-  return groups.filter((g) => canSeeLane(authUser, g.jid));
+function canSeeLane(user: AuthUser, laneJid: string): boolean {
+  if (hasHostExecutionPermission(user)) return true;
+  const jid = stripVirtualJidSuffix(laneJid);
+  const group = getRegisteredGroup(jid);
+  return !!group && canReadWorkspace(user, group, jid);
+}
+
+// Runner identifiers embed the folder between the prefix and the session or
+// timestamp. Keep the diagnostic suffix without exposing a chat route.
+function monitorProcessName(name: string | null, hiddenFolder?: string | null) {
+  if (!name || !hiddenFolder) return name;
+  const folder = name.startsWith('happyclaw-')
+    ? hiddenFolder.replace(/[^a-zA-Z0-9-]/g, '-')
+    : hiddenFolder;
+  return name.replace(`-${folder}-`, '-…-');
 }
 
 // GET /api/status/groups - 仅返回队列中的运行状态。
@@ -299,7 +308,9 @@ monitorRoutes.get('/status/groups', authMiddleware, (c) => {
   const deps = getWebDeps();
   if (!deps) return c.json({ error: 'Server not initialized' }, 500);
   const authUser = c.get('user') as AuthUser;
-  const groups = visibleQueueGroups(authUser, deps.queue.getStatus().groups);
+  const groups = deps.queue
+    .getStatus()
+    .groups.filter((g) => canSeeLane(authUser, g.jid));
   return c.json({
     groups: groups.map((g) => ({
       jid: g.jid,
@@ -318,11 +329,6 @@ monitorRoutes.get('/status', authMiddleware, async (c) => {
 
   const authUser = c.get('user') as AuthUser;
   const isAdmin = hasHostExecutionPermission(authUser);
-  const queueStatus = deps.queue.getStatus();
-
-  // 监控页面属于系统管理功能，admin 可见所有群组状态（不受工作区隔离约束）
-  const filteredGroups = visibleQueueGroups(authUser, queueStatus.groups);
-
   // Single-user host mode runs no Docker probe and reports Docker as n/a.
   const singleUserHost = isSingleUserHost();
   const dockerRequired = singleUserHost ? null : hasContainerModeGroups();
@@ -331,54 +337,84 @@ monitorRoutes.get('/status', authMiddleware, async (c) => {
     : dockerRequired
       ? await checkDockerImageExists()
       : false;
+  const claudeCodeVersions = isAdmin
+    ? await getClaudeCodeVersions()
+    : undefined;
   const systemSettings = getSystemSettings();
 
-  // For non-admin users, derive aggregate metrics from their own filtered groups only
-  // to prevent leaking global system load information across users
-  let activeContainers: number;
-  let queueLength: number;
-  if (isAdmin) {
-    activeContainers = queueStatus.activeContainerCount;
-    queueLength = queueStatus.waitingCount;
-  } else {
-    activeContainers = filteredGroups.filter((g) => g.active).length;
-    // Filter waiting groups by user ownership
-    queueLength = queueStatus.waitingGroupJids.filter((jid) =>
-      canSeeLane(authUser, jid),
-    ).length;
-  }
-
-  // Enrich groups with provider name and owner username (batch lookups)
-  const providers = getProviders();
-  const providerNameMap = new Map(providers.map((p) => [p.id, p.name]));
+  // Take one snapshot after the slow probes. An admin can inspect other users'
+  // processes without gaining access to their workspaces or session titles.
+  const queueStatus = deps.queue.getStatus();
   const allRegistered = getAllRegisteredGroups();
-
-  // Collect unique creator IDs, then batch-resolve usernames
+  const providerNameMap = new Map(getProviders().map((p) => [p.id, p.name]));
+  const sessionIds = new Set<string>();
   const creatorIds = new Set<string>();
-  for (const g of filteredGroups) {
+  const lanes = [];
+  for (const g of queueStatus.groups) {
     const baseJid = stripVirtualJidSuffix(g.jid);
     const reg = allRegistered[baseJid];
+    const workspace =
+      reg && canReadWorkspace(authUser, reg, baseJid) ? reg : null;
+    if (!isAdmin && !workspace) continue;
+    const sessionId = workspace ? agentIdOfJid(g.jid) : null;
+    if (sessionId) sessionIds.add(sessionId);
     if (reg?.created_by) creatorIds.add(reg.created_by);
+    lanes.push({ g, baseJid, reg, workspace, sessionId });
   }
+  const agents = getAgentsByIds([...sessionIds]);
   const userNameMap = new Map<string, string>();
   for (const uid of creatorIds) {
     const user = getUserById(uid);
     if (user?.username) userNameMap.set(uid, user.username);
   }
 
-  const enrichedGroups = filteredGroups.map((g) => {
-    const baseJid = stripVirtualJidSuffix(g.jid);
-    const reg = allRegistered[baseJid];
-    return {
-      ...g,
-      ownerUsername: reg?.created_by
-        ? (userNameMap.get(reg.created_by) ?? null)
-        : null,
-      selectedProviderName: g.selectedProviderId
-        ? (providerNameMap.get(g.selectedProviderId) ?? null)
-        : null,
-    };
-  });
+  const enrichedGroups = lanes.map(
+    ({ g, baseJid, reg, workspace, sessionId }) => {
+      const agent = sessionId ? agents.get(sessionId) : undefined;
+      const session =
+        agent?.chat_jid === baseJid && agent.group_folder === workspace?.folder
+          ? agent
+          : null;
+      const workspaceFolder =
+        sessionId && !session ? null : (workspace?.folder ?? null);
+      const processFolder = g.groupFolder ?? reg?.folder;
+      const hiddenFolder =
+        processFolder === workspaceFolder ? null : processFolder;
+      // Prefer the running process when the workspace configuration has changed.
+      const host = g.containerName
+        ? g.containerName.startsWith('host-')
+        : g.displayName?.startsWith('host-') ||
+          (reg && isHostExecutionGroup(reg));
+      return {
+        ...g,
+        groupFolder: hiddenFolder ? null : g.groupFolder,
+        containerName: monitorProcessName(g.containerName, hiddenFolder),
+        displayName: monitorProcessName(g.displayName, hiddenFolder),
+        workspaceName: workspace?.name ?? null,
+        workspaceFolder,
+        sessionId: session?.id ?? null,
+        sessionName: session?.name.trim() || null,
+        executionMode: host ? 'host' : 'container',
+        ownerUsername: reg?.created_by
+          ? (userNameMap.get(reg.created_by) ?? null)
+          : null,
+        selectedProviderName: g.selectedProviderId
+          ? (providerNameMap.get(g.selectedProviderId) ?? null)
+          : null,
+      };
+    },
+  );
+
+  // Members see only the load from their own container workspaces.
+  const activeContainers = isAdmin
+    ? queueStatus.activeContainerCount
+    : enrichedGroups.filter((g) => g.active && g.executionMode === 'container')
+        .length;
+  let queueLength = queueStatus.waitingCount;
+  if (!isAdmin) {
+    const waiting = new Set(queueStatus.waitingGroupJids);
+    queueLength = enrichedGroups.filter((g) => waiting.has(g.jid)).length;
+  }
 
   return c.json({
     activeContainers,
@@ -395,7 +431,7 @@ monitorRoutes.get('/status', authMiddleware, async (c) => {
     adminHostOnlyMode: isAdmin ? isAdminHostOnlyEffective() : undefined,
     deploymentMode: getDeploymentMode(),
     dockerPullInProgress: singleUserHost ? null : pullState.pulling,
-    claudeCodeVersions: isAdmin ? await getClaudeCodeVersions() : undefined,
+    claudeCodeVersions,
     dockerPullLogs:
       isAdmin && !singleUserHost && pullState.pulling
         ? pullState.logs.slice(-50)

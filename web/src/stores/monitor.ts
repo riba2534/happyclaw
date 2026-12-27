@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { api } from '../api/client';
 import { extractErrorMessage } from '../utils/error';
 import type { DeploymentMode } from './auth';
+import { registerUserScopedReset } from './user-scope';
 
 export interface SystemStatus {
   activeContainers: number;
@@ -25,7 +26,14 @@ export interface SystemStatus {
   dockerPullResult?: { success: boolean; error?: string } | null;
   groups: Array<{
     jid: string;
+    workspaceName: string | null;
+    workspaceFolder: string | null;
+    sessionId: string | null;
+    sessionName: string | null;
+    executionMode: 'host' | 'container';
     active: boolean;
+    queryInFlight: boolean;
+    /** Compatibility flag equivalent to pendingTasks > 0. */
     pendingMessages: boolean;
     pendingTasks: number;
     containerName: string | null;
@@ -36,6 +44,8 @@ export interface SystemStatus {
     selectedProviderName: string | null;
   }>;
 }
+
+export type MonitorGroupStatus = SystemStatus['groups'][number];
 
 interface MonitorState {
   status: SystemStatus | null;
@@ -54,6 +64,8 @@ interface MonitorState {
   clearPullResult: () => void;
 }
 
+let statusRequestId = 0;
+
 export const useMonitorStore = create<MonitorState>((set) => ({
   status: null,
   loading: false,
@@ -63,9 +75,11 @@ export const useMonitorStore = create<MonitorState>((set) => ({
   pullResult: null,
 
   loadStatus: async () => {
+    const requestId = ++statusRequestId;
     set({ loading: true });
     try {
       const status = await api.get<SystemStatus>('/api/status');
+      if (requestId !== statusRequestId) return;
       const update: Partial<MonitorState> = {
         status,
         loading: false,
@@ -93,6 +107,7 @@ export const useMonitorStore = create<MonitorState>((set) => ({
       }
       set(update);
     } catch (err) {
+      if (requestId !== statusRequestId) return;
       set({
         loading: false,
         error: extractErrorMessage(err),
@@ -118,3 +133,9 @@ export const useMonitorStore = create<MonitorState>((set) => ({
 
   clearPullResult: () => set({ pullResult: null, pullLogs: [] }),
 }));
+
+registerUserScopedReset(() => {
+  // A slow version probe may finish after the next user has signed in.
+  statusRequestId++;
+  useMonitorStore.setState(useMonitorStore.getInitialState(), true);
+});

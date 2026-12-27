@@ -11920,6 +11920,16 @@ export function getAgentStatusMap(): Map<string, string> {
   return new Map(rows.map((row) => [row.id, row.status]));
 }
 
+type AgentNameRow = Pick<SubAgent, 'id' | 'chat_jid' | 'group_folder' | 'name'>;
+
+export function getAgentsByIds(ids: string[]): Map<string, AgentNameRow> {
+  if (!ids.length) return new Map();
+  const rows = prepareCached(
+    'SELECT id, chat_jid, group_folder, name FROM agents WHERE id IN (SELECT value FROM json_each(?))',
+  ).all(JSON.stringify(ids)) as AgentNameRow[];
+  return new Map(rows.map((row) => [row.id, row]));
+}
+
 export function getAgent(id: string): SubAgent | undefined {
   const row = prepareCached('SELECT * FROM agents WHERE id = ?').get(id) as
     | Record<string, unknown>

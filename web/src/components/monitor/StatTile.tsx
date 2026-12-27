@@ -20,7 +20,7 @@ export function StatTile({
   return (
     <div
       className={cn(
-        'rounded-xl bg-surface-raised p-4 ring-1 ring-surface-border',
+        'flex h-full min-w-0 flex-col rounded-xl bg-surface-raised p-4 ring-1 ring-surface-border',
         className,
       )}
     >
@@ -31,7 +31,11 @@ export function StatTile({
       <p className="mt-1 text-display-sm text-foreground tabular-nums">
         {value}
       </p>
-      {children && <div className="mt-3">{children}</div>}
+      {children && (
+        <div className="mt-3 flex flex-1 flex-col justify-between">
+          {children}
+        </div>
+      )}
     </div>
   );
 }

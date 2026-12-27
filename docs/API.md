@@ -1964,10 +1964,22 @@ Web 和 Runtime 不再把它们当作第二个可写真相源。
   的内容哈希，同一份前端源码重新构建时不变，不含版本号或提交。已打开的页面在
   WS 连接/重连、回到前台和每 30 分钟比较一次，`id` 不同且服务端 `builtAt` 更新
   时提示刷新
-- `GET /api/status`：带 `deploymentMode`；单人宿主机模式下不做任何 Docker 探测，Docker 相关
-  字段为 `null`
-- `GET /api/status/groups`：只返回队列运行状态，供聊天页恢复运行态；可见范围与
-  `/api/status` 相同，不做 Docker 与版本探测
+- `GET /api/status` 返回系统和会话状态。`deploymentMode` 为 `single_user_host`（单人宿主机）或
+  `multi_user`（多人）。前者跳过 Docker 探测，`dockerRequired` 和 `dockerImageExists` 为 `null`。
+  多人模式下没有容器工作区时 `dockerRequired` 为 `false`。
+  - `groups[]` 中 `queryInFlight` 表示正在执行一轮。`active` 表示有运行进程，包括保温中的进程。
+    页面按运行中、排队中、保温中、空闲的顺序展示。运行中的会话也可以有排队任务。
+  - `pendingTasks` 是该会话排队的任务数。`pendingMessages` 是兼容字段，等于 `pendingTasks > 0`。
+    `queueLength` 按排队的会话计数，一个会话的多个任务只计一次。
+  - `executionMode` 为 `host` 或 `container`，优先取进程实际模式。`activeContainers`、
+    `activeHostProcesses`（仅管理员）和 `activeTotal` 统计进程，包含保温进程。
+    容器并发按 `executionMode='container'` 且 `queryInFlight=true` 的会话数与 `maxConcurrentContainers` 比较。
+  - `workspaceName`、`workspaceFolder`、`sessionId` 和 `sessionName` 仅在有工作区访问权时提供。
+    会话记录须与工作区标识和目录匹配，失配时会话字段和跳转目录为 `null`。空标题返回 `null`。
+    仅用 `workspaceFolder` 生成聊天链接。无权访问时 `groupFolder` 也为 `null`，
+    `containerName` 和 `displayName` 中的目录段以 `…` 代替。
+- `GET /api/status/groups` 供聊天页恢复运行态，按相同权限返回 `jid`、`active`、`pendingMessages`、
+  `queryInFlight` 和 `queryId`，不查询名称，不做 Docker 与版本探测。
 - `POST /api/status/groups/:folder/switch-provider`
 - `GET /api/status/channel-outbox/uncertain`
 - `POST /api/status/channel-outbox/:id/resolve`
