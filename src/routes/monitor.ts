@@ -372,11 +372,13 @@ monitorRoutes.get('/status', authMiddleware, async (c) => {
     ({ g, baseJid, reg, workspace, sessionId }) => {
       const agent = sessionId ? agents.get(sessionId) : undefined;
       const session =
-        agent?.chat_jid === baseJid && agent.group_folder === workspace?.folder
+        agent?.kind === 'conversation' &&
+        baseJid.startsWith('web:') &&
+        agent.chat_jid === baseJid &&
+        agent.group_folder === workspace?.folder
           ? agent
           : null;
-      const workspaceFolder =
-        sessionId && !session ? null : (workspace?.folder ?? null);
+      const workspaceFolder = session?.group_folder ?? null;
       const processFolder = g.groupFolder ?? reg?.folder;
       const hiddenFolder =
         processFolder === workspaceFolder ? null : processFolder;

@@ -80,7 +80,10 @@ beforeEach(() => {
 });
 afterEach(() => {
   act(() => root.unmount());
+  el.remove();
   useMonitorStore.setState(useMonitorStore.getInitialState(), true);
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 async function render(data: SystemStatus | null, embedded = true) {
@@ -172,7 +175,7 @@ test('standalone table and mobile cards share sorted sessions, links and truncat
     ])
       expect(first.textContent).toContain(label);
     expect(
-      first.querySelector('[title="' + status.groups[2].jid + '"]'),
+      first.querySelector('button[aria-label="查看会话标识"]'),
     ).toBeTruthy();
     const process = first.querySelector('[title="' + processName + '"]');
     expect(process?.className).toContain(
@@ -287,6 +290,158 @@ test('long workspace and session names stay readable in the queue, table and mob
       );
     }
   }
+});
+
+test('queue count follows visible tasks even when the scheduler waiting set differs', async () => {
+  await render({
+    ...status,
+    queueLength: 0,
+    groups: [
+      lane(0, { active: true, queryInFlight: true, pendingTasks: 2 }),
+      lane(1, { pendingTasks: 3 }),
+      lane(2),
+    ],
+  });
+  const queue = tile('有排队任务的会话');
+  expect(queue.querySelector('p')?.textContent).toBe('2');
+  expect(queue.textContent).toContain('共 5 个任务待处理');
+});
+
+test('a workspace without a conversation never opens an unrelated chat', async () => {
+  await render({
+    ...status,
+    groups: [lane(0, { sessionId: null, sessionName: null })],
+  });
+  expect(el.querySelector('tbody a, [role="listitem"] a')).toBeNull();
+});
+
+test('a tap reveals the full session JID on touch screens', async () => {
+  const matchMedia = window.matchMedia.bind(window);
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => {
+    const media = matchMedia(query);
+    if (query === '(pointer: coarse)')
+      Object.defineProperty(media, 'matches', { value: true });
+    return media;
+  });
+  document.body.appendChild(el);
+  await render({ ...status, groups: [lane(2)] });
+  const trigger = el.querySelector<HTMLButtonElement>(
+    '[role="listitem"] button[aria-label="查看会话标识"]',
+  );
+  expect(trigger).toBeTruthy();
+  await act(async () => trigger!.click());
+  expect(
+    document.querySelector('[data-slot="popover-content"]')?.textContent,
+  ).toContain(lane(2).jid);
+});
+
+test.each([
+  ['2.9.12', '2.10.1', true],
+  ['2.10.1', '2.9.12', false],
+  ['3.0.0', '2.99.999', false],
+  ['2.1.10', '2.1.9', false],
+  ['2.1.9', '2.1.10', true],
+  ['2.1.10', '2.1.10', false],
+])(
+  'installed %s and available %s show the upgrade badge only when newer',
+  async (installed, latest, upgrade) => {
+    await render({
+      ...status,
+      groups: [],
+      claudeCodeVersions: {
+        host: `${installed} (Claude Code)`,
+        container: null,
+        latest,
+      },
+    });
+    expect(tile('系统与版本').textContent?.includes('可更新')).toBe(upgrade);
+  },
+);
+
+function delayed<T>(data: T, ms: number) {
+  return new Promise<T>((resolve) => setTimeout(() => resolve(data), ms));
+}
+
+test('12-second status requests still update the page when a new load starts every 10 seconds', async () => {
+  vi.useFakeTimers();
+  const { loadStatus } = useMonitorStore.getState();
+  for (let i = 0; i < 3; i++) {
+    vi.mocked(api.get).mockReturnValueOnce(
+      delayed({ ...status, uptime: i }, 12_000),
+    );
+    void loadStatus();
+    await vi.advanceTimersByTimeAsync(10_000);
+    if (i > 0) expect(useMonitorStore.getState().status?.uptime).toBe(i - 1);
+  }
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(useMonitorStore.getState().status?.uptime).toBe(2);
+  expect(useMonitorStore.getState().loading).toBe(false);
+});
+
+test('an older status response cannot overwrite a newer completed request', async () => {
+  vi.useFakeTimers();
+  const { loadStatus } = useMonitorStore.getState();
+  vi.mocked(api.get)
+    .mockReturnValueOnce(delayed(status, 12_000))
+    .mockResolvedValueOnce({ ...status, uptime: 42 });
+  const first = loadStatus();
+  await loadStatus();
+  await vi.advanceTimersByTimeAsync(12_000);
+  await first;
+  expect(useMonitorStore.getState().status?.uptime).toBe(42);
+});
+
+test('a stale status failure leaves the newer successful snapshot intact', async () => {
+  vi.useFakeTimers();
+  vi.mocked(api.get)
+    .mockReturnValueOnce(
+      delayed(null, 12_000).then(() => {
+        throw new Error('stale');
+      }),
+    )
+    .mockResolvedValueOnce(status);
+  const { loadStatus } = useMonitorStore.getState();
+  const first = loadStatus();
+  await loadStatus();
+  await vi.advanceTimersByTimeAsync(12_000);
+  await first;
+  expect(useMonitorStore.getState()).toMatchObject({
+    status,
+    loading: false,
+    error: null,
+  });
+});
+
+test('an older Feishu response cannot overwrite the latest poll', async () => {
+  vi.useFakeTimers();
+  vi.mocked(api.get)
+    .mockReturnValueOnce(delayed({ feishu: false }, 32_000))
+    .mockResolvedValueOnce({ feishu: true });
+  await render({ ...status, groups: [] });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(tile('系统与版本').textContent).toContain('已连接');
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2_000);
+  });
+  expect(tile('系统与版本').textContent).toContain('已连接');
+});
+
+test('an older Feishu poll may complete while the next poll is still pending', async () => {
+  vi.useFakeTimers();
+  vi.mocked(api.get)
+    .mockReturnValueOnce(delayed({ feishu: true }, 32_000))
+    .mockReturnValueOnce(delayed({ feishu: false }, 35_000));
+  await render({ ...status, groups: [] });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(32_000);
+  });
+  expect(tile('系统与版本').textContent).toContain('已连接');
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(3_000);
+  });
+  expect(tile('系统与版本').textContent).toContain('未连接');
 });
 
 test('account switch clears cached titles and discards a late status response', async () => {

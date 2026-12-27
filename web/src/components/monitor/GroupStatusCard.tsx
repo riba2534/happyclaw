@@ -1,4 +1,6 @@
 import { Link } from 'react-router-dom';
+import { Info } from 'lucide-react';
+import { IconButton, InfoTip } from '@/components/common';
 import { chatHref } from '@/lib/chat-navigation';
 import type { MonitorGroupStatus } from '@/stores/monitor';
 import { formatMonitorGroup, runState } from './formatMonitorGroup';
@@ -23,13 +25,13 @@ export function GroupIdentity({ group }: GroupStatusCardProps) {
   const { workspace, session, folder } = formatMonitorGroup(group);
   const host = group.executionMode === 'host';
   return (
-    <div className="min-w-0" title={group.jid}>
+    <div className="min-w-0">
       <div className="flex min-w-0 items-center gap-1.5 text-body font-medium text-foreground">
         <span
           className="min-w-0 whitespace-normal [overflow-wrap:anywhere] @[720px]:line-clamp-2"
           title={workspace}
         >
-          {folder ? (
+          {folder && group.sessionId ? (
             <Link
               className="hover:text-primary-text hover:underline"
               to={chatHref(folder, group.sessionId)}
@@ -44,6 +46,20 @@ export function GroupIdentity({ group }: GroupStatusCardProps) {
         <Badge variant={host ? 'info' : 'neutral'}>
           {host ? 'Host' : '容器'}
         </Badge>
+        <InfoTip
+          content={
+            <code className="select-text whitespace-normal [overflow-wrap:anywhere]">
+              {group.jid}
+            </code>
+          }
+        >
+          <IconButton
+            label="查看会话标识"
+            icon={<Info />}
+            size="icon-xs"
+            hideTooltip
+          />
+        </InfoTip>
       </div>
       {session && (
         <div

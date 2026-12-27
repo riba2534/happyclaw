@@ -20,7 +20,7 @@ export function QueueStatus({ status }: QueueStatusProps) {
     <StatTile
       label="有排队任务的会话"
       icon={ListOrdered}
-      value={status.queueLength}
+      value={groupsWithQueue.length}
     >
       <div>
         <div className="text-caption text-muted-foreground">

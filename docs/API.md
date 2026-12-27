@@ -1977,13 +1977,15 @@ Web 和 Runtime 不再把它们当作第二个可写真相源。
   - `groups[]` 中 `queryInFlight` 表示正在执行一轮。`active` 表示有运行进程，包括保温中的进程。
     页面按运行中、排队中、保温中、空闲的顺序展示。运行中的会话也可以有排队任务。
   - `pendingTasks` 是该会话排队的任务数。`pendingMessages` 是兼容字段，等于 `pendingTasks > 0`。
-    `queueLength` 按排队的会话计数，一个会话的多个任务只计一次。
+    `queueLength` 是调度器等待集合的大小，按可见范围过滤。页面按 `pendingTasks > 0` 的可见行数
+    展示有排队任务的会话数，包括运行中又有后续任务的会话。
   - `executionMode` 为 `host` 或 `container`，优先取进程实际模式。`activeContainers`、
     `activeHostProcesses`（仅管理员）和 `activeTotal` 统计进程，包含保温进程。
     容器并发按 `executionMode='container'` 且 `queryInFlight=true` 的会话数与 `maxConcurrentContainers` 比较。
   - `workspaceName`、`workspaceFolder`、`sessionId` 和 `sessionName` 仅在有工作区访问权时提供。
-    会话记录须与工作区标识和目录匹配，失配时会话字段和跳转目录为 `null`。空标题返回 `null`。
-    仅用 `workspaceFolder` 生成聊天链接。无权访问时 `groupFolder` 也为 `null`，
+    只有 `kind='conversation'` 且工作区标识和目录匹配的会话才提供跳转。工作区自身、`spawn`、
+    `task` 和失配记录的会话字段与跳转目录为 `null`。空标题返回 `null`。
+    仅在 `workspaceFolder` 和 `sessionId` 都存在时生成聊天链接。无权访问时 `groupFolder` 也为 `null`，
     `containerName` 和 `displayName` 中的目录段以 `…` 代替。
 - `GET /api/status/groups` 供聊天页恢复运行态，按相同权限返回 `jid`、`active`、`pendingMessages`、
   `queryInFlight` 和 `queryId`，不查询名称，不做 Docker 与版本探测。
