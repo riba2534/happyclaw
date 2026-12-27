@@ -11,7 +11,7 @@
  *
  * Check, read-only, next to a running server:
  *   npx tsx scripts/legacy-main-session-report.ts --check [--db <path>]
- * Opens the database (default: data/db/messages.db under the working
+ * Opens the database (default: db/messages.db under the configured data
  * directory) with better-sqlite3 readonly, runs the invariant checks that
  * need no pre-migration count in one read snapshot and lists each
  * legacy_main session with its message count. Loads nothing that writes on
@@ -43,13 +43,7 @@ import {
 } from '../src/legacy-main-session-checks.js';
 import { previewLegacyMainSessions } from '../src/legacy-main-session-plan.js';
 import { CURRENT_SCHEMA_VERSION } from '../src/schema-version.js';
-
-const configuredDataDir = (process.env.HAPPYCLAW_DATA_DIR || '').trim();
-const DEFAULT_DATA_DIR =
-  configuredDataDir && path.isAbsolute(configuredDataDir)
-    ? path.resolve(configuredDataDir)
-    : 'data';
-const DEFAULT_DB = path.join(DEFAULT_DATA_DIR, 'db', 'messages.db');
+import { maintenanceDataDir } from '../src/data-dir.mjs';
 
 function withReadOnly<T>(
   dbPath: string,
@@ -94,12 +88,26 @@ function check(dbPath: string): number {
 async function rehearse(inspectFs: boolean): Promise<number> {
   const checkout = fs.realpathSync(process.cwd());
   const dataDir = path.join(checkout, 'data');
-  const dbPath = path.join(checkout, DEFAULT_DB);
+  const dbPath = path.join(dataDir, 'db', 'messages.db');
   if (!fs.existsSync(dbPath)) throw new Error(`No database at ${dbPath}`);
-  // A data/ symlinked to a live installation would migrate that one instead.
-  if (!fs.realpathSync(dbPath).startsWith(checkout + path.sep)) {
-    throw new Error(`Refusing: ${dbPath} resolves outside ${checkout}`);
+  // A rehearsal always uses the checkout's local copy. Pin the same path
+  // before importing db.ts even if the operator exported a live data path.
+  for (const file of [
+    dbPath,
+    `${dbPath}-wal`,
+    `${dbPath}-shm`,
+    `${dbPath}-journal`,
+  ]) {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (
+      stat &&
+      (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync(file) !== file)
+    ) {
+      throw new Error(`Refusing: ${file} is not a private rehearsal copy`);
+    }
   }
+  process.env.HAPPYCLAW_DATA_DIR = dataDir;
+  process.env.WEB_SESSION_SECRET = 'offline-rehearsal';
 
   const { schemaVersionBefore, messagesBefore } = withReadOnly(
     dbPath,
@@ -195,14 +203,17 @@ async function main(): Promise<number> {
   if (values['data-dir'] !== undefined && !values.preflight) {
     throw new Error('--data-dir is only for --preflight');
   }
-  const dbPath = path.resolve(values.db ?? DEFAULT_DB);
+  if (!readOnly) return rehearse(!values['no-fs']);
+  const dbPath = path.resolve(
+    values.db ?? path.join(maintenanceDataDir(), 'db', 'messages.db'),
+  );
   if (values.preflight) {
     return preflight(
       dbPath,
       path.resolve(values['data-dir'] ?? path.dirname(path.dirname(dbPath))),
     );
   }
-  return values.check ? check(dbPath) : rehearse(!values['no-fs']);
+  return check(dbPath);
 }
 
 main().then(

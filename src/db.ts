@@ -400,7 +400,7 @@ function assertSchema(
   if (missing.length > 0 || forbidden.length > 0) {
     throw new Error(
       `Incompatible DB schema in table "${tableName}". Missing: [${missing.join(', ')}], forbidden: [${forbidden.join(', ')}]. ` +
-        'Please remove data/db/messages.db (or legacy store/messages.db) and restart.',
+        `Check the database at ${db.name} and the installed HappyClaw version before restarting.`,
     );
   }
 }

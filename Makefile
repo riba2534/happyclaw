@@ -13,13 +13,11 @@
 # WEB_PORT=3000 here masks a custom .env port in every child process, including
 # maintenance safety checks.
 DOTENV_WEB_PORT := $(shell node -e "try { process.loadEnvFile(); } catch {} process.stdout.write(process.env.WEB_PORT || '')")
-RESOLVED_DATA_DIR := $(shell node -e "const path = require('node:path'); try { process.loadEnvFile(); } catch {} const v = (process.env.HAPPYCLAW_DATA_DIR || '').trim(); process.stdout.write(v && path.isAbsolute(v) ? path.resolve(v) : 'data')")
 PORT    ?= $(or $(WEB_PORT),$(DOTENV_WEB_PORT),3000)
 export WEB_PORT := $(PORT)
 PKG     := npm
 RUN     := npx
 RUNNER  := npx tsx src/index.ts
-RUNTIME_DATA_DIR ?= $(RESOLVED_DATA_DIR)
 BACKUP_DIR ?= .
 CONTAINER_IMAGE ?= riba2534/happyclaw-agent:latest
 export CONTAINER_IMAGE
@@ -83,9 +81,9 @@ _check-sync: ## (内部) 检测 shared/ 类型变更并同步
 	if [ "$$NEED_SYNC" = "1" ]; then echo "🔄 检测到 shared/ 类型变更，同步类型..."; $(MAKE) sync-types; fi
 
 _ensure-builtin-skills: ## (内部) 物化固定版本、Host/Container 共用的内置 Skills
-	@if ! node scripts/builtin-skill-catalog.mjs validate "$(RUNTIME_DATA_DIR)/builtin-skills"; then \
+	@if ! node scripts/builtin-skill-catalog.mjs validate; then \
 	  echo "📚 固定版本内置 Skills 缺失，正在物化..."; \
-	  HAPPYCLAW_DATA_DIR="$(if $(filter /%,$(RUNTIME_DATA_DIR)),$(RUNTIME_DATA_DIR),$(CURDIR)/$(RUNTIME_DATA_DIR))" ./scripts/install-host-tools.sh skills; \
+	  ./scripts/install-host-tools.sh skills; \
 	else \
 	  echo "✅ 内置 Skills catalog 已就绪"; \
 	fi
@@ -119,6 +117,7 @@ _build-backend-if-stale: ## (内部) 后端变更时重新编译（Node 模式�
 	  for f in package.json tsconfig.json; do \
 	    if [ "$$f" -nt dist/index.js ]; then NEED_BACKEND=1; break; fi; \
 	  done; \
+	  if [ ! -f dist/data-dir.mjs ] || [ src/data-dir.mjs -nt dist/data-dir.mjs ]; then NEED_BACKEND=1; fi; \
 	  if [ "$$NEED_BACKEND" = "0" ] && [ -n "$$(find src/ -newer dist/index.js -name '*.ts' 2>/dev/null | head -1)" ]; then NEED_BACKEND=1; fi; \
 	fi; \
 	if [ "$$NEED_BACKEND" = "1" ]; then echo "🔨 检测到后端源码变更，重新编译后端..."; $(PKG) run build; else echo "✅ 后端无变更，跳过编译"; fi
@@ -250,14 +249,14 @@ clean: ## 清理构建产物
 	rm -rf container/agent-runner/dist
 	rm -f .build-sentinel
 
-reset-init: ## 完全重置为首装状态（清空所有运行时数据）
-	rm -rf "$(RUNTIME_DATA_DIR)" store groups
-	@echo "✅ 已完全重置为首装状态（数据库、配置、工作区、记忆、会话全部清除）"
+reset-init: ## 停止服务后重置当前实例的运行数据
+	@node scripts/restore-backup.mjs reset "$(PORT)"
 
 # ─── Backup / Restore ────────────────────────────────────────
 
 backup: ## 备份运行时数据到 happyclaw-backup-{date}.tar.gz
 	@set -eu; \
+	DATA_DIR=$$(node scripts/restore-backup.mjs data-dir); \
 	DATE=$$(date +%Y%m%d-%H%M%S); \
 	mkdir -p "$(BACKUP_DIR)"; \
 	FILE="$(BACKUP_DIR)/happyclaw-backup-$$DATE.tar.gz"; \
@@ -268,17 +267,18 @@ backup: ## 备份运行时数据到 happyclaw-backup-{date}.tar.gz
 	mkdir -p "$$TMP_ROOT/data/db"; \
 	echo "📦 正在创建 SQLite 一致性快照..."; \
 	node scripts/sqlite-snapshot.mjs \
-	  "$(RUNTIME_DATA_DIR)/db/messages.db" \
+	  "$$DATA_DIR/db/messages.db" \
 	  "$$TMP_ROOT/data/db/messages.db"; \
-	for DIR in config groups sessions skills mcp-servers plugins memory avatars extra builtin-skills attachments; do \
-	  if [ -d "$(RUNTIME_DATA_DIR)/$$DIR" ]; then \
-	    SOURCE_HARDLINK=$$(find "$(RUNTIME_DATA_DIR)/$$DIR" -type f -links +1 -print -quit); \
+	for DIR in config groups sessions skills mcp-servers plugins memory avatars extra builtin-skills attachments brand-assets; do \
+	  if [ -L "$$DATA_DIR/$$DIR" ]; then echo "运行数据组件不能是符号链接：$$DATA_DIR/$$DIR"; exit 1; fi; \
+	  if [ -d "$$DATA_DIR/$$DIR" ]; then \
+	    SOURCE_HARDLINK=$$(find "$$DATA_DIR/$$DIR" -type f -links +1 -print -quit); \
 	    if [ -n "$$SOURCE_HARDLINK" ]; then \
 	      echo "❌ 运行时数据包含硬链接文件，复制工具在不同平台可能拆散链接并绕过归档校验，拒绝创建：$$SOURCE_HARDLINK"; \
 	      exit 1; \
 	    fi; \
 	    mkdir -p "$$TMP_ROOT/data/$$DIR"; \
-	    cp -a "$(RUNTIME_DATA_DIR)/$$DIR/." "$$TMP_ROOT/data/$$DIR/"; \
+	    cp -a "$$DATA_DIR/$$DIR/." "$$TMP_ROOT/data/$$DIR/"; \
 	  fi; \
 	done; \
 	node scripts/prepare-backup-tree.mjs "$$TMP_ROOT/data"; \
@@ -305,6 +305,7 @@ backup: ## 备份运行时数据到 happyclaw-backup-{date}.tar.gz
 
 restore: ## 从 happyclaw-backup-*.tar.gz 恢复数据（用法：make restore 或 make restore FILE=xxx.tar.gz）
 	@set -eu; \
+	DATA_DIR=$$(node scripts/restore-backup.mjs data-dir); \
 	if [ -n "$(FILE)" ]; then \
 	  BACKUP="$(FILE)"; \
 	elif [ $$(find "$(BACKUP_DIR)" -maxdepth 1 -type f -name 'happyclaw-backup-*.tar.gz' 2>/dev/null | wc -l) -eq 1 ]; then \
@@ -326,13 +327,13 @@ restore: ## 从 happyclaw-backup-*.tar.gz 恢复数据（用法：make restore �
 	  exit 1; \
 	fi; \
 	echo "📂 正在从 $$BACKUP 恢复..."; \
-	if [ -d "$(RUNTIME_DATA_DIR)" ] && [ "$$(ls -A "$(RUNTIME_DATA_DIR)" 2>/dev/null)" ]; then \
-	  echo "⚠️  $(RUNTIME_DATA_DIR)/ 目录已存在数据，继续将覆盖。是否继续？[y/N] "; \
+	if [ -d "$$DATA_DIR" ] && [ "$$(ls -A "$$DATA_DIR" 2>/dev/null)" ]; then \
+	  echo "⚠️  $$DATA_DIR/ 目录已存在数据，继续将覆盖。是否继续？[y/N] "; \
 	  read CONFIRM; \
 	  [ "$$CONFIRM" = "y" ] || [ "$$CONFIRM" = "Y" ] || { echo "已取消"; exit 1; }; \
 	fi; \
-	node scripts/restore-backup.mjs restore "$$BACKUP" "$(RUNTIME_DATA_DIR)" "$(PORT)"; \
-	if [ ! -f "$(RUNTIME_DATA_DIR)/config/session-secret.key" ]; then \
+	node scripts/restore-backup.mjs restore "$$BACKUP" "$$DATA_DIR" "$(PORT)"; \
+	if [ ! -f "$$DATA_DIR/config/session-secret.key" ]; then \
 	  echo "⚠️  警告：备份中缺少 session-secret.key，用户登录 cookie 将失效，需重新登录"; \
 	fi; \
 	echo "✅ 数据恢复完成"; \

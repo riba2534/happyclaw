@@ -5,12 +5,9 @@
 import http from 'node:http';
 import { setGlobalDispatcher, EnvHttpProxyAgent } from 'undici';
 
-try {
-  // process.loadEnvFile() 读取 cwd 下的 .env（Node 20.12+ / 21.7+ 起稳定）。
-  process.loadEnvFile();
-} catch {
-  /* 无 .env 文件，跳过 */
-}
+import { loadProjectEnv } from './data-dir.mjs';
+
+loadProjectEnv();
 
 // 让后端的 Node 全局 fetch（undici）走系统代理。
 // undici 默认【不读】HTTP_PROXY/HTTPS_PROXY 环境变量，导致 server-side fetch

@@ -11,15 +11,9 @@
  */
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { maintenanceDataDir } from '../src/data-dir.mjs';
 
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const PROJECT_ROOT = path.resolve(SCRIPT_DIR, '..');
-const configuredDataDir = (process.env.HAPPYCLAW_DATA_DIR || '').trim();
-const DATA_DIR =
-  configuredDataDir && path.isAbsolute(configuredDataDir)
-    ? path.resolve(configuredDataDir)
-    : path.join(PROJECT_ROOT, 'data');
+const DATA_DIR = maintenanceDataDir();
 const USER_GLOBAL_DIR = path.join(DATA_DIR, 'groups', 'user-global');
 
 function main(): void {
