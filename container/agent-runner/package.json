@@ -11,7 +11,7 @@
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.358",
     "@anthropic-ai/claude-code": "2.1.358",
-    "agent-browser": "0.45.1",
+    "agent-browser": "0.39.0",
     "zod": "^4.0.0"
   },
   "overrides": {
