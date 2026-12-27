@@ -536,6 +536,26 @@ export function countOpenDelegatedWorkItems(
   return row.n;
 }
 
+/**
+ * Active (non-blocked) open delegated items of a session, or of a whole
+ * workspace. Items waiting on a person (`last_report = 'blocked'`) are idle
+ * and do not occupy concurrency slots.
+ */
+export function countActiveDelegatedWorkItems(
+  scope: { originAgentId: string } | { workspaceJid: string },
+): number {
+  const row = (
+    'originAgentId' in scope
+      ? stmt(
+          "SELECT COUNT(*) AS n FROM work_items WHERE origin_agent_id = ? AND status = 'open' AND origin = 'delegated' AND COALESCE(last_report, '') <> 'blocked'",
+        ).get(scope.originAgentId)
+      : stmt(
+          "SELECT COUNT(*) AS n FROM work_items WHERE workspace_jid = ? AND status = 'open' AND origin = 'delegated' AND COALESCE(last_report, '') <> 'blocked'",
+        ).get(scope.workspaceJid)
+  ) as { n: number };
+  return row.n;
+}
+
 /** Every item one input of a session led to delegate, ended ones included. */
 export function countDelegatedWorkItemsOfInput(
   originAgentId: string,
