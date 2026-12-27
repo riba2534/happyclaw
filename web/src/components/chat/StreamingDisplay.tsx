@@ -170,7 +170,7 @@ function StreamingContent({
   const systemStatus = showSystemStatus && (
     <div className="mb-2 flex min-h-7 items-start gap-2 py-1 font-sans text-label leading-5 text-muted-foreground">
       <Loader2
-        className="mt-0.5 size-3.5 shrink-0 animate-spin"
+        className="mt-[3px] size-3.5 shrink-0 animate-spin"
         aria-hidden="true"
       />
       <span className="min-w-0 flex-1 break-words">{showSystemStatus}</span>
@@ -179,7 +179,7 @@ function StreamingContent({
   const hook = streaming.activeHook && (
     <div className="mb-2 flex min-h-7 items-start gap-2 py-1 font-sans text-label leading-5 text-muted-foreground">
       <Loader2
-        className="mt-0.5 size-3.5 shrink-0 animate-spin"
+        className="mt-[3px] size-3.5 shrink-0 animate-spin"
         aria-hidden="true"
       />
       <span className="min-w-0 flex-1 break-words">
