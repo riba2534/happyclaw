@@ -102,6 +102,15 @@ describe('work mode (工作方式)', () => {
     );
   });
 
+  it('preserves the server rejection for the current workspace creator', async () => {
+    const error = { status: 400, message: '挂载目录不可用' };
+    apiPostMock.mockRejectedValueOnce(error);
+    await expect(useChatStore.getState().createFlow('新工作区')).rejects.toBe(
+      error,
+    );
+    expect(useChatStore.getState().error).toBe(error.message);
+  });
+
   it('PATCHes the workspace and keeps the mode the server echoes', async () => {
     apiPatchMock.mockResolvedValueOnce({ success: true, work_mode: 'multi' });
     await expect(

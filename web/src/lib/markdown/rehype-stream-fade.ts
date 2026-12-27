@@ -245,7 +245,9 @@ function wrapSlot(
     let runStart = wordStart(fade, slot.start + run);
     for (let i = first; i <= last; i += 1) {
       const next = i < last ? wordStart(fade, slot.start + ends[i]) : Infinity;
-      if (next - runStart < STAGGER_MS) continue;
+      // Compare to the same deadline used when scheduling: subtracting two
+      // fractional timestamps can round a full frame down below 16 ms.
+      if (next < runStart + STAGGER_MS) continue;
       words.push(wordSpan([text(run, ends[i])], runStart, now));
       run = ends[i];
       runStart = next;

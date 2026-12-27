@@ -145,8 +145,12 @@ describe('host directory mount editor contract', () => {
     );
     expect(dialog).toContain('const message = extractErrorMessage(err)');
     expect(dialog).toContain('setSubmitError(message);');
-    expect(store).toMatch(
-      /catch \(err\) \{\s*set\(\{ error: extractErrorMessage\(err\) \}\);\s*throw err;/,
+    const createFlow = store.slice(
+      store.indexOf('createFlow: async'),
+      store.indexOf('renameFlow: async'),
+    );
+    expect(createFlow).toMatch(
+      /catch \(err\) \{\s*if \(current\(\)\) set\(\{ error: extractErrorMessage\(err\) \}\);\s*throw err;/,
     );
   });
 

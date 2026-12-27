@@ -85,6 +85,14 @@ describe('rehypeStreamFade', () => {
     expect(tree.children.map(textOf).join('')).toBe('alpha beta gamma');
   });
 
+  it('keeps adjacent frames separate across a floating-point precision boundary', () => {
+    const { fade } = clock(1008.003069);
+    expect(words(render('alpha beta', fade))).toEqual([
+      { text: 'alpha ', at: 1008 },
+      { text: 'beta', at: 1024 },
+    ]);
+  });
+
   it('keeps the start of words already shown, a growing word included', () => {
     const { time, fade } = clock();
     render('alpha be', fade);
