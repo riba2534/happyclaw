@@ -2,7 +2,6 @@ import { memo, useCallback, useMemo, useState, type ReactNode } from 'react';
 import { AnimatePresence, m } from 'motion/react';
 import {
   ChevronRight,
-  Layers,
   Link2,
   Pin,
   Play,
@@ -28,7 +27,6 @@ import {
   sessionDisplayName,
   sessionListItems,
   visibleSessionItems,
-  type WorkItemSessionGroup,
   type AutomationSessionGroup,
 } from '../../../lib/session-presentation';
 import type { Automation } from '../../../lib/automation';
@@ -55,7 +53,7 @@ import {
   useSessionDelete,
   useSessionRowActions,
   useWorkspaceSessions,
-  useWorkItemsGroup,
+  WorkItemsGroupRow,
 } from './workspace-sessions';
 
 const INITIAL_VISIBLE = 8;
@@ -121,7 +119,13 @@ export const SessionTreeList = memo(function SessionTreeList({
     [sessions, searchText, normalizedQuery],
   );
   const items = useMemo(() => sessionListItems(filtered), [filtered]);
-  const visible = visibleSessionItems(items, visibleCount);
+  const selectedId = isCurrent ? activeSessionId : null;
+  const visible = visibleSessionItems(
+    items,
+    visibleCount,
+    selectedId,
+    searching,
+  );
 
   // Binding lives in ChatView: open the session so it can react.
   const openBinding = useCallback(
@@ -164,6 +168,12 @@ export const SessionTreeList = memo(function SessionTreeList({
     );
   };
 
+  const renderGroupedSession = (session: AgentInfo) => (
+    <li key={session.id} className="list-none">
+      {renderSession(session)}
+    </li>
+  );
+
   return (
     <div
       ref={containerRef}
@@ -196,12 +206,10 @@ export const SessionTreeList = memo(function SessionTreeList({
             item.kind === 'work_items' ? (
               <WorkItemsGroupRow
                 key="work_items"
-                jid={group.jid}
-                group={item.group}
-                activeSessionId={isCurrent ? activeSessionId : null}
+                sessions={item.group.sessions}
+                activeSessionId={selectedId}
                 searching={searching}
-                forceExpanded={searching}
-                renderSession={renderSession}
+                renderSession={renderGroupedSession}
               />
             ) : item.kind === 'automation' ? (
               <AutomationGroupRow
@@ -217,11 +225,7 @@ export const SessionTreeList = memo(function SessionTreeList({
                 }
                 navigate={navigate}
               >
-                {item.group.sessions.map((session) => (
-                  <li key={session.id} className="list-none">
-                    {renderSession(session)}
-                  </li>
-                ))}
+                {item.group.sessions.map(renderGroupedSession)}
               </AutomationGroupRow>
             ) : (
               <m.li
@@ -484,96 +488,5 @@ function SessionRow({
         </span>
       )}
     </div>
-  );
-}
-
-function WorkItemsGroupRow({
-  jid,
-  group,
-  activeSessionId,
-  searching,
-  forceExpanded,
-  renderSession,
-}: {
-  jid: string;
-  group: WorkItemSessionGroup;
-  activeSessionId: string | null;
-  searching: boolean;
-  forceExpanded: boolean;
-  renderSession: (session: AgentInfo) => ReactNode;
-}) {
-  const {
-    containsActive,
-    expanded,
-    toggle,
-    runningLabel,
-    visible,
-    hidden,
-    showMore,
-  } = useWorkItemsGroup(jid, group.sessions, {
-    activeSessionId,
-    searching,
-    forceExpanded,
-  });
-  return (
-    <li className="list-none">
-      <div
-        data-active={(!expanded && containsActive) || undefined}
-        className={cn(
-          sidebarRowClass,
-          'ml-2 h-7 w-[calc(100%-0.5rem)] gap-1.5 pr-1',
-        )}
-      >
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={toggle}
-          className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left outline-none"
-        >
-          <Layers
-            className="size-3.5 shrink-0 text-muted-foreground"
-            aria-hidden="true"
-          />
-          <span className="truncate">后台任务</span>
-          <span className="shrink-0 text-micro text-faint-foreground tabular-nums">
-            {group.sessions.length}
-          </span>
-          <ChevronRight
-            aria-hidden="true"
-            className={cn(
-              'size-3 shrink-0 text-faint-foreground transition-transform duration-150 motion-reduce:transition-none',
-              expanded && 'rotate-90',
-            )}
-          />
-        </button>
-
-        {runningLabel && (
-          <Spinner
-            className="size-3 shrink-0 text-muted-foreground"
-            aria-label={runningLabel}
-          />
-        )}
-      </div>
-      {expanded && (
-        <ul className="pl-3">
-          {visible.map((session) => (
-            <li key={session.id} className="list-none">
-              {renderSession(session)}
-            </li>
-          ))}
-          {hidden > 0 && (
-            <li className="list-none">
-              <button
-                type="button"
-                onClick={showMore}
-                className={cn(sidebarRowClass, 'ml-2 h-7 w-auto text-caption')}
-              >
-                显示更多（{hidden}）
-              </button>
-            </li>
-          )}
-        </ul>
-      )}
-    </li>
   );
 }

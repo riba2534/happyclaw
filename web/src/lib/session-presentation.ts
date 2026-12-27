@@ -175,17 +175,32 @@ export function sessionListItems(sessions: AgentInfo[]): SessionListItem[] {
   return items;
 }
 
-/** The background task row doesn't use a conversation slot. */
+/** Work items don't use a conversation slot. Reveal a selection or a
+ * matching worker even if its row falls beyond the current page. */
 export function visibleSessionItems(
   items: SessionListItem[],
   visibleCount: number,
+  activeSessionId?: string | null,
+  searching = false,
 ): SessionListItem[] {
-  let end = 0;
-  while (end < items.length && visibleCount > 0) {
-    if (items[end].kind !== 'work_items') visibleCount--;
-    end++;
-  }
-  return items.slice(0, end);
+  let slots = 0;
+  return items.filter((item) => {
+    if (item.kind === 'work_items') {
+      return (
+        slots <= visibleCount ||
+        searching ||
+        (!!activeSessionId &&
+          item.group.sessions.some((session) => session.id === activeSessionId))
+      );
+    }
+    slots++;
+    return (
+      slots <= visibleCount ||
+      (item.kind === 'session' &&
+        (item.session.id === activeSessionId ||
+          (searching && item.session.source_kind === 'work_item')))
+    );
+  });
 }
 
 /**

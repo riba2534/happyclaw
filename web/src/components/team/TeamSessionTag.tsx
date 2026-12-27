@@ -17,7 +17,7 @@ export function TeamSessionTag({
   className,
 }: {
   workspaceJid: string;
-  session: Pick<AgentInfo, 'id' | 'source_kind'>;
+  session: Pick<AgentInfo, 'id' | 'source_kind' | 'work_item_origin'>;
   className?: string;
 }) {
   const navigate = useNavigate();
@@ -28,10 +28,14 @@ export function TeamSessionTag({
     session.id,
     isWorker && !isGuest,
   );
+  const origin = isGuest
+    ? undefined
+    : (item?.origin ?? session.work_item_origin);
+  const noun = origin ? workOriginWords({ origin }).noun : '工作项';
   if (!item)
     return (
       <Badge variant="outline" className={cn('shrink-0', className)}>
-        {isWorker ? '工作项' : '团队路由'}
+        {isWorker ? noun : '团队路由'}
       </Badge>
     );
   return (
@@ -39,19 +43,19 @@ export function TeamSessionTag({
       asChild
       variant="outline"
       className={cn(
-        'relative z-10 shrink-0 cursor-pointer pointer-coarse:before:absolute pointer-coarse:before:-inset-2.5',
+        'relative z-10 shrink-0 cursor-pointer pointer-coarse:overflow-visible pointer-coarse:before:absolute pointer-coarse:before:inset-x-0 pointer-coarse:before:-inset-y-3',
         className,
       )}
     >
       <button
         type="button"
-        aria-label={`打开工作项 #${item.seq}`}
+        aria-label={`打开${noun} #${item.seq}`}
         onClick={(event) => {
           event.stopPropagation();
           navigate(workItemHref(item.id));
         }}
       >
-        #{item.seq} {workOriginWords(item).noun}
+        #{item.seq} {noun}
       </button>
     </Badge>
   );

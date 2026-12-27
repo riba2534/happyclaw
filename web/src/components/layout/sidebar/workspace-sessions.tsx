@@ -1,8 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link2, Pencil, Pin, PinOff, Timer, Trash2 } from 'lucide-react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import {
+  ChevronRight,
+  Layers,
+  Link2,
+  Pencil,
+  Pin,
+  PinOff,
+  Timer,
+  Trash2,
+} from 'lucide-react';
 import { PromptDialog } from '@/components/common/PromptDialog';
+import { Spinner } from '@/components/ui/spinner';
+import { cn } from '@/lib/utils';
 import { isLiveStream, useChatStore } from '../../../stores/chat';
-import { useGroupsStore } from '../../../stores/groups';
 import { useIsGuest } from '../../../stores/auth';
 import { useAutomationsStore } from '../../../stores/automations';
 import { useSessionActions } from '../../../hooks/useSessionActions';
@@ -14,6 +32,7 @@ import {
 import { sessionJidOf } from '../../../lib/session-jid';
 import type { AgentInfo } from '../../../types';
 import type { MenuAction } from '../../common/ResponsiveMenu';
+import { sidebarRowClass } from './SidebarItem';
 
 // Session lists shared by the desktop sidebar tree and the phone home list.
 
@@ -72,56 +91,98 @@ export function useWorkspaceSessions<T extends Element>(
   return { containerRef, sessions };
 }
 
-export function useWorkItemsGroup(
-  jid: string,
-  sessions: AgentInfo[],
-  {
-    activeSessionId,
-    searching = false,
-    forceExpanded = false,
-  }: {
-    activeSessionId?: string | null;
-    searching?: boolean;
-    forceExpanded?: boolean;
-  } = {},
-) {
+/** Team and delegated workers share one row. The session tags name their origins. */
+export function WorkItemsGroupRow({
+  sessions,
+  activeSessionId,
+  searching = false,
+  phone = false,
+  renderSession,
+}: {
+  sessions: AgentInfo[];
+  activeSessionId: string | null;
+  searching?: boolean;
+  phone?: boolean;
+  renderSession: (session: AgentInfo) => ReactNode;
+}) {
+  const contentId = useId();
   const activeIndex = sessions.findIndex((s) => s.id === activeSessionId);
   const containsActive = activeIndex >= 0;
   const [open, setOpen] = useState(containsActive);
   const [limit, setLimit] = useState(10);
-  // Only entering the group reopens it after an explicit collapse.
+  // Selecting a different worker reopens the group, a status update does not.
   useEffect(() => {
     if (containsActive) setOpen(true);
-  }, [containsActive]);
+  }, [containsActive, activeSessionId]);
 
-  const runnerStates = useGroupsStore((s) => s.runnerStates);
-  let runningCount = 0;
-  for (const session of sessions) {
-    if (
-      runnerStates[sessionJidOf(jid, session.id)] === 'running' ||
-      session.status === 'running'
-    )
-      runningCount++;
-  }
+  // useWorkspaceSessions already excludes warm runners with no active query.
+  const running = sessions.filter((s) => s.status === 'running').length;
+  const expanded = searching || open;
   const visible = searching
-    ? sessions
-    : sessions.slice(0, Math.max(limit, activeIndex + 1));
-  return {
-    containsActive,
-    expanded: forceExpanded || open,
-    toggle: () => {
-      if (!forceExpanded) setOpen((value) => !value);
-    },
-    runningLabel:
-      runningCount > 1
-        ? `${runningCount} 个后台任务运行中`
-        : runningCount === 1
-          ? '后台任务运行中'
-          : undefined,
-    visible,
-    hidden: sessions.length - visible.length,
-    showMore: () => setLimit(visible.length + 20),
-  };
+    ? sessions.length
+    : Math.max(limit, activeIndex + 1);
+  const hidden = sessions.length - visible;
+  return (
+    <li className="list-none">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={expanded ? contentId : undefined}
+        data-active={(!expanded && containsActive) || undefined}
+        disabled={searching}
+        onClick={() => setOpen((value) => !value)}
+        className={
+          phone
+            ? 'flex h-14 w-full min-w-0 cursor-pointer items-center gap-2 border-b border-surface-border pr-2 pl-13 text-left outline-none active:bg-surface-hover focus-visible:ring-2 focus-visible:ring-ring/40'
+            : cn(sidebarRowClass, 'ml-2 h-7 w-[calc(100%-0.5rem)] gap-1.5 pr-1')
+        }
+      >
+        <Layers
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground phone:size-4"
+        />
+        <span className="truncate phone:text-body-lg phone:font-medium phone:text-foreground">
+          工作项
+        </span>
+        <span className="shrink-0 text-micro text-faint-foreground tabular-nums phone:text-label">
+          {sessions.length}
+        </span>
+        <ChevronRight
+          aria-hidden="true"
+          className={cn(
+            'size-3 shrink-0 text-faint-foreground transition-transform duration-150 motion-reduce:transition-none phone:size-4',
+            expanded && 'rotate-90',
+          )}
+        />
+        {running > 0 && (
+          <Spinner
+            className="ml-auto size-3 shrink-0 text-muted-foreground phone:size-3.5"
+            aria-label={`${running} 个工作项运行中`}
+          />
+        )}
+      </button>
+      {expanded && (
+        <ul id={contentId} className="pl-3 phone:pl-4">
+          {sessions.slice(0, visible).map(renderSession)}
+          {hidden > 0 && (
+            <li className="list-none">
+              <button
+                type="button"
+                onClick={() => setLimit(visible + 20)}
+                className={
+                  phone
+                    ? 'flex h-12 w-full cursor-pointer items-center pl-13 text-body-lg text-muted-foreground outline-none active:bg-surface-hover focus-visible:ring-2 focus-visible:ring-ring/40'
+                    : cn(sidebarRowClass, 'ml-2 h-7 w-auto text-caption')
+                }
+              >
+                显示更多（{hidden}）
+              </button>
+            </li>
+          )}
+        </ul>
+      )}
+    </li>
+  );
 }
 
 interface SessionMenuHandlers {

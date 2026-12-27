@@ -71,6 +71,8 @@ import {
   deliverCarriedInputs,
 } from '../session-factory.js';
 import { getAutomationService } from '../automation-run-ledger.js';
+import { getWorkItemsByAgents } from '../work-item-store.js';
+import type { WorkItemOrigin } from '../work-items.js';
 import {
   buildSessionMountUpdate,
   buildDetachedWorkspaceUpdate,
@@ -243,6 +245,30 @@ function automationNamesFor(
   }
 }
 
+/** Ended workers outlive the recent work-item list. Only the workspace
+ * owner may see their origin, with the same Host check as /work-items. */
+function workItemOriginsFor(
+  user: AuthUser,
+  group: RegisteredGroup & { jid: string },
+  sessions: SubAgent[],
+): Map<string, WorkItemOrigin> {
+  const origins = new Map<string, WorkItemOrigin>();
+  if (user.role === 'guest' || !group.jid.startsWith('web:')) return origins;
+  const ids = sessions
+    .filter((s) => s.source_kind === 'work_item')
+    .map((s) => s.id);
+  if (
+    !ids.length ||
+    !canModifyGroup(user, group) ||
+    (isHostExecutionGroup(group) && !hasHostExecutionPermission(user))
+  )
+    return origins;
+  for (const [id, item] of getWorkItemsByAgents(ids)) {
+    if (item.workspaceJid === group.jid) origins.set(id, item.origin);
+  }
+  return origins;
+}
+
 /** Sessions in the shared list order, each with the viewer's pin time. */
 function orderSessions(
   sessions: SubAgent[],
@@ -303,6 +329,11 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
   const pageConversations = pageAgents.filter((a) => a.kind === 'conversation');
   const pageConversationIds = pageConversations.map((a) => a.id);
   const automationNames = automationNamesFor(user, jid, pageAgents);
+  const origins = workItemOriginsFor(
+    user,
+    { ...group, jid },
+    pageConversations,
+  );
   const latestByChatJid: ReturnType<typeof getLatestMessagePreviewPerChat> =
     pageConversationIds.length > 0
       ? getLatestMessagePreviewPerChat(
@@ -344,6 +375,7 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
         const latest = latestByChatJid.get(`${jid}#agent:${a.id}`);
         return {
           ...base,
+          work_item_origin: origins.get(a.id),
           pinned_at: a.pinned_at ?? null,
           latest_message: latest
             ? {
@@ -394,6 +426,7 @@ router.get('/:jid/sessions', authMiddleware, async (c) => {
   );
   const pageSessionIds = pageSessions.map((a) => a.id);
   const automationNames = automationNamesFor(user, jid, pageSessions);
+  const origins = workItemOriginsFor(user, { ...group, jid }, pageSessions);
   const latestByChatJid: ReturnType<typeof getLatestMessagePreviewPerChat> =
     pageSessionIds.length > 0
       ? getLatestMessagePreviewPerChat(
@@ -434,6 +467,7 @@ router.get('/:jid/sessions', authMiddleware, async (c) => {
           completed_at: a.completed_at,
           result_summary: listView ? undefined : a.result_summary,
           source_kind: a.source_kind ?? null,
+          work_item_origin: origins.get(a.id),
           thread_id: a.thread_id ?? null,
           root_message_id: a.root_message_id ?? null,
           title_source: a.title_source ?? null,

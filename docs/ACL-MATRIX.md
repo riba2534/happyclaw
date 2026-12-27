@@ -325,7 +325,8 @@ admin。admin 没有跨 owner bypass，不存在与无权限都返回 404。
 
 访客拒绝是 403：guest guard 的放行清单不含这些路由，处理器也再拒绝一次。工作项事件
 `work_item_updated` 只推给工作区主人。多任务模式的派发型工作项（`origin='delegated'`）
-走同一组路由和同一张表，访客同样看不到，也不能停止。
+走同一组路由和同一张表，访客同样看不到，也不能停止。会话列表中的 `work_item_origin` 也按上述
+主人和 Host 权限返回；获授权的访客能看到会话类型 `source_kind='work_item'`，不返回工作项来源。
 
 派发由 Agent 工具发起，不经过 HTTP，宿主在 IPC 侧把关：`work_delegate` 只接受多任务
 工作区里普通会话（不是团队路由或执行会话，也不是 spawn 或独立 worktree 会话）中由工作区

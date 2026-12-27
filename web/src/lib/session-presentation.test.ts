@@ -46,9 +46,31 @@ describe('sessionListItems', () => {
 });
 
 describe('visibleSessionItems', () => {
+  it('reveals selected and matching workers beyond the page without displacing other rows', () => {
+    const items = sessionListItems([
+      session('first', { pinned_at: '2026-02-02' }),
+      { ...worker('pinned'), pinned_at: '2026-02-01' },
+      session('another'),
+      worker('task'),
+    ]);
+    expect(visibleSessionItems(items, 1)).toEqual([items[0]]);
+    expect(visibleSessionItems(items, 1, 'pinned')).toEqual([
+      items[0],
+      items[1],
+    ]);
+    expect(visibleSessionItems(items, 1, 'task')).toEqual([items[0], items[3]]);
+    expect(visibleSessionItems(items, 1, null, true)).toEqual([
+      items[0],
+      items[1],
+      items[3],
+    ]);
+  });
+
   it.each([
     [0, 0, 8, 1],
     [8, 0, 8, 9],
+    [8, 8, 8, 9],
+    [5, 5, 5, 6],
     [15, 0, 8, 9],
     [15, 10, 8, 8],
     [5, 0, 5, 6],
