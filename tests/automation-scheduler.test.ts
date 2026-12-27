@@ -1659,6 +1659,107 @@ describe('results that have no chat of their own', () => {
     },
   );
 
+  test.each([
+    'late',
+    'ordinary',
+    'rebound',
+    'deleted',
+    'disabled',
+    'quiet',
+    'answered',
+    'cancel',
+    'stop',
+    'timeout',
+  ] as const)(
+    'only recovered WeChat notices wait for their own connection (%s)',
+    async (scenario) => {
+      const jid = 'wechat:reader#account:bot';
+      let route = jid;
+      const w = world(`${WS}#agent:other`);
+      const a = w.service.create(
+        { ...owner, sourceRouteJid: jid },
+        {
+          workspaceJid: WS,
+          ...harness.draft({
+            sessionMode: 'bound',
+            schedule: { kind: 'manual' },
+            noticeFullText: true,
+          }),
+          targetSessionJid: BOUND,
+        },
+      );
+      const run = await w.fire(a.id);
+      w.service.runSink.onRunDelivery(run.id, {
+        routeJid: scenario === 'answered' ? jid : null,
+        proactiveFinal: REPORT,
+      });
+      const next = harness.createFakeRuntime({
+        resolveDeliveryRoute: ({ sessionJid }) => (sessionJid ? null : route),
+      });
+      const connected = vi.fn((_jid: string) => false);
+      const { scheduler, service } = createAutomationCore(next.deps, {
+        now: w.clock.now,
+        acknowledgedAtStartup: new Set(scenario === 'ordinary' ? [] : [run.id]),
+        isChannelAvailableForJid: connected,
+      });
+      vi.useFakeTimers();
+      try {
+        if (scenario === 'ordinary') {
+          service.runSink.onRunInputSettled(run.id, {
+            status: 'success',
+            resultText: null,
+          });
+          expect(next.notices).toHaveLength(1);
+          expect(connected).not.toHaveBeenCalled();
+          return;
+        }
+        scheduler.start();
+        expect(store.getAutomationRun(run.id)?.status).toBe('success');
+        expect(next.notices).toEqual([]);
+        if (scenario === 'answered') {
+          expect(connected).not.toHaveBeenCalled();
+          return;
+        }
+        await vi.advanceTimersByTimeAsync(35_000);
+        expect(next.notices).toEqual([]);
+        expect(connected).toHaveBeenCalledWith(jid);
+        if (scenario === 'stop') await scheduler.stop();
+        if (scenario === 'cancel') {
+          await service.cancelRun(web, a.id, run.id);
+          await scheduler.idle();
+        }
+        if (scenario === 'timeout') await vi.advanceTimersByTimeAsync(10_000);
+        if (scenario === 'deleted') await service.delete(web, a.id, 'keep');
+        if (scenario === 'rebound') route = 'wechat:reader#account:other';
+        if (scenario === 'disabled')
+          service.update(web, a.id, a.revision, { noticeFullText: false });
+        if (scenario === 'quiet')
+          store.saveAutomationRun({
+            ...store.getAutomationRun(run.id)!,
+            silenced: true,
+          });
+        connected.mockReturnValue(true);
+        await vi.advanceTimersByTimeAsync(20_000);
+        await scheduler.idle();
+        expect(next.notices).toEqual(
+          scenario === 'late'
+            ? [{ routeJid: jid, text: `自动化「日报」已完成：\n\n${REPORT}` }]
+            : scenario === 'disabled'
+              ? [
+                  {
+                    routeJid: jid,
+                    text: `自动化「日报」已完成：${REPORT.slice(0, 300)}…`,
+                  },
+                ]
+              : [],
+        );
+      } finally {
+        await scheduler.stop();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   test('the shutdown drain waits for a final announced after the scheduler stopped', async () => {
     let finish!: () => void;
     const pending = new Promise<void>((resolve) => {
