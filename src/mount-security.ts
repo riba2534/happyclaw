@@ -234,6 +234,30 @@ export function managedStorageSourcesPath(): string {
   return path.join(DATA_DIR, 'config', 'storage-sources.json');
 }
 
+/** The original Web-generated reference is a logical path within this
+ * instance. Never reinterpret allowlist entries or guess by suffix. */
+export function managedPasswordReference(id: string): string {
+  return `data/config/secrets/storage-${id}`;
+}
+
+function resolveManagedPassword(source: StorageSource): StorageSource {
+  if (
+    source.type !== 'cifs' ||
+    source.passwordFile !== managedPasswordReference(source.id)
+  ) {
+    return source;
+  }
+  return {
+    ...source,
+    passwordFile: path.join(
+      DATA_DIR,
+      'config',
+      'secrets',
+      `storage-${source.id}`,
+    ),
+  };
+}
+
 export type ManagedStorageSourcesState =
   | { status: 'ok'; sources: StorageSource[] }
   | { status: 'invalid'; error: string };
@@ -267,7 +291,11 @@ export function loadManagedStorageSources(): ManagedStorageSourcesState {
     if (read.content === undefined) throw new Error('file is unreadable');
     cachedManagedState = {
       status: 'ok',
-      sources: parseManagedStorageSources(read.content),
+      // Keep the raw form on admin read/modify/write. Resolve only when
+      // constructing the runtime mount policy for this data directory.
+      sources: parseManagedStorageSources(read.content).map(
+        resolveManagedPassword,
+      ),
     };
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);

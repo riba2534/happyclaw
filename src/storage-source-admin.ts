@@ -25,6 +25,7 @@ import {
   loadManagedStorageSources,
   loadMountAllowlist,
   loadMountAllowlistFile,
+  managedPasswordReference,
   managedStorageSourcesPath,
   parseManagedStorageSources,
 } from './mount-security.js';
@@ -380,7 +381,7 @@ export function planStorageSourceSave(
         throw new StorageSourceAdminError('设置密码时必须填写用户名');
       }
       secretToWrite = input.password;
-      raw.passwordFile = relativeToProject(secretPathFor(id));
+      raw.passwordFile = managedPasswordReference(id);
     }
   }
 

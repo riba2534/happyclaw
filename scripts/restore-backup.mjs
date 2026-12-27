@@ -31,11 +31,19 @@ function makeDataDir() {
 // "config" or "groups". A fresh install may only have its pinned skills.
 function checkTargetPath(dataDir) {
   const stat = fs.lstatSync(dataDir, { throwIfNoEntry: false });
-  if (!stat) return;
-  if (!stat.isDirectory()) throw new Error(`Not a real directory: ${dataDir}`);
-  const real = fs.realpathSync(dataDir);
+  if (stat && !stat.isDirectory())
+    throw new Error(`Not a real directory: ${dataDir}`);
+  const real = stat ? fs.realpathSync(dataDir) : path.resolve(dataDir);
   for (const protectedDir of [process.cwd(), os.homedir()]) {
-    const target = fs.realpathSync(protectedDir);
+    // A service account can have a nonexistent home (e.g. /nonexistent).
+    // Keep the lexical guard in that case; other lookup errors fail closed.
+    let target;
+    try {
+      target = fs.realpathSync(protectedDir);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      target = path.resolve(protectedDir);
+    }
     if (
       real === path.parse(real).root ||
       target === real ||
@@ -46,12 +54,27 @@ function checkTargetPath(dataDir) {
   }
 }
 
-function checkTarget(dataDir, components) {
+// Reset leaves an empty worktrees directory in place, and Finder creates
+// .DS_Store. Use the same emptiness test for the prompt and for replacement.
+function targetEntries(dataDir) {
   checkTargetPath(dataDir);
-  if (!fs.existsSync(dataDir)) return;
-  const real = fs.realpathSync(dataDir);
-  const entries = fs.readdirSync(dataDir);
+  if (!fs.existsSync(dataDir)) return [];
+  return fs
+    .readdirSync(dataDir, { withFileTypes: true })
+    .filter((entry) => {
+      if (entry.name === '.DS_Store' && entry.isFile()) return false;
+      if (entry.name === 'worktrees' && entry.isDirectory()) {
+        return fs.readdirSync(path.join(dataDir, entry.name)).length !== 0;
+      }
+      return true;
+    })
+    .map((entry) => entry.name);
+}
+
+function checkTarget(dataDir, components) {
+  const entries = targetEntries(dataDir);
   if (!entries.length) return;
+  const real = fs.realpathSync(dataDir);
   const device = fs.statSync(real).dev;
   for (const component of components) {
     if (!entries.includes(component)) continue;
@@ -86,10 +109,33 @@ function checkTarget(dataDir, components) {
   }
 }
 
+// Startup migrates checkout-local store/ and groups/ only for the default
+// instance. Its next boot must not undo a reset by importing an older DB.
+function checkLegacyResetSources(dataDir) {
+  if (
+    path.basename(dataDir) !== 'data' ||
+    !fs.existsSync(path.dirname(dataDir)) ||
+    fs.realpathSync(path.dirname(dataDir)) !== fs.realpathSync(process.cwd())
+  )
+    return;
+  const groups = fs.lstatSync('groups', { throwIfNoEntry: false });
+  const hasGroups =
+    groups && (!groups.isDirectory() || fs.readdirSync('groups').length > 0);
+  const hasStore = ['messages.db', 'messages.db-wal', 'messages.db-shm'].some(
+    (name) => fs.lstatSync(path.join('store', name), { throwIfNoEntry: false }),
+  );
+  if (hasGroups || hasStore) {
+    throw new Error(
+      'Refusing reset: move legacy store/messages.db* and groups/ data out of the installation first; startup would import them again.',
+    );
+  }
+}
+
 async function reset(port) {
   await assertPortFree(port);
   const dataDir = makeDataDir();
   checkTargetPath(dataDir);
+  checkLegacyResetSources(dataDir);
   if (!fs.existsSync(dataDir)) return;
   const lock = acquireRestoreLock(path.dirname(dataDir));
   try {
@@ -128,6 +174,7 @@ function usage() {
   console.error(
     'Usage:\n' +
       '  node scripts/restore-backup.mjs data-dir\n' +
+      '  node scripts/restore-backup.mjs target-state <data-dir>\n' +
       '  node scripts/restore-backup.mjs reset <port>\n' +
       '  node scripts/restore-backup.mjs assert-port-free <port>\n' +
       '  node scripts/restore-backup.mjs restore <archive.tar.gz> <data-dir> <port>',
@@ -652,6 +699,8 @@ async function restore(archiveArg, dataDirArg, port) {
 const [, , command, ...args] = process.argv;
 if (command === 'data-dir' && !args.length) {
   process.stdout.write(makeDataDir());
+} else if (command === 'target-state' && args.length === 1) {
+  process.stdout.write(targetEntries(args[0]).length ? 'populated' : 'empty');
 } else if (command === 'reset' && args.length === 1) {
   await reset(parsePort(args[0]));
 } else if (command === 'assert-port-free' && args.length === 1) {

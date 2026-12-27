@@ -129,6 +129,8 @@ describe('executeInlineBashHost', () => {
       'main',
     ]);
     expect(stub.calls[0].options.cwd).toBe('/cwd/path');
+    expect(process.env.HAPPYCLAW_DATA_DIR).toBeTruthy();
+    expect(stub.calls[0].options.env.HAPPYCLAW_DATA_DIR).toBeUndefined();
     expect(stub.calls[0].options.env.CLAUDE_PLUGIN_ROOT).toBe('/plugin/root');
     expect(stub.calls[0].options.env.ARGUMENTS).toBe('--base main');
 

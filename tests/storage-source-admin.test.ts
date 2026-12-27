@@ -129,6 +129,66 @@ describe('storage source administration', () => {
     ]);
   });
 
+  test('Web SMB passwords keep a portable reference when saved outside the checkout', async () => {
+    await saveStorageSource('nas', { ...smb, password: 'sample' }, true);
+    await saveStorageSource('nas', { ...smb, description: 'renamed' }, false);
+    expect(readManaged().storageSources[0].passwordFile).toBe(
+      'data/config/secrets/storage-nas',
+    );
+    const source = loadMountAllowlist()!.storageSources[0];
+    expect(
+      source.type === 'cifs' && readPasswordFile(source.passwordFile!),
+    ).toBe('sample');
+  });
+
+  test('legacy Web passwords follow moved data without reinterpreting manual paths', async () => {
+    const legacy = 'data/config/secrets/storage-nas';
+    const manual = path.join(
+      TEST_ROOT,
+      'old',
+      'config',
+      'secrets',
+      'storage-manual',
+    );
+    fs.mkdirSync(secretDir, { recursive: true });
+    fs.writeFileSync(path.join(secretDir, 'storage-nas'), 'moved', {
+      mode: 0o600,
+    });
+    fs.writeFileSync(path.join(secretDir, 'storage-manual'), 'unrelated', {
+      mode: 0o600,
+    });
+    fs.writeFileSync(
+      managedPath,
+      JSON.stringify({
+        storageSources: [
+          { id: 'nas', ...smb, passwordFile: legacy },
+          { id: 'manual', ...smb, passwordFile: manual },
+          { id: 'other', ...smb, passwordFile: legacy },
+        ],
+      }),
+    );
+    writeAllowlist({
+      storageSources: [
+        {
+          id: 'file',
+          ...smb,
+          passwordFile: 'data/config/secrets/storage-file',
+        },
+      ],
+    });
+    const sources = loadMountAllowlist()!.storageSources;
+    expect(sources).toMatchObject([
+      { passwordFile: 'data/config/secrets/storage-file' },
+      { passwordFile: path.join(secretDir, 'storage-nas') },
+      { passwordFile: manual },
+      { passwordFile: legacy },
+    ]);
+    await saveStorageSource('nas', { ...smb, description: 'kept' }, false);
+    expect(
+      readManaged().storageSources.map((source) => source.passwordFile),
+    ).toEqual([legacy, manual, legacy]);
+  });
+
   test('validation sees the allowlist file and Web sources merged', async () => {
     writeAllowlist({ storageSources: [fileSource] });
     await saveStorageSource('nas-nfs', nfs, true);
