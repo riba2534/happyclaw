@@ -22,6 +22,7 @@ import { useStableCallback } from '@/hooks/useStableCallback';
 import { successTap } from '../../hooks/useHaptic';
 import { useShellStore } from '../../stores/shell';
 import { useAuthStore } from '../../stores/auth';
+import { captureUserScope } from '../../stores/user-scope';
 import { cn } from '@/lib/utils';
 import { EASE_SNAPPY } from '@/lib/motion';
 import { ImageLightbox } from './ImageLightbox';
@@ -314,10 +315,12 @@ export const MessageInput = memo(function MessageInput({
   const { pendingFiles, pendingImages } = attachments;
 
   const saveDraft = useChatStore((s) => s.saveDraft);
+  // A send or an unmount flush can settle after sign-out cleared this tab.
+  const [currentScope] = useState(captureUserScope);
   /** Store `text` as the draft of `key`, minus a send still in flight. */
   const persistDraft = useCallback(
     (key: string | undefined, text: string, editor?: Editor) => {
-      if (!key) return;
+      if (!key || !currentScope()) return;
       const inFlight = inFlightSendRef.current;
       const value = (
         inFlight?.key === key
@@ -337,7 +340,7 @@ export const MessageInput = memo(function MessageInput({
           : undefined;
       writePersistedDraft(userIdRef.current ?? null, key, value, doc);
     },
-    [saveDraft],
+    [currentScope, saveDraft],
   );
   const { mode: displayMode } = useDisplayMode();
   const isCompact = displayMode === 'compact';
@@ -711,6 +714,7 @@ export const MessageInput = memo(function MessageInput({
       await waitForCompositionEnd(editor);
     }
 
+    if (!currentScope()) return;
     // Switched away mid-flight: this instance's state is gone or belongs to
     // another conversation; only the stored draft of `target` is fixed up.
     const stillHere =

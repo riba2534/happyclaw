@@ -27,6 +27,9 @@ vi.mock('../utils/webPush', () => ({
 }));
 
 const { useAuthStore } = await import('./auth');
+const { useChatStore } = await import('./chat');
+const { useGroupsStore } = await import('./groups');
+const { useWorkItemsStore } = await import('./work-items');
 const { registerUserScopedReset } = await import('./user-scope');
 registerUserScopedReset(mocks.resetUsage);
 
@@ -136,6 +139,63 @@ describe('auth store sign-in from a public page', () => {
 });
 
 describe('auth store sign-out', () => {
+  test('sign-out and login in the same tab discard workspace, conversation and work-item state', async () => {
+    useAuthStore.setState({ authenticated: true, user: registeredUser });
+    const jid = 'web:team';
+    const group = {
+      name: 'First workspace',
+      folder: 'team',
+      added_at: '2026-01-01',
+      interaction_mode: 'assistant' as const,
+    };
+    useChatStore.setState({
+      groups: { [jid]: group },
+      currentGroup: jid,
+      groupsLoaded: true,
+      agents: {
+        [jid]: [
+          {
+            id: 'session',
+            name: 'First task',
+            source_kind: 'work_item',
+            work_item_origin: 'delegated',
+            status: 'idle',
+            kind: 'conversation',
+            prompt: '',
+            created_at: '2026-01-01',
+          },
+        ],
+      },
+      activeAgentTab: { [jid]: 'session' },
+      drafts: { [jid]: 'private' },
+      unreadReplies: { [jid]: 1 },
+    });
+    useGroupsStore.setState({
+      groups: { [jid]: group },
+      runnerStates: { [jid]: 'running' },
+    });
+    useWorkItemsStore.setState({
+      items: { work: { title: 'First task' } as never },
+      requested: { [jid]: 'open' },
+      loaded: true,
+    });
+
+    await useAuthStore.getState().logout();
+    expect(useChatStore.getState()).toEqual(useChatStore.getInitialState());
+    expect(useGroupsStore.getState()).toEqual(useGroupsStore.getInitialState());
+    expect(useWorkItemsStore.getState()).toEqual(
+      useWorkItemsStore.getInitialState(),
+    );
+    mocks.apiPost.mockResolvedValueOnce({
+      success: true,
+      user: { ...registeredUser, id: 'user-2', role: 'guest' },
+    });
+    await useAuthStore.getState().login('guest', 'password-123');
+    expect(useAuthStore.getState().user?.id).toBe('user-2');
+    expect(useChatStore.getState().agents).toEqual({});
+    expect(useWorkItemsStore.getState().items).toEqual({});
+  });
+
   test("drops this browser's push subscription while the session still counts", async () => {
     useAuthStore.setState({ authenticated: true, user: registeredUser });
     mocks.apiPost.mockImplementation(async (url: string) => {
