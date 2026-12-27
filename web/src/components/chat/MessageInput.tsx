@@ -180,6 +180,23 @@ let focusHandoffAt = Number.NEGATIVE_INFINITY;
 let handledFocusRequest = { nonce: 0, at: Number.NEGATIVE_INFINITY };
 let handledDraftRequestNonce = 0;
 
+/** Let ProseMirror see the final IME input before replacing the document. */
+function waitForCompositionEnd(editor: Editor): Promise<void> {
+  return new Promise((resolve) => {
+    const { dom } = editor.view;
+    const finish = () => {
+      dom.removeEventListener('compositionend', finish);
+      dom.removeEventListener('blur', finish);
+      editor.off('destroy', finish);
+      setTimeout(resolve, 0);
+    };
+    // Losing focus or switching conversations can skip compositionend.
+    dom.addEventListener('compositionend', finish);
+    dom.addEventListener('blur', finish);
+    editor.on('destroy', finish);
+  });
+}
+
 /** The draft a composer for `key` opens with, chips included when known. */
 function initialDraft(
   key: string | undefined,
@@ -627,6 +644,12 @@ export const MessageInput = memo(function MessageInput({
   }
 
   const handleSend = async (modeOverride?: FollowUpMode) => {
+    // The send button keeps focus in the editor, so unlike Enter its click
+    // can reach us with uncommitted preedit text still in the document.
+    if (editor.view.composing) {
+      showSendError('请先完成输入法选字，再发送');
+      return;
+    }
     // Snapshot what this send carries. The composer stays editable while the
     // request is in flight; only this snapshot leaves it on success.
     const sentText = serializeEditorContent(editor).text;
@@ -672,6 +695,20 @@ export const MessageInput = memo(function MessageInput({
       );
     } catch {
       ok = false;
+    }
+
+    // Replacing the document during the next draft's composition detaches
+    // the IME range: committing 草稿 would then append it to the preedit cao.
+    // Keep the sent prefix out of saved drafts until it is safe to remove.
+    while (
+      ok &&
+      sentText &&
+      attachments.isCurrentTarget(target) &&
+      !editor.isDestroyed &&
+      editor.view.composing &&
+      editor.view.hasFocus()
+    ) {
+      await waitForCompositionEnd(editor);
     }
 
     // Switched away mid-flight: this instance's state is gone or belongs to
