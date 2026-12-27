@@ -12,10 +12,8 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'single-user-host-admin-'));
-// The install directory is the parent of DATA_DIR, so roots under `tmp`
-// (outside `install/`) are valid and nothing resolves to the real home.
 const installDir = path.join(tmp, 'install');
-const dataDir = path.join(installDir, 'data');
+const dataDir = path.join(tmp, 'runtime');
 
 const childCalls = vi.hoisted(() => [] as string[][]);
 vi.mock('child_process', async (importOriginal) => {
@@ -44,6 +42,7 @@ vi.mock('../src/config.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../src/config.js')>();
   return {
     ...real,
+    PROJECT_ROOT: installDir,
     DATA_DIR: dataDir,
     STORE_DIR: path.join(dataDir, 'db'),
     GROUPS_DIR: path.join(dataDir, 'groups'),

@@ -160,6 +160,8 @@ try {
   // config.ts captures PROJECT_ROOT at import time: switch into the empty
   // scratch first so no real HappyClaw data directory is touched.
   process.chdir(scratch);
+  process.env.HAPPYCLAW_DATA_DIR = path.resolve('data');
+  process.env.HAPPYCLAW_CODEX_INSTALLATION_ID_FILE = '';
   process.env.LOG_LEVEL = process.env.LOG_LEVEL || 'silent';
 
   // Same proxy wiring as production: load-env reads HTTPS_PROXY / NO_PROXY.

@@ -19288,6 +19288,9 @@ function movePathWithFallback(src: string, dst: string): void {
  */
 function migrateDataDirectories(): void {
   const projectRoot = process.cwd();
+  // A non-default data directory may belong to a different instance. Never
+  // mix in an old checkout's database, WAL, or workspace files.
+  if (DATA_DIR !== path.join(projectRoot, 'data')) return;
 
   // 1. Migrate store/ → data/db/
   const oldStoreDir = path.join(projectRoot, 'store');

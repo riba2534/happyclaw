@@ -16,7 +16,7 @@ import {
 const tmp = fs.realpathSync(
   fs.mkdtempSync(path.join(os.tmpdir(), 'ws-backend-root-routes-')),
 );
-const dataDir = path.join(tmp, 'install', 'data');
+const dataDir = path.join(tmp, 'runtime');
 const storeDir = path.join(dataDir, 'db');
 const groupsDir = path.join(dataDir, 'groups');
 const workspaceRoot = path.join(tmp, 'root');
@@ -300,7 +300,7 @@ describe('creating workspaces', () => {
 
   test('with the fallback unusable too, GET reports no root and a new workspace stays in data/groups', async () => {
     // ~/CLAUDE.md rules out ~/happyclaw-workspaces; the env root is inside
-    // the install directory.
+    // the relocated runtime directory.
     const home = path.join(tmp, 'home-with-memory');
     fs.mkdirSync(home, { recursive: true });
     fs.writeFileSync(path.join(home, 'CLAUDE.md'), '# mine\n');

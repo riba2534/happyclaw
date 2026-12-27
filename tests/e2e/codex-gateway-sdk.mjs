@@ -365,6 +365,8 @@ try {
   // Crucial: config.ts captures PROJECT_ROOT at import time. No project runtime
   // config can be read before switching into the newly created empty scratch.
   process.chdir(scratch);
+  process.env.HAPPYCLAW_DATA_DIR = path.resolve('data');
+  process.env.HAPPYCLAW_CODEX_INSTALLATION_ID_FILE = '';
   process.env.LOG_LEVEL = 'silent';
   const { Hono } = await import(
     pathToFileURL(path.join(repository, 'node_modules/hono/dist/index.js')).href

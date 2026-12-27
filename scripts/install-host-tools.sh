@@ -13,7 +13,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-DATA_DIR="$PROJECT_ROOT/data"
+DATA_DIR="$(cd "$PROJECT_ROOT" && node --input-type=module -e 'import { maintenanceDataDir } from "./src/data-dir.mjs"; process.stdout.write(maintenanceDataDir())')"
 BUILTIN_SKILLS_DIR="$DATA_DIR/builtin-skills"
 FEISHU_CLI_VERSION="v1.35.0"
 FEISHU_CLI_SOURCE_SHA256="91b5575833f003527c7b60a26f08703ebfdb348098deecfa9ceed1dcf230f253"

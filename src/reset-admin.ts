@@ -1,15 +1,6 @@
-import { generateUserId, hashPassword } from './auth.js';
-import {
-  initDatabase,
-  getUserByUsername,
-  createUser,
-  updateUserFields,
-  deleteUserSessionsByUserId,
-} from './db.js';
+import { maintenanceDataDir } from './data-dir.mjs';
 
 async function main(): Promise<void> {
-  initDatabase();
-
   // 与 routes/auth.ts / routes/admin.ts 一致：username 小写存储，避免
   // mixed-case 创建出登录路径永远查不到的孤儿行（login 走 toLowerCase 后
   // 命中不到原 mixed-case 行）。
@@ -21,6 +12,17 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  // Validate the deployment's .env before auth or db loads config.ts.
+  maintenanceDataDir();
+  const { generateUserId, hashPassword } = await import('./auth.js');
+  const {
+    initDatabase,
+    getUserByUsername,
+    createUser,
+    updateUserFields,
+    deleteUserSessionsByUserId,
+  } = await import('./db.js');
+  initDatabase();
   const now = new Date().toISOString();
   const passwordHash = await hashPassword(nextPassword);
   const existing = getUserByUsername(username);

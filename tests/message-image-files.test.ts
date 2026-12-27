@@ -346,7 +346,10 @@ describe('scripts/externalize-message-images.ts', () => {
     promisify(execFile)(
       path.resolve('node_modules/.bin/tsx'),
       [path.resolve('scripts/externalize-message-images.ts'), ...args],
-      { cwd: path.dirname(dirs.data) },
+      {
+        cwd: path.dirname(dirs.data),
+        env: { ...process.env, HAPPYCLAW_DATA_DIR: dirs.data },
+      },
     );
 
   test('counts by default, moves with --apply, and can run again', async () => {

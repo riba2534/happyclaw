@@ -766,7 +766,12 @@ cancelled 结束且游标前进。批次含其他输入时不中断。回复锚�
 
 ## 7. 数据与目录
 
-运行时数据默认位于 `data/`，不进入 Git。新建的 Host 工作区（未指定自定义目录）在工作区
+运行时数据默认位于 `data/`，不进入 Git。文中的 `data/` 均指实际的 `DATA_DIR`，可用进程环境或
+安装根 `.env` 的 `HAPPYCLAW_DATA_DIR` 指定专用绝对路径。安装根 `PROJECT_ROOT` 独立于数据目录；
+两者不可从彼此的父目录推断。服务与维护脚本共用 `src/data-dir.mjs`，只读报告不得导入会写入
+会话密钥的 `config.ts`。迁移演练固定使用当前工作目录内的 `data/` 副本，不接受外部目录覆盖。
+
+新建的 Host 工作区（未指定自定义目录）在工作区
 根目录下：`<workspaceRoot>/<folder>`，默认 `~/happyclaw`（`src/workspace-root.ts`：系统
 设置 > `HAPPYCLAW_WORKSPACE_ROOT` > 默认；位于安装目录内、上层有 `CLAUDE.md`、位于别的 git
 仓库内或不可写时回退到 `~/happyclaw-workspaces`，它也不能用时新工作区留在
@@ -948,6 +953,7 @@ Web 持久设置 > 环境变量 > 代码默认值
 | `TZ`                                 | 系统时区                          | 调度时区；无效值回退并告警                                            |
 | `HAPPYCLAW_DEPLOYMENT_MODE`          | `multi_user`                      | 部署方式；Web 设置保存过的值优先（逐键）                              |
 | `HAPPYCLAW_WORKSPACE_ROOT`           | `~/happyclaw`                     | 新建 Host 工作区的根目录；Web 设置保存过的值优先（逐键）              |
+| `HAPPYCLAW_DATA_DIR`                 | `data`                            | 运行数据专用绝对路径；服务忽略相对值并告警，维护命令拒绝执行          |
 | `MOUNT_ALLOWLIST_PATH`               | `config/mount-allowlist.json`     | 挂载白名单文件，须为绝对路径；相对路径告警并忽略                      |
 | `OFFICE_PREVIEW_STIRLING_URL`        | 未设置                            | Office 预览转换服务（Stirling-PDF 兼容），设置后优先使用              |
 | `OFFICE_PREVIEW_SOFFICE_BIN`         | 未设置                            | 本机 soffice 绝对路径；只有显式设置才启用，在宿主机以服务身份解析文档 |
