@@ -328,7 +328,8 @@ restore: ## 从 happyclaw-backup-*.tar.gz 恢复数据（用法：make restore �
 	  exit 1; \
 	fi; \
 	echo "📂 正在从 $$BACKUP 恢复..."; \
-	if [ -d "$$DATA_DIR" ] && [ "$$(ls -A "$$DATA_DIR" 2>/dev/null)" ]; then \
+	TARGET_STATE=$$(node scripts/restore-backup.mjs target-state "$$DATA_DIR"); \
+	if [ "$$TARGET_STATE" != empty ]; then \
 	  echo "⚠️  $$DATA_DIR/ 目录已存在数据，继续将覆盖。是否继续？[y/N] "; \
 	  read CONFIRM; \
 	  [ "$$CONFIRM" = "y" ] || [ "$$CONFIRM" = "Y" ] || { echo "已取消"; exit 1; }; \

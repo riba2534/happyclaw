@@ -107,6 +107,115 @@ describe('runtime backup and restore safety', () => {
     expect(fs.existsSync(path.join(source, db))).toBe(true);
   }, 30_000);
 
+  test.each(['store/messages.db', 'store/messages.db-wal', 'groups/old/file'])(
+    'default reset refuses to reimport %s, even if data is absent',
+    async (legacy) => {
+      const cwd = fs.mkdtempSync(path.join(tmp, 'legacy-reset-'));
+      const env = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp };
+      const probe = net.createServer();
+      const port = await listen(probe);
+      await close(probe);
+      const reset = (dir?: string) =>
+        execFileAsync(
+          process.execPath,
+          [
+            path.join(root, 'scripts/restore-backup.mjs'),
+            'reset',
+            String(port),
+          ],
+          { cwd, env: { ...env, HAPPYCLAW_DATA_DIR: dir } },
+        );
+      const old = path.join(cwd, legacy);
+      fs.mkdirSync(path.dirname(old), { recursive: true });
+      fs.writeFileSync(old, 'old');
+      const init = (name: string) => {
+        const file = path.join(cwd, name, 'db', 'messages.db');
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        new Database(file)
+          .exec('CREATE TABLE router_state (key TEXT PRIMARY KEY, value TEXT)')
+          .close();
+        return file;
+      };
+      const live = init('data');
+      await expect(reset()).rejects.toThrow(/legacy.*(store|groups)/i);
+      expect(fs.existsSync(live)).toBe(true);
+      fs.renameSync(path.join(cwd, 'data'), path.join(cwd, 'moved'));
+      await expect(reset()).rejects.toThrow(/legacy.*(store|groups)/i);
+      await reset(path.join(cwd, 'moved'));
+      expect(fs.existsSync(path.join(cwd, 'moved', 'db', 'messages.db'))).toBe(
+        false,
+      );
+      expect(fs.readFileSync(old, 'utf8')).toBe('old');
+    },
+  );
+
+  test.each(['missing-home', 'reset-leftovers'])(
+    'restores with %s but refuses foreign entries',
+    async (scenario) => {
+      const cwd = fs.mkdtempSync(path.join(tmp, 'restore-edge-'));
+      const target = path.join(cwd, 'data');
+      const home = scenario === 'missing-home' ? path.join(tmp, 'absent') : tmp;
+      const env = { PATH: process.env.PATH, HOME: home, TMPDIR: tmp };
+      const probe = net.createServer();
+      const port = await listen(probe);
+      await close(probe);
+      fs.symlinkSync(path.join(root, 'scripts'), path.join(cwd, 'scripts'));
+      fs.copyFileSync(path.join(root, 'Makefile'), path.join(cwd, 'Makefile'));
+      const db = path.join(target, 'db', 'messages.db');
+      fs.mkdirSync(path.dirname(db), { recursive: true });
+      new Database(db)
+        .exec('CREATE TABLE router_state (key TEXT PRIMARY KEY, value TEXT)')
+        .close();
+      await execFileAsync('make', ['backup'], { cwd, env });
+      if (scenario === 'reset-leftovers') {
+        fs.mkdirSync(path.join(target, 'worktrees'));
+        fs.writeFileSync(path.join(target, '.DS_Store'), 'metadata');
+      }
+      await execFileAsync('make', ['reset-init', `PORT=${port}`], { cwd, env });
+      expect(fs.existsSync(db)).toBe(false);
+      const restore = () => {
+        const child = execFileAsync('make', ['restore', `PORT=${port}`], {
+          cwd,
+          env,
+        });
+        child.child.stdin?.end();
+        return child;
+      };
+      await restore();
+      expect(fs.existsSync(db)).toBe(true);
+      if (scenario === 'missing-home') {
+        expect(fs.existsSync(home)).toBe(false);
+        await expect(
+          execFileAsync(
+            process.execPath,
+            ['scripts/restore-backup.mjs', 'target-state', home],
+            { cwd, env },
+          ),
+        ).rejects.toThrow(/protected data directory/);
+      }
+      await execFileAsync('make', ['reset-init', `PORT=${port}`], { cwd, env });
+      fs.mkdirSync(path.join(target, 'worktrees'), { recursive: true });
+      fs.writeFileSync(path.join(target, 'worktrees', 'mine'), 'keep');
+      const archive = fs
+        .readdirSync(cwd)
+        .find((name) => name.endsWith('.tar.gz'))!;
+      await expect(
+        execFileAsync(
+          process.execPath,
+          [
+            'scripts/restore-backup.mjs',
+            'restore',
+            archive,
+            target,
+            String(port),
+          ],
+          { cwd, env },
+        ),
+      ).rejects.toThrow(/Not a HappyClaw/);
+    },
+    15_000,
+  );
+
   test('omits generated session .claude links but preserves the surrounding session', async () => {
     const sourceData = path.join(tmp, 'generated-link-source-data');
     const backupDir = path.join(tmp, 'generated-link-backups');

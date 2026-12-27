@@ -115,6 +115,7 @@ for (const name of fs.existsSync(skillsDir) ? fs.readdirSync(skillsDir) : []) {
 fs.writeFileSync(${JSON.stringify(CAPTURE)}, JSON.stringify({
   cwd: process.cwd(),
   workspace: process.env.HAPPYCLAW_WORKSPACE_GROUP ?? null,
+  dataDir: process.env.HAPPYCLAW_DATA_DIR ?? null,
   skills,
 }));
 process.stdout.write(
@@ -209,9 +210,31 @@ describe('launching a session that owns a worktree', () => {
     const worktreeReal = fs.realpathSync(record.worktree_path);
     expect(saw.cwd).toBe(worktreeReal);
     expect(saw.workspace).toBe(worktreeReal);
+    expect(process.env.HAPPYCLAW_DATA_DIR).toBeTruthy();
+    expect(saw.dataDir).toBeNull();
     expect(saw.skills['repo-skill']).toBe(
       path.join(worktreeReal, '.claude', 'skills', 'repo-skill'),
     );
+  });
+
+  test('respects an explicit workspace data directory', async () => {
+    const { saveContainerEnvConfig, deleteContainerEnvConfig } =
+      await import('../src/runtime-config.js');
+    const explicit = path.join(SHARED_TMP, 'workspace-runtime');
+    saveContainerEnvConfig(FOLDER, {
+      customEnv: { HAPPYCLAW_DATA_DIR: explicit },
+    });
+    try {
+      const result = await launch('eeeeeeee-1111-0000-0000-000000000000');
+      expect(result, JSON.stringify(result)).toMatchObject({
+        status: 'success',
+      });
+      expect(JSON.parse(fs.readFileSync(CAPTURE, 'utf8')).dataDir).toBe(
+        explicit,
+      );
+    } finally {
+      deleteContainerEnvConfig(FOLDER);
+    }
   });
 
   test('a missing worktree fails before anything runs', async () => {
