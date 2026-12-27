@@ -690,6 +690,13 @@ function AutomationForm({
           onCheckedChange={(value) => set('silentWhenIdle', value)}
         />
 
+        <SwitchRow
+          label="完成通知带全文"
+          description={`发到聊天的完成通知默认只带前 ${AUTOMATION_LIMITS.noticeSummaryMax} 字。打开后带完整结果，太长时拆成几条，超过 ${AUTOMATION_LIMITS.noticeFullTextMax} 字截断。`}
+          checked={values.noticeFullText}
+          onCheckedChange={(value) => set('noticeFullText', value)}
+        />
+
         {!script && (
           <div className="space-y-3">
             <SwitchRow

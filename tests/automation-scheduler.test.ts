@@ -33,6 +33,7 @@ const store = await import('../src/automation-store.js');
 const scheduler = await import('../src/automation-scheduler.js');
 const { createAutomationCore } = await import('../src/automation-service.js');
 const harness = await import('./automation-harness.js');
+const { AUTOMATION_LIMITS } = await import('../src/automation.js');
 
 import type { Automation } from '../src/automation.js';
 import type { AutomationActor } from '../src/automation-contract.js';
@@ -1510,6 +1511,100 @@ describe('results that have no chat of their own', () => {
       silent: true,
     });
     expect(w.runtime.notices).toEqual([]);
+  });
+
+  /** 40 lines, 900 characters: well past the summary. */
+  const REPORT = Array.from(
+    { length: 40 },
+    (_, i) => `- 第 ${String(i + 1).padStart(2, '0')} 条：今日要闻的正文内容`,
+  ).join('\n');
+
+  test('a long result is cut to its first 300 characters unless the automation asks for all of it', async () => {
+    const w = world(`${WS}#agent:other`);
+    const a = boundAgent(w.service);
+    expect(a.noticeFullText).toBe(false);
+    await w.settle(a.id, { status: 'success', resultText: REPORT });
+    const full = w.service.update(web, a.id, a.revision, {
+      noticeFullText: true,
+    });
+    expect(full.noticeFullText).toBe(true);
+    await w.settle(a.id, { status: 'success', resultText: REPORT });
+    await w.settle(a.id, { status: 'success', resultText: '  没有新消息 ' });
+    await w.settle(a.id, { status: 'success', resultText: null });
+    expect(w.texts()).toEqual([
+      `自动化「news」已完成：${REPORT.slice(0, 300)}…`,
+      // Several lines start on a line of their own, so the list renders.
+      `自动化「news」已完成：\n\n${REPORT}`,
+      '自动化「news」已完成：没有新消息',
+      '自动化「news」已完成，结果见会话',
+    ]);
+  });
+
+  test('asking for the whole result changes neither who is told nor when', async () => {
+    const fullText = { noticeFullText: true };
+    // A group reached over the stored route still learns only that it ended.
+    const group = world(`${WS}#agent:other`, { isPrivateRoute: () => false });
+    const grouped = boundAgent(group.service, fullText);
+    await group.settle(grouped.id, { status: 'success', resultText: REPORT });
+    await group.settle(grouped.id, { status: 'failed', error: REPORT });
+    expect(group.texts()).toEqual([
+      '自动化「news」已完成，结果见会话',
+      '自动化「news」运行失败，原因见运行记录',
+    ]);
+
+    // An answer in the session's own chat is not told a second time.
+    const own = world(BOUND);
+    const answered = boundAgent(own.service, fullText);
+    await own.settle(answered.id, { status: 'success', resultText: REPORT });
+    expect(own.runtime.notices).toEqual([]);
+
+    // A quiet run and one that ended silently stay quiet.
+    const quiet = world(`${WS}#agent:other`);
+    const checks = boundAgent(quiet.service, {
+      ...fullText,
+      silentWhenIdle: true,
+    });
+    await quiet.settle(checks.id, { status: 'success', resultText: REPORT });
+    const patrol = boundAgent(quiet.service, { ...fullText, name: 'patrol' });
+    await quiet.settle(patrol.id, {
+      status: 'success',
+      resultText: null,
+      silent: true,
+    });
+    expect(quiet.runtime.notices).toEqual([]);
+  });
+
+  test("a script's output is told whole when its automation asks for it", async () => {
+    const w = world(`${WS}#agent:other`);
+    const a = boundScript(w.service, 'sync', 'seq 1 200');
+    w.service.update(web, a.id, a.revision, { noticeFullText: true });
+    await w.fire(a.id);
+    await new Promise((resolve) => setImmediate(resolve));
+    const lines = Array.from({ length: 200 }, (_, i) => i + 1).join('\n');
+    expect(w.texts()).toEqual([`自动化「sync」已完成：\n\n${lines}`]);
+  });
+
+  test('a whole result past the limit is cut, says where the rest is, and closes its code block', async () => {
+    const max = AUTOMATION_LIMITS.noticeFullTextMax;
+    const w = world(`${WS}#agent:other`);
+    const a = boundAgent(w.service, { noticeFullText: true });
+    await w.settle(a.id, { status: 'success', resultText: '甲'.repeat(max) });
+    await w.settle(a.id, {
+      status: 'success',
+      resultText: `${'甲'.repeat(max)}乙`,
+    });
+    await w.settle(a.id, {
+      status: 'success',
+      resultText: `日志：\n\`\`\`text\n${'0123456789\n'.repeat(2000)}\`\`\``,
+    });
+    const [atLimit, pastLimit, code] = w.texts();
+    expect(atLimit).toBe(`自动化「news」已完成：${'甲'.repeat(max)}`);
+    expect(pastLimit).toBe(
+      `自动化「news」已完成：\n\n${'甲'.repeat(max)}\n\n…（全文见会话）`,
+    );
+    expect(code.endsWith('0123456789\n```\n\n…（全文见会话）')).toBe(true);
+    expect(code.length).toBeGreaterThan(max - 300);
+    expect(code.length).toBeLessThan(max + 100);
   });
 
   test('a stored route that no longer leads into the workspace is never used', async () => {

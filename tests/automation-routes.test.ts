@@ -261,6 +261,41 @@ describe('/api/automations', () => {
     });
   });
 
+  test('the whole result in notices is off unless asked for, and kept by other edits', async () => {
+    as('alice');
+    const draft = { workspaceJid: WS, ...harness.draft() };
+    const plain = await call('POST', '/api/automations', draft);
+    expect(plain.body.automation.noticeFullText).toBe(false);
+
+    const created = await call('POST', '/api/automations', {
+      ...draft,
+      noticeFullText: true,
+    });
+    expect(created.status).toBe(201);
+    const { automation } = created.body;
+    expect(automation.noticeFullText).toBe(true);
+    const url = `/api/automations/${automation.id}`;
+    const renamed = await call('PATCH', url, {
+      expectedRevision: automation.revision,
+      name: '周报',
+    });
+    expect(renamed.body.automation).toMatchObject({
+      name: '周报',
+      noticeFullText: true,
+    });
+    expect(
+      await call('PATCH', url, {
+        expectedRevision: renamed.body.automation.revision,
+        noticeFullText: 'yes',
+      }),
+    ).toEqual({ status: 400, body: { error: '请求格式不正确' } });
+    await call('PATCH', url, {
+      expectedRevision: renamed.body.automation.revision,
+      noticeFullText: false,
+    });
+    expect((await call('GET', url)).body.automation.noticeFullText).toBe(false);
+  });
+
   test('a model is checked on save and refusals carry their code', async () => {
     as('alice');
     const created = await call('POST', '/api/automations', {

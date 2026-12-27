@@ -2627,6 +2627,8 @@ export function initDatabase(
   // v91 -> v92: automations.model_config_id / model / reasoning_effort, the
   // model an automation's run sessions use (automation-store.ts); every
   // existing automation has none and keeps its sessions' default.
+  // v94 -> v95: automations.notice_full_text, whether completion notices
+  // carry the whole result; every existing automation keeps the summary.
   initAutomationStore(db);
   // v86 -> v87: team mode (团队模式). work-item-store.ts owns its tables
   // (team_mounts, work_items, work_item_subscriptions, work_item_events,
