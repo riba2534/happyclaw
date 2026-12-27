@@ -255,6 +255,7 @@ beforeAll(async () => {
     wake: vi.fn(),
     resumeWorker: vi.fn(),
     workerAnswerCancelled: vi.fn(),
+    cancelReleasedWorkerAnswers: vi.fn(),
     broadcastNewMessage: vi.fn(),
     stopLane: (laneJid) => stopped.push(laneJid),
     drainLane: vi.fn(),

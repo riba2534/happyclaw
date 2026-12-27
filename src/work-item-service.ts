@@ -3257,7 +3257,12 @@ function stopDelegatedItem(
   const {
     result: { stopped, eventId },
     notify,
-  } = finishWithQueuedAnswers(item, () => endStopped(item, cause));
+  } = finishWithQueuedAnswers(item, () => {
+    getWorkItemRuntimeHooks().cancelReleasedWorkerAnswers(
+      laneJidOf(item.workspaceJid, item.agentId),
+    );
+    return endStopped(item, cause);
+  });
   return () => {
     notify();
     if (cause !== 'session_deleted') stopWorkerLane(item);

@@ -81,6 +81,7 @@ describe('retry_wait is never left for a consumed input (prod P1-2)', () => {
       getRegisteredGroup: () => undefined,
       cancelRetryWaitChannelTurnsForInputs,
       listQueuedFollowUps: () => [],
+      getUsageLimitWait: () => ({ state: 'waiting' }),
       endUsageLimitWait: vi.fn(),
     };
     const harness = createRuntimeSourceHarness(globals);

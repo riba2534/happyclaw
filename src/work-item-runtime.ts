@@ -77,6 +77,8 @@ export interface WorkItemRuntimeHooks {
   wake(workspaceJid: string, agentId: string): void;
   /** Dispatch the durable queue of a worker that got a slot back. */
   resumeWorker(laneJid: string): void;
+  /** Within the stop transaction: withdraw released inputs past the pull cursor. */
+  cancelReleasedWorkerAnswers(laneJid: string): void;
   /** Announce a queued input withdrawn atomically with its item's end. */
   workerAnswerCancelled(
     laneJid: string,

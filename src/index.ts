@@ -2453,9 +2453,11 @@ function settleCancelledFollowUp(
     [item.id],
     'Queued input cancelled',
   );
-  // Nothing left to resume: the lane no longer waits for a usage reset.
+  // A resumed turn still owns its slot and wait count until settlement.
   if (listQueuedFollowUps(chatJid).length === 0) {
-    endUsageLimitWait(chatJid, 'cancelled');
+    if (getUsageLimitWait(chatJid)?.state === 'waiting') {
+      endUsageLimitWait(chatJid, 'cancelled');
+    }
     restoreCancelledWorkerAnswer(chatJid);
   }
   broadcastFollowUpUpdate(chatJid, {
@@ -2675,13 +2677,9 @@ function resumeDelegatedWorkerQueue(laneJid: string): void {
   }
 }
 
-/** A released answer may still be waiting for a cold reader (for example
- * for a container slot). A work-item stop must fence it off as well as the
- * queued/promoting rows that breakLane withdraws. */
-function stopWorkItemLane(laneJid: string): void {
-  breakLane(laneJid, 'Input cancelled: work item stopped');
-  const role = resolveTeamRole(agentIdOfJid(laneJid));
-  if (role?.role !== 'worker' || role.origin !== 'delegated') return;
+/** Fence off answers released to a cold reader that has not taken them yet.
+ * Runs in the delegated item's stop transaction, before any lane callback. */
+function cancelReleasedWorkerAnswers(laneJid: string): void {
   for (const input of getMessagesSince(
     laneJid,
     lastAgentTimestamp[laneJid] || EMPTY_CURSOR,
@@ -20487,7 +20485,10 @@ async function main(): Promise<void> {
     drainLane: (laneJid) => {
       queue.retireRunnerAfterQuery(laneJid);
     },
-    stopLane: stopWorkItemLane,
+    cancelReleasedWorkerAnswers,
+    stopLane: (laneJid) => {
+      breakLane(laneJid, 'Input cancelled: work item stopped');
+    },
     postReply: deliverTeamReply,
     postLaneMessage: async (laneJid, text, messageId) => {
       const outcome = await sendMessageWithOutcome(laneJid, text, {
