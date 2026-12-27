@@ -95,6 +95,8 @@ export interface Automation {
   deliveryRouteJid: string | null;
   /** Checks that find nothing stay quiet; failures always notify. */
   silentWhenIdle: boolean;
+  /** Completion notices carry the whole result instead of a short summary. */
+  noticeFullText: boolean;
   preRunCheck: AutomationPreRunCheck | null;
   execution: AutomationExecution;
   scriptCommand: string | null;
@@ -149,6 +151,8 @@ export interface AutomationDraft {
   endAt?: string | null;
   sessionMode: AutomationSessionMode;
   silentWhenIdle?: boolean;
+  /** Omitted means the summary on create and no change on update. */
+  noticeFullText?: boolean;
   preRunCheck?: AutomationPreRunCheck | null;
   execution?: AutomationExecution;
   scriptCommand?: string | null;
@@ -201,6 +205,10 @@ export const AUTOMATION_LIMITS = {
   preRunCheckOutputMax: 8_000,
   /** fresh mode keeps this many run sessions; older ones are archived. */
   freshSessionsKept: 20,
+  /** Characters of the result a completion notice carries by default. */
+  noticeSummaryMax: 300,
+  /** The same with `noticeFullText`. */
+  noticeFullTextMax: 12_000,
 } as const;
 
 export interface AutomationValidationOptions {

@@ -298,6 +298,7 @@ export function createAutomationCore(
         ? new Date(Date.parse(draft.endAt)).toISOString()
         : null,
       silentWhenIdle: draft.silentWhenIdle ?? false,
+      noticeFullText: draft.noticeFullText ?? false,
       preRunCheck: draft.preRunCheck
         ? {
             command: draft.preRunCheck.command.trim(),
@@ -488,6 +489,9 @@ export function createAutomationCore(
       silentWhenIdle: has('silentWhenIdle')
         ? patch.silentWhenIdle
         : current.silentWhenIdle,
+      noticeFullText: has('noticeFullText')
+        ? patch.noticeFullText
+        : current.noticeFullText,
       preRunCheck: has('preRunCheck') ? patch.preRunCheck : current.preRunCheck,
       execution: current.execution,
       scriptCommand: has('scriptCommand')
@@ -920,9 +924,14 @@ export function createAutomationCore(
         return { automation };
       }
       case 'automation_update': {
-        // The agent tools carry no model: it is chosen in the Web only, so a
-        // stray field in a request leaves it as it is.
-        const { model: _model, ...patch } = request.patch as AutomationPatch;
+        // The agent tools carry neither a model nor the notice length: both
+        // are chosen in the Web only, so a stray field in a request leaves
+        // them as they are.
+        const {
+          model: _model,
+          noticeFullText: _noticeFullText,
+          ...patch
+        } = request.patch as AutomationPatch;
         return {
           automation: update(
             actor,

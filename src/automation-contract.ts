@@ -208,10 +208,18 @@ export type AutomationWsEvent =
 
 // ─── Core side, implemented by automation-service.ts, used by the runtime
 
+/** What reached the user before the run settled, independent of later rebinding. */
+export interface AutomationDeliveredReply {
+  inChat: boolean;
+  /** Only an acknowledged proactive send_message(final) supplies this text. */
+  proactiveFinal?: string;
+}
+
 export type AutomationRunOutcome =
   | {
       status: 'success';
       resultText: string | null;
+      deliveredReply?: AutomationDeliveredReply;
       /**
        * The agent ended the turn with nothing but `<internal>` blocks: the
        * run succeeds as a quiet one (born read, no IM delivery).

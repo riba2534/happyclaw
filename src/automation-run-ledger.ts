@@ -8,6 +8,7 @@
  * the runs of a lane they reset.
  */
 import type {
+  AutomationDeliveredReply,
   AutomationRunOutcome,
   AutomationService,
 } from './automation-contract.js';
@@ -275,6 +276,10 @@ export class AutomationTurnTracker {
   private readonly settledTurns = new Set<string>();
   private readonly heldRoutes = new Map<string, string>();
   private readonly resultTexts = new Map<string, string>();
+  private readonly deliveredReplies = new Map<
+    string,
+    AutomationDeliveredReply
+  >();
   private readonly silentTurns = new Set<string>();
 
   /** Remember the run among the inputs of `inputTurnId` and report it started. */
@@ -345,6 +350,17 @@ export class AutomationTurnTracker {
     }
   }
 
+  /** A direct answer stays delivered even if the chat is rebound before settlement. */
+  recordDelivery(inputTurnId: string, reply: AutomationDeliveredReply): void {
+    if (!this.runOfTurn.has(inputTurnId)) return;
+    const previous = this.deliveredReplies.get(inputTurnId);
+    this.deliveredReplies.set(inputTurnId, {
+      ...previous,
+      ...reply,
+      inChat: previous?.inChat || reply.inChat,
+    });
+  }
+
   /**
    * The turn's final was nothing but `<internal>` blocks: the agent chose to
    * say nothing, so its run succeeds as a quiet one.
@@ -358,6 +374,7 @@ export class AutomationTurnTracker {
     this.runOfTurn.delete(inputTurnId);
     this.heldRoutes.delete(inputTurnId);
     this.resultTexts.delete(inputTurnId);
+    this.deliveredReplies.delete(inputTurnId);
     this.silentTurns.delete(inputTurnId);
   }
 
@@ -377,13 +394,13 @@ export class AutomationTurnTracker {
 
   /** The turn completed healthily: its run succeeds with the recorded text. */
   settleSuccess(inputTurnId: string): void {
-    const resultText = this.resultTexts.get(inputTurnId) ?? null;
-    this.settle(
-      inputTurnId,
-      this.silentTurns.has(inputTurnId)
-        ? { status: 'success', resultText, silent: true }
-        : { status: 'success', resultText },
-    );
+    const deliveredReply = this.deliveredReplies.get(inputTurnId);
+    this.settle(inputTurnId, {
+      status: 'success',
+      resultText: this.resultTexts.get(inputTurnId) ?? null,
+      ...(deliveredReply && { deliveredReply }),
+      ...(this.silentTurns.has(inputTurnId) && { silent: true }),
+    });
   }
 
   /**
