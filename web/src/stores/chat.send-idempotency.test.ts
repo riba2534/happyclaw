@@ -96,6 +96,7 @@ describe('send settlement after sign-out', () => {
     [{ success: false }, false],
     [{ status: 403 }, false],
     [{ status: 500, body: { stored: true } }, true],
+    [{ status: 500, body: {} }, undefined],
     [timeout, undefined],
   ] as const)(
     'reports the old send outcome without repopulating the store: %o',
