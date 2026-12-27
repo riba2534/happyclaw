@@ -670,6 +670,8 @@ import {
   type TeamInboundDecision,
 } from './team-gate.js';
 import {
+  admitDelegatedWorkerInput,
+  isBlockedDelegatedWorker,
   countOpenWorkItems,
   followupCopyIdsOf,
   endDelegatingRequests,
@@ -2186,6 +2188,7 @@ function withdrawQueuedInputsOfEndedRuns(chatJid: string): void {
 }
 
 async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
+  if (isBlockedDelegatedWorker(chatJid)) return;
   const reservedRunId = queue.reserveNextQuery(chatJid);
   if (!reservedRunId) return;
   withdrawQueuedInputsOutsideAudience(chatJid);
@@ -2590,6 +2593,7 @@ function releaseQueuedFollowUpsToColdReader(
   chatJid: string,
   options: { enqueue?: boolean } = {},
 ): boolean {
+  if (isBlockedDelegatedWorker(chatJid)) return false;
   withdrawQueuedInputsOutsideAudience(chatJid);
   withdrawQueuedInputsOfEndedRuns(chatJid);
   const recoveryRunId = `recovery:${crypto.randomUUID()}`;
@@ -2611,6 +2615,42 @@ function releaseQueuedFollowUpsToColdReader(
     enqueueReleasedFollowUp(items[items.length - 1]);
   }
   return released;
+}
+
+/** A worker regained capacity. An active turn hands off at query idle;
+ * an idle runner reserves synchronously, otherwise start a cold reader. */
+function resumeDelegatedWorkerQueue(laneJid: string): void {
+  if (
+    shuttingDown ||
+    queue.getActiveQueryId(laneJid) ||
+    getUsageLimitWait(laneJid)?.state === 'waiting'
+  )
+    return;
+  void dispatchNextQueuedFollowUp(laneJid);
+  if (!queue.getActiveQueryId(laneJid)) {
+    releaseQueuedFollowUpsToColdReader(laneJid, {
+      enqueue: !queue.hasPendingInputTask(laneJid),
+    });
+  }
+}
+
+/** A released answer may still be waiting for a cold reader (for example
+ * for a container slot). A work-item stop must fence it off as well as the
+ * queued/promoting rows that breakLane withdraws. */
+function stopWorkItemLane(laneJid: string): void {
+  breakLane(laneJid, 'Input cancelled: work item stopped');
+  const role = resolveTeamRole(agentIdOfJid(laneJid));
+  if (role?.role !== 'worker' || role.origin !== 'delegated') return;
+  for (const input of getMessagesSince(
+    laneJid,
+    lastAgentTimestamp[laneJid] || EMPTY_CURSOR,
+  )) {
+    if (input.delivery_status !== 'released') continue;
+    setMessageFollowUp(laneJid, input.id, {
+      mode: input.delivery_mode ?? 'queue',
+      status: 'cancelled',
+    });
+  }
 }
 
 /** `waitingLanes` resume on their own usage-limit timers instead. */
@@ -11595,6 +11635,19 @@ async function processAgentConversation(
     return;
   }
   const teamRole = teamLaneOf(agent);
+  // Recovery can find an answer stored just before the host went down,
+  // before it was admitted or marked queued. Never advance its cursor here.
+  if (
+    teamRole?.role === 'worker' &&
+    teamRole.origin === 'delegated' &&
+    !admitDelegatedWorkerInput(
+      virtualChatJid,
+      missedMessages.map((m) => m.id),
+    )
+  ) {
+    broadcastFollowUpUpdate(virtualChatJid);
+    return;
+  }
   const interactionBatch = selectRuntimeInteractionBatch(
     missedMessages,
     effectiveGroup,
@@ -17352,6 +17405,18 @@ function buildOnAgentMessage(): (baseChatJid: string, agentId: string) => void {
     );
     const { effectiveGroup } = resolveEffectiveGroup(group);
     const warmTeamRole = teamLaneOf(agent);
+    if (
+      warmTeamRole?.role === 'worker' &&
+      warmTeamRole.origin === 'delegated' &&
+      allPendingMessages.length > 0 &&
+      !admitDelegatedWorkerInput(
+        virtualChatJid,
+        allPendingMessages.map((m) => m.id),
+      )
+    ) {
+      broadcastFollowUpUpdate(virtualChatJid);
+      return;
+    }
     const interactionBatch = selectRuntimeInteractionBatch(
       allPendingMessages,
       effectiveGroup,
@@ -17610,6 +17675,17 @@ function handleIncomingFollowUp(input: {
 }): import('./types.js').FollowUpDisposition {
   const activeRunId = queue.getActiveQueryId(input.targetJid);
   if (!activeRunId) return { disposition: 'started' };
+  // The worker may have reported blocked while this turn is still winding
+  // down. Such inputs bypass the usual warm and cold started paths.
+  if (
+    !admitDelegatedWorkerInput(
+      input.targetJid,
+      [input.messageId],
+      input.requestedMode,
+    )
+  ) {
+    return { disposition: 'queued', runId: activeRunId };
+  }
   const hasEarlierBundleComment = input.coalesceBundleId
     ? listQueuedFollowUps(input.targetJid).some((item) => {
         if (item.id === input.messageId) return false;
@@ -20067,6 +20143,15 @@ async function main(): Promise<void> {
     // after queryInFlight is synchronously fenced off, so a companion arriving
     // during lengthy async finalizers cannot recreate an uncleared transition.
     clearSteeringInterrupt(chatJid);
+    // A retiring worker may exit without an idle hand-off. Finish teardown
+    // before starting another reader on the same lane.
+    const role = resolveTeamRole(agentIdOfJid(chatJid));
+    if (role?.role === 'worker' && role.origin === 'delegated') {
+      queueMicrotask(() => {
+        if (listQueuedFollowUps(chatJid).length > 0)
+          resumeDelegatedWorkerQueue(chatJid);
+      });
+    }
   });
   queue.setOnQueryIdle((chatJid) => {
     dispatchQueuedFollowUpFamily(chatJid);
@@ -20086,7 +20171,9 @@ async function main(): Promise<void> {
   queue.setIdleRunnerReclaimBlocker(
     (jid) =>
       (runningSubagentTasksByLane.get(jid)?.size ?? 0) > 0 ||
-      listQueuedFollowUps(jid).length > 0,
+      // A parked answer is not runnable. The worker that can free its
+      // delegation slot may itself be waiting for this container.
+      (listQueuedFollowUps(jid).length > 0 && !isBlockedDelegatedWorker(jid)),
   );
   // IM attachments must land where the Agent's cwd resolves the relative
   // path it is given: a worktree session's worktree, a Host workspace's
@@ -20254,16 +20341,18 @@ async function main(): Promise<void> {
     admitInput: admitComposedLaneInput,
     wake: (workspaceJid, agentId) =>
       buildOnAgentMessage()(workspaceJid, agentId),
-    broadcastNewMessage: (laneJid, message) =>
-      broadcastNewMessage(laneJid, message),
+    resumeWorker: resumeDelegatedWorkerQueue,
+    broadcastNewMessage: (laneJid, message) => {
+      broadcastNewMessage(laneJid, message);
+      if (message.delivery_status === 'queued')
+        broadcastFollowUpUpdate(laneJid);
+    },
     // An approved worker's warm runner still has the read-only tool set:
     // it takes no new turn, and the approval starts a fresh one.
     drainLane: (laneJid) => {
       queue.retireRunnerAfterQuery(laneJid);
     },
-    stopLane: (laneJid) => {
-      breakLane(laneJid, 'Input cancelled: work item stopped');
-    },
+    stopLane: stopWorkItemLane,
     postReply: deliverTeamReply,
     postLaneMessage: async (laneJid, text, messageId) => {
       const outcome = await sendMessageWithOutcome(laneJid, text, {

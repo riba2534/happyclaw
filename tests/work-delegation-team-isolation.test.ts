@@ -253,6 +253,7 @@ beforeAll(async () => {
   runtime.setWorkItemRuntimeHooks({
     admitInput: () => 'started',
     wake: vi.fn(),
+    resumeWorker: vi.fn(),
     broadcastNewMessage: vi.fn(),
     stopLane: (laneJid) => stopped.push(laneJid),
     drainLane: vi.fn(),

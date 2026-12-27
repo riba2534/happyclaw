@@ -556,6 +556,21 @@ export function countActiveDelegatedWorkItems(
   return row.n;
 }
 
+/** One place per waiting worker, ordered by its oldest surviving answer.
+ * Queue edits, cancellation and restart all use the same durable rows. */
+export function listAnsweredDelegatedWorkers(workspaceJid: string): WorkItem[] {
+  const rows = stmt(
+    `SELECT w.* FROM work_items w
+       JOIN messages m ON m.chat_jid = w.workspace_jid || '#agent:' || w.agent_id
+         AND m.delivery_status = 'queued'
+       JOIN message_ingest_sequences s ON s.chat_jid = m.chat_jid AND s.message_id = m.id
+      WHERE w.workspace_jid = ? AND w.origin = 'delegated'
+        AND w.status = 'open' AND w.last_report = 'blocked'
+      GROUP BY w.id ORDER BY MIN(s.sequence)`,
+  ).all(workspaceJid) as WorkItemRow[];
+  return rows.map(mapItem);
+}
+
 /** Every item one input of a session led to delegate, ended ones included. */
 export function countDelegatedWorkItemsOfInput(
   originAgentId: string,

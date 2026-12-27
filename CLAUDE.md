@@ -85,7 +85,10 @@ Agent Profile（身份、四段 Prompt、能力策略）
   派发、停止和跟进都只接受工作区主人亲自发起的轮次（与 `install_skill` 同一闸门；派发请求不带
   `inputTurnId` 时按非主人拒绝），并受计费闸门约束；默认每个会话最多 3 个、每个工作区最多 5 个活跃进行中
   （`blocked` 等待回答不占活跃名额，可用 `DELEGATED_OPEN_PER_SESSION` / `DELEGATED_OPEN_PER_WORKSPACE`
-  覆盖），主人的一条输入（`originInputId`）累计最多派出 10 个。处理回报的那一轮不算主人亲自发起，只有
+  覆盖）；未结束总数（含 `blocked`）分别为两级活跃上限的两倍，默认每会话 6 个、每工作区 10 个。
+  `work_followup` 或直接回答 Worker 都要重新取得两级活跃名额，满额时回答留在 Worker 的消息队列。
+  释放名额或重启后按最早的排队回答优先恢复符合条件的 Worker。主人的一条输入（`originInputId`）
+  累计最多派出 10 个（含已结束的任务）。处理回报的那一轮不算主人亲自发起，只有
   `work_delegate` 例外：各任务的最后一条回报都是正常完成（`ready`）、来源是 Web 或主人私聊、没有别人的
   输入、主人也没有停止那一轮或撤回原消息（`/steer` 与「发送」不算停止；记在原输入的
   `messages.finalization_reason` 上，重启后仍有效）时，可以接着派下一阶段，沿用原请求的来源，最多连续
@@ -939,7 +942,7 @@ Web 持久设置 > 环境变量 > 代码默认值
 | `CONTAINER_MEMORY_LIMIT`             | 不限制                            | 单个容器内存上限，须带单位，同设 swap                                 |
 | `MAX_FILE_SIZE_MB`                   | `50`                              | Web/IM 入站文件上限                                                   |
 | `DELEGATED_OPEN_PER_SESSION`         | `3`                               | 多任务模式单会话同时进行的活跃后台任务上限（1–20，`blocked` 不计入）  |
-| `DELEGATED_OPEN_PER_WORKSPACE`       | `5`                               | 多任务模式单工作区活跃后台任务上限（1–50，不小于单会话上限）          |
+| `DELEGATED_OPEN_PER_WORKSPACE`       | `5`                               | 工作区活跃上限（1–50，缺省取 5 和会话上限的较大值，可显式调低）       |
 | `DELEGATED_MAX_CHAIN_DEPTH`          | `4`                               | 多任务模式处理回报的轮次连续续派的上限；0 关闭，最大 20               |
 | `CORS_ALLOWED_ORIGINS`               | 仅 localhost                      | WebSocket Origin 白名单                                               |
 | `TRUST_PROXY`                        | `false`                           | 是否信任反向代理来源头                                                |
