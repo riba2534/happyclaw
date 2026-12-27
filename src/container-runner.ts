@@ -4534,6 +4534,7 @@ export async function runHostAgent(
   // A different checkout's maintenance command must not target the server.
   // Explicit workspace overrides are applied below, after inherited values.
   delete hostEnv['HAPPYCLAW_DATA_DIR'];
+  delete hostEnv['RUNTIME_DATA_DIR'];
   // Provider selection is authoritative. Do not let API settings inherited
   // from the HappyClaw parent process leak into a host-mode child after the
   // user switches providers (especially third-party -> official OAuth).

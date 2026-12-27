@@ -116,6 +116,7 @@ fs.writeFileSync(${JSON.stringify(CAPTURE)}, JSON.stringify({
   cwd: process.cwd(),
   workspace: process.env.HAPPYCLAW_WORKSPACE_GROUP ?? null,
   dataDir: process.env.HAPPYCLAW_DATA_DIR ?? null,
+  runtimeDataDir: process.env.RUNTIME_DATA_DIR ?? null,
   skills,
 }));
 process.stdout.write(
@@ -195,7 +196,11 @@ afterAll(() => {
 });
 
 describe('launching a session that owns a worktree', () => {
-  test('runs in the worktree with the worktree Skills', async () => {
+  test('runs in the worktree with the worktree Skills', async ({
+    onTestFinished,
+  }) => {
+    vi.stubEnv('RUNTIME_DATA_DIR', DATA_DIR);
+    onTestFinished(() => vi.unstubAllEnvs());
     const record = await worktrees.createSessionWorktree({
       group,
       chatJid: `web:${FOLDER}`,
@@ -212,6 +217,7 @@ describe('launching a session that owns a worktree', () => {
     expect(saw.workspace).toBe(worktreeReal);
     expect(process.env.HAPPYCLAW_DATA_DIR).toBeTruthy();
     expect(saw.dataDir).toBeNull();
+    expect(saw.runtimeDataDir).toBeNull();
     expect(saw.skills['repo-skill']).toBe(
       path.join(worktreeReal, '.claude', 'skills', 'repo-skill'),
     );
@@ -222,16 +228,17 @@ describe('launching a session that owns a worktree', () => {
       await import('../src/runtime-config.js');
     const explicit = path.join(SHARED_TMP, 'workspace-runtime');
     saveContainerEnvConfig(FOLDER, {
-      customEnv: { HAPPYCLAW_DATA_DIR: explicit },
+      customEnv: { HAPPYCLAW_DATA_DIR: explicit, RUNTIME_DATA_DIR: explicit },
     });
     try {
       const result = await launch('eeeeeeee-1111-0000-0000-000000000000');
       expect(result, JSON.stringify(result)).toMatchObject({
         status: 'success',
       });
-      expect(JSON.parse(fs.readFileSync(CAPTURE, 'utf8')).dataDir).toBe(
-        explicit,
-      );
+      expect(JSON.parse(fs.readFileSync(CAPTURE, 'utf8'))).toMatchObject({
+        dataDir: explicit,
+        runtimeDataDir: explicit,
+      });
     } finally {
       deleteContainerEnvConfig(FOLDER);
     }

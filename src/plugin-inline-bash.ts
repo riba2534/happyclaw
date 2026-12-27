@@ -284,6 +284,7 @@ export async function executeInlineBashHost(
   };
   // Run in the plugin's workspace, not against the server's instance.
   delete childEnv.HAPPYCLAW_DATA_DIR;
+  delete childEnv.RUNTIME_DATA_DIR;
   // bash -c '<cmd>' -- a b c   →  $1=a $2=b $3=c
   const args = ['-c', rawCmdString, '--', ...posArgs];
   const startedAt = Date.now();
