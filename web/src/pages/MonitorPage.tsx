@@ -1,6 +1,6 @@
 import { PhoneBarButton } from '../components/layout/PhonePageHeader';
 import { useEffect, useRef, useState } from 'react';
-import { runPriority } from '../components/monitor/formatMonitorGroup';
+import { runState } from '../components/monitor/formatMonitorGroup';
 import { useMonitorStore, type MonitorGroupStatus } from '../stores/monitor';
 import { useAuthStore } from '../stores/auth';
 import { ContainerStatus } from '../components/monitor/ContainerStatus';
@@ -99,8 +99,9 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
   const canManageSystem = useAuthStore((s) =>
     s.hasPermission('manage_system_config'),
   );
-  // Single-user host mode uses no Docker and reports its fields as null.
-  const hostOnly = status?.dockerRequired === null;
+  const hostOnly = status?.deploymentMode
+    ? status.deploymentMode === 'single_user_host'
+    : status?.dockerRequired === null;
   const logEndRef = useRef<HTMLDivElement>(null);
   const [claudeStatus, setClaudeStatus] = useState<{
     description: string;
@@ -191,8 +192,9 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
   };
 
   const groups = [...(status?.groups ?? [])].sort(
-    (a, b) => runPriority(a) - runPriority(b),
+    (a, b) => runState(a).priority - runState(b).priority,
   );
+  const running = groups.filter((group) => group.queryInFlight);
   const groupColumns: DataTableColumn<MonitorGroupStatus>[] = [
     {
       key: 'jid',
@@ -219,7 +221,6 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
       cell: (group) => (
         <div className="min-w-0 truncate text-caption text-muted-foreground tabular-nums">
           {group.pendingTasks} 个任务
-          {group.pendingMessages && <div>有新消息</div>}
         </div>
       ),
     },
@@ -227,7 +228,7 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
       key: 'state',
       header: '状态',
       headerClassName: 'w-24',
-      cell: (group) => <GroupRunBadge active={group.active} />,
+      cell: (group) => <GroupRunBadge group={group} />,
     },
     {
       key: 'process',
@@ -240,16 +241,7 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
       key: 'provider',
       header: 'Provider',
       headerClassName: 'w-[14%]',
-      cell: (group) =>
-        group.active ? (
-          <ProviderSwitcher
-            groupFolder={group.workspaceFolder || group.groupFolder}
-            currentProviderId={group.selectedProviderId}
-            currentProviderName={group.selectedProviderName}
-          />
-        ) : (
-          <span className="text-muted-foreground">-</span>
-        ),
+      cell: (group) => <ProviderSwitcher group={group} />,
     },
   ];
 
@@ -275,7 +267,11 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
       {status && (
         <>
           <div className="grid grid-cols-1 items-stretch gap-3 sm:grid-cols-3">
-            <ContainerStatus status={status} hostOnly={hostOnly} />
+            <ContainerStatus
+              status={status}
+              running={running}
+              hostOnly={hostOnly}
+            />
             <QueueStatus status={status} />
             <SystemInfo status={status} hostOnly={hostOnly} />
           </div>
@@ -433,8 +429,7 @@ export function MonitorPage({ embedded = false }: MonitorPageProps) {
                 <span className="flex items-center gap-2">
                   运行会话
                   <Badge variant="neutral" className="tabular-nums">
-                    {groups.filter((g) => g.active).length} 运行中 / 共{' '}
-                    {groups.length}
+                    {running.length} 运行中 / 共 {groups.length}
                   </Badge>
                 </span>
               }

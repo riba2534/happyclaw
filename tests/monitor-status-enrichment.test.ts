@@ -1,9 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Hono, type MiddlewareHandler } from 'hono';
+import { Hono } from 'hono';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
-import type { Variables, WebDeps } from '../src/web-context.js';
+import type { WebDeps } from '../src/web-context.js';
+import type { QueueGroupStatus } from '../src/group-queue.js';
+import type { UserRole } from '../src/types.js';
+
+vi.stubEnv('WEB_SESSION_SECRET', 'monitor-test-session-secret');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'monitor-status-'));
 vi.mock('../src/config.js', async (original) => ({
@@ -21,71 +25,125 @@ vi.mock('child_process', async (original) => ({
     done: (error: null, result: { stdout: string }) => void,
   ) => done(null, { stdout: '' }),
 }));
-const auth: MiddlewareHandler<Variables> = async (c, next) => {
-  c.set('user', {
-    id: 'me',
-    role: c.req.header('role') || 'member',
-  } as Variables['user']);
-  await next();
-};
-vi.mock('../src/middleware/auth.js', () => ({
-  authMiddleware: auth,
-  systemConfigMiddleware: auth,
-}));
+const auth = await import('../src/auth.js');
 const db = await import('../src/db.js');
 const { setWebDeps } = await import('../src/web-context.js');
 const { default: routes } = await import('../src/routes/monitor.js');
 const app = new Hono().route('/api', routes);
-const lane = (jid: string, containerName: string | null = null) => ({
-  jid,
-  active: !!containerName,
-  pendingMessages: true,
-  pendingTasks: 2,
-  containerName,
-  displayName: containerName,
-  groupFolder: null,
-  selectedProviderId: null,
-  queryInFlight: false,
-  queryId: null,
-  queryStartedAt: null,
-});
+function request(user: UserRole, url = '/api/status') {
+  return app.request(url, {
+    headers: { authorization: `Bearer ${auth.signSessionToken(user)}` },
+  });
+}
+
+async function statusFor(user: UserRole, url?: string) {
+  const response = await request(user, url);
+  expect(response.status).toBe(200);
+  return (await response.json()) as {
+    groups: Array<{ jid: string }>;
+    activeHostProcesses?: number;
+  };
+}
+
+function lane(
+  jid: string,
+  fields: Partial<QueueGroupStatus> = {},
+): QueueGroupStatus {
+  return {
+    jid,
+    active: false,
+    pendingMessages: !!fields.pendingTasks,
+    pendingTasks: 0,
+    containerName: null,
+    displayName: null,
+    groupFolder: null,
+    selectedProviderId: null,
+    queryInFlight: false,
+    queryId: null,
+    queryStartedAt: null,
+    ...fields,
+  };
+}
 const groups = [
-  lane('web:mine#agent:work', 'docker-runner'),
-  lane('web:mine#agent:foreign'),
+  lane('web:mine#agent:work', {
+    active: true,
+    containerName: 'docker-runner',
+    groupFolder: 'mine',
+    pendingTasks: 2,
+  }),
   lane('web:mine#agent:blank'),
   lane('web:mine'),
   lane('web:host#agent:private'),
-  lane('web:other#agent:secret'),
-  lane('web:missing#agent:unknown', 'host-orphan'),
-  lane('web:other#agent:foreign'),
-  { ...lane('web:missing'), active: true, displayName: 'host-legacy-42' },
-  lane('web:host', 'docker-active'),
+  lane('web:host', { active: true, containerName: 'docker-active' }),
+  lane('web:missing#agent:unknown', {
+    active: true,
+    displayName: 'host-orphan-1734000000000',
+    groupFolder: 'orphan',
+  }),
+  lane('web:other#agent:secret', {
+    active: true,
+    containerName: 'happyclaw-private-folder-secret-1734000000001',
+    displayName: 'happyclaw-private-folder-secret-1734000000001',
+    groupFolder: 'private-folder',
+    selectedProviderId: 'provider',
+    queryInFlight: true,
+    queryId: 'q1',
+    queryStartedAt: 100,
+    pendingTasks: 1,
+  }),
+  lane('web:other#agent:work'), // session belongs to a different JID
+  lane('web:other#agent:stale'), // JID matches but session folder does not
+  lane('web:member-host#agent:local'),
 ];
 const lookup = vi.spyOn(db, 'getAgentsByIds');
 beforeAll(() => {
   fs.mkdirSync(path.join(tmp, 'db'));
   db.initDatabase();
   const now = new Date().toISOString();
-  for (const folder of ['mine', 'host', 'other']) {
-    db.setRegisteredGroup('web:' + folder, {
-      name: 'Workspace ' + folder,
-      folder,
-      added_at: now,
-      created_by: folder === 'other' ? 'someone' : 'me',
-      executionMode: folder === 'host' ? 'host' : 'container',
+  for (const role of ['admin', 'member', 'guest'] as const) {
+    db.createUser({
+      id: role,
+      username: role,
+      display_name: role,
+      role,
+      password_hash: 'x',
+      status: 'active',
+      created_at: now,
+      updated_at: now,
+      guest_owner_id: role === 'guest' ? 'admin' : null,
+    });
+    db.createUserSession({
+      id: role,
+      user_id: role,
+      ip_address: null,
+      user_agent: null,
+      created_at: now,
+      last_active_at: now,
+      expires_at: auth.sessionExpiresAt(),
     });
   }
-  for (const [id, folder, name] of [
+  for (const key of ['mine', 'host', 'other', 'member-host']) {
+    db.setRegisteredGroup('web:' + key, {
+      name: 'Workspace ' + key,
+      folder: key === 'other' ? 'private-folder' : key,
+      added_at: now,
+      created_by: key === 'other' || key === 'member-host' ? 'member' : 'admin',
+      executionMode: key.endsWith('host') ? 'host' : 'container',
+    });
+  }
+  db.replaceGuestWorkspaceGrants('guest', 'admin', ['web:mine']);
+  for (const [id, key, name, folder = key] of [
     ['work', 'mine', '  Review  '],
-    ['foreign', 'other', 'Confidential'],
     ['blank', 'mine', '  '],
     ['private', 'host', 'Local'],
-    ['secret', 'other', 'Secret'],
+    ['secret', 'other', 'Secret', 'private-folder'],
+    ['stale', 'other', 'Wrong folder', 'mine'],
+    ['local', 'member-host', 'Restricted'],
   ]) {
     db.createAgent({
       id,
       group_folder: folder,
-      chat_jid: 'web:' + folder,
+      chat_jid: 'web:' + key,
       name,
       prompt: '',
       status: 'idle',
@@ -103,10 +161,12 @@ beforeAll(() => {
     queue: {
       getStatus: () => ({
         groups,
-        waitingGroupJids: [],
-        waitingCount: 0,
-        activeCount: 2,
-        activeContainerCount: 1,
+        waitingGroupJids: groups
+          .filter((g) => g.pendingTasks)
+          .map((g) => g.jid),
+        waitingCount: 2,
+        activeCount: 4,
+        activeContainerCount: 3,
         activeHostProcessCount: 1,
       }),
     },
@@ -114,15 +174,21 @@ beforeAll(() => {
 });
 afterAll(() => {
   lookup.mockRestore();
+  vi.unstubAllEnvs();
   db.closeDatabase();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-test('admin receives existing queue fields and workspace-scoped names in one batch', async () => {
+test('admin sees diagnostics for all lanes but only resolves own titles and folders', async () => {
   lookup.mockClear();
-  const res = await app.request('/api/status', { headers: { role: 'admin' } });
-  expect(res.status).toBe(200);
-  const data = await res.json();
+  const data = await statusFor('admin');
+  expect(data).toMatchObject({
+    activeContainers: 3,
+    activeHostProcesses: 1,
+    activeTotal: 4,
+    queueLength: 2,
+  });
+  expect(data.groups).toHaveLength(groups.length);
   expect(data.groups[0]).toEqual({
     ...groups[0],
     workspaceName: 'Workspace mine',
@@ -130,55 +196,100 @@ test('admin receives existing queue fields and workspace-scoped names in one bat
     sessionId: 'work',
     sessionName: 'Review',
     executionMode: 'container',
-    ownerUsername: null,
+    ownerUsername: 'admin',
     selectedProviderName: null,
   });
-  expect(data.groups[1].sessionName).toBeNull();
-  expect(data.groups[2].sessionName).toBeNull();
-  expect(data.groups[3]).toMatchObject({ sessionId: null, sessionName: null });
-  expect(data.groups[4]).toMatchObject({
+  expect(data.groups[1]).toMatchObject({
+    sessionId: 'blank',
+    sessionName: null,
+  });
+  expect(data.groups[2]).toMatchObject({ sessionId: null, sessionName: null });
+  expect(data.groups[3]).toMatchObject({
     executionMode: 'host',
     sessionName: 'Local',
   });
-  expect(data.groups[6]).toMatchObject({
+  expect(data.groups[4]).toMatchObject({ executionMode: 'container' });
+  expect(data.groups[5]).toMatchObject({
     executionMode: 'host',
-    workspaceName: null,
-    workspaceFolder: null,
-    sessionName: null,
+    displayName: 'host-…-1734000000000',
   });
-  expect(data.groups[7].sessionName).toBe('Confidential');
-  expect(data.groups[8].executionMode).toBe('host');
-  expect(data.groups[9].executionMode).toBe('container');
-  expect(lookup).toHaveBeenCalledTimes(1);
-  expect(lookup).toHaveBeenCalledWith([
-    'work',
-    'foreign',
-    'blank',
-    'private',
-    'secret',
-    'unknown',
-  ]);
-});
-test('only visible lanes enter the batch and a mismatched agent cannot disclose its name', async () => {
-  lookup.mockClear();
-  const res = await app.request('/api/status');
-  const data = await res.json();
-  expect(data.groups.map((g: { jid: string }) => g.jid)).toEqual(
-    groups.slice(0, 4).map((g) => g.jid),
+  expect(data.groups[6]).toMatchObject({
+    ...groups[6],
+    groupFolder: null,
+    containerName: 'happyclaw-…-secret-1734000000001',
+    displayName: 'happyclaw-…-secret-1734000000001',
+    ownerUsername: 'member',
+  });
+  for (const group of data.groups.slice(5)) {
+    expect(group).toMatchObject({
+      workspaceName: null,
+      workspaceFolder: null,
+      groupFolder: null,
+      sessionId: null,
+      sessionName: null,
+    });
+  }
+  expect(JSON.stringify(data.groups)).not.toMatch(
+    /Workspace other|Secret|private-folder|Wrong folder|Restricted/,
   );
-  expect(data.groups[1].sessionName).toBeNull();
   expect(lookup).toHaveBeenCalledTimes(1);
-  expect(lookup).toHaveBeenCalledWith(['work', 'foreign', 'blank']);
+  expect(lookup).toHaveBeenCalledWith(['work', 'blank', 'private']);
 });
-test('lightweight status skips name resolution', async () => {
+
+test('member sees own container lanes only and cannot resolve a mismatched session by ID', async () => {
   lookup.mockClear();
-  const res = await app.request('/api/status/groups');
-  expect((await res.json()).groups[0]).toEqual({
+  const data = await statusFor('member');
+  expect(data).toMatchObject({
+    activeContainers: 1,
+    activeTotal: 1,
+    queueLength: 1,
+  });
+  expect(data.activeHostProcesses).toBeUndefined();
+  expect(data.groups.map((g) => g.jid)).toEqual(
+    groups.slice(6, 9).map((g) => g.jid),
+  );
+  expect(data.groups[0]).toMatchObject({
+    ...groups[6],
+    workspaceName: 'Workspace other',
+    workspaceFolder: 'private-folder',
+    sessionName: 'Secret',
+    sessionId: 'secret',
+  });
+  for (const group of data.groups.slice(1)) {
+    expect(group).toMatchObject({
+      sessionName: null,
+      sessionId: null,
+      workspaceFolder: null,
+    });
+  }
+  expect(lookup).toHaveBeenCalledTimes(1);
+  expect(lookup).toHaveBeenCalledWith(['secret', 'work', 'stale']);
+});
+
+test.each(['/api/status', '/api/status/groups'])(
+  'a guest with a workspace grant cannot read %s',
+  async (url) => {
+    lookup.mockClear();
+    const res = await request('guest', url);
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: 'Guest accounts are read-only' });
+    expect(lookup).not.toHaveBeenCalled();
+  },
+);
+
+test('lightweight status preserves diagnostics and skips name resolution', async () => {
+  lookup.mockClear();
+  const admin = await statusFor('admin', '/api/status/groups');
+  expect(admin.groups[0]).toEqual({
     jid: groups[0].jid,
     active: true,
     pendingMessages: true,
     queryId: null,
     queryInFlight: false,
   });
+  const member = await statusFor('member', '/api/status/groups');
+  expect(member.groups.map((g) => g.jid)).toEqual(
+    groups.slice(6, 9).map((g) => g.jid),
+  );
   expect(lookup).not.toHaveBeenCalled();
 });

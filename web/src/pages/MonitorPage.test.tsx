@@ -8,6 +8,8 @@ import {
   type MonitorGroupStatus,
   type SystemStatus,
 } from '../stores/monitor';
+import { api } from '../api/client';
+import { resetUserScopedStores } from '../stores/user-scope';
 import { MonitorPage } from './MonitorPage';
 
 vi.mock('../api/client', () => ({
@@ -33,7 +35,8 @@ function lane(
     sessionName: '评审' + n,
     executionMode: 'host',
     active: false,
-    pendingMessages: false,
+    queryInFlight: false,
+    pendingMessages: !!fields.pendingTasks,
     pendingTasks: 0,
     displayName: null,
     containerName: null,
@@ -46,8 +49,9 @@ function lane(
 }
 const status: SystemStatus = {
   activeContainers: 0,
-  activeHostProcesses: 1,
-  activeTotal: 1,
+  deploymentMode: 'single_user_host',
+  activeHostProcesses: 2,
+  activeTotal: 2,
   maxConcurrentContainers: 20,
   queueLength: 4,
   uptime: 3600,
@@ -55,11 +59,12 @@ const status: SystemStatus = {
   dockerImageExists: null,
   groups: [
     lane(0),
-    lane(1, { pendingMessages: true }),
-    lane(2, { active: true, displayName: processName }),
+    lane(1, { pendingTasks: 1 }),
+    lane(2, { active: true, queryInFlight: true, displayName: processName }),
     lane(3, { pendingTasks: 1 }),
     lane(4, { pendingTasks: 2 }),
     lane(5, { pendingTasks: 1 }),
+    lane(6, { active: true }),
   ],
 };
 let root: Root;
@@ -112,15 +117,20 @@ test('skeleton and loaded tiles stretch, host-only load and queue details are re
   expect(grid.children.length).toBe(3);
   for (const child of Array.from(grid.children))
     expect(child.classList.contains('h-full')).toBe(true);
-  const load = tile('运行负载');
+  const load = tile('运行中会话');
   expect(load.querySelector('p')?.textContent).toBe('1');
-  expect(load.textContent).toContain('宿主机进程1');
-  expect(load.textContent).not.toMatch(/Docker 容器|0 \/ 20/);
-  const queue = tile('队列与待处理');
-  expect(queue.textContent).toContain('4 个会话有待处理任务或消息');
+  expect(load.textContent).toContain('宿主机进程2');
+  expect(load.textContent).toContain('保温中会话1');
+  expect(load.textContent).not.toMatch(/容器进程|容器并发/);
+  expect(tile('系统与版本').textContent).toContain('单人宿主机');
+  expect(el.textContent).not.toContain('Docker');
+  const queue = tile('有排队任务的会话');
+  expect(queue.querySelector('p')?.textContent).toBe('4');
+  expect(queue.textContent).toContain('共 5 个任务待处理');
+  expect(el.textContent).not.toContain('消息');
   expect(queue.textContent).toContain('设计组 · 评审1');
   expect(queue.querySelectorAll('[title]').length).toBe(3);
-  expect(queue.textContent).toContain('还有 1 项');
+  expect(queue.textContent).toContain('还有 1 个会话');
   expect(queue.textContent).not.toContain('评审5');
   expect(tile('系统与版本').textContent).toContain('未连接');
   expect(el.textContent).toContain('外部状态暂不可达');
@@ -128,7 +138,7 @@ test('skeleton and loaded tiles stretch, host-only load and queue details are re
 });
 test('standalone table and mobile cards share sorted sessions, links and truncated identifiers', async () => {
   await render(status, false);
-  expect(el.textContent).toContain('运行会话1 运行中 / 共 6');
+  expect(el.textContent).toContain('运行会话1 运行中 / 共 7');
   expect(el.textContent).not.toContain('web:');
   expect(el.textContent).not.toContain(id);
   expect(el.querySelector('[data-slot="data-table"]')?.className).toContain(
@@ -142,8 +152,12 @@ test('standalone table and mobile cards share sorted sessions, links and truncat
       '评审3',
       '评审4',
       '评审5',
+      '评审6',
       '评审0',
     ]);
+    expect(rows[1].textContent).toContain('排队中');
+    expect(rows[5].textContent).toContain('保温中');
+    expect(rows[6].textContent).toContain('空闲');
     const first = rows[0];
     expect(first.querySelector('a')?.getAttribute('href')).toBe(
       '/chat/design?agent=' + id,
@@ -166,49 +180,121 @@ test('standalone table and mobile cards share sorted sessions, links and truncat
     );
   }
 });
-test('container-only metrics omit hidden host counts and missing names use short IDs', async () => {
+test('a diagnostic lane never links through groupFolder and retains process and provider details', async () => {
   await render({
     ...status,
+    deploymentMode: 'multi_user',
     dockerRequired: true,
-    activeTotal: undefined,
     activeHostProcesses: undefined,
-    activeContainers: 3,
+    activeContainers: 1,
+    activeTotal: 1,
+    queueLength: 1,
     groups: [
       lane(1, {
         workspaceName: null,
         workspaceFolder: null,
-        groupFolder: 'fallback',
+        groupFolder: 'legacy-folder',
+        sessionId: null,
         sessionName: null,
         executionMode: 'container',
+        active: true,
+        queryInFlight: true,
+        displayName: 'docker-process',
         pendingTasks: 1,
       }),
     ],
   });
-  expect(tile('运行负载').querySelector('p')?.textContent).toBe('3');
-  expect(tile('运行负载').textContent).not.toContain('宿主机进程');
-  expect(tile('运行负载').textContent).toContain('3 / 20');
-  expect(tile('队列与待处理').textContent).toContain(
-    'fallback · 会话 12345678',
+  expect(tile('运行中会话').textContent).not.toContain('宿主机进程');
+  expect(tile('有排队任务的会话').textContent).toContain(
+    '工作区 12345678 · 会话 12345678',
   );
-  expect(el.querySelector('tbody a')?.getAttribute('href')).toContain(
-    '/chat/fallback?agent=',
-  );
-  expect(el.querySelector('[role="listitem"]')?.textContent).toContain('容器');
+  expect(el.innerHTML).not.toContain('legacy-folder');
+  for (const row of el.querySelectorAll('tbody tr, [role="listitem"]')) {
+    expect(row.querySelector('a')).toBeNull();
+    expect(row.textContent).toContain('容器');
+    expect(row.textContent).toContain('docker-process');
+    expect(row.textContent).toContain('Example');
+    expect(row.textContent).toContain('运行中');
+    expect(row.textContent).toContain('1 个任务');
+  }
 });
 
-test('mixed mode shows real activeTotal instead of 0 / 20 with both host and docker breakdown', async () => {
+test('mixed mode separates busy containers from warm processes and host queries', async () => {
   await render({
     ...status,
+    deploymentMode: 'multi_user',
     dockerRequired: true,
     dockerImageExists: true,
     activeTotal: 3,
-    activeHostProcesses: 3,
-    activeContainers: 0,
-    maxConcurrentContainers: 20,
+    activeHostProcesses: 1,
+    activeContainers: 2,
+    queueLength: 0,
+    groups: [
+      lane(0, { active: true, queryInFlight: true }),
+      lane(1, { active: true, executionMode: 'container' }),
+      lane(2, {
+        active: true,
+        executionMode: 'container',
+        queryInFlight: true,
+      }),
+    ],
   });
-  const load = tile('运行负载');
-  expect(load.querySelector('p')?.textContent).toBe('3');
-  expect(load.textContent).toContain('宿主机进程3');
-  expect(load.textContent).toContain('Docker 容器0 / 20');
-  expect(load.querySelector('.bg-success')).toBeTruthy();
+  const load = tile('运行中会话');
+  expect(load.querySelector('p')?.textContent).toBe('2');
+  expect(load.textContent).toContain('宿主机进程1');
+  expect(load.textContent).toContain('容器进程2');
+  expect(load.textContent).toContain('容器并发1 / 20');
+  expect(load.querySelector<HTMLElement>('.bg-success')?.style.width).toBe(
+    '5%',
+  );
+  expect(tile('系统与版本').textContent).toContain('多人模式');
+});
+
+test('multi-user mode without Docker workspaces still shows a warm host as zero running', async () => {
+  await render({
+    ...status,
+    deploymentMode: 'multi_user',
+    adminHostOnlyMode: true,
+    dockerRequired: false,
+    activeTotal: 1,
+    activeHostProcesses: 1,
+    queueLength: 0,
+    groups: [lane(0, { active: true })],
+  });
+  expect(tile('系统与版本').textContent).toContain('多人模式');
+  expect(el.textContent).toContain('当前工作区无需 Docker');
+  expect(tile('运行中会话').querySelector('p')?.textContent).toBe('0');
+  expect(el.textContent).toContain('0 运行中 / 共 1');
+});
+
+test('long workspace and session names stay readable in the queue, table and mobile list', async () => {
+  const workspaceName = '设计' + 'w'.repeat(120);
+  const sessionName = '长标题' + 's'.repeat(160);
+  await render({
+    ...status,
+    queueLength: 1,
+    groups: [lane(1, { workspaceName, sessionName, pendingTasks: 1 })],
+  });
+  const label = `${workspaceName} · ${sessionName}`;
+  expect(
+    tile('有排队任务的会话').querySelector('[title]')?.getAttribute('title'),
+  ).toBe(label);
+  for (const row of el.querySelectorAll('tbody tr, [role="listitem"]')) {
+    expect(row.querySelector('a')?.getAttribute('aria-label')).toBe(label);
+    for (const name of [workspaceName, sessionName]) {
+      expect(row.querySelector(`[title="${name}"]`)?.className).toContain(
+        '[overflow-wrap:anywhere]',
+      );
+    }
+  }
+});
+
+test('account switch clears cached titles and discards a late status response', async () => {
+  useMonitorStore.setState({ status });
+  vi.mocked(api.get).mockResolvedValueOnce(status);
+  const pending = useMonitorStore.getState().loadStatus();
+  resetUserScopedStores();
+  expect(useMonitorStore.getState().status).toBeNull();
+  await pending;
+  expect(useMonitorStore.getState().status).toBeNull();
 });

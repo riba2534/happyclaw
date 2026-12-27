@@ -1,39 +1,55 @@
 import { Server } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { SystemStatus } from '../../stores/monitor';
+import type { MonitorGroupStatus, SystemStatus } from '../../stores/monitor';
 import { StatTile } from './StatTile';
 
 interface ContainerStatusProps {
   status: SystemStatus;
+  running: MonitorGroupStatus[];
   /** Single-user host mode: every runner is a host process, with no cap. */
-  hostOnly?: boolean;
+  hostOnly: boolean;
 }
 
-export function ContainerStatus({ status, hostOnly }: ContainerStatusProps) {
-  const activeTotal =
-    status.activeTotal ??
-    (status.activeHostProcesses ?? 0) + status.activeContainers;
+export function ContainerStatus({
+  status,
+  running,
+  hostOnly,
+}: ContainerStatusProps) {
+  const busyContainers = running.filter(
+    (g) => g.executionMode === 'container',
+  ).length;
+  const warm = status.groups.filter(
+    (g) => g.active && !g.queryInFlight && !g.pendingTasks,
+  ).length;
   const maxConcurrent = status.maxConcurrentContainers;
   const percentage =
-    maxConcurrent > 0 ? (100 * status.activeContainers) / maxConcurrent : 0;
+    maxConcurrent > 0 ? (100 * busyContainers) / maxConcurrent : 0;
   return (
-    <StatTile label="运行负载" icon={Server} value={activeTotal}>
+    <StatTile label="运行中会话" icon={Server} value={running.length}>
       <dl className="space-y-1.5 text-caption tabular-nums">
-        {(hostOnly || status.activeHostProcesses !== undefined) && (
+        <div className="flex min-h-5 items-center justify-between">
+          <dt className="text-muted-foreground">保温中会话</dt>
+          <dd className="font-medium">{warm}</dd>
+        </div>
+        {status.activeHostProcesses !== undefined && (
           <div className="flex min-h-5 items-center justify-between">
             <dt className="text-muted-foreground">宿主机进程</dt>
-            <dd className="font-medium">
-              {status.activeHostProcesses ?? activeTotal}
-            </dd>
+            <dd className="font-medium">{status.activeHostProcesses}</dd>
           </div>
         )}
         {!hostOnly && (
-          <div className="flex min-h-5 items-center justify-between">
-            <dt className="text-muted-foreground">Docker 容器</dt>
-            <dd className="font-medium">
-              {status.activeContainers} / {maxConcurrent}
-            </dd>
-          </div>
+          <>
+            <div className="flex min-h-5 items-center justify-between">
+              <dt className="text-muted-foreground">容器进程</dt>
+              <dd className="font-medium">{status.activeContainers}</dd>
+            </div>
+            <div className="flex min-h-5 items-center justify-between">
+              <dt className="text-muted-foreground">容器并发</dt>
+              <dd className="font-medium">
+                {busyContainers} / {maxConcurrent}
+              </dd>
+            </div>
+          </>
         )}
       </dl>
       {!hostOnly && maxConcurrent > 0 && (

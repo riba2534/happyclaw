@@ -91,7 +91,11 @@ export function SystemInfo({ status, hostOnly }: SystemInfoProps) {
   const versions = status.claudeCodeVersions;
 
   return (
-    <StatTile label="系统与版本" icon={Activity} value="运行中">
+    <StatTile
+      label="系统与版本"
+      icon={Activity}
+      value={hostOnly ? '单人宿主机' : '多人模式'}
+    >
       <div className="space-y-1.5">
         <InfoRow label="运行时间">
           <span className="tabular-nums">{formatUptime(status.uptime)}</span>
