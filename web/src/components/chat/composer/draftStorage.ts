@@ -10,6 +10,7 @@
  */
 import type { JSONContent } from '@tiptap/core';
 import { registerUserScopedReset } from '../../../stores/user-scope';
+import { randomUuid } from '../../../utils/random-uuid';
 
 interface PersistedDraft {
   text: string;
@@ -97,6 +98,52 @@ export function draftDocFor(key: string, text: string): JSONContent | null {
   return entry && entry.text === text && entry.doc ? entry.doc : null;
 }
 
+function draftBody(text: string, doc?: JSONContent): string {
+  if (!text || text.length > MAX_ENTRY_CHARS) return '';
+  let body = JSON.stringify({ text, doc });
+  if (body.length > MAX_ENTRY_CHARS) body = JSON.stringify({ text });
+  return body.length <= MAX_ENTRY_CHARS ? body : '';
+}
+
+// A pending marker has no text: remounting never offers a send twice. Any
+// later save or explicit deletion, even in another tab, invalidates it.
+const pendingDrafts = new Map<string, string>();
+
+/** Invalidate even an edit that has not reached the debounced save yet. */
+export function noteDraftEdit(owner?: string, key?: string): void {
+  if (pendingDrafts.size && owner && key)
+    pendingDrafts.delete(entryKey(owner, key));
+}
+
+/** After removing the sent text, reserve only that owner's empty slot. A
+ * failure after sign-out must never touch the new user's memory or evict drafts. */
+export function reserveDraftRestore(owner: string, key: string) {
+  const store = storage();
+  if (!store) return;
+  const name = entryKey(owner, key);
+  const marker = JSON.stringify({ pending: randomUuid() });
+  try {
+    if (store.getItem(name) !== null) return;
+    store.setItem(name, marker);
+    pendingDrafts.set(name, marker);
+  } catch {
+    return;
+  }
+  return (restore?: PersistedDraft) => {
+    const unchanged = pendingDrafts.get(name) === marker;
+    if (unchanged) pendingDrafts.delete(name);
+    try {
+      if (store.getItem(name) !== marker) return;
+      const body =
+        unchanged && restore ? draftBody(restore.text, restore.doc) : '';
+      if (body) store.setItem(name, `${body.slice(0, -1)},"at":${Date.now()}}`);
+      else store.removeItem(name);
+    } catch {
+      // Storage may be unavailable or full.
+    }
+  };
+}
+
 /** Store `text` (and its document) as the draft of `key`; '' removes it. */
 export function writePersistedDraft(
   owner: string | null,
@@ -113,13 +160,8 @@ export function writePersistedDraft(
   if (!store || !owner) return;
   const name = entryKey(owner, key);
   try {
-    let body =
-      text && text.length <= MAX_ENTRY_CHARS
-        ? JSON.stringify({ text, doc })
-        : '';
-    // Too large with its chips: keep the text alone if that fits.
-    if (body.length > MAX_ENTRY_CHARS) body = JSON.stringify({ text });
-    if (!body || body.length > MAX_ENTRY_CHARS) {
+    const body = draftBody(text, doc);
+    if (!body) {
       store.removeItem(name);
       return;
     }

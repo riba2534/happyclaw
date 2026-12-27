@@ -21,6 +21,7 @@ vi.mock('../web/src/api/client', () => ({
 
 import { api, apiFetch } from '../web/src/api/client';
 import { useFileStore } from '../web/src/stores/files';
+import { resetUserScopedStores } from '../web/src/stores/user-scope';
 
 const mockedApiFetch = vi.mocked(apiFetch);
 const mockedGet = vi.mocked(api.get);
@@ -68,6 +69,71 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe('文件面板切换账号', () => {
+  const jid = 'web:shared';
+
+  test('丢掉主人目录、文件名和 worktree，拒绝同一目录范围晚到的列表与错误', async () => {
+    const panel = useFileStore.getState();
+    mockedGet.mockResolvedValueOnce({
+      files: [{ name: 'private' }],
+      currentPath: '.claude',
+    });
+    await panel.loadFiles(jid, '.claude');
+    expect(useFileStore.getState().files[jid][0].name).toBe('private');
+    mockedGet.mockResolvedValueOnce({
+      files: [{ name: 'hidden' }],
+      currentPath: '.claude',
+    });
+    const late = panel.loadFiles(jid);
+    mockedGet.mockRejectedValueOnce(new Error('secret'));
+    const error = panel.loadFiles(jid);
+    panel.setFileScopeSession('web:other', 'owner-session');
+    resetUserScopedStores();
+    expect(useFileStore.getState()).toEqual(useFileStore.getInitialState());
+    await Promise.all([late, error]);
+    expect(useFileStore.getState()).toEqual(useFileStore.getInitialState());
+    await panel.loadFiles(jid);
+    expect(mockedGet).toHaveBeenLastCalledWith(
+      '/api/groups/web%3Ashared/files',
+    );
+    expect(useFileStore.getState()).toMatchObject({
+      files: { [jid]: [] },
+      currentPath: { [jid]: '' },
+      error: null,
+    });
+  });
+
+  test('切换账号会取消旧上传，不以新身份刷新旧路径或继续重试', async () => {
+    mockedApiFetch.mockRejectedValueOnce(apiError(408));
+    const pending = useFileStore
+      .getState()
+      .uploadFiles(jid, [makeFile()], '.claude');
+    await vi.advanceTimersByTimeAsync(1);
+    const signal = mockedApiFetch.mock.calls[0][1]?.signal;
+    expect(useFileStore.getState().uploadProgress?.retrying).toBe(true);
+    resetUserScopedStores();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(await pending).toBe(false);
+    expect(signal?.aborted).toBe(true);
+    expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+    expect(mockedGet).not.toHaveBeenCalled();
+    expect(useFileStore.getState()).toEqual(useFileStore.getInitialState());
+  });
+
+  test('晚到的目录写入和删除不刷新旧路径；读取内容不返回给新账号', async () => {
+    const panel = useFileStore.getState();
+    mockedGet.mockResolvedValueOnce({ content: 'private' });
+    const read = panel.getFileContent(jid, '.claude/config');
+    const deleted = panel.deleteFile(jid, '.claude/file');
+    const created = panel.createDirectory(jid, '.claude', 'old');
+    resetUserScopedStores();
+    await created;
+    expect(await read).toBeNull();
+    expect(await deleted).toBe(false);
+    expect(mockedGet).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('文件上传重试', () => {

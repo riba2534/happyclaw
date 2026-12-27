@@ -120,6 +120,12 @@ import { useAuthStore } from '../../stores/auth';
 import { useChatStore, type QueuedFollowUp } from '../../stores/chat';
 import { useFileStore } from '../../stores/files';
 import { useShellStore } from '../../stores/shell';
+import { resetUserScopedStores } from '../../stores/user-scope';
+import {
+  draftDocFor,
+  readPersistedDraft,
+  writePersistedDraft,
+} from './composer/draftStorage';
 import { serializeEditorContent } from './composer/cindy/composerContentSerialization';
 import { plainTextToComposerDocument } from './composer/cindy/composerListDocument';
 import { useComposerDock, useDockOverlay } from './composer/composerDock';
@@ -839,6 +845,55 @@ describe('drafts across reloads', () => {
     expect(persisted()).toHaveLength(0);
   });
 
+  test('a rejected send after logout restores the original document only in its owner’s storage', async () => {
+    useAuthStore.setState({ user: { id: 'u1' } as never });
+    const pending = deferred<boolean>();
+    await render(
+      <MessageInput groupJid="web:g1" onSend={() => pending.promise} />,
+    );
+    await paste({ text: 'original draft '.repeat(500) });
+    const original = { text: text().trim(), doc: editor().getJSON() };
+    await keyDown('Enter');
+    expect(readPersistedDraft('u1', 'web:g1')).toBeNull();
+    await render(null);
+    resetUserScopedStores();
+    useAuthStore.setState({ user: { id: 'u2' } as never });
+    writePersistedDraft('u2', 'web:g1', 'new owner', { type: 'doc' });
+    await act(async () => pending.resolve(false));
+    expect(readPersistedDraft('u1', 'web:g1')).toEqual(original);
+    expect(readPersistedDraft('u2', 'web:g1')?.text).toBe('new owner');
+    expect(draftDocFor('web:g1', 'new owner')).toEqual({ type: 'doc' });
+    expect(useChatStore.getState().drafts).toEqual({});
+  });
+
+  test.each(['success', 'unconfirmed', 'edit', 'replace', 'delete'] as const)(
+    'late send settlement does not restore a superseded draft: %s',
+    async (action) => {
+      useAuthStore.setState({ user: { id: 'u1' } as never });
+      const pending = deferred<boolean | undefined>();
+      await render(
+        <MessageInput groupJid="web:g1" onSend={() => pending.promise} />,
+      );
+      await type('sent');
+      await keyDown('Enter');
+      if (action === 'edit') await type('later');
+      resetUserScopedStores();
+      await render(null);
+      if (action === 'replace' || action === 'delete') {
+        writePersistedDraft('u1', 'web:g1', 'new draft');
+        if (action === 'delete') writePersistedDraft('u1', 'web:g1', '');
+      }
+      await act(async () =>
+        pending.resolve(
+          action === 'unconfirmed' ? undefined : action === 'success',
+        ),
+      );
+      expect(readPersistedDraft('u1', 'web:g1')?.text).toBe(
+        action === 'replace' ? 'new draft' : undefined,
+      );
+    },
+  );
+
   test('drafts of another user are not restored', async () => {
     useAuthStore.setState({ user: { id: 'u1' } as never });
     await render(<MessageInput key="a" groupJid="web:g1" onSend={vi.fn()} />);
@@ -1282,6 +1337,24 @@ describe('recalling sent messages', () => {
     });
     await keyDown('ArrowUp');
     expect(text()).toBe('第一条');
+  });
+
+  test('a failed send of recalled history does not become a draft after logout', async () => {
+    const pending = deferred<boolean>();
+    await render(
+      <MessageInput
+        groupJid="web:g1"
+        draftKey={KEY}
+        onSend={() => pending.promise}
+      />,
+    );
+    await keyDown('ArrowUp');
+    expect(text()).toBe('第二条');
+    await keyDown('Enter');
+    await render(null);
+    resetUserScopedStores();
+    await act(async () => pending.resolve(false));
+    expect(readPersistedDraft('u1', KEY)).toBeNull();
   });
 
   test('a recalled message is not saved as a draft until it is edited', async () => {
