@@ -334,8 +334,8 @@ export interface RecordDeliveredUtteranceInput {
   inputTurnId: string;
   role?: TurnMessageDeliveryRole;
   text?: string;
-  /** Whether this send reached IM, even if the route changes before settlement. */
-  inChat?: boolean;
+  /** The actual route at send time. Explicit null means a Web-only send. */
+  routeJid?: string | null;
 }
 
 export interface RecordAttemptedFinalInput {

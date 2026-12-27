@@ -58,8 +58,11 @@ function lane(
   const sourceJid = options.web ? LANE : IM;
   const run = { silenced: options.quiet !== false };
   const settled: AutomationRunOutcome[] = [];
+  const deliveries: unknown[] = [];
   ledger.setAutomationRuntimeService({
     runSink: {
+      onRunDelivery: (_id: string, delivery: unknown) =>
+        deliveries.push(delivery),
       onRunInputStarted: () => {},
       onRunInputSettled: (_id: string, outcome: AutomationRunOutcome) =>
         settled.push(outcome),
@@ -211,6 +214,7 @@ function lane(
     inputTurnId,
     run,
     settled,
+    deliveries,
     automationTurns,
     coordinator,
     physicalAck,
@@ -244,13 +248,10 @@ describe('proactive completion notices', () => {
       expect(l.settled).toEqual([]);
       l.automationTurns.settleSuccess(l.inputTurnId);
       l.automationTurns.settleSuccess(l.inputTurnId);
-      expect(l.settled).toEqual([
-        {
-          status: 'success',
-          resultText: null,
-          deliveredReply: { inChat: false, proactiveFinal: report },
-        },
+      expect(l.deliveries).toEqual([
+        { routeJid: null, proactiveFinal: report },
       ]);
+      expect(l.settled).toEqual([{ status: 'success', resultText: null }]);
     },
   );
 
@@ -264,8 +265,8 @@ describe('proactive completion notices', () => {
     expect((await l.send('本周摘要', 'final')).success).toBe(true);
     l.run.silenced = false;
     l.automationTurns.settleSuccess(l.inputTurnId);
-    expect(l.settled).toMatchObject([
-      { deliveredReply: { inChat: true, proactiveFinal: '本周摘要' } },
+    expect(l.deliveries).toEqual([
+      { routeJid: IM, proactiveFinal: '本周摘要' },
     ]);
   });
 
@@ -273,6 +274,7 @@ describe('proactive completion notices', () => {
     const l = lane('proactive', 'cold', { web: true, quiet: false });
     l.sendMessageWithOutcome.mockResolvedValue({ targetDelivered: false });
     expect((await l.send('未送达的结果', 'final')).success).toBe(false);
+    expect(l.deliveries).toEqual([]);
     l.automationTurns.settleSuccess(l.inputTurnId);
     expect(l.settled).toEqual([{ status: 'success', resultText: null }]);
   });
@@ -304,15 +306,10 @@ describe('before the run escalates', () => {
       expect(l.physicalAck.get(l.inputTurnId) === true).toBe(role === 'final');
       expect(l.run.silenced).toBe(true);
       l.automationTurns.settleSuccess(l.inputTurnId);
-      expect(l.settled).toEqual([
-        {
-          status: 'success',
-          resultText: null,
-          ...(role === 'final' && {
-            deliveredReply: { inChat: false, proactiveFinal: '无变化' },
-          }),
-        },
-      ]);
+      expect(l.deliveries).toEqual(
+        role === 'final' ? [{ routeJid: null, proactiveFinal: '无变化' }] : [],
+      );
+      expect(l.settled).toEqual([{ status: 'success', resultText: null }]);
     },
   );
 });
@@ -342,15 +339,12 @@ describe('after the run escalated', () => {
       expect(l.sendMessageWithOutcome).toHaveBeenCalledTimes(1);
       expect(l.recordSuccessfulIpcSend).toHaveBeenCalledTimes(1);
       l.automationTurns.settleSuccess(l.inputTurnId);
-      expect(l.settled).toEqual([
-        {
-          status: 'success',
-          resultText: null,
-          ...(role === 'final' && {
-            deliveredReply: { inChat: true, proactiveFinal: '发现 2 处异常' },
-          }),
-        },
-      ]);
+      expect(l.deliveries).toEqual(
+        role === 'final'
+          ? [{ routeJid: IM, proactiveFinal: '发现 2 处异常' }]
+          : [],
+      );
+      expect(l.settled).toEqual([{ status: 'success', resultText: null }]);
     },
   );
 
@@ -364,6 +358,7 @@ describe('after the run escalated', () => {
       expect(l.physicalAck.get(l.inputTurnId)).not.toBe(true);
       expect(l.recordSuccessfulIpcSend).not.toHaveBeenCalled();
       // A preserved Web projection after a native refusal is not a receipt.
+      expect(l.deliveries).toEqual([]);
       l.automationTurns.settleSuccess(l.inputTurnId);
       expect(l.settled).toEqual([{ status: 'success', resultText: null }]);
     },

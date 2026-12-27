@@ -332,6 +332,7 @@ import {
 import {
   cancelChannelTurnRunById,
   cancelRetryWaitChannelTurnsForInputs,
+  completeRecoveredChannelTurnRun,
   EXPLICIT_STOP_REASON,
   finalizeStreamingCardRecord,
   getStreamingCardRecord,
@@ -535,7 +536,10 @@ import {
   type MessageRetrySnapshot,
   type IpcPrePublishAdmission,
 } from './group-queue.js';
-import { createAutomationCore } from './automation-service.js';
+import {
+  createAutomationCore,
+  listAcknowledgedAutomationRuns,
+} from './automation-service.js';
 import { setAutomationService } from './routes/automations.js';
 import {
   AutomationError,
@@ -558,6 +562,7 @@ import {
   automationCardTitle,
   isAutomationRunLive,
   isEndedAutomationInput,
+  rememberRecoveredAutomationRun,
   setAutomationRuntimeService,
   settleAutomationRun,
   withAutomationRunContext,
@@ -8986,7 +8991,7 @@ function startIpcWatcher(): void {
                   inputTurnId: data.inputTurnId,
                   role: hostOutputRoute.deliveryRole ?? undefined,
                   text: webText,
-                  inChat: !!ipcImRoute,
+                  routeJid: ipcImRoute,
                 });
               }
               if (
@@ -12807,14 +12812,18 @@ async function processAgentConversation(
         if (!automationTurns.runOf(inputTurnId)) return;
         // A failed native attempt preserved in Web never reaches this hook.
         // Only an explicit final supplies text, never an artifact or progress.
-        const text =
-          delivery.role === 'final' && delivery.text
-            ? stripAgentInternalTags(delivery.text)
-            : '';
-        automationTurns.recordDelivery(inputTurnId, {
-          inChat: delivery.inChat ?? !!(replyImJid || heldRouteJid),
-          ...(text && { proactiveFinal: text }),
-        });
+        const routeJid =
+          delivery.routeJid === undefined
+            ? (replyImJid ?? heldRouteJid)
+            : delivery.routeJid;
+        if (delivery.role === 'final' && delivery.text) {
+          automationTurns.recordDelivery(inputTurnId, {
+            routeJid,
+            proactiveFinal: stripAgentInternalTags(delivery.text),
+          });
+        } else if (routeJid) {
+          automationTurns.recordDelivery(inputTurnId, { routeJid });
+        }
       },
       onNonTerminalDelivered: () => {
         if (interactionMode !== 'proactive') return;
@@ -13162,6 +13171,7 @@ async function processAgentConversation(
   let parkedForUsageLimitWait = false;
   let agentDeliveryNeedsManualReconciliation = false;
   let agentDeterministicTerminalError: string | null = null;
+  let cleanShutdownExit = false;
   let hadError = false;
   let lastError = '';
   let lastAgentReplyText: string | undefined;
@@ -14870,7 +14880,7 @@ async function processAgentConversation(
           (await sendImWithRetry(escalatedImRoute, text, localImagePaths))
         ) {
           automationTurns.recordDelivery(outputAgentScope.inputId, {
-            inChat: true,
+            routeJid: escalatedImRoute,
           });
         }
 
@@ -14972,7 +14982,9 @@ async function processAgentConversation(
             } else {
               agentPhysicalDeliveryAckByInput.set(inputId, true);
               if (outputAgentReplySourceJid) {
-                automationTurns.recordDelivery(inputId, { inChat: true });
+                automationTurns.recordDelivery(inputId, {
+                  routeJid: outputAgentReplySourceJid,
+                });
               }
             }
             // 挂起中的进度消息（后台任务未完成）不占用首条回复名额；
@@ -15353,6 +15365,12 @@ async function processAgentConversation(
     }
 
     const stopDisposition = queue.getRecentStopDisposition(virtualChatJid);
+    cleanShutdownExit =
+      shuttingDown &&
+      stopDisposition === 'none' &&
+      output.status !== 'error' &&
+      !output.providerFailure &&
+      !runnerClosedBySteer;
     if (stopDisposition === 'discard') {
       automationTurns.settle(activeAgentInputTurnId, {
         status: 'cancelled',
@@ -15457,6 +15475,44 @@ async function processAgentConversation(
     if (idleTimer) clearTimeout(idleTimer);
     // A recall stop this run never observed must not outlive it.
     recallStoppedSessions.delete(virtualChatJid);
+
+    // Shutdown may close the runner between the final send_message ACK and
+    // the SDK tail. A real error, a stop or an attachment alone never qualifies.
+    if (
+      cleanShutdownExit &&
+      !hadError &&
+      !agentStreamInterrupted &&
+      automationTurns.hasConfirmedFinal(activeAgentInputTurnId)
+    ) {
+      const inputId = activeAgentInputTurnId;
+      const runtime = agentChannelTurnRuntimes.get(inputId);
+      if (
+        !runtime ||
+        (!getFailedChannelOutboxForTurn(runtime.runId) &&
+          !getUncertainChannelOutboxForTurn(runtime.runId) &&
+          runtime.markFinalizing() &&
+          runtime.complete({
+            cursorCommitted: true,
+            replyDelivered: true,
+            inputTurnId: inputId,
+          }))
+      ) {
+        runtime?.dispose();
+        agentChannelTurnRuntimes.delete(inputId);
+        healthyAgentCompletedInputTurns.add(inputId);
+        automationTurns.settleSuccess(inputId);
+        commitCursor(inputId);
+        const messageId = admittedWarmAgentInputs.get(inputId)?.inputMessageId;
+        const cursor = messageId && getMessageCursor(virtualChatJid, messageId);
+        if (cursor)
+          queue.acknowledgeIpcDeliveries(
+            virtualChatJid,
+            [{ deliveryId: inputId, chatJid: virtualChatJid, cursor }],
+            commitIpcDeliveryReceipts,
+          );
+        retryUnfinishedTurn = false;
+      }
+    }
 
     // A committed cursor means the input was already settled by a reply, a
     // stop or a terminal failure. The clean steer close is the exception: it
@@ -16145,6 +16201,46 @@ async function recoverStuckPendingGroups(): Promise<void> {
       );
     });
   }
+}
+
+/** A proactive final was acknowledged just before a crash. Fence its input
+ * before any reader starts, and close its exact channel Turn before generic
+ * recovery treats delivered effects as uncertain. Notices wait for IM startup. */
+function repairDeliveredAutomationInputs(): Set<string> {
+  const replies = listAcknowledgedAutomationRuns();
+  const recovered = new Set<string>();
+  if (!replies.length) return recovered;
+  const byInput = new Map(replies.map((reply) => [reply.inputId, reply]));
+  for (const turn of listNonterminalChannelTurnRuns()) {
+    const reply = turn.correlationId && byInput.get(turn.correlationId);
+    if (
+      !reply ||
+      !reply.sessionJid ||
+      reply.routeJid !== turn.sourceJid ||
+      agentIdOfJid(reply.sessionJid) !== turn.agentId
+    )
+      continue;
+    if (
+      getFailedChannelOutboxForTurn(turn.id) ||
+      getUncertainChannelOutboxForTurn(turn.id)
+    ) {
+      byInput.delete(reply.inputId);
+      continue;
+    }
+    completeRecoveredChannelTurnRun(turn.id);
+  }
+  for (const reply of replies) {
+    if (!byInput.has(reply.inputId)) continue;
+    rememberRecoveredAutomationRun(reply.id);
+    recovered.add(reply.id);
+    if (!reply.sessionJid || !reply.inputId) continue;
+    const cursor = getMessageCursor(reply.sessionJid, reply.inputId);
+    // Earlier work must run first. Its normal reader will skip this input.
+    if (cursor && !hasEarlierPendingMessage(reply.sessionJid, cursor)) {
+      advanceCursors(reply.sessionJid, cursor);
+    }
+  }
+  return recovered;
 }
 
 /**
@@ -19538,6 +19634,7 @@ async function main(): Promise<void> {
   // Before follow-up recovery or any Runner can claim a Turn: withdrawn
   // inputs must be settled, never fenced, replayed or re-run.
   const withdrawnTurnCardCleanups = repairWithdrawnChannelTurnsOnStartup();
+  const acknowledgedAtStartup = repairDeliveredAutomationInputs();
   const interruptedLanes = resetInterruptedSessions();
 
   // Plugin catalog scan: one shot 5s after startup + every 1h thereafter.
@@ -19661,6 +19758,9 @@ async function main(): Promise<void> {
       logger.warn({ err }, 'Error aborting streaming sessions'),
     );
 
+    // The queue drain can settle an acknowledged automation final after the
+    // scheduler stopped. Keep the transports open through its notice.
+    await automationScheduler?.idle();
     // Phase 3: only after card finalization has settled may transports release
     // their clients/tokens.
     await imManager
@@ -20361,7 +20461,10 @@ async function main(): Promise<void> {
       },
       broadcastAutomationEvent,
     }),
-    { scriptIdleTimeoutMs: () => getSystemSettings().containerTimeout },
+    {
+      acknowledgedAtStartup,
+      scriptIdleTimeoutMs: () => getSystemSettings().containerTimeout,
+    },
   );
   setAutomationRuntimeService(automationCore.service);
   setAutomationService(automationCore.service);

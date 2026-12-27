@@ -75,8 +75,10 @@ function sessionTurn(options: TurnOptions = {}) {
   // The ledger settles a run once per process: every turn gets its own run.
   const runId = `run-${crypto.randomUUID()}`;
   const settled: Array<[string, AutomationRunOutcome]> = [];
+  const onRunDelivery = vi.fn();
   ledger.setAutomationRuntimeService({
     runSink: {
+      onRunDelivery,
       onRunInputStarted: () => {},
       onRunInputSettled: (id: string, outcome: AutomationRunOutcome) =>
         settled.push([id, outcome]),
@@ -230,6 +232,7 @@ function sessionTurn(options: TurnOptions = {}) {
     coordinator,
     runId,
     settled,
+    onRunDelivery,
     queue,
     commitCursor,
     storeMessageDirect,
@@ -385,15 +388,11 @@ describe('a run that staged its answer with send_message (no delivery_role)', ()
       [],
       expect.objectContaining({ scopeToken: 'scope-token' }),
     );
+    expect(turn.onRunDelivery).toHaveBeenCalledExactlyOnceWith(turn.runId, {
+      routeJid: IM,
+    });
     expect(turn.settled).toEqual([
-      [
-        turn.runId,
-        {
-          status: 'success',
-          resultText: '发现 2 处异常',
-          deliveredReply: { inChat: true },
-        },
-      ],
+      [turn.runId, { status: 'success', resultText: '发现 2 处异常' }],
     ]);
   });
 });
