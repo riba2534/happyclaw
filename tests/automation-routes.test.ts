@@ -306,10 +306,16 @@ describe('/api/automations', () => {
     const run = await call('POST', `${url}/run`);
     await engine.idle();
     const proactiveFinal = '工作区巡检结果\n'.repeat(1600).trim();
+    core.service.runSink.onRunDelivery(run.body.run.id, {
+      routeJid: null,
+      proactiveFinal,
+    });
+    const pending = (await call('GET', url)).body.runs[0];
+    expect(pending.resultText).toBeNull();
+    expect(JSON.stringify(pending)).not.toContain('工作区巡检结果');
     core.service.runSink.onRunInputSettled(run.body.run.id, {
       status: 'success',
       resultText: null,
-      deliveredReply: { inChat: false, proactiveFinal },
     });
     expect((await call('GET', url)).body.runs).toMatchObject([
       { status: 'success', resultText: proactiveFinal },

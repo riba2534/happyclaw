@@ -210,7 +210,8 @@ export type AutomationWsEvent =
 
 /** What reached the user before the run settled, independent of later rebinding. */
 export interface AutomationDeliveredReply {
-  inChat: boolean;
+  /** Exact successful IM target including account and topic, null for Web. */
+  routeJid: string | null;
   /** Only an acknowledged proactive send_message(final) supplies this text. */
   proactiveFinal?: string;
 }
@@ -236,6 +237,8 @@ export type AutomationRunOutcome =
 export interface AutomationRunSink {
   /** The run's input started executing in a turn. */
   onRunInputStarted(runId: string): void;
+  /** Save a confirmed answer before acknowledging it back to the runner. */
+  onRunDelivery(runId: string, reply: AutomationDeliveredReply): void;
   /** The turn that consumed the run's input settled (once per run). */
   onRunInputSettled(runId: string, outcome: AutomationRunOutcome): void;
   /** Quiet run that has not escalated: hold IM delivery, Web only. */
@@ -311,6 +314,8 @@ export interface AutomationScheduler {
   /** Start after startup recovery of IPC, pending messages and conversation agents. */
   start(): void;
   stop(): Promise<void>;
+  /** Drain completion notices produced while the runner queue shut down. */
+  idle(): Promise<void>;
   /** Recompute the wake-up after a change. */
   poke(): void;
 }

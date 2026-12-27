@@ -36,6 +36,14 @@ describe('Host turn settlement ordering', () => {
 
     expect(watcher).toBeGreaterThanOrEqual(0);
     expect(watcher).toBeLessThan(scheduler);
+    const repair = source.indexOf(
+      'const acknowledgedAtStartup = repairDeliveredAutomationInputs();',
+    );
+    expect(repair).toBeGreaterThan(source.indexOf('  loadState();'));
+    expect(repair).toBeLessThan(source.indexOf('  recoverDurableFollowUps('));
+    expect(repair).toBeLessThan(
+      source.indexOf('await reconcileChannelReliabilityOnStartup(imManager);'),
+    );
     expect(watcher).toBeLessThan(conversationRecovery);
     expect(conversationRecovery).toBeLessThan(scheduler);
   });

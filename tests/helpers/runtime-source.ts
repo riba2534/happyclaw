@@ -103,6 +103,8 @@ function automationDefaults(): Record<string, unknown> {
     canDeleteAcknowledgedIpcSource,
     automationTurns: new automationLedger.AutomationTurnTracker(),
     coldImRouteHeld: false,
+    cleanShutdownExit: false,
+    acknowledgedAtStartup: new Set<string>(),
     rememberAutomationRuns: () => {},
     settleCurrentAutomationRun: () => {},
     UNSETTLED_RUN_OUTCOME: { status: 'interrupted', error: 'unsettled' },

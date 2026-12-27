@@ -34,6 +34,8 @@ const scheduler = await import('../src/automation-scheduler.js');
 const { createAutomationCore } = await import('../src/automation-service.js');
 const harness = await import('./automation-harness.js');
 const { AUTOMATION_LIMITS } = await import('../src/automation.js');
+const { AutomationTurnTracker, setAutomationRuntimeService } =
+  await import('../src/automation-run-ledger.js');
 const { prepareWeChatTextChunks, WECHAT_TEXT_CHUNK_LIMIT } =
   await import('../src/wechat-outbound.js');
 
@@ -1542,11 +1544,206 @@ describe('results that have no chat of their own', () => {
     ]);
   });
 
+  test.each([false, true])(
+    'a run started with full text %s stays at summary if either end is off',
+    async (enabled) => {
+      const w = world(BOUND, { isPrivateRoute: () => false });
+      const a = w.service.create(owner, {
+        workspaceJid: WS,
+        ...harness.draft({
+          sessionMode: 'fresh',
+          schedule: { kind: 'manual' },
+          noticeFullText: enabled,
+        }),
+      });
+      const run = await w.fire(a.id);
+      w.service.update(web, a.id, a.revision, { noticeFullText: !enabled });
+      w.service.runSink.onRunInputSettled(run.id, {
+        status: 'success',
+        resultText: REPORT,
+      });
+      expect(w.texts()).toEqual([
+        `自动化「日报」已完成：${REPORT.slice(0, 300)}…`,
+      ]);
+    },
+  );
+
+  test('the default notice never cuts a surrogate pair in half', async () => {
+    const w = world(`${WS}#agent:other`);
+    const a = boundAgent(w.service);
+    const head = '甲'.repeat(AUTOMATION_LIMITS.noticeSummaryMax - 1);
+    await w.settle(a.id, { status: 'success', resultText: head + '𠮷乙' });
+    expect(w.texts()).toEqual([`自动化「news」已完成：${head}…`]);
+  });
+
+  const topic = 'feishu:oc_a#account:bot#thread:thread-a#root:root-a';
+  test.each([
+    [topic, true],
+    ['feishu:oc_a#thread:thread-a#account:bot#root:root-a', true],
+    ['feishu:oc_a#account:bot#thread:thread-a', true],
+    ['feishu:oc_b#account:bot#thread:thread-a#root:root-a', false],
+    ['feishu:oc_a#account:other#thread:thread-a#root:root-a', false],
+    ['feishu:oc_a#account:bot#thread:thread-b#root:root-b', false],
+  ] as const)(
+    'after unbinding, only the already answered route %s is skipped',
+    async (routeJid, same) => {
+      let bound: string | null = routeJid;
+      const w = setup(undefined, {
+        resolveDeliveryRoute: ({ sessionJid }) => (sessionJid ? bound : topic),
+        isPrivateRoute: () => false,
+      });
+      const a = boundAgent(w.service, { noticeFullText: true });
+      const run = await w.service.runNow(web, a.id);
+      await w.engine.idle();
+      expect(w.runtime.injected[0].deliveryRouteJid).toBe(routeJid);
+      const tracker = new AutomationTurnTracker();
+      setAutomationRuntimeService(w.service);
+      try {
+        tracker.remember('t', [{ automation_run_id: run.id }]);
+        tracker.recordDelivery('t', { routeJid, proactiveFinal: REPORT });
+        bound = null;
+        tracker.settleSuccess('t');
+      } finally {
+        setAutomationRuntimeService(null);
+      }
+      expect(w.runtime.notices).toEqual(
+        same
+          ? []
+          : [{ routeJid: topic, text: '自动化「news」已完成，结果见会话' }],
+      );
+    },
+  );
+
+  test.each([null, CHAT])(
+    'an acknowledged final to %s survives restart before settlement',
+    async (routeJid) => {
+      const w = world(routeJid ? BOUND : `${WS}#agent:other`);
+      const a = boundAgent(w.service, { noticeFullText: true });
+      const run = await w.fire(a.id);
+      setAutomationRuntimeService(w.service);
+      try {
+        const tracker = new AutomationTurnTracker();
+        tracker.remember('t', [{ automation_run_id: run.id }]);
+        tracker.recordDelivery('t', { routeJid, proactiveFinal: REPORT });
+        expect(store.getAutomationRunNotice(run.id)).toMatchObject({
+          routeJid,
+          proactiveFinal: REPORT,
+        });
+        expect(store.getAutomationRun(run.id)).toMatchObject({
+          status: 'running',
+          resultText: null,
+        });
+        expect(w.texts()).toEqual([]);
+      } finally {
+        setAutomationRuntimeService(null);
+      }
+      await w.engine.stop();
+      db.closeDatabase();
+      db.initDatabase();
+      const next = world(`${WS}#agent:other`);
+      next.runtime.pendingInputs.add(w.runtime.injected[0].inputMessageId);
+      next.engine.start();
+      await next.engine.stop();
+      expect(store.getAutomationRun(run.id)).toMatchObject({
+        status: 'success',
+        resultText: REPORT,
+      });
+      expect(next.texts()).toEqual(
+        routeJid ? [] : [`自动化「news」已完成：\n\n${REPORT}`],
+      );
+      next.service.runSink.onRunInputSettled(run.id, {
+        status: 'success',
+        resultText: '迟到的结果',
+      });
+      expect(next.texts()).toHaveLength(routeJid ? 0 : 1);
+    },
+  );
+
+  test('the shutdown drain waits for a final announced after the scheduler stopped', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const w = world(`${WS}#agent:other`, {
+      sendAutomationNotice: () => pending,
+    });
+    const a = boundAgent(w.service, { noticeFullText: true });
+    const run = await w.fire(a.id);
+    await w.engine.stop();
+    w.service.runSink.onRunDelivery(run.id, {
+      routeJid: null,
+      proactiveFinal: REPORT,
+    });
+    w.service.runSink.onRunInputSettled(run.id, {
+      status: 'success',
+      resultText: null,
+    });
+    const drained = vi.fn();
+    const idle = w.engine.idle().then(drained);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(drained).not.toHaveBeenCalled();
+    finish();
+    await idle;
+    expect(drained).toHaveBeenCalledTimes(1);
+  });
+
+  test('a delivered attachment alone is not a completed proactive final at startup', async () => {
+    const w = world(BOUND);
+    const a = boundAgent(w.service, { noticeFullText: true });
+    const run = await w.fire(a.id);
+    w.service.runSink.onRunInputStarted(run.id);
+    w.service.runSink.onRunDelivery(run.id, { routeJid: CHAT });
+    w.engine.start();
+    await w.engine.stop();
+    expect(store.getAutomationRun(run.id)?.status).toBe('running');
+    expect(w.texts()).toEqual([]);
+  });
+
+  test.each(['disabled', 'quiet', 'turned off', 'failed'] as const)(
+    'keeps a %s proactive receipt out of results and notices',
+    async (mode) => {
+      const w = world(`${WS}#agent:other`);
+      const a = boundAgent(w.service, {
+        noticeFullText: mode !== 'disabled',
+        silentWhenIdle: mode === 'quiet',
+      });
+      const run = await w.fire(a.id);
+      const sink = w.service.runSink;
+      sink.onRunInputStarted(run.id);
+      sink.onRunDelivery(run.id, { routeJid: null, proactiveFinal: REPORT });
+      expect(store.getAutomationRunNotice(run.id).proactiveFinal).toBe(
+        mode === 'quiet' || mode === 'disabled' ? '' : REPORT,
+      );
+      if (mode === 'turned off')
+        w.service.update(web, a.id, a.revision, { noticeFullText: false });
+      if (mode === 'failed')
+        sink.onRunInputSettled(run.id, { status: 'failed', error: '执行失败' });
+      else {
+        const next = world(`${WS}#agent:other`);
+        next.engine.start();
+        await next.engine.stop();
+        expect(next.texts()).toEqual(
+          mode === 'quiet' ? [] : ['自动化「news」已完成，结果见会话'],
+        );
+      }
+      expect(store.getAutomationRun(run.id)).toMatchObject({
+        status: mode === 'failed' ? 'failed' : 'success',
+        resultText: null,
+      });
+      // A late callback cannot reintroduce a private receipt after settlement.
+      sink.onRunDelivery(run.id, { routeJid: CHAT, proactiveFinal: REPORT });
+      expect(store.getAutomationRunNotice(run.id)).toMatchObject({
+        routeJid: null,
+        proactiveFinal: null,
+      });
+    },
+  );
+
   test('only full notices prefer the confirmed proactive reply over the SDK tail and retain it uncut', async () => {
     const w = world(`${WS}#agent:other`);
     const a = boundAgent(w.service);
     const proactiveFinal = REPORT.repeat(20);
-    const deliveredReply = { inChat: false, proactiveFinal };
+    const deliveredReply = { routeJid: null, proactiveFinal };
     const plain = await w.settle(a.id, {
       status: 'success',
       resultText: null,
@@ -1583,14 +1780,14 @@ describe('results that have no chat of their own', () => {
     const outcome = {
       status: 'success' as const,
       resultText: null,
-      deliveredReply: { inChat: false, proactiveFinal: REPORT },
+      deliveredReply: { routeJid: null, proactiveFinal: REPORT },
     };
     await w.settle(quiet.id, outcome);
     await w.settle(a.id, outcome);
     expect(w.texts()).toEqual(['自动化「news」已完成，结果见会话']);
     const direct = await w.settle(a.id, {
       ...outcome,
-      deliveredReply: { inChat: true, proactiveFinal: REPORT },
+      deliveredReply: { routeJid: CHAT, proactiveFinal: REPORT },
     });
     expect(store.getAutomationRun(direct.id)?.resultText).toBe(REPORT);
     expect(w.texts()).toHaveLength(1);

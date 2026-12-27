@@ -19,6 +19,10 @@ import fs from 'node:fs';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
 import { AgentBuilderTurnRegistry } from '../src/agent-builder-turn-auth.js';
+import {
+  AutomationTurnTracker,
+  setAutomationRuntimeService,
+} from '../src/automation-run-ledger.js';
 import { resolveContainerOutputInputTurnId } from '../src/channel-output-correlation.js';
 import * as replySource from '../src/channel-reply-source.js';
 import { channelTurnScope } from '../src/channel-turn-registry.js';
@@ -169,6 +173,8 @@ async function warmRun(options: RunOptions = {}) {
     ...replySource,
     ...turnOutcome,
     ...deliveryCursor,
+    automationTurns: new AutomationTurnTracker(),
+    getMessageCursor: db.getMessageCursor,
     crypto,
     clearTimeout,
     logger,
@@ -516,6 +522,92 @@ const STOP = {
   status: 'cancelled',
   error: 'Input interrupted by explicit stop',
 };
+
+describe('a proactive automation before graceful shutdown', () => {
+  test('startup completes only the acknowledged channel turn and advances its own cursor', async () => {
+    const im = 'telegram:1#account:bot';
+    const run = await warmRun({ mode: 'proactive', im });
+    const next = run.send();
+    const id = crypto.randomUUID();
+    const globals = {
+      ...run.g,
+      ...store,
+      listAcknowledgedAutomationRuns: () => [
+        { id, sessionJid: run.lane, inputId: run.cold.id, routeJid: im },
+      ],
+      rememberRecoveredAutomationRun: vi.fn(),
+    };
+    createRuntimeSourceHarness(globals).install(
+      'repairDeliveredAutomationInputs',
+    );
+    expect([...globals.repairDeliveredAutomationInputs()]).toEqual([id]);
+    expect(globals.rememberRecoveredAutomationRun).toHaveBeenCalledWith(id);
+    expect(run.turnOf(run.cold).status).toBe('completed');
+    expect(run.turnOf(next).status).toBe('running');
+    expect(run.unprocessed()).toEqual([next.row.id]);
+    await run.exit();
+  });
+
+  test.each(['web', 'im', 'warm', 'attachment', 'progress', 'stop', 'failure'])(
+    'a %s turn only settles on a confirmed final',
+    async (scenario) => {
+      const run = await warmRun({
+        mode: 'proactive',
+        im: scenario === 'im' ? 'telegram:1' : undefined,
+      });
+      const id = crypto.randomUUID();
+      const settled = vi.fn();
+      setAutomationRuntimeService({
+        runSink: {
+          onRunInputStarted: vi.fn(),
+          onRunDelivery: vi.fn(),
+          onRunInputSettled: settled,
+          isRunLive: () => true,
+        },
+      } as never);
+      try {
+        if (scenario === 'warm') await answer(run, run.cold, '前一轮');
+        const input = scenario === 'warm' ? run.send() : run.cold;
+        run.g.automationTurns.remember(input.id, [{ automation_run_id: id }]);
+        run.g.activeTurnOutputs.recordDeliveredUtterance({
+          scopeKey: run.g.agentAdmissionKey,
+          inputTurnId: input.id,
+          role:
+            scenario === 'attachment'
+              ? undefined
+              : scenario === 'progress'
+                ? 'progress'
+                : 'final',
+          text: '正式结果',
+          routeJid: scenario === 'im' ? 'telegram:1' : null,
+        });
+        run.g.cleanShutdownExit = true;
+        run.g.agentClosed = true;
+        if (scenario === 'failure') run.g.hadError = true;
+        if (scenario === 'stop') await run.interrupted(input);
+        await run.exit();
+        if (['web', 'im', 'warm'].includes(scenario)) {
+          expect(settled).toHaveBeenCalledExactlyOnceWith(
+            id,
+            expect.objectContaining({ status: 'success' }),
+          );
+          expect(run.unprocessed()).toEqual([]);
+          if (input.runtime) expect(run.turnOf(input).status).toBe('completed');
+          expect(
+            run.g.deliverProactiveTailInterruptionNotice,
+          ).not.toHaveBeenCalled();
+        } else {
+          expect(settled).not.toHaveBeenCalledWith(
+            id,
+            expect.objectContaining({ status: 'success' }),
+          );
+        }
+      } finally {
+        setAutomationRuntimeService(null);
+      }
+    },
+  );
+});
 
 describe('a turn that ends before writing any text keeps no earlier answer', () => {
   test.each([

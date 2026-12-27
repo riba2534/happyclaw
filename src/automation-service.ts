@@ -72,6 +72,9 @@ import {
   type SessionModelChooser,
 } from './session-model-service.js';
 
+/** Startup reads only delivery identities, never the pending reply text. */
+export { listAcknowledgedAutomationRuns } from './automation-store.js';
+
 export interface AutomationCore {
   service: AutomationService;
   scheduler: AutomationScheduler;

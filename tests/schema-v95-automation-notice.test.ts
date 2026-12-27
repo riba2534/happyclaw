@@ -49,7 +49,12 @@ beforeAll(() => {
   db.closeDatabase();
 
   const legacy = new Database(databasePath);
-  legacy.exec('ALTER TABLE automations DROP COLUMN notice_full_text');
+  legacy.exec(`
+    ALTER TABLE automations DROP COLUMN notice_full_text;
+    ALTER TABLE automation_runs DROP COLUMN notice_full_text;
+    ALTER TABLE automation_runs DROP COLUMN delivered_route_jid;
+    ALTER TABLE automation_runs DROP COLUMN proactive_final;
+  `);
   legacy
     .prepare(
       `INSERT INTO automations (
@@ -58,6 +63,12 @@ beforeAll(() => {
          revision, created_at, updated_at
        ) VALUES ('old-auto', 'web:old', 'old', 'owner', '日报', '汇总',
          'manual', 'persistent', 1, 'agent', 'active', 3, ?, ?)`,
+    )
+    .run(NOW, NOW);
+  legacy
+    .prepare(
+      `INSERT INTO automation_runs (id, automation_id, trigger, status, scheduled_for, created_at)
+    VALUES ('old-run', 'old-auto', 'manual', 'running', ?, ?)`,
     )
     .run(NOW, NOW);
   legacy
@@ -108,6 +119,16 @@ describe('schema v95 automation notices', () => {
     // The column round-trips both values.
     store.saveAutomation({ ...old, noticeFullText: true });
     expect(store.getAutomation('old-auto')?.noticeFullText).toBe(true);
+    expect(store.getAutomationRunNotice('old-run')).toEqual({
+      fullText: false,
+      routeJid: null,
+      proactiveFinal: null,
+    });
+    store.recordAutomationDelivery('old-run', {
+      routeJid: null,
+      proactiveFinal: '不能追溯开启全文',
+    });
+    expect(store.getAutomationRunNotice('old-run').proactiveFinal).toBe('');
     store.saveAutomation(old);
     expect(store.getAutomation('old-auto')?.noticeFullText).toBe(false);
   });
