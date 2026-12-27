@@ -692,7 +692,7 @@ function AutomationForm({
 
         <SwitchRow
           label="完成通知带全文"
-          description={`发到聊天的完成通知默认只带前 ${AUTOMATION_LIMITS.noticeSummaryMax} 字。打开后带完整结果，太长时拆成几条，超过 ${AUTOMATION_LIMITS.noticeFullTextMax} 字截断。`}
+          description={`完成通知默认只带前 ${AUTOMATION_LIMITS.noticeSummaryMax} 字。打开后带结果文本，不含本地图片。最多 ${AUTOMATION_LIMITS.noticeFullTextMax} 字，微信限一条，超出部分可回会话查看。`}
           checked={values.noticeFullText}
           onCheckedChange={(value) => set('noticeFullText', value)}
         />

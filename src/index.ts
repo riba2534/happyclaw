@@ -8426,6 +8426,13 @@ function startIpcWatcher(): void {
               const openHeldRoute = heldImRoute?.open
                 ? heldImRoute.routeJid
                 : null;
+              const ipcImRoute =
+                openHeldRoute ??
+                resolveImRoute({
+                  inputTurnId: data.inputTurnId,
+                  ipcAgentId,
+                  sourceGroup,
+                });
               const hostOutputRoute = routeHostIpcOutput(
                 {
                   sourceGroup,
@@ -8445,16 +8452,16 @@ function startIpcWatcher(): void {
                           data.inputTurnId,
                         )
                       : undefined,
-                  imRouteAvailable:
-                    !!openHeldRoute ||
-                    !!resolveImRoute({
-                      inputTurnId: data.inputTurnId,
-                      ipcAgentId,
-                      sourceGroup,
-                    }),
+                  imRouteAvailable: !!ipcImRoute,
                 },
                 activeTurnOutputs,
               );
+              // The Web transcript and completion notices use the same text,
+              // including when replay deduplication skips the physical send.
+              const webText =
+                hostOutputRoute.path === 'separate_provider'
+                  ? extractFeishuCardText(data.text) || data.text
+                  : data.text;
               const stagingAttempted =
                 hostOutputRoute.path === 'primary_projection';
               if (hostOutputRoute.path === 'primary_projection') {
@@ -8529,22 +8536,12 @@ function startIpcWatcher(): void {
                   agentChatJid: getAgent(ipcAgentId)?.chat_jid,
                   resolveWorkspaceJid: resolveIpcOutputWorkspaceJid,
                 });
-                // Feishu card JSON: store extracted markdown for web, send raw JSON to IM
-                const cardText = extractFeishuCardText(data.text);
-                const webText = cardText || data.text;
 
                 // Every native send, including conversation agents, resolves
                 // its input source and uses the Turn Outbox.
                 // DB/Web stores markdown extracted from a Feishu card; the
                 // connector receives the original JSON/text payload.
                 {
-                  const ipcImRoute =
-                    openHeldRoute ??
-                    resolveImRoute({
-                      inputTurnId: data.inputTurnId,
-                      ipcAgentId,
-                      sourceGroup,
-                    });
                   if (ipcImRoute) {
                     if (
                       typeof data.inputTurnId !== 'string' ||
@@ -8915,7 +8912,8 @@ function startIpcWatcher(): void {
                   scopeKey: channelTurnScope(sourceGroup, ipcAgentId),
                   inputTurnId: data.inputTurnId,
                   role: hostOutputRoute.deliveryRole ?? undefined,
-                  text: data.text,
+                  text: webText,
+                  inChat: !!ipcImRoute,
                 });
               }
               if (
@@ -12681,6 +12679,12 @@ async function processAgentConversation(
     const existing = agentTurnOutputCoordinators.get(inputTurnId);
     if (existing) return existing;
     const heldRouteJid = automationTurns.heldRouteOf(inputTurnId);
+    const replyImJid = resolveOutputChannelReplySource({
+      inputTurnId,
+      initialInputTurnId: lastProcessed.id,
+      initialSourceJid: initialAgentReplySourceImJid,
+      admittedInput: admittedWarmAgentInputs.get(inputTurnId),
+    });
     const coordinator = activeTurnOutputs.bind(agentAdmissionKey, inputTurnId, {
       ...(heldRouteJid
         ? {
@@ -12691,14 +12695,7 @@ async function processAgentConversation(
           }
         : {}),
       // Where this input came from: a Web admission owns a null source.
-      source: resolveOutputChannelReplySource({
-        inputTurnId,
-        initialInputTurnId: lastProcessed.id,
-        initialSourceJid: initialAgentReplySourceImJid,
-        admittedInput: admittedWarmAgentInputs.get(inputTurnId),
-      })
-        ? 'im'
-        : 'web',
+      source: replyImJid ? 'im' : 'web',
       onProgress: (text) => {
         const projection = agentStreamingSessionsByInput.get(inputTurnId);
         if (projection?.session.isActive()) {
@@ -12729,10 +12726,21 @@ async function processAgentConversation(
         }
         return true;
       },
-      onUtteranceDelivered: () => {
+      onUtteranceDelivered: (delivery) => {
         if (interactionMode !== 'proactive') return;
         agentPhysicalDeliveryAckByInput.set(inputTurnId, true);
         agentReplySentByInput.set(inputTurnId, true);
+        if (!automationTurns.runOf(inputTurnId)) return;
+        // A failed native attempt preserved in Web never reaches this hook.
+        // Only an explicit final supplies text, never an artifact or progress.
+        const text =
+          delivery.role === 'final' && delivery.text
+            ? stripAgentInternalTags(delivery.text)
+            : '';
+        automationTurns.recordDelivery(inputTurnId, {
+          inChat: delivery.inChat ?? !!(replyImJid || heldRouteJid),
+          ...(text && { proactiveFinal: text }),
+        });
       },
       onNonTerminalDelivered: () => {
         if (interactionMode !== 'proactive') return;
@@ -14087,9 +14095,9 @@ async function processAgentConversation(
         output.inputTurnCompleted === true &&
         automationTurns.runOf(proactiveInputId)
       ) {
-        // The run's result is the agent's own final text, archived on the
-        // run (the native messages it sent are the delivery). A final of
-        // nothing but <internal> blocks is no result: the run ends quietly.
+        // Keep the SDK result for the run record and default summary. A
+        // full-text notice can use the acknowledged send_message final even
+        // when this SDK tail is empty or contains only <internal> blocks.
         const runFinalText = (
           output.proactiveFinalCandidate ??
           output.result ??
@@ -14783,8 +14791,13 @@ async function processAgentConversation(
           !outputAgentReplySourceJid && !holdReason && isFirstReply
             ? automationTurns.takeEscalatedRoute(outputAgentScope.inputId)
             : null;
-        if (escalatedImRoute) {
-          await sendImWithRetry(escalatedImRoute, text, localImagePaths);
+        if (
+          escalatedImRoute &&
+          (await sendImWithRetry(escalatedImRoute, text, localImagePaths))
+        ) {
+          automationTurns.recordDelivery(outputAgentScope.inputId, {
+            inChat: true,
+          });
         }
 
         if (
@@ -14884,6 +14897,9 @@ async function processAgentConversation(
               agentNonTerminalDeliveryAckByInput.set(inputId, true);
             } else {
               agentPhysicalDeliveryAckByInput.set(inputId, true);
+              if (outputAgentReplySourceJid) {
+                automationTurns.recordDelivery(inputId, { inChat: true });
+              }
             }
             // 挂起中的进度消息（后台任务未完成）不占用首条回复名额；
             // 否则无流式卡片的渠道（Telegram/QQ 等）会丢掉后续最终汇总。

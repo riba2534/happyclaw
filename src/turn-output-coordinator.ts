@@ -295,7 +295,7 @@ export interface ActiveTurnOutputCallbacks {
    * Called only for an acknowledged terminal/user-answer utterance. Progress
    * is still counted by the reply fuse, but must never settle the input turn.
    */
-  onUtteranceDelivered?: () => void;
+  onUtteranceDelivered?: (delivery: RecordDeliveredUtteranceInput) => void;
   /** Optional observability hook for progress/separate utterances. Unlike
    * onUtteranceDelivered this never settles or advances a durable input. */
   onNonTerminalDelivered?: () => void;
@@ -334,6 +334,8 @@ export interface RecordDeliveredUtteranceInput {
   inputTurnId: string;
   role?: TurnMessageDeliveryRole;
   text?: string;
+  /** Whether this send reached IM, even if the route changes before settlement. */
+  inChat?: boolean;
 }
 
 export interface RecordAttemptedFinalInput {
@@ -451,7 +453,7 @@ export class ActiveTurnOutputRegistry {
       // Legacy messages and non-text artifacts omit a role. Preserve their
       // historical terminal semantics; explicit progress/separate utterances
       // are never completion signals.
-      binding.callbacks.onUtteranceDelivered?.();
+      binding.callbacks.onUtteranceDelivered?.(input);
     } else {
       binding.callbacks.onNonTerminalDelivered?.();
     }

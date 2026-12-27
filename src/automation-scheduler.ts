@@ -28,6 +28,7 @@ import {
   type AutomationRunTrigger,
 } from './automation.js';
 import type {
+  AutomationDeliveredReply,
   AutomationRunOutcome,
   AutomationRunSink,
   AutomationRuntimeDeps,
@@ -57,10 +58,12 @@ import {
   trimAutomationRuns,
 } from './automation-store.js';
 import { channelConversationJid } from './channel-address.js';
+import { getChannelFromJid } from './channel-prefixes.js';
 import { TIMEZONE } from './config.js';
 import { logger } from './logger.js';
 import { splitMarkdownWithCodeFences } from './markdown-fence-split.js';
 import { formatUsageLimitResumeTime } from './usage-limit-wait.js';
+import { WECHAT_TEXT_CHUNK_LIMIT } from './wechat-outbound.js';
 
 const RECONCILE_INTERVAL_MS = 60_000;
 const OVERDUE_RETRY_MS = 1_000;
@@ -231,23 +234,44 @@ function summarize(
   return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
 }
 
-/**
- * The whole result for a completion notice; every connector splits a long
- * message by itself. Past the limit it ends with a pointer to the session,
- * with a code block the cut falls into closed.
- */
-function fullNoticeText(text: string | null): string | null {
+/** WeChat spends one reply credit per chunk. Keep the pointer in the first
+ * message even when the chat has only one credit left. */
+function fullNoticeText(
+  text: string | null,
+  routeJid: string,
+  prefix: string,
+): string | null {
   const trimmed = text?.trim();
   if (!trimmed) return null;
-  const [head, rest] = splitMarkdownWithCodeFences(
-    trimmed,
+  const budget =
+    getChannelFromJid(routeJid) === 'wechat'
+      ? WECHAT_TEXT_CHUNK_LIMIT - prefix.length
+      : Infinity;
+  const separator = '\n\n';
+  const body = trimmed.includes('\n') ? separator + trimmed : trimmed;
+  if (
+    trimmed.length <= AUTOMATION_LIMITS.noticeFullTextMax &&
+    body.length <= budget
+  ) {
+    return body;
+  }
+
+  const suffix = '\n\n…（全文见会话）';
+  const limit = Math.min(
     AUTOMATION_LIMITS.noticeFullTextMax,
+    budget - separator.length - suffix.length,
   );
-  const body =
-    rest === undefined ? head : `${head.trimEnd()}\n\n…（全文见会话）`;
-  // Several lines start on a line of their own, so that a heading or a list
-  // renders.
-  return body.includes('\n') ? `\n\n${body}` : body;
+  // Only the first piece is sent. Close a code fence at the cut and avoid
+  // splitting a UTF-16 surrogate pair, including just before that fence.
+  const [head] = splitMarkdownWithCodeFences(
+    trimmed.slice(0, limit + 1),
+    limit,
+  );
+  const excerpt = head
+    .slice(0, limit)
+    .trimEnd()
+    .replace(/[\uD800-\uDBFF](?=\n|$)/g, '');
+  return separator + excerpt + suffix;
 }
 
 export interface AutomationEngineOptions {
@@ -870,6 +894,7 @@ export class AutomationEngine implements AutomationScheduler {
     status: AutomationRunStatus,
     fields: {
       resultText?: string | null;
+      deliveredReply?: AutomationDeliveredReply;
       error?: string | null;
       /** A success the agent ended without a visible answer: a quiet run. */
       silent?: boolean;
@@ -894,7 +919,13 @@ export class AutomationEngine implements AutomationScheduler {
       )
         run.silenced = false;
       run.finishedAt = nowIso;
-      run.resultText = fields.resultText ?? run.resultText;
+      // Proactive runs can finish with a control-plane tail or no SDK text
+      // after send_message. Only opt-in runs substitute the confirmed final.
+      const proactiveFinal =
+        status === 'success' && automation?.noticeFullText
+          ? fields.deliveredReply?.proactiveFinal
+          : undefined;
+      run.resultText = proactiveFinal ?? fields.resultText ?? run.resultText;
       run.error = fields.error ?? run.error;
       if (
         status === 'skipped' ||
@@ -923,12 +954,14 @@ export class AutomationEngine implements AutomationScheduler {
     if (automation) {
       this.emitChanged(automation);
       this.emitRun(automation, run);
-      void this.notify(automation, run).catch((error) => {
-        logger.warn(
-          { err: error, automationId: automation.id },
-          'Sending an automation notice failed',
-        );
-      });
+      void this.notify(automation, run, fields.deliveredReply?.inChat).catch(
+        (error) => {
+          logger.warn(
+            { err: error, automationId: automation.id },
+            'Sending an automation notice failed',
+          );
+        },
+      );
     }
     this.poke();
     return run;
@@ -1015,6 +1048,7 @@ export class AutomationEngine implements AutomationScheduler {
   private async notify(
     automation: Automation,
     run: AutomationRun,
+    deliveredInChat = false,
   ): Promise<void> {
     const { imRoute, sessionRoute } = this.noticeRouteOf(automation, run);
     // The stored route of a bound run whose session has no chat may lead to a
@@ -1062,12 +1096,13 @@ export class AutomationEngine implements AutomationScheduler {
       automation.sessionMode === 'bound' &&
       automation.execution === 'agent' &&
       sessionRoute !== null;
-    if (answeredInChat || run.silenced) return;
+    if (deliveredInChat || answeredInChat || run.silenced) return;
+    const prefix = `自动化「${automation.name}」已完成：`;
     const result = automation.noticeFullText
-      ? fullNoticeText(run.resultText)
+      ? fullNoticeText(run.resultText, imRoute, prefix)
       : summarize(run.resultText);
     if (result && !withholdDetails) {
-      await send(imRoute, `自动化「${automation.name}」已完成：${result}`);
+      await send(imRoute, prefix + result);
     } else if (result || automation.execution === 'agent') {
       // A script that printed nothing has nothing to tell.
       await send(imRoute, `自动化「${automation.name}」已完成，结果见会话`);
@@ -1088,6 +1123,7 @@ export class AutomationEngine implements AutomationScheduler {
         case 'success':
           this.finishRun(runId, 'success', {
             resultText: outcome.resultText,
+            deliveredReply: outcome.deliveredReply,
             silent: outcome.silent,
           });
           break;

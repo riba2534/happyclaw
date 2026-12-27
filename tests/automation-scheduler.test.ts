@@ -34,6 +34,8 @@ const scheduler = await import('../src/automation-scheduler.js');
 const { createAutomationCore } = await import('../src/automation-service.js');
 const harness = await import('./automation-harness.js');
 const { AUTOMATION_LIMITS } = await import('../src/automation.js');
+const { prepareWeChatTextChunks, WECHAT_TEXT_CHUNK_LIMIT } =
+  await import('../src/wechat-outbound.js');
 
 import type { Automation } from '../src/automation.js';
 import type { AutomationActor } from '../src/automation-contract.js';
@@ -1538,6 +1540,100 @@ describe('results that have no chat of their own', () => {
       '自动化「news」已完成：没有新消息',
       '自动化「news」已完成，结果见会话',
     ]);
+  });
+
+  test('only full notices prefer the confirmed proactive reply over the SDK tail and retain it uncut', async () => {
+    const w = world(`${WS}#agent:other`);
+    const a = boundAgent(w.service);
+    const proactiveFinal = REPORT.repeat(20);
+    const deliveredReply = { inChat: false, proactiveFinal };
+    const plain = await w.settle(a.id, {
+      status: 'success',
+      resultText: null,
+      deliveredReply,
+    });
+    expect(store.getAutomationRun(plain.id)?.resultText).toBeNull();
+    w.service.update(web, a.id, a.revision, { noticeFullText: true });
+    const full = await w.settle(a.id, {
+      status: 'success',
+      resultText: '已汇报',
+      deliveredReply,
+    });
+    expect(store.getAutomationRun(full.id)?.resultText).toBe(proactiveFinal);
+    w.service.runSink.onRunInputSettled(full.id, {
+      status: 'success',
+      resultText: null,
+      deliveredReply,
+    });
+    expect(w.texts()).toEqual([
+      '自动化「news」已完成，结果见会话',
+      expect.stringContaining(REPORT),
+    ]);
+    expect(w.texts()[1]).toMatch(/…（全文见会话）$/);
+  });
+
+  test('a confirmed reply cannot bypass quiet mode, a rebound group or a direct delivery', async () => {
+    const w = world(`${WS}#agent:other`, { isPrivateRoute: () => false });
+    const a = boundAgent(w.service, { noticeFullText: true });
+    const quiet = boundAgent(w.service, {
+      noticeFullText: true,
+      silentWhenIdle: true,
+      name: 'patrol',
+    });
+    const outcome = {
+      status: 'success' as const,
+      resultText: null,
+      deliveredReply: { inChat: false, proactiveFinal: REPORT },
+    };
+    await w.settle(quiet.id, outcome);
+    await w.settle(a.id, outcome);
+    expect(w.texts()).toEqual(['自动化「news」已完成，结果见会话']);
+    const direct = await w.settle(a.id, {
+      ...outcome,
+      deliveredReply: { inChat: true, proactiveFinal: REPORT },
+    });
+    expect(store.getAutomationRun(direct.id)?.resultText).toBe(REPORT);
+    expect(w.texts()).toHaveLength(1);
+  });
+
+  test('WeChat keeps the title and the session pointer together in one physical message', async () => {
+    const w = world(`${WS}#agent:other`);
+    const name = '日'.repeat(AUTOMATION_LIMITS.nameMax);
+    const a = w.service.create(
+      { ...owner, sourceRouteJid: 'wechat:user#account:bot' },
+      {
+        workspaceJid: WS,
+        ...harness.draft({
+          name,
+          sessionMode: 'bound',
+          schedule: { kind: 'manual' },
+          noticeFullText: true,
+        }),
+        targetSessionJid: BOUND,
+      },
+    );
+    const prefix = `自动化「${name}」已完成：`;
+    const atLimit = '甲'.repeat(WECHAT_TEXT_CHUNK_LIMIT - prefix.length);
+    for (const resultText of [
+      atLimit,
+      atLimit + '乙',
+      '```text\n' + REPORT.repeat(20) + '\n```',
+      '甲'.repeat(atLimit.length - '\n\n\n\n…（全文见会话）'.length - 1) +
+        '𠮷'.repeat(20),
+    ]) {
+      const run = await w.settle(a.id, { status: 'success', resultText });
+      expect(store.getAutomationRun(run.id)?.resultText).toBe(resultText);
+    }
+    expect(w.texts()).toHaveLength(4);
+    expect(w.texts()[0]).toBe(prefix + atLimit);
+    for (const text of w.texts().slice(1)) {
+      const chunks = prepareWeChatTextChunks(text);
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toBe(Buffer.from(chunks[0]).toString());
+      expect(chunks[0].startsWith(prefix)).toBe(true);
+      expect(chunks[0]).toMatch(/…（全文见会话）$/);
+    }
+    expect(w.texts()[2]).toMatch(/\n```\n\n…（全文见会话）$/);
   });
 
   test('asking for the whole result changes neither who is told nor when', async () => {

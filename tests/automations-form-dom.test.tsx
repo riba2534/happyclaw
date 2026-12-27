@@ -297,6 +297,8 @@ describe('automation form', () => {
     await render({});
     await fillBasics();
     const toggle = byLabel<HTMLButtonElement>('完成通知带全文');
+    expect(text()).toContain('不含本地图片');
+    expect(text()).toContain('微信限一条');
     expect(toggle.getAttribute('aria-checked')).toBe('false');
     await act(async () => toggle.click());
     await submit();

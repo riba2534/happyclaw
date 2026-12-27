@@ -1615,9 +1615,11 @@ Legacy 渠道 facade 位于 `/api/config/user-im/*`，涵盖飞书、Telegram、
 选择。选择者已停用或不存在时按没有任何权限校验。Agent 的 `automation_*` 工具不能设置或
 修改它。
 
-自动化带 `noticeFullText`（默认 `false`）：发到聊天的完成通知带结果全文，而不是前 300 字。全文
-最多 12000 字，超出截断并注明全文见会话。创建、PATCH 可以设置它（PATCH 不带时不变）；Agent 的
-`automation_*` 工具不能设置或修改它。
+`noticeFullText` 默认 `false`，发到聊天的完成通知最多带结果的前 300 字。开启后，主动模式成功
+运行的 `resultText` 优先保存已确认送达的 `send_message(final)` 正文。完成通知只带结果文本，
+不附带本地图片。通知正文最多 12000 字，微信连同标题和提示限一条（2000 字），超出会提示回会话
+查看，运行记录里的结果不受通知长度限制。安静运行和已直接收到回复的聊天不发完成通知，改绑群聊
+的详情保护不变。创建和 PATCH 可设置此项，PATCH 不带时不变。Agent 的 `automation_*` 工具不能修改它。
 
 旧的 `/api/tasks*` 全部返回 410，提示改用 `/api/automations`。
 

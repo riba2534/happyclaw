@@ -386,7 +386,14 @@ describe('a run that staged its answer with send_message (no delivery_role)', ()
       expect.objectContaining({ scopeToken: 'scope-token' }),
     );
     expect(turn.settled).toEqual([
-      [turn.runId, { status: 'success', resultText: '发现 2 处异常' }],
+      [
+        turn.runId,
+        {
+          status: 'success',
+          resultText: '发现 2 处异常',
+          deliveredReply: { inChat: true },
+        },
+      ],
     ]);
   });
 });

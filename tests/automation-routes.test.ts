@@ -296,6 +296,26 @@ describe('/api/automations', () => {
     expect((await call('GET', url)).body.automation.noticeFullText).toBe(false);
   });
 
+  test('a manual full-text run keeps the confirmed proactive final in the detail response', async () => {
+    as('alice');
+    const created = await call('POST', '/api/automations', {
+      workspaceJid: WS,
+      ...harness.draft({ schedule: { kind: 'manual' }, noticeFullText: true }),
+    });
+    const url = `/api/automations/${created.body.automation.id}`;
+    const run = await call('POST', `${url}/run`);
+    await engine.idle();
+    const proactiveFinal = '工作区巡检结果\n'.repeat(1600).trim();
+    core.service.runSink.onRunInputSettled(run.body.run.id, {
+      status: 'success',
+      resultText: null,
+      deliveredReply: { inChat: false, proactiveFinal },
+    });
+    expect((await call('GET', url)).body.runs).toMatchObject([
+      { status: 'success', resultText: proactiveFinal },
+    ]);
+  });
+
   test('a model is checked on save and refusals carry their code', async () => {
     as('alice');
     const created = await call('POST', '/api/automations', {
