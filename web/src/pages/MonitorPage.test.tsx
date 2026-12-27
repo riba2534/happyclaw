@@ -12,9 +12,6 @@ import { api } from '../api/client';
 import { resetUserScopedStores } from '../stores/user-scope';
 import { MonitorPage } from './MonitorPage';
 
-vi.mock('../api/client', () => ({
-  api: { get: vi.fn(async () => ({ feishu: false })) },
-}));
 vi.mock('../api/ws', () => ({ wsManager: { on: () => () => {} } }));
 vi.mock('../stores/auth', () => ({ useAuthStore: () => true }));
 vi.mock('../stores/chat', () => ({ useChatStore: vi.fn() }));
@@ -73,7 +70,11 @@ beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal(
     'fetch',
-    vi.fn(async () => ({ ok: false })),
+    vi.fn(async (url) =>
+      url === '/api/channel-accounts/status'
+        ? Response.json({ feishu: false })
+        : new Response(null, { status: 503 }),
+    ),
   );
   el = document.createElement('div');
   root = createRoot(el);
@@ -362,13 +363,71 @@ function delayed<T>(data: T, ms: number) {
   return new Promise<T>((resolve) => setTimeout(() => resolve(data), ms));
 }
 
+// Exercise the real apiFetch timeout and cancellation path. Only the network
+// is simulated, including rejection when the client's signal fires.
+function delayedFetch(data: unknown, ms: number) {
+  vi.mocked(fetch).mockImplementationOnce(
+    (_url, options) =>
+      new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(() => resolve(Response.json(data)), ms);
+        options?.signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+          },
+          { once: true },
+        );
+      }),
+  );
+}
+
+test('only the full status request survives the default timeout and a cold Docker probe', async () => {
+  vi.useFakeTimers();
+  delayedFetch(status, 40_000);
+  delayedFetch({ groups: [] }, 40_000);
+  const pending = useMonitorStore.getState().loadStatus();
+  const ordinary = expect(api.get('/api/status/groups')).rejects.toMatchObject({
+    status: 408,
+  });
+  const [[path, request], [, lightweight]] = vi.mocked(fetch).mock.calls;
+  expect(path).toBe('/api/status');
+  expect(request?.method ?? 'GET').toBe('GET');
+  await vi.advanceTimersByTimeAsync(8_000);
+  await ordinary;
+  expect(lightweight?.signal?.aborted).toBe(true);
+  expect(request?.signal?.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(32_000);
+  await pending;
+  expect(useMonitorStore.getState()).toMatchObject({
+    status,
+    loading: false,
+    error: null,
+  });
+});
+
+test('the full status request still aborts at 60 seconds', async () => {
+  vi.useFakeTimers();
+  delayedFetch(status, 61_000);
+  const pending = useMonitorStore.getState().loadStatus();
+  const signal = vi.mocked(fetch).mock.calls[0][1]?.signal;
+  await vi.advanceTimersByTimeAsync(59_999);
+  expect(signal?.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await pending;
+  expect(signal?.aborted).toBe(true);
+  expect(useMonitorStore.getState()).toMatchObject({
+    status: null,
+    loading: false,
+    error: 'Request timeout',
+  });
+});
+
 test('12-second status requests still update the page when a new load starts every 10 seconds', async () => {
   vi.useFakeTimers();
   const { loadStatus } = useMonitorStore.getState();
   for (let i = 0; i < 3; i++) {
-    vi.mocked(api.get).mockReturnValueOnce(
-      delayed({ ...status, uptime: i }, 12_000),
-    );
+    delayedFetch({ ...status, uptime: i }, 12_000);
     void loadStatus();
     await vi.advanceTimersByTimeAsync(10_000);
     if (i > 0) expect(useMonitorStore.getState().status?.uptime).toBe(i - 1);
@@ -381,9 +440,10 @@ test('12-second status requests still update the page when a new load starts eve
 test('an older status response cannot overwrite a newer completed request', async () => {
   vi.useFakeTimers();
   const { loadStatus } = useMonitorStore.getState();
-  vi.mocked(api.get)
-    .mockReturnValueOnce(delayed(status, 12_000))
-    .mockResolvedValueOnce({ ...status, uptime: 42 });
+  delayedFetch(status, 12_000);
+  vi.mocked(fetch).mockResolvedValueOnce(
+    Response.json({ ...status, uptime: 42 }),
+  );
   const first = loadStatus();
   await loadStatus();
   await vi.advanceTimersByTimeAsync(12_000);
@@ -393,17 +453,12 @@ test('an older status response cannot overwrite a newer completed request', asyn
 
 test('a stale status failure leaves the newer successful snapshot intact', async () => {
   vi.useFakeTimers();
-  vi.mocked(api.get)
-    .mockReturnValueOnce(
-      delayed(null, 12_000).then(() => {
-        throw new Error('stale');
-      }),
-    )
-    .mockResolvedValueOnce(status);
+  delayedFetch(status, 61_000);
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(status));
   const { loadStatus } = useMonitorStore.getState();
   const first = loadStatus();
   await loadStatus();
-  await vi.advanceTimersByTimeAsync(12_000);
+  await vi.advanceTimersByTimeAsync(60_000);
   await first;
   expect(useMonitorStore.getState()).toMatchObject({
     status,
@@ -414,7 +469,7 @@ test('a stale status failure leaves the newer successful snapshot intact', async
 
 test('an older Feishu response cannot overwrite the latest poll', async () => {
   vi.useFakeTimers();
-  vi.mocked(api.get)
+  vi.spyOn(api, 'get')
     .mockReturnValueOnce(delayed({ feishu: false }, 32_000))
     .mockResolvedValueOnce({ feishu: true });
   await render({ ...status, groups: [] });
@@ -430,7 +485,7 @@ test('an older Feishu response cannot overwrite the latest poll', async () => {
 
 test('an older Feishu poll may complete while the next poll is still pending', async () => {
   vi.useFakeTimers();
-  vi.mocked(api.get)
+  vi.spyOn(api, 'get')
     .mockReturnValueOnce(delayed({ feishu: true }, 32_000))
     .mockReturnValueOnce(delayed({ feishu: false }, 35_000));
   await render({ ...status, groups: [] });
@@ -446,7 +501,7 @@ test('an older Feishu poll may complete while the next poll is still pending', a
 
 test('account switch clears cached titles and discards a late status response', async () => {
   useMonitorStore.setState({ status });
-  vi.mocked(api.get).mockResolvedValueOnce(status);
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(status));
   const pending = useMonitorStore.getState().loadStatus();
   resetUserScopedStores();
   expect(useMonitorStore.getState().status).toBeNull();
