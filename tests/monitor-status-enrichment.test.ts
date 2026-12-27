@@ -94,6 +94,8 @@ const groups = [
   lane('web:other#agent:work'), // session belongs to a different JID
   lane('web:other#agent:stale'), // JID matches but session folder does not
   lane('web:member-host#agent:local'),
+  lane('web:mine#agent:spawn'),
+  lane('web:mine#agent:task'),
 ];
 const lookup = vi.spyOn(db, 'getAgentsByIds');
 beforeAll(() => {
@@ -139,6 +141,8 @@ beforeAll(() => {
     ['secret', 'other', 'Secret', 'private-folder'],
     ['stale', 'other', 'Wrong folder', 'mine'],
     ['local', 'member-host', 'Restricted'],
+    ['spawn', 'mine', 'Legacy spawn'],
+    ['task', 'mine', 'Legacy task'],
   ]) {
     db.createAgent({
       id,
@@ -147,7 +151,7 @@ beforeAll(() => {
       name,
       prompt: '',
       status: 'idle',
-      kind: id === 'work' ? 'task' : 'conversation',
+      kind: id === 'spawn' || id === 'task' ? id : 'conversation',
       source_kind: id === 'work' ? 'work_item' : 'manual',
       created_by: null,
       created_at: now,
@@ -220,7 +224,7 @@ test('admin sees diagnostics for all lanes but only resolves own titles and fold
     displayName: 'happyclaw-…-secret-1734000000001',
     ownerUsername: 'member',
   });
-  for (const group of data.groups.slice(5)) {
+  for (const group of data.groups.slice(5, 10)) {
     expect(group).toMatchObject({
       workspaceName: null,
       workspaceFolder: null,
@@ -233,8 +237,27 @@ test('admin sees diagnostics for all lanes but only resolves own titles and fold
     /Workspace other|Secret|private-folder|Wrong folder|Restricted/,
   );
   expect(lookup).toHaveBeenCalledTimes(1);
-  expect(lookup).toHaveBeenCalledWith(['work', 'blank', 'private']);
+  expect(lookup).toHaveBeenCalledWith([
+    'work',
+    'blank',
+    'private',
+    'spawn',
+    'task',
+  ]);
 });
+
+test.each(['web:mine', 'web:mine#agent:spawn', 'web:mine#agent:task'])(
+  'only conversation rows get a chat destination, excluding %s',
+  async (jid) => {
+    const { groups } = await statusFor('admin');
+    expect(groups.find((g) => g.jid === jid)).toMatchObject({
+      workspaceName: 'Workspace mine',
+      workspaceFolder: null,
+      sessionName: null,
+      sessionId: null,
+    });
+  },
+);
 
 test('member sees own container lanes only and cannot resolve a mismatched session by ID', async () => {
   lookup.mockClear();

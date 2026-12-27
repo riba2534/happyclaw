@@ -29,7 +29,11 @@ function VersionBadge({
   const installed = extractVersion(current);
   const available = extractVersion(latest);
   if (!installed || !available) return null;
-  return installed !== available ? (
+  const comparison = available.localeCompare(installed, 'en', {
+    numeric: true,
+  });
+  if (comparison < 0) return null;
+  return comparison > 0 ? (
     <Badge variant="warning">可更新</Badge>
   ) : (
     <Badge variant="success">最新</Badge>
@@ -49,22 +53,27 @@ function InfoRow({ label, children }: { label: string; children: ReactNode }) {
 
 export function SystemInfo({ status, hostOnly }: SystemInfoProps) {
   const [connected, setConnected] = useState<boolean>();
-  const mountedRef = useRef(true);
+  const requests = useRef({ issued: 0, applied: 0 });
   async function refreshChannel() {
+    const requestId = ++requests.current.issued;
+    let feishu: boolean | undefined;
     try {
       const channels = await api.get<Record<string, boolean>>(
         '/api/channel-accounts/status',
       );
-      if (mountedRef.current) setConnected(channels.feishu);
+      feishu = channels.feishu;
     } catch {
-      if (mountedRef.current) setConnected(undefined);
+      feishu = undefined;
     }
+    if (requestId <= requests.current.applied) return;
+    requests.current.applied = requestId;
+    setConnected(feishu);
   }
   useEffect(() => {
-    mountedRef.current = true;
+    const pending = requests.current;
     void refreshChannel();
     return () => {
-      mountedRef.current = false;
+      pending.applied = pending.issued;
     };
   }, []);
   useVisibleInterval(refreshChannel, 30000);

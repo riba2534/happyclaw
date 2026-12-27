@@ -65,6 +65,9 @@ interface MonitorState {
 }
 
 let statusRequestId = 0;
+// A newer request may still be waiting for a version probe. Accept each
+// response that advances the displayed snapshot, even while polling overlaps.
+let appliedStatusId = 0;
 
 export const useMonitorStore = create<MonitorState>((set) => ({
   status: null,
@@ -79,10 +82,11 @@ export const useMonitorStore = create<MonitorState>((set) => ({
     set({ loading: true });
     try {
       const status = await api.get<SystemStatus>('/api/status');
-      if (requestId !== statusRequestId) return;
+      if (requestId <= appliedStatusId) return;
+      appliedStatusId = requestId;
       const update: Partial<MonitorState> = {
         status,
-        loading: false,
+        loading: requestId !== statusRequestId,
         error: null,
       };
       const state = useMonitorStore.getState();
@@ -107,9 +111,10 @@ export const useMonitorStore = create<MonitorState>((set) => ({
       }
       set(update);
     } catch (err) {
-      if (requestId !== statusRequestId) return;
+      if (requestId <= appliedStatusId) return;
+      appliedStatusId = requestId;
       set({
-        loading: false,
+        loading: requestId !== statusRequestId,
         error: extractErrorMessage(err),
       });
     }
@@ -136,6 +141,6 @@ export const useMonitorStore = create<MonitorState>((set) => ({
 
 registerUserScopedReset(() => {
   // A slow version probe may finish after the next user has signed in.
-  statusRequestId++;
+  appliedStatusId = statusRequestId;
   useMonitorStore.setState(useMonitorStore.getInitialState(), true);
 });
