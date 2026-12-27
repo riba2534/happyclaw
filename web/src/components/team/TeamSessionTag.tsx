@@ -1,6 +1,7 @@
 import { useNavigate } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
+import { useIsGuest } from '../../stores/auth';
 import { useWorkItemForSession } from '../../stores/work-items';
 import { workItemHref, workOriginWords } from '../../lib/team-mode';
 import type { AgentInfo } from '../../types';
@@ -21,7 +22,12 @@ export function TeamSessionTag({
 }) {
   const navigate = useNavigate();
   const isWorker = session.source_kind === 'work_item';
-  const item = useWorkItemForSession(workspaceJid, session.id, isWorker);
+  const isGuest = useIsGuest();
+  const item = useWorkItemForSession(
+    workspaceJid,
+    session.id,
+    isWorker && !isGuest,
+  );
   if (!item)
     return (
       <Badge variant="outline" className={cn('shrink-0', className)}>
