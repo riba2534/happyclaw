@@ -297,6 +297,8 @@ export interface AutomationEngineOptions {
   now?: () => Date;
   /** Snapshot taken before any runner can start in this process. */
   acknowledgedAtStartup?: ReadonlySet<string>;
+  /** Check the exact account used by sendMessage, including transport health. */
+  isChannelAvailableForJid?: (routeJid: string) => boolean;
   /** No-output watchdog for scripts; CONTAINER_TIMEOUT by default. */
   scriptIdleTimeoutMs?: () => number;
 }
@@ -328,7 +330,7 @@ export class AutomationEngine implements AutomationScheduler {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
   private stopped = false;
-  /** Pre-run checks and scripts in flight, by run id. */
+  /** Cancellable checks, scripts and startup connection waits, by run id. */
   private readonly commands = new Map<string, AbortController>();
   private readonly inFlight = new Set<Promise<void>>();
   readonly now: () => Date;
@@ -1085,6 +1087,35 @@ export class AutomationEngine implements AutomationScheduler {
     }
   }
 
+  /** WeChat's poller starts before its first successful getUpdates. Only a
+   * recovered notice waits for that first poll, within the stop/cancel fence. */
+  private waitForWeChat(runId: string, ready: () => boolean): Promise<boolean> {
+    return this.withCommand(runId, async (signal) => {
+      const deadline = Date.now() + 45_000;
+      while (!signal.aborted && Date.now() < deadline) {
+        await new Promise<void>((resolve) => {
+          const wake = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', wake);
+            resolve();
+          };
+          const timer = setTimeout(
+            wake,
+            Math.min(1_000, deadline - Date.now()),
+          );
+          signal.addEventListener('abort', wake);
+        });
+        if (!signal.aborted && ready()) return true;
+      }
+      if (!signal.aborted)
+        logger.warn(
+          { runId },
+          'WeChat unavailable for recovered automation notice',
+        );
+      return false;
+    });
+  }
+
   private async notify(
     automation: Automation,
     run: AutomationRun,
@@ -1095,7 +1126,7 @@ export class AutomationEngine implements AutomationScheduler {
     // The stored route of a bound run whose session has no chat may lead to a
     // group that belongs to another session by now: its members learn that
     // the run ended, not what it found or how it failed.
-    const withholdDetails =
+    const withholdDetails = () =>
       automation.sessionMode === 'bound' &&
       sessionRoute === null &&
       imRoute !== null &&
@@ -1117,7 +1148,7 @@ export class AutomationEngine implements AutomationScheduler {
       if (notify && imRoute)
         await send(
           imRoute,
-          withholdDetails
+          withholdDetails()
             ? `自动化「${automation.name}」运行失败，原因见运行记录`
             : `自动化「${automation.name}」运行失败：${error}`,
         );
@@ -1126,26 +1157,59 @@ export class AutomationEngine implements AutomationScheduler {
     if (run.status !== 'success') return;
     const recovered = clearAutomationFailure(automation.id);
     if (!imRoute) return;
+    // A bound agent's direct answer is its own delivery.
+    const needsResult = () =>
+      !run.silenced &&
+      !(
+        automation.sessionMode === 'bound' &&
+        automation.execution === 'agent' &&
+        sessionRoute !== null
+      ) &&
+      !sameNoticeRoute(deliveredRoute, imRoute);
+    if (!recovered && !needsResult()) return;
+    const available = this.options.isChannelAvailableForJid;
+    const startupWeChat =
+      available &&
+      this.options.acknowledgedAtStartup?.has(run.id) &&
+      getChannelFromJid(imRoute) === 'wechat';
+    // Waiting grants no new destination or permission to quote the full text.
+    const refresh = () => {
+      const current = getAutomation(automation.id);
+      const latest = getAutomationRun(run.id);
+      if (
+        this.stopped ||
+        !current ||
+        latest?.status !== 'success' ||
+        current.sessionMode !== automation.sessionMode ||
+        current.targetSessionJid !== automation.targetSessionJid
+      )
+        return false;
+      const route = this.noticeRouteOf(current, latest);
+      if (
+        !sameNoticeRoute(route.imRoute, imRoute) ||
+        route.sessionRoute !== sessionRoute
+      )
+        return false;
+      automation = current;
+      run = latest;
+      fullText &&= current.noticeFullText;
+      return true;
+    };
+    if (startupWeChat && !available(imRoute)) {
+      if (this.stopped) return;
+      const connected = await this.waitForWeChat(run.id, () =>
+        available(imRoute),
+      );
+      if (!connected || !refresh()) return;
+    }
     if (recovered) {
       await send(imRoute, `自动化「${automation.name}」已恢复正常`);
+      if (startupWeChat && !refresh()) return;
     }
-    // Only a bound agent run answers on an IM route, and only when its
-    // session has a chat: that answer is its own delivery. Any other result
-    // is told here; a script's output in particular is only ever posted into
-    // its session.
-    const answeredInChat =
-      automation.sessionMode === 'bound' &&
-      automation.execution === 'agent' &&
-      sessionRoute !== null;
-    if (
-      run.silenced ||
-      answeredInChat ||
-      sameNoticeRoute(deliveredRoute, imRoute)
-    )
-      return;
+    if (!needsResult()) return;
     const text = run.resultText?.trim();
     if (!text && automation.execution === 'script') return;
-    if (!text || withholdDetails) {
+    if (!text || withholdDetails()) {
       await send(imRoute, `自动化「${automation.name}」已完成，结果见会话`);
       return;
     }

@@ -20461,6 +20461,8 @@ async function main(): Promise<void> {
     }),
     {
       acknowledgedAtStartup,
+      isChannelAvailableForJid: (jid) =>
+        imManager.isChannelAvailableForJid(jid),
       scriptIdleTimeoutMs: () => getSystemSettings().containerTimeout,
     },
   );

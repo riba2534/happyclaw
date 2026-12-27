@@ -741,7 +741,11 @@ export function createAutomationCore(
       const run = getAutomationRun(runId);
       if (!run || run.automationId !== automationId)
         throw new AutomationError(404, '运行记录不存在');
-      if (AUTOMATION_TERMINAL_RUN_STATUSES.includes(run.status)) return;
+      if (AUTOMATION_TERMINAL_RUN_STATUSES.includes(run.status)) {
+        // A recovered success can still be waiting for WeChat to connect.
+        engine.abortCommand(run.id);
+        return;
+      }
       await cancelLiveRun(run, MANUAL_CANCEL_ERROR);
     },
 
