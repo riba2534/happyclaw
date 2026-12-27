@@ -614,3 +614,52 @@ describe('a session whose history is not loaded', () => {
     ).toBe('released');
   });
 });
+
+describe('session source updates', () => {
+  const source = () =>
+    useChatStore.getState().agents[JID].find((a) => a.id === 'worker')
+      ?.source_kind;
+  function update(sourceKind?: 'work_item' | null) {
+    useChatStore
+      .getState()
+      .handleAgentStatus(
+        JID,
+        'worker',
+        'idle',
+        'Worker',
+        '',
+        undefined,
+        'conversation',
+        undefined,
+        undefined,
+        undefined,
+        sourceKind,
+      );
+  }
+
+  it('sets the source on arrival, preserves an omitted source and accepts explicit null', () => {
+    update('work_item');
+    expect(source()).toBe('work_item');
+    update();
+    expect(source()).toBe('work_item');
+    update(null);
+    expect(source()).toBeNull();
+  });
+
+  it('keeps a concurrent status source when a list lacks it and accepts later server values', async () => {
+    const refresh = () =>
+      useChatStore.getState().loadAgents(JID, { force: true });
+    apiGetMock.mockResolvedValueOnce({ agents: [session('worker')] });
+    const pending = refresh();
+    update('work_item');
+    await pending;
+    expect(source()).toBe('work_item');
+    for (const source_kind of ['manual', null]) {
+      apiGetMock.mockResolvedValueOnce({
+        agents: [session('worker', { source_kind })],
+      });
+      await refresh();
+      expect(source()).toBe(source_kind);
+    }
+  });
+});

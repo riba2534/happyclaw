@@ -3875,17 +3875,16 @@ export function broadcastAgentStatus(
   titleGenerating?: boolean,
 ): void {
   const jid = normalizeHomeJid(chatJid);
-  // Resolve kind from DB if not provided; a /sw task also names the session
-  // that started it, whose transcript streams it.
-  const stored = kind && kind !== 'spawn' ? undefined : getAgent(agentId);
+  // Even an explicit kind doesn't tell clients which sessions are workers.
+  const removed = resultSummary === '__removed__';
+  const stored = removed ? undefined : getAgent(agentId);
   const resolvedKind = kind || stored?.kind;
   const spawnedFromJid =
     resolvedKind === 'spawn' ? stored?.spawned_from_jid : undefined;
   // Every tab learns a session's worktree branch from its status updates.
-  const worktree =
-    resultSummary === '__removed__'
-      ? null
-      : toSessionWorktreePayload(getSessionWorktree(agentId));
+  const worktree = removed
+    ? null
+    : toSessionWorktreePayload(getSessionWorktree(agentId));
   const msg: WsMessageOut = {
     type: 'agent_status',
     chatJid: jid,
@@ -3896,6 +3895,7 @@ export function broadcastAgentStatus(
     prompt,
     resultSummary,
     titleGenerating,
+    ...(stored ? { sourceKind: stored.source_kind ?? null } : {}),
     ...(spawnedFromJid ? { spawnedFromJid } : {}),
     ...(worktree ? { worktree } : {}),
   };
