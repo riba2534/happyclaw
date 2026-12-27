@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api } from '../api/client';
+import { api, apiFetch } from '../api/client';
 import { extractErrorMessage } from '../utils/error';
 import type { DeploymentMode } from './auth';
 import { registerUserScopedReset } from './user-scope';
@@ -81,7 +81,10 @@ export const useMonitorStore = create<MonitorState>((set) => ({
     const requestId = ++statusRequestId;
     set({ loading: true });
     try {
-      const status = await api.get<SystemStatus>('/api/status');
+      // Cold Docker image and version probes can take 10s + 30s.
+      const status = await apiFetch<SystemStatus>('/api/status', {
+        timeoutMs: 60_000,
+      });
       if (requestId <= appliedStatusId) return;
       appliedStatusId = requestId;
       const update: Partial<MonitorState> = {
