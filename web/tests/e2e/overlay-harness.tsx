@@ -10,7 +10,7 @@ import {
   createBrowserRouter,
   useLocation,
 } from 'react-router-dom';
-import { Pencil, Trash2 } from 'lucide-react';
+import { Pencil, Pin, Trash2 } from 'lucide-react';
 import { NewSessionDialog } from '../../src/components/chat/NewSessionDialog';
 import { CreateContainerDialog } from '../../src/components/chat/CreateContainerDialog';
 import { AutomationFormDialog } from '../../src/components/automations/AutomationFormDialog';
@@ -114,6 +114,19 @@ function Page() {
               label: '重命名',
               icon: Pencil,
               onSelect: () => setPicked('rename'),
+            },
+            // Long labels, as pinning a model by its id gives: one that takes
+            // two lines on a phone, and one that would take more.
+            {
+              label: '置顶「anthropic/claude-sonnet-5-6-20261015」',
+              icon: Pin,
+              onSelect: () => setPicked('pin'),
+            },
+            {
+              label:
+                '置顶「openrouter/deepseek/deepseek-v4.1-flash-1214-thinking-preview-with-a-long-region-suffix」',
+              icon: Pin,
+              onSelect: () => setPicked('pin-longer'),
             },
           ],
           [

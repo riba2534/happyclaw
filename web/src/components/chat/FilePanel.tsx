@@ -179,21 +179,24 @@ function FileIcon({ name }: { name: string }) {
   const ext = name.split('.').pop()?.toLowerCase() || '';
 
   if (IMAGE_EXTENSIONS.has(ext))
-    return <Image className="size-4 text-pink-500" />;
+    return <Image className="size-4 shrink-0 text-pink-500" />;
   if (VIDEO_EXTENSIONS.has(ext))
-    return <Film className="size-4 text-purple-500" />;
+    return <Film className="size-4 shrink-0 text-purple-500" />;
   if (AUDIO_EXTENSIONS.has(ext))
-    return <Music className="size-4 text-cyan-500" />;
+    return <Music className="size-4 shrink-0 text-cyan-500" />;
   if (ARCHIVE_EXTENSIONS.has(ext))
-    return <Package className="size-4 text-amber-500" />;
-  if (ext === 'pdf') return <FileText className="size-4 text-red-500" />;
-  if (ext === 'json') return <FileCode className="size-4 text-yellow-600" />;
-  if (ext === 'md') return <FileText className="size-4 text-blue-500" />;
+    return <Package className="size-4 shrink-0 text-amber-500" />;
+  if (ext === 'pdf')
+    return <FileText className="size-4 shrink-0 text-red-500" />;
+  if (ext === 'json')
+    return <FileCode className="size-4 shrink-0 text-yellow-600" />;
+  if (ext === 'md')
+    return <FileText className="size-4 shrink-0 text-blue-500" />;
   if (CODE_EXTENSIONS.has(ext))
-    return <FileCode className="size-4 text-emerald-500" />;
+    return <FileCode className="size-4 shrink-0 text-emerald-500" />;
   if (TEXT_EXTENSIONS.has(ext))
-    return <FileText className="size-4 text-muted-foreground" />;
-  return <File className="size-4 text-muted-foreground" />;
+    return <FileText className="size-4 shrink-0 text-muted-foreground" />;
+  return <File className="size-4 shrink-0 text-muted-foreground" />;
 }
 
 function getFileExt(name: string): string {

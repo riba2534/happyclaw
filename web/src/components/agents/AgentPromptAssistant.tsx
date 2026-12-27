@@ -248,7 +248,7 @@ export function AgentPromptAssistant({
 
           {sending && (
             <div className="flex items-center gap-2.5 text-caption text-muted-foreground">
-              <span className="grid size-7 place-items-center rounded-full bg-muted text-muted-foreground">
+              <span className="grid size-7 shrink-0 place-items-center rounded-full bg-muted text-muted-foreground">
                 <Loader2 className="size-3.5 animate-spin" />
               </span>
               正在理解你的要求并重写提示词…

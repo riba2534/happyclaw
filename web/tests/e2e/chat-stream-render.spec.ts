@@ -311,6 +311,83 @@ test.describe('the wait for the model', () => {
   });
 });
 
+test.describe('the status and hook rows', () => {
+  /** Where a row's text and spinner are, and the top of what clips them. */
+  const rowOf = (page: Page, text: string) =>
+    block(page)
+      .getByText(text, { exact: true })
+      .evaluate((label) => {
+        const range = document.createRange();
+        range.selectNodeContents(label);
+        const lines = [...range.getClientRects()];
+        let clip = label.parentElement!;
+        while (getComputedStyle(clip).overflowY === 'visible') {
+          clip = clip.parentElement!;
+        }
+        const spinner = label.parentElement!.querySelector('svg')!;
+        const spin = spinner.getBoundingClientRect();
+        const size = getComputedStyle(spinner);
+        return {
+          lines: new Set(lines.map((line) => Math.round(line.top))).size,
+          top: Math.min(...lines.map((line) => line.top)),
+          bottom: Math.max(...lines.map((line) => line.bottom)),
+          clipTop: clip.getBoundingClientRect().top,
+          // It turns, so its size is the laid out one; its centre stays put.
+          spinner: {
+            width: parseFloat(size.width),
+            height: parseFloat(size.height),
+            middle: (spin.top + spin.bottom) / 2,
+          },
+        };
+      });
+
+  const show = (page: Page, statusText: string, hookName: string) =>
+    page.evaluate(
+      ([statusText, hookName]) => {
+        const { start, emit } = window.renderHarness;
+        start();
+        emit({ eventType: 'status', statusText });
+        emit({ eventType: 'hook_started', hookName, hookEvent: 'PreToolUse' });
+      },
+      [statusText, hookName],
+    );
+
+  test('show wrapped text whole, beside a round spinner', async ({ page }) => {
+    const status =
+      '后台任务已结束，正在等待 Agent 完成最终汇总，并逐项核对投递记录。'.repeat(
+        4,
+      );
+    const hook = Array(6)
+      .fill('PreToolUse:mcp__happyclaw__automation_update')
+      .join(' ');
+    await open(page, 'scenario=live');
+    await show(page, status, hook);
+
+    const first = await rowOf(page, status);
+    const second = await rowOf(page, `Hook: ${hook}`);
+    expect(first.lines).toBeGreaterThan(1);
+    expect(second.lines).toBeGreaterThan(1);
+    // Neither the card's edge nor the other row covers a line.
+    expect(first.top).toBeGreaterThanOrEqual(first.clipTop);
+    expect(second.top).toBeGreaterThanOrEqual(first.bottom);
+    expect(first.spinner.width).toBe(first.spinner.height);
+    expect(second.spinner.width).toBe(second.spinner.height);
+    await expectNoSidewaysOverflow(page);
+  });
+
+  test('centre the spinner on a single line', async ({ page }) => {
+    await open(page, 'scenario=live');
+    await show(page, '接近 API 限流阈值', 'PostToolUse:Bash');
+    for (const text of ['接近 API 限流阈值', 'Hook: PostToolUse:Bash']) {
+      const row = await rowOf(page, text);
+      expect(row.lines).toBe(1);
+      expect(
+        Math.abs(row.spinner.middle - (row.top + row.bottom) / 2),
+      ).toBeLessThanOrEqual(0.5);
+    }
+  });
+});
+
 test.describe('a proactive workspace', () => {
   const secrets = [
     '这段是还没发出去的回复草稿',

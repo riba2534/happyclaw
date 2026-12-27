@@ -194,6 +194,42 @@ test.describe('on a phone', () => {
     await expect.poll(() => overlayEntries(page)).toBe(0);
     await expectSamePage(page);
   });
+
+  test('a long action label wraps to a second line and stays in its row', async ({
+    page,
+  }) => {
+    await open(page);
+    await page.getByRole('button', { name: '更多操作' }).tap();
+    const sheet = page.getByRole('dialog', { name: '会话操作' });
+    await expect(sheet).toBeVisible();
+    await settled(sheet);
+
+    // Two lines fit the row, so nothing of the name is cut.
+    const label = await sheet
+      .getByRole('button', { name: /claude-sonnet/ })
+      .evaluate((row) => {
+        const text = document.createRange();
+        text.selectNodeContents(row.querySelector('svg')!.nextSibling!);
+        const lines = [...text.getClientRects()];
+        const box = row.getBoundingClientRect();
+        return {
+          lines: new Set(lines.map((line) => Math.round(line.top))).size,
+          above: box.top - Math.min(...lines.map((line) => line.top)),
+          below: Math.max(...lines.map((line) => line.bottom)) - box.bottom,
+          beside: Math.max(...lines.map((line) => line.right)) - box.right,
+        };
+      });
+    expect(label.lines).toBe(2);
+    expect(label.above).toBeLessThanOrEqual(0);
+    expect(label.below).toBeLessThanOrEqual(0);
+    expect(label.beside).toBeLessThanOrEqual(0);
+
+    // More than that is cut off, not drawn over the rows around it.
+    const spill = await sheet
+      .getByRole('button', { name: /deepseek/ })
+      .evaluate((row) => row.scrollHeight - row.clientHeight);
+    expect(spill).toBe(0);
+  });
 });
 
 test.describe('a dropdown trigger on touch', () => {

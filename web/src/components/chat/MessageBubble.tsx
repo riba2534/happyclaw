@@ -810,19 +810,22 @@ export const MessageBubble = memo(
           <div className="mb-1 flex h-6 items-center gap-1.5">
             <span
               className={cn(
-                'text-caption font-medium',
+                'min-w-0 truncate text-caption font-medium',
                 isAI ? 'text-foreground' : 'text-muted-foreground',
               )}
             >
               {senderName}
             </span>
             {showTime && (
-              <span className="text-micro text-faint-foreground" title={time}>
+              <span
+                className="shrink-0 whitespace-nowrap text-micro text-faint-foreground"
+                title={time}
+              >
                 {shortTime}
               </span>
             )}
             {incompleteBadge}
-            <div className="flex items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 has-[[aria-expanded=true]]:opacity-100 pointer-coarse:opacity-100">
+            <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 has-[[aria-expanded=true]]:opacity-100 pointer-coarse:opacity-100">
               {!hasOnlyAttachments && (
                 <IconButton
                   label="复制"
@@ -1011,11 +1014,14 @@ export const MessageBubble = memo(
             size="sm"
             className="size-6"
           />
-          <span className="text-label font-medium text-foreground">
+          <span className="min-w-0 truncate text-label font-medium text-foreground">
             {senderName}
           </span>
           {showTime && (
-            <span className="text-micro text-faint-foreground" title={time}>
+            <span
+              className="shrink-0 whitespace-nowrap text-micro text-faint-foreground"
+              title={time}
+            >
               {shortTime}
             </span>
           )}

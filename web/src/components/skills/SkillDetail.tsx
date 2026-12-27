@@ -368,9 +368,9 @@ export function SkillDetail({ skillId, onDeleted }: SkillDetailProps) {
                 className="flex items-center gap-2 text-caption text-muted-foreground"
               >
                 {file.type === 'directory' ? (
-                  <Folder className="size-3.5 text-faint-foreground" />
+                  <Folder className="size-3.5 shrink-0 text-faint-foreground" />
                 ) : (
-                  <File className="size-3.5 text-faint-foreground" />
+                  <File className="size-3.5 shrink-0 text-faint-foreground" />
                 )}
                 <span className="font-mono text-foreground">{file.name}</span>
                 {file.type === 'file' && (

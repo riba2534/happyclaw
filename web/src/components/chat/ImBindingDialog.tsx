@@ -562,7 +562,7 @@ export function ImBindingDialog({
         >
           <DialogHeader className="shrink-0 border-b border-surface-border px-4 pt-4 pr-12 pb-3 sm:px-5 sm:pr-12">
             <DialogTitle className="flex items-center gap-2">
-              <MessageSquare className="size-4 text-muted-foreground" />
+              <MessageSquare className="size-4 shrink-0 text-muted-foreground" />
               {title}
             </DialogTitle>
             <DialogDescription className="text-left text-caption leading-5">
@@ -591,7 +591,7 @@ export function ImBindingDialog({
               >
                 {syncing ? (
                   <span className="inline-flex items-center gap-1.5">
-                    <Loader2 className="size-3.5 animate-spin" />
+                    <Loader2 className="size-3.5 shrink-0 animate-spin" />
                     正在从已连接 Bot 同步聊天…
                   </span>
                 ) : syncError ? (

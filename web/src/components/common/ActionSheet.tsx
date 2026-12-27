@@ -92,7 +92,10 @@ export function ActionSheet({
                         aria-hidden="true"
                       />
                     )}
-                    {label}
+                    {/* The row holds two lines; a longer label ends in an ellipsis. */}
+                    <span className="line-clamp-2 min-w-0 break-words">
+                      {label}
+                    </span>
                   </button>
                 ),
               )}

@@ -151,7 +151,7 @@ export function BindingTargetDialog({
             Array.from(grouped.entries()).map(([agentKey, agentGroup]) => (
               <div key={agentKey} className="space-y-1.5">
                 <div className="flex items-center gap-1.5 px-1 text-caption font-medium text-foreground">
-                  <Bot className="size-3.5 text-muted-foreground" />
+                  <Bot className="size-3.5 shrink-0 text-muted-foreground" />
                   {agentGroup.agentName}
                 </div>
                 {Array.from(agentGroup.workspaces.entries()).map(
@@ -161,7 +161,7 @@ export function BindingTargetDialog({
                       className="overflow-hidden rounded-lg ring-1 ring-surface-border"
                     >
                       <div className="flex items-center gap-1.5 border-b border-surface-border bg-muted/40 px-3 py-1.5 text-caption text-muted-foreground">
-                        <FolderOpen className="size-3.5" />
+                        <FolderOpen className="size-3.5 shrink-0" />
                         <span className="truncate">{items[0].groupName}</span>
                       </div>
                       <div className="space-y-0.5 p-1">
