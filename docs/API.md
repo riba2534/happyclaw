@@ -1754,6 +1754,26 @@ Workspace Memory 是 Workspace 范围内、跨 Session 复用的结构化知识�
 `GET /api/workspaces` 的 `workspaces[].jid` 取得 Workspace JID，再把它作为
 `:workspaceJid`；不能使用 `folder` 代替。路径参数需要 URL 编码。
 
+### 手动整理记忆
+
+- `POST /api/memory/workspaces/:workspaceJid/consolidate/preview`
+  仅工作区所有者可手动调用，无需请求体。使用工作区智能体的模型连接分析最多 200 条
+  active 记忆（序列化数组最多 80,000 字符），记录模型用量，不更改记忆。
+  调用模型前检查计费权限，未通过时返回 HTTP 402 和 `{ error: "billing_access_denied", message }`。
+  `filteredSecretCount` 统计发送前过滤的敏感记忆与返回后过滤的敏感建议总数。
+  仅返回单条应用请求不超过 48 KiB 的建议。返回 `workspaceJid`、`storeRevision`、
+  `analyzedCount`、`filteredSecretCount`、`summary`、`model` 和 `suggestions`。
+  建议包含 `id`、`category`（duplicate/conflict/outdated）、`action`、`reason`、
+  带 `expectedRevision` 的 `sourceItems` 和 `proposedItem`。
+- `POST /api/memory/workspaces/:workspaceJid/consolidate/apply`
+  仅所有者提交已确认的 `{ operations: [...] }`（1–50 条，总请求上限 64 KiB）。
+  每条包含 `category`、`action`、`sources: [{ itemId, expectedRevision }]`、
+  `proposedItem`，可附 `id` 和 `reason`。update 更新一条，merge 将至少两条合入第一条，
+  两者提供 `{ kind, title, content }`。forget 遗忘一条，建议值为 null。
+  返回 `storeRevision`、`applied`、`conflicts` 和 `rejected`。逐操作原子校验全部来源，
+  任一版本冲突则跳过整个操作。merge 要求来源的 `validFrom`、`validUntil`、`expiresAt`
+  分别相同，否则以 `incompatible_validity_window` 拒绝。变更保留修订与审计记录。
+
 ### 读取与搜索
 
 - `GET /api/memory/workspaces/:workspaceJid/items`

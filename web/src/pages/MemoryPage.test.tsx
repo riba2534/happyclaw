@@ -6,6 +6,8 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  guest: vi.fn(() => false),
+  confirm: vi.fn(async () => true),
   get: vi.fn(),
   post: vi.fn(),
   patch: vi.fn(),
@@ -14,6 +16,8 @@ const mocks = vi.hoisted(() => ({
   toastError: vi.fn(),
 }));
 
+vi.mock('../stores/auth', () => ({ useIsGuest: mocks.guest }));
+vi.mock('@/stores/confirm', () => ({ confirmDialog: mocks.confirm }));
 vi.mock('../api/client', () => ({
   api: {
     get: mocks.get,
@@ -76,7 +80,10 @@ beforeEach(() => {
   });
 });
 
-function configureGetMock() {
+function configureGetMock(
+  proposalHistory = false,
+  historyContent = '原始内容',
+) {
   mocks.get.mockImplementation(async (path: string) => {
     if (path === '/api/workspaces') {
       return {
@@ -123,7 +130,7 @@ function configureGetMock() {
           {
             workspaceJid: item.workspaceJid,
             revision: 2,
-            changeType: 'update',
+            changeType: proposalHistory ? 'confirm' : 'update',
             status: 'active',
             kind: item.kind,
             title: item.title,
@@ -154,10 +161,10 @@ function configureGetMock() {
             workspaceJid: item.workspaceJid,
             revision: 1,
             changeType: 'create',
-            status: 'active',
-            kind: item.kind,
-            title: item.title,
-            content: item.content,
+            status: proposalHistory ? 'proposed' : 'active',
+            kind: 'fact',
+            title: null,
+            content: historyContent,
             canonicalKey: item.canonicalKey,
             importance: item.importance,
             confidence: item.confidence,
@@ -285,9 +292,60 @@ afterEach(() => {
 });
 
 describe('Workspace Memory v2 page', () => {
+  test('hides consolidation from guests even when can_modify is true', async () => {
+    mocks.guest.mockReturnValue(true);
+    try {
+      await renderPage();
+      expect(container!.textContent).not.toContain('整理记忆');
+    } finally {
+      mocks.guest.mockReturnValue(false);
+    }
+  });
+  test('cannot restore a proposed r1 over confirmed r2', async () => {
+    configureGetMock(true);
+    await renderPage({ configure: false });
+    await act(async () => buttonWithText(item.title).click());
+    await act(async () => buttonWithText('加载更多修订').click());
+    expect(container!.textContent).toContain('r1');
+    expect(container!.textContent).not.toContain('恢复此版本');
+    expect(mocks.patch).not.toHaveBeenCalled();
+  });
+  test('disables restore when the serialized UTF-8 PATCH exceeds 60 KiB', async () => {
+    configureGetMock(false, '文'.repeat(20480));
+    await renderPage({ configure: false });
+    await act(async () => buttonWithText(item.title).click());
+    await act(async () => buttonWithText('加载更多修订').click());
+    const restore = buttonWithText('恢复此版本');
+    expect(restore.disabled).toBe(true);
+    expect(restore.title).toContain('60 KiB');
+    await act(async () => restore.click());
+    expect(mocks.confirm).not.toHaveBeenCalled();
+    expect(mocks.patch).not.toHaveBeenCalled();
+  });
+  test('restores an earlier version with the current revision', async () => {
+    await renderPage();
+    await act(async () => buttonWithText(item.title).click());
+    await act(async () => buttonWithText('加载更多修订').click());
+    mocks.patch.mockResolvedValueOnce({
+      storeRevision: 9,
+      item: { ...item, revision: 3 },
+    });
+    await act(async () => buttonWithText('恢复此版本').click());
+    expect(mocks.confirm).toHaveBeenCalled();
+    expect(mocks.patch).toHaveBeenCalledWith(
+      expect.stringContaining('/items/memory-1'),
+      expect.objectContaining({
+        expectedRevision: 2,
+        title: null,
+        kind: 'fact',
+        content: '原始内容',
+      }),
+    );
+  });
   test('is workspace-first and loads memory by workspace JID', async () => {
     await renderPage();
 
+    expect(container!.textContent).toContain('整理记忆');
     expect(container!.textContent).toContain('Workspace Memory');
     expect(container!.textContent).toContain(
       'Workspace Memory 与 Session 历史彼此独立',

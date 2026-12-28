@@ -1,0 +1,247 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { MemoryConsolidateDialog } from './MemoryConsolidateDialog';
+
+const post = vi.hoisted(() => vi.fn());
+vi.mock('@/api/client', () => ({ api: { post } }));
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+const onMutated = vi.fn();
+const path = '/api/memory/workspaces/web%3Aa/consolidate/';
+const source = (id: string) => ({
+  id,
+  kind: 'fact',
+  content: 'original ' + id,
+  title: 'title ' + id,
+  revision: 3,
+  expectedRevision: 3,
+  updatedAt: '2026-10-01T00:00:00Z',
+});
+const proposedItem = {
+  kind: 'decision',
+  title: 'unified',
+  content: 'new version',
+};
+const preview = {
+  workspaceJid: 'web:a',
+  storeRevision: 4,
+  analyzedCount: 4,
+  filteredSecretCount: 1,
+  summary: '',
+  model: 'test',
+  suggestions: [
+    {
+      id: 'a',
+      category: 'duplicate',
+      action: 'merge',
+      reason: 'same meaning',
+      sourceItems: [source('one'), source('two')],
+      proposedItem,
+    },
+    {
+      id: 'b',
+      category: 'conflict',
+      action: 'update',
+      reason: 'new evidence',
+      sourceItems: [source('three')],
+      proposedItem,
+    },
+    {
+      id: 'c',
+      category: 'outdated',
+      action: 'forget',
+      reason: 'obsolete',
+      sourceItems: [source('four')],
+      proposedItem: null,
+    },
+  ],
+};
+const success = (...ids: string[]) => ({
+  applied: ids.map((id) => ({ id })),
+  conflicts: [],
+  rejected: [],
+});
+let root: Root;
+let container: HTMLDivElement;
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  post.mockReset().mockResolvedValue(preview);
+  onMutated.mockClear();
+});
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+});
+function render(workspaceJid = 'web:a', open = true) {
+  return act(async () =>
+    root.render(
+      <MemoryConsolidateDialog
+        open={open}
+        workspaceJid={workspaceJid}
+        onOpenChange={vi.fn()}
+        onMutated={onMutated}
+      />,
+    ),
+  );
+}
+const text = () => document.body.textContent;
+async function click(label: string) {
+  const button = Array.from(document.querySelectorAll('button')).find(
+    (b) => b.textContent === label,
+  );
+  expect(button, label).toBeDefined();
+  await act(async () => button!.click());
+}
+test('opens with analysis, category badges, source metadata and diffs', async () => {
+  await render('web:a', false);
+  expect(post).not.toHaveBeenCalled();
+  await render();
+  expect(post.mock.calls[0][0]).toBe(path + 'preview');
+  for (const value of [
+    '重复',
+    '冲突',
+    '过时',
+    '合并',
+    '更新',
+    '遗忘',
+    '修改前（来源条目）',
+    '修改后（建议结果）',
+    'original one',
+    'title two',
+    'r3',
+    'new version',
+    '该条目将被遗忘',
+    '已过滤 1',
+  ])
+    expect(text()).toContain(value);
+});
+test('applies a single merge with both revisions and shows history hint', async () => {
+  await render();
+  post.mockResolvedValueOnce(success('a'));
+  await click('确认应用');
+  expect(post).toHaveBeenLastCalledWith(path + 'apply', {
+    operations: [
+      {
+        id: 'a',
+        category: 'duplicate',
+        action: 'merge',
+        reason: 'same meaning',
+        sources: [
+          { itemId: 'one', expectedRevision: 3 },
+          { itemId: 'two', expectedRevision: 3 },
+        ],
+        proposedItem,
+      },
+    ],
+  });
+  expect(text()).not.toContain('same meaning');
+  expect(text()).toContain('恢复旧版本');
+  expect(onMutated).toHaveBeenCalledOnce();
+});
+test('applies only checked cards together', async () => {
+  await render();
+  await click('全选');
+  await act(async () =>
+    document
+      .querySelectorAll<HTMLButtonElement>('[role="checkbox"]')[1]
+      .click(),
+  );
+  post.mockResolvedValueOnce(success('a', 'c'));
+  await click('应用已选 (2)');
+  expect(
+    post.mock.calls[1][1].operations.map((o: { id: string }) => o.id),
+  ).toEqual(['a', 'c']);
+  expect(text()).toContain('new evidence');
+  expect(text()).not.toContain('obsolete');
+});
+test('skips without writing', async () => {
+  await render();
+  await click('跳过');
+  expect(text()).not.toContain('same meaning');
+  expect(post).toHaveBeenCalledOnce();
+});
+test('keeps conflicted suggestions and refreshes revisions', async () => {
+  await render();
+  post.mockResolvedValueOnce({
+    ...success(),
+    conflicts: [{ itemId: 'wmi_old', expectedRevision: 3, currentRevision: 4 }],
+  });
+  await click('确认应用');
+  expect(text()).toContain('版本冲突：wmi_old，预期 r3，当前 r4');
+  expect(text()).toContain('same meaning');
+  await click('重新分析');
+  expect(post.mock.calls[2][0]).toBe(path + 'preview');
+  expect(text()).not.toContain('版本冲突');
+});
+test('retries errors and reports empty filtered results', async () => {
+  post
+    .mockRejectedValueOnce(new Error('unavailable'))
+    .mockResolvedValueOnce({ ...preview, suggestions: [] });
+  await render();
+  expect(text()).toContain('unavailable');
+  await click('重试分析');
+  expect(text()).toContain('暂无待处理');
+  expect(text()).toContain('已分析 4');
+  expect(text()).toContain('已过滤 1');
+});
+test('ignores a late preview from another workspace', async () => {
+  let finish!: (v: typeof preview) => void;
+  post
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    )
+    .mockResolvedValueOnce({
+      ...preview,
+      workspaceJid: 'web:b',
+      suggestions: [],
+    });
+  await render();
+  expect(text()).toContain('正在分析');
+  await render('web:b');
+  await act(async () => finish(preview));
+  expect(text()).not.toContain('same meaning');
+  expect(text()).toContain('暂无待处理');
+});
+
+test('splits UTF-8 bodies between operations and combines feedback once', async () => {
+  const large = { ...proposedItem, title: null, content: '文'.repeat(10000) };
+  post
+    .mockResolvedValueOnce({
+      ...preview,
+      suggestions: preview.suggestions.map((s) =>
+        s.proposedItem ? { ...s, proposedItem: large } : s,
+      ),
+    })
+    .mockResolvedValueOnce(success('a'))
+    .mockResolvedValueOnce({
+      ...success(),
+      conflicts: [{ itemId: 'three', expectedRevision: 3, currentRevision: 4 }],
+      rejected: [{ message: '无法遗忘' }],
+    });
+  await render();
+  expect(text()).toContain('无标题记忆');
+  await click('全选');
+  await click('应用已选 (3)');
+  const calls = post.mock.calls.slice(1);
+  expect(calls).toHaveLength(2);
+  for (const [url, body] of calls) {
+    expect(url).toBe(path + 'apply');
+    expect(
+      new TextEncoder().encode(JSON.stringify(body)).length,
+    ).toBeLessThanOrEqual(48 * 1024);
+  }
+  expect(calls[0][1].operations).toMatchObject([
+    { id: 'a', sources: [{ itemId: 'one' }, { itemId: 'two' }] },
+  ]);
+  expect(calls[1][1].operations).toMatchObject([{ id: 'b' }, { id: 'c' }]);
+  expect(text()).toContain('已应用 1');
+  expect(text()).toContain('版本冲突：three');
+  expect(text()).toContain('未应用：无法遗忘');
+  expect(text()).not.toContain('same meaning');
+  expect(onMutated).toHaveBeenCalledOnce();
+});

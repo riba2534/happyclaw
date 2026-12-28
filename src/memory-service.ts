@@ -90,6 +90,7 @@ export class WorkspaceMemoryServiceError extends Error {
   constructor(
     public readonly code:
       | 'not_found'
+      | 'billing_access_denied'
       | 'invalid_request'
       | 'revision_conflict'
       | 'idempotency_conflict'

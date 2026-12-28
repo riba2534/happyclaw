@@ -216,6 +216,19 @@ export function onClaudeOAuthCredentialsRefreshed(
   return () => rotationListeners.delete(listener);
 }
 
+/** Notify registered rotation listeners (e.g. cache invalidation & runner drain). */
+export function notifyClaudeOAuthCredentialsRefreshed(
+  providerId: string,
+): void {
+  for (const listener of rotationListeners) {
+    try {
+      listener(providerId);
+    } catch (err) {
+      logger.warn({ err, providerId }, 'Claude OAuth refresh listener failed');
+    }
+  }
+}
+
 function credentialFingerprint(credentials: ClaudeOAuthCredentials): string {
   return createHash('sha256')
     .update(`${credentials.refreshToken}\n${credentials.accessToken}`)

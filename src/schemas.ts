@@ -792,6 +792,65 @@ export const WorkspaceMemoryProposalAnswerSchema = z
   })
   .strict();
 
+const consolidationFields = {
+  category: z.enum(['duplicate', 'conflict', 'outdated']),
+  action: z.enum(['update', 'merge', 'forget']),
+  proposedItem: z
+    .object({
+      kind: WorkspaceMemoryKindSchema,
+      title: WorkspaceMemoryValueFields.title.unwrap(),
+      content: WorkspaceMemoryValueFields.content,
+    })
+    .strict()
+    .nullable(),
+};
+const consolidationReason = z.string().trim().min(1).max(1000);
+const consolidationId = z.string().trim().min(1).max(128);
+export const WorkspaceMemoryConsolidateSuggestionSchema = z
+  .object({
+    ...consolidationFields,
+    reason: consolidationReason,
+    sources: z.array(consolidationId).min(1).max(200),
+  })
+  .strict();
+
+export const WorkspaceMemoryConsolidateOperationSchema = z
+  .object({
+    ...consolidationFields,
+    id: consolidationId.optional(),
+    reason: consolidationReason.optional(),
+    sources: z
+      .array(
+        z
+          .object({
+            itemId: consolidationId,
+            expectedRevision: z.number().int().positive().safe(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(200),
+  })
+  .strict()
+  .refine(
+    ({ category, action, sources, proposedItem }) =>
+      !(category === 'duplicate' && action === 'update') &&
+      !(category === 'conflict' && action === 'forget') &&
+      !(category === 'outdated' && action === 'merge') &&
+      (action === 'forget') === (proposedItem === null) &&
+      (action === 'merge' ? sources.length >= 2 : sources.length === 1) &&
+      new Set(sources.map((s) => s.itemId)).size === sources.length,
+    'Invalid consolidation operation',
+  );
+export const WorkspaceMemoryConsolidateApplySchema = z
+  .object({
+    operations: z
+      .array(WorkspaceMemoryConsolidateOperationSchema)
+      .min(1)
+      .max(50),
+  })
+  .strict();
+
 export const WorkspaceMemoryListQuerySchema = z
   .object({
     status: WorkspaceMemoryStatusSchema.optional(),

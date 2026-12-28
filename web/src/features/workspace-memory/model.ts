@@ -221,3 +221,64 @@ export function memoryKindCounts(
   for (const item of items) counts[item.kind] += 1;
   return counts;
 }
+export type MemoryConsolidationCategory = 'duplicate' | 'conflict' | 'outdated';
+export type MemoryConsolidationAction = 'update' | 'merge' | 'forget';
+export interface MemoryConsolidationProposedItem {
+  kind: WorkspaceMemoryKind;
+  title: string | null;
+  content: string;
+}
+export interface MemoryConsolidationSourceItem extends MemoryConsolidationProposedItem {
+  id: string;
+  revision: number;
+  expectedRevision: number;
+  updatedAt: string;
+}
+export interface MemoryConsolidationApplyOperation {
+  id?: string;
+  category: MemoryConsolidationCategory;
+  action: MemoryConsolidationAction;
+  reason?: string;
+  sources: Array<{ itemId: string; expectedRevision: number }>;
+  proposedItem: MemoryConsolidationProposedItem | null;
+}
+export interface MemoryConsolidationSuggestion extends Omit<
+  MemoryConsolidationApplyOperation,
+  'sources'
+> {
+  id: string;
+  reason: string;
+  sourceItems: MemoryConsolidationSourceItem[];
+}
+export interface MemoryConsolidationPreviewResult {
+  workspaceJid: string;
+  storeRevision: number;
+  analyzedCount: number;
+  filteredSecretCount: number;
+  summary: string;
+  model: string | null;
+  suggestions: MemoryConsolidationSuggestion[];
+}
+export interface MemoryConsolidationApplyResult {
+  storeRevision: number;
+  applied: Array<{
+    id?: string;
+    action: MemoryConsolidationAction;
+    updatedItem?: WorkspaceMemoryItem;
+    forgottenItemIds: string[];
+  }>;
+  conflicts: Array<{
+    id?: string;
+    itemId: string;
+    expectedRevision: number;
+    currentRevision: number | null;
+    message: string;
+  }>;
+  rejected: Array<{ id?: string; code: string; message: string }>;
+}
+export function memoryConsolidatePreviewPath(workspaceJid: string) {
+  return `/api/memory/workspaces/${encodeURIComponent(workspaceJid)}/consolidate/preview`;
+}
+export function memoryConsolidateApplyPath(workspaceJid: string) {
+  return `/api/memory/workspaces/${encodeURIComponent(workspaceJid)}/consolidate/apply`;
+}
