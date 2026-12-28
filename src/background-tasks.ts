@@ -49,7 +49,10 @@ export interface PublicBackgroundTask {
   };
 }
 
-interface InternalBackgroundTask extends PublicBackgroundTask {
+interface InternalBackgroundTask extends Omit<
+  PublicBackgroundTask,
+  'hasOutputFile' | 'hasLiveOutput' | 'hasSubagentTrace'
+> {
   toolUseId?: string;
   lastPublishedAt?: number;
   leftLevel?: boolean;
@@ -65,8 +68,6 @@ interface InternalBackgroundTask extends PublicBackgroundTask {
   outputFileRetired?: boolean;
   ownerQueryRunId?: string;
   runnerEpoch?: number;
-  /** Prompt-derived fallback title shown only in non-proactive workspaces. */
-  promptTitle?: string;
   /** True when `title` was derived from the shell/Monitor command text. */
   titleFromCommand?: boolean;
   /** Execution mode that produced this task (prevents reading container paths on host). */
@@ -86,6 +87,8 @@ export interface BackgroundTaskOutputTail {
   missing?: boolean;
   binary?: boolean;
   waiting?: boolean;
+  unavailable?: boolean;
+  unavailableReason?: TaskOutputHostUnavailableReason;
   liveSource?: 'file' | 'sdk_control';
   subagentTrace?: BackgroundTaskSubagentTrace;
 }
@@ -315,18 +318,6 @@ function traceHasContent(
   );
 }
 
-function isGenericTaskTitle(title: string): boolean {
-  return (
-    title === '后台命令' ||
-    title === '后台任务' ||
-    title === '后台子代理' ||
-    title === '后台 MCP 任务' ||
-    title === '监视器' ||
-    title === '工作流' ||
-    title === 'Task'
-  );
-}
-
 function genericTitleForType(taskType: string): string {
   if (taskType.startsWith('mcp_')) return '后台 MCP 任务';
   if (taskType === 'local_bash') return '后台命令';
@@ -349,12 +340,9 @@ function toPublic(
   const hasSubagentTrace =
     isSubagentTaskType(task.taskType) &&
     traceHasContent(task.subagentTrace, policy);
-  const title = proactive
-    ? task.titleFromCommand
+  const title =
+    proactive && task.titleFromCommand
       ? genericTitleForType(task.taskType)
-      : task.title
-    : isGenericTaskTitle(task.title) && task.promptTitle
-      ? task.promptTitle
       : task.title;
   return {
     id: task.id,
@@ -612,6 +600,80 @@ export function readBackgroundTaskSubagentOutput(
   };
 }
 
+/** Resolve output for an authorized session. A missing source is not a
+ * missing task: callers can distinguish waiting, missing and unsupported. */
+export async function readSessionBackgroundTaskOutput(
+  runtimeJid: string,
+  taskId: string,
+  {
+    exposure,
+    canReadHostFile,
+    ipcRootDir,
+  }: {
+    exposure: BackgroundTaskVisibilityPolicy;
+    canReadHostFile: boolean;
+    ipcRootDir: string;
+  },
+): Promise<BackgroundTaskOutputTail | null> {
+  if (exposure.progressOnly) return null;
+  const task = getSessionBackgroundTaskInternal(runtimeJid, taskId);
+  if (!task) return null;
+  if (isSubagentTaskType(task.taskType)) {
+    return readBackgroundTaskSubagentOutput(runtimeJid, taskId, exposure);
+  }
+  if (exposure.proactive) return null;
+
+  const hasHostFile = (
+    row: Pick<InternalBackgroundTask, 'originExecutionMode' | 'outputFile'>,
+  ) =>
+    canReadHostFile &&
+    row.originExecutionMode !== 'container' &&
+    !!row.outputFile;
+  const file = hasHostFile(task)
+    ? readBackgroundTaskOutputTail(runtimeJid, taskId)
+    : null;
+  if (file && !file.missing) return file;
+
+  const empty = { text: '', truncated: false, totalBytes: 0 };
+  const supportsLive = supportsLiveSdkTaskOutput(task.taskType);
+  if (!task.sdkTaskId || !supportsLive) {
+    if (supportsLive && task.status === 'running')
+      return { ...empty, waiting: true };
+    return hasHostFile(task) ? { ...empty, missing: true } : null;
+  }
+
+  const live = await requestBackgroundTaskLiveOutputWithStatus(
+    ipcRootDir,
+    task.sdkTaskId,
+  );
+  // A task ID can be reused while IPC is pending. Never return the replacement
+  // row's output. A retired binding may still have its own Host file.
+  const current = getSessionBackgroundTaskInternal(runtimeJid, taskId);
+  if (
+    !current ||
+    current.startedAt !== task.startedAt ||
+    current.runnerEpoch !== task.runnerEpoch ||
+    current.ownerQueryRunId !== task.ownerQueryRunId
+  )
+    return null;
+  if (current.sdkTaskId !== task.sdkTaskId) {
+    if (!hasHostFile(current)) return null;
+    return (
+      readBackgroundTaskOutputTail(runtimeJid, taskId) ?? {
+        ...empty,
+        missing: true,
+      }
+    );
+  }
+  if (live.ok) return live.output;
+  const failed = { ...empty, unavailableReason: live.reason };
+  if (live.reason === 'unsupported') return { ...failed, unavailable: true };
+  if (current.status === 'running') return { ...failed, waiting: true };
+  return hasHostFile(current)
+    ? { ...failed, missing: true }
+    : { ...failed, unavailable: true };
+}
+
 function recordSubagentStreamEvent(
   task: InternalBackgroundTask,
   event: StreamEvent,
@@ -743,16 +805,15 @@ function recordSubagentStreamEvent(
  * Update the per-session background task registry from an agent StreamEvent.
  * Tracks truly background SDK tasks (`task_start`, `task_progress`,
  * `task_updated`, `task_notification`) while ignoring foreground-only commands
- * and sub-agents (`isBackground === false`). Also retains bounded subagent
- * streaming traces silently (without triggering extra WS list broadcasts) so
- * right-sidebar subagent details survive turn completion and page reloads.
+ * and sub-agents (`isBackground === false`). Return true when a new list
+ * should be published. Only the broadcaster knows which fields are visible.
  */
 export function recordBackgroundTaskEvent(
   runtimeJid: string,
   event: StreamEvent,
   now = Date.now(),
   options: { executionMode?: 'host' | 'container' } = {},
-): { changed: boolean; tasks: PublicBackgroundTask[] } {
+): boolean {
   // Capture live subagent text/thinking/tool deltas into the tracked task's
   // bounded trace. Broadcast `background_tasks_updated` only when a task first
   // gains visible trace content (`hasSubagentTrace: false -> true`), never per token.
@@ -767,7 +828,7 @@ export function recordBackgroundTaskEvent(
     const map = sessionTasks.get(runtimeJid);
     if (map) {
       const task = findTask(map, event.parentToolUseId);
-      if (!task) return { changed: false, tasks: [] };
+      if (!task) return false;
       const hadTrace = traceHasContent(task.subagentTrace);
       const hadProactiveAct = traceHasContent(task.subagentTrace, {
         proactive: true,
@@ -786,20 +847,18 @@ export function recordBackgroundTaskEvent(
               proactive: true,
               includeThinking: true,
             }));
-        if (gainedTrace) {
-          return { changed: true, tasks: sortTasks(map) };
-        }
+        return gainedTrace;
       }
     }
-    return { changed: false, tasks: [] };
+    return false;
   }
 
   if (!isTaskLifecycleEvent(event)) {
-    return { changed: false, tasks: [] };
+    return false;
   }
 
   const taskId = event.taskId || event.toolUseId;
-  if (!taskId) return { changed: false, tasks: [] };
+  if (!taskId) return false;
   const existingMap = sessionTasks.get(runtimeJid);
   const incomingSdkTaskId =
     event.sdkTaskId && SAFE_SDK_TASK_ID_RE.test(event.sdkTaskId)
@@ -826,7 +885,6 @@ export function recordBackgroundTaskEvent(
           ...rest,
           sdkBindingRetired: true,
           outputFileRetired: true,
-          hasOutputFile: false,
           ...(other.status === 'running'
             ? { status: 'stopped', endedAt: now, updatedAt: now }
             : {}),
@@ -879,7 +937,6 @@ export function recordBackgroundTaskEvent(
         const { outputFile: _detachedFile, ...rest } = other;
         existingMap.set(otherId, {
           ...rest,
-          hasOutputFile: false,
           outputFileRetired: true,
         });
         detachedReusedLiveBinding = true;
@@ -897,9 +954,7 @@ export function recordBackgroundTaskEvent(
       existingMap.delete(taskId);
       removedProvisional = true;
     }
-    return (detachedReusedLiveBinding || removedProvisional) && existingMap
-      ? { changed: true, tasks: sortTasks(existingMap) }
-      : { changed: false, tasks: [] };
+    return detachedReusedLiveBinding || removedProvisional;
   }
   let existing = existingMap?.get(taskId);
 
@@ -923,7 +978,7 @@ export function recordBackgroundTaskEvent(
       ...priorRest,
       ...(existingOutputFile && !reuseOutputFile
         ? { outputFile: existingOutputFile }
-        : { hasOutputFile: false, outputFileRetired: true }),
+        : { outputFileRetired: true }),
       id: archivedId,
       sdkBindingRetired: true,
     });
@@ -940,12 +995,7 @@ export function recordBackgroundTaskEvent(
       event.eventType === 'task_start' &&
       (existing.status !== 'running' || event.isBackground === false))
   ) {
-    return {
-      changed: detachedReusedLiveBinding,
-      tasks: detachedReusedLiveBinding
-        ? listSessionBackgroundTasks(runtimeJid)
-        : [],
-    };
+    return detachedReusedLiveBinding;
   }
 
   let map = existingMap;
@@ -1002,9 +1052,6 @@ export function recordBackgroundTaskEvent(
       status: 'running',
       startedAt: now,
       updatedAt: now,
-      hasOutputFile: Boolean(outputFile),
-      ...(outputFile ? { outputFile } : {}),
-      ...(sdkTaskId ? { sdkTaskId } : {}),
       ...(event.queryRunId ? { ownerQueryRunId: event.queryRunId } : {}),
       runnerEpoch: currentRunnerEpoch(runtimeJid),
       ...(options.executionMode
@@ -1042,17 +1089,8 @@ export function recordBackgroundTaskEvent(
   if (command && !task.command) {
     task.command = command;
   }
-  if (outputFile) {
-    task.outputFile = outputFile;
-    task.hasOutputFile = true;
-  }
-  if (sdkTaskId) {
-    task.sdkTaskId = sdkTaskId;
-  }
-  if (event.eventType === 'task_start' && !task.promptTitle) {
-    const promptTitle = clip(event.detail, MAX_TITLE_CHARS);
-    if (promptTitle) task.promptTitle = promptTitle;
-  }
+  if (outputFile) task.outputFile = outputFile;
+  if (sdkTaskId) task.sdkTaskId = sdkTaskId;
   const incomingTitle = clip(
     event.taskDescription || event.workflowName,
     MAX_TITLE_CHARS,
@@ -1175,13 +1213,13 @@ export function recordBackgroundTaskEvent(
       PROGRESS_BROADCAST_INTERVAL_MS
   ) {
     map.set(taskId, task);
-    return { changed: false, tasks: [] };
+    return false;
   }
   task.lastPublishedAt = now;
   map.set(taskId, task);
   pruneSessionMap(map);
   pruneTrackedSessions();
-  return { changed: true, tasks: sortTasks(map) };
+  return true;
 }
 
 /**
@@ -1192,12 +1230,12 @@ export function recordBackgroundTaskEvent(
 export function markSessionBackgroundTasksEndedOnRunnerExit(
   runtimeJid: string,
   now = Date.now(),
-): { changed: boolean; tasks: PublicBackgroundTask[] } {
+): boolean {
   const map = sessionTasks.get(runtimeJid);
   if (!map || map.size === 0) {
     sessionRunnerEpoch.delete(runtimeJid);
     sessionQueryRunEpochs.delete(runtimeJid);
-    return { changed: false, tasks: [] };
+    return false;
   }
   sessionRunnerEpoch.set(runtimeJid, currentRunnerEpoch(runtimeJid) + 1);
   let changed = false;
@@ -1227,7 +1265,7 @@ export function markSessionBackgroundTasksEndedOnRunnerExit(
     }
   }
   pruneTrackedSessions();
-  return { changed, tasks: sortTasks(map) };
+  return changed;
 }
 
 export function clearSessionBackgroundTasks(runtimeJid: string): boolean {

@@ -29,13 +29,8 @@ import {
   GUEST_READ_ONLY_ERROR,
 } from '../guest-access.js';
 import {
-  getSessionBackgroundTaskInternal,
-  isSubagentTaskType,
   listSessionBackgroundTasks,
-  readBackgroundTaskOutputTail,
-  readBackgroundTaskSubagentOutput,
-  requestBackgroundTaskLiveOutputWithStatus,
-  supportsLiveSdkTaskOutput,
+  readSessionBackgroundTaskOutput,
 } from '../background-tasks.js';
 import { resolveTurnTraceExposure } from '../turn-trace.js';
 import { sessionIpcDir } from '../utils.js';
@@ -2099,129 +2094,14 @@ router.get(
     if (session.error !== undefined)
       return c.json({ error: session.error }, session.status);
     const { runtimeJid, group, exposure } = session;
-    if (exposure.progressOnly) {
-      return c.json({ error: 'Background task output not available' }, 404);
-    }
-    const task = getSessionBackgroundTaskInternal(runtimeJid, taskId);
-    if (!task) {
-      return c.json({ error: 'Background task output not available' }, 404);
-    }
-
-    // Subagent tasks render their own retained activity trace / final report
-    // (works in both Host and Container workspaces without reading host files).
-    if (isSubagentTaskType(task.taskType)) {
-      const subagentOutput = readBackgroundTaskSubagentOutput(
-        runtimeJid,
-        taskId,
-        exposure,
-      );
-      if (!subagentOutput) {
-        return c.json({ error: 'Background task output not available' }, 404);
-      }
-      return c.json(subagentOutput);
-    }
-
-    // Proactive workspaces never expose raw tool output at any visibility level.
-    if (exposure.proactive) {
-      return c.json({ error: 'Background task output not available' }, 404);
-    }
-
-    // 1) Host-mode admin workspaces with a recorded Host-origin temp outputFile
-    // can read the bounded 64 KiB file tail directly (survives runner exit too).
-    const canReadHostFile =
-      group.executionMode === 'host' &&
-      user.role === 'admin' &&
-      task.originExecutionMode !== 'container';
-    if (canReadHostFile && task.outputFile) {
-      const fileTail = readBackgroundTaskOutputTail(runtimeJid, taskId);
-      if (fileTail && !fileTail.missing) {
-        return c.json(fileTail);
-      }
-    }
-
-    // 2) Live SDK `get_task_output` control query over the session IPC channel
-    // (works for both Host and Container workspaces, even before outputFile
-    // exists on disk).
-    if (task.sdkTaskId && supportsLiveSdkTaskOutput(task.taskType)) {
-      const expectedSdkTaskId = task.sdkTaskId;
-      const expectedQueryRunId = task.ownerQueryRunId;
-      const expectedStartedAt = task.startedAt;
-      const expectedRunnerEpoch = task.runnerEpoch;
-      const ipcRootDir = sessionIpcDir(group.folder, agentId);
-      const liveTail = await requestBackgroundTaskLiveOutputWithStatus(
-        ipcRootDir,
-        expectedSdkTaskId,
-      );
-      // Re-read the registry after awaiting IPC: if the binding was retired,
-      // reassigned to a newer run, or replaced by a rollover while pending,
-      // reject stale responses and only fall back to the file when the exact
-      // original task row identity is still intact.
-      const current = getSessionBackgroundTaskInternal(runtimeJid, taskId);
-      const sameRowIdentity = Boolean(
-        current &&
-        current.startedAt === expectedStartedAt &&
-        current.runnerEpoch === expectedRunnerEpoch &&
-        current.ownerQueryRunId === expectedQueryRunId,
-      );
-      if (
-        !current ||
-        !sameRowIdentity ||
-        current.sdkTaskId !== expectedSdkTaskId
-      ) {
-        const canReadCurrentHostFile =
-          sameRowIdentity &&
-          group.executionMode === 'host' &&
-          user.role === 'admin' &&
-          current?.originExecutionMode !== 'container';
-        if (canReadCurrentHostFile && current?.outputFile) {
-          const fileTail = readBackgroundTaskOutputTail(runtimeJid, taskId);
-          if (fileTail && !fileTail.missing) return c.json(fileTail);
-          return c.json({
-            text: '',
-            truncated: false,
-            totalBytes: 0,
-            missing: true,
-          });
-        }
-        return c.json({ error: 'Background task output not available' }, 404);
-      }
-      if (liveTail.ok) return c.json(liveTail.output);
-      const empty = {
-        text: '',
-        truncated: false,
-        totalBytes: 0,
-        unavailableReason: liveTail.reason,
-      };
-      if (liveTail.reason === 'unsupported')
-        return c.json({ ...empty, unavailable: true });
-      if (current.status === 'running')
-        return c.json({ ...empty, waiting: true });
-      if (canReadHostFile && current.outputFile)
-        return c.json({ ...empty, missing: true });
-      return c.json({ ...empty, unavailable: true });
-    }
-
-    // 3) Graceful fallback while a shell/Monitor is still running before any
-    // output source is ready.
-    if (task.status === 'running' && supportsLiveSdkTaskOutput(task.taskType)) {
-      return c.json({
-        text: '',
-        truncated: false,
-        totalBytes: 0,
-        waiting: true,
-      });
-    }
-
-    if (canReadHostFile && task.outputFile) {
-      return c.json({
-        text: '',
-        truncated: false,
-        totalBytes: 0,
-        missing: true,
-      });
-    }
-
-    return c.json({ error: 'Background task output not available' }, 404);
+    const output = await readSessionBackgroundTaskOutput(runtimeJid, taskId, {
+      exposure,
+      canReadHostFile: group.executionMode === 'host' && user.role === 'admin',
+      ipcRootDir: sessionIpcDir(group.folder, agentId),
+    });
+    return output
+      ? c.json(output)
+      : c.json({ error: 'Background task output not available' }, 404);
   },
 );
 

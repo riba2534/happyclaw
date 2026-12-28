@@ -477,7 +477,7 @@ describe('while the only client is away', () => {
           automationId: 'a1',
         } as any),
       broadcastBackgroundTasksUpdate: () =>
-        web.broadcastBackgroundTasksUpdate(WS, 'away', []),
+        web.broadcastBackgroundTasksUpdate(WS, 'away'),
       broadcastWorkItemEvent: () =>
         web.broadcastWorkItemEvent({
           type: 'work_item_updated',
