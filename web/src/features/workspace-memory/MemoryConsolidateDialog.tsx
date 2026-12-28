@@ -51,6 +51,32 @@ function MemoryText({ item }: { item: MemoryConsolidationProposedItem }) {
   );
 }
 
+const OFFSET_FREE_ISO_RE =
+  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+
+function formatValidityTimestamp(value: string): string {
+  const trimmed = value.trim();
+  const normalized = OFFSET_FREE_ISO_RE.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}Z`
+    : trimmed;
+  const parsed = new Date(normalized);
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
+}
+
+function formatValidityMeta(item: Suggestion['sourceItems'][number]): string[] {
+  const parts: string[] = [];
+  if (item.validFrom) {
+    parts.push(`生效起 ${formatValidityTimestamp(item.validFrom)}`);
+  }
+  if (item.validUntil) {
+    parts.push(`生效至 ${formatValidityTimestamp(item.validUntil)}`);
+  }
+  if (item.expiresAt) {
+    parts.push(`过期于 ${formatValidityTimestamp(item.expiresAt)}`);
+  }
+  return parts;
+}
+
 function Diff({ suggestion }: { suggestion: Suggestion }) {
   return (
     <div className="grid gap-3 sm:grid-cols-2">
@@ -59,14 +85,25 @@ function Diff({ suggestion }: { suggestion: Suggestion }) {
           修改前（来源条目）
         </h4>
         <div className="divide-y divide-surface-border">
-          {suggestion.sourceItems.map((item) => (
-            <div key={item.id} className="space-y-1 py-2 first:pt-0 last:pb-0">
-              <MemoryText item={item} />
-              <p className="text-caption text-faint-foreground">
-                r{item.revision} · {new Date(item.updatedAt).toLocaleString()}
-              </p>
-            </div>
-          ))}
+          {suggestion.sourceItems.map((item) => {
+            const validity = formatValidityMeta(item);
+            return (
+              <div
+                key={item.id}
+                className="space-y-1 py-2 first:pt-0 last:pb-0"
+              >
+                <MemoryText item={item} />
+                <p className="text-caption text-faint-foreground">
+                  r{item.revision} · {new Date(item.updatedAt).toLocaleString()}
+                </p>
+                {validity.length > 0 && (
+                  <p className="text-caption text-muted-foreground">
+                    {validity.join(' · ')}
+                  </p>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
       <div className="min-w-0 space-y-2 rounded-lg border border-surface-border bg-primary/10 p-3">
@@ -177,6 +214,34 @@ function Review({ workspaceJid, onOpenChange, onMutated }: Props) {
 
   const pending = preview?.suggestions ?? [];
   const chosen = pending.filter((s) => selected.includes(s.id));
+  const conflictsBySuggestion = new Map<
+    string,
+    MemoryConsolidationApplyResult['conflicts']
+  >();
+  const rejectedBySuggestion = new Map<
+    string,
+    MemoryConsolidationApplyResult['rejected']
+  >();
+  if (feedback) {
+    for (const c of feedback.conflicts) {
+      const targetIds = c.id
+        ? [c.id]
+        : pending
+            .filter((s) => s.sourceItems.some((item) => item.id === c.itemId))
+            .map((s) => s.id);
+      for (const tid of targetIds) {
+        const list = conflictsBySuggestion.get(tid) ?? [];
+        list.push(c);
+        conflictsBySuggestion.set(tid, list);
+      }
+    }
+    for (const r of feedback.rejected) {
+      if (!r.id) continue;
+      const list = rejectedBySuggestion.get(r.id) ?? [];
+      list.push(r);
+      rejectedBySuggestion.set(r.id, list);
+    }
+  }
   function dismiss(ids: Set<string | undefined>) {
     setPreview(
       (prev) =>
@@ -313,55 +378,89 @@ function Review({ workspaceJid, onOpenChange, onMutated }: Props) {
                   暂无待处理的整理建议
                 </p>
               )}
-              {pending.map((s) => (
-                <article
-                  key={s.id}
-                  className="space-y-3 rounded-xl border border-surface-border bg-surface-raised p-4"
-                >
-                  <div className="flex items-center gap-2">
-                    <Checkbox
-                      aria-label={'选择建议：' + s.reason}
-                      disabled={busy}
-                      checked={selected.includes(s.id)}
-                      onCheckedChange={(value) =>
-                        setSelected((prev) =>
-                          value
-                            ? [...prev, s.id]
-                            : prev.filter((id) => id !== s.id),
-                        )
-                      }
-                    />
-                    <Badge variant={categories[s.category][1]}>
-                      {categories[s.category][0]}
-                    </Badge>
-                    <Badge
-                      variant={s.action === 'forget' ? 'destructive' : 'info'}
-                    >
-                      {actions[s.action]}
-                    </Badge>
-                  </div>
-                  <p>{s.reason}</p>
-                  <Diff suggestion={s} />
-                  <div className="flex justify-end gap-2">
-                    <Button
-                      disabled={busy}
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => dismiss(new Set([s.id]))}
-                    >
-                      跳过
-                    </Button>
-                    <Button
-                      disabled={busy}
-                      variant="outline"
-                      size="sm"
-                      onClick={() => void apply([s])}
-                    >
-                      确认应用
-                    </Button>
-                  </div>
-                </article>
-              ))}
+              {pending.map((s) => {
+                const cardConflicts = conflictsBySuggestion.get(s.id) ?? [];
+                const cardRejected = rejectedBySuggestion.get(s.id) ?? [];
+                const cardBorder = cardRejected.length
+                  ? 'border-error/50'
+                  : cardConflicts.length
+                    ? 'border-warning/50'
+                    : 'border-surface-border';
+                return (
+                  <article
+                    key={s.id}
+                    data-suggestion-id={s.id}
+                    className={`space-y-3 rounded-xl border ${cardBorder} bg-surface-raised p-4`}
+                  >
+                    {(cardConflicts.length > 0 || cardRejected.length > 0) && (
+                      <div
+                        role="alert"
+                        className="space-y-1 rounded-lg bg-surface-selected px-3 py-2 text-caption"
+                      >
+                        {cardConflicts.map((c, idx) => (
+                          <p
+                            key={`${c.itemId}-${idx}`}
+                            className="text-warning"
+                          >
+                            版本冲突：预期 r{c.expectedRevision}，当前{' '}
+                            {c.currentRevision === null
+                              ? '已不存在'
+                              : 'r' + c.currentRevision}
+                            ，请重新分析。
+                          </p>
+                        ))}
+                        {cardRejected.map((r, idx) => (
+                          <p key={idx} className="text-error">
+                            未应用：{r.message}
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex items-center gap-2">
+                      <Checkbox
+                        aria-label={'选择建议：' + s.reason}
+                        disabled={busy}
+                        checked={selected.includes(s.id)}
+                        onCheckedChange={(value) =>
+                          setSelected((prev) =>
+                            value
+                              ? [...prev, s.id]
+                              : prev.filter((id) => id !== s.id),
+                          )
+                        }
+                      />
+                      <Badge variant={categories[s.category][1]}>
+                        {categories[s.category][0]}
+                      </Badge>
+                      <Badge
+                        variant={s.action === 'forget' ? 'destructive' : 'info'}
+                      >
+                        {actions[s.action]}
+                      </Badge>
+                    </div>
+                    <p>{s.reason}</p>
+                    <Diff suggestion={s} />
+                    <div className="flex justify-end gap-2">
+                      <Button
+                        disabled={busy}
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => dismiss(new Set([s.id]))}
+                      >
+                        跳过
+                      </Button>
+                      <Button
+                        disabled={busy}
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void apply([s])}
+                      >
+                        确认应用
+                      </Button>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
             <DialogFooter className="flex-wrap">
               <Button disabled={busy} variant="outline" onClick={retry}>

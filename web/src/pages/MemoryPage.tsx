@@ -1428,6 +1428,12 @@ export function MemoryPage() {
             versionsGenerationRef.current++;
             setDetailLoading(false);
             clearSelection();
+            if (requestedItem) {
+              openedItemRef.current = null;
+              const next = new URLSearchParams(searchParams);
+              next.delete('item');
+              setAllowedSearchParams(next, { replace: true });
+            }
             void refreshMemoryView();
           }}
         />

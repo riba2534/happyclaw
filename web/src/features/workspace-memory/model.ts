@@ -233,6 +233,9 @@ export interface MemoryConsolidationSourceItem extends MemoryConsolidationPropos
   revision: number;
   expectedRevision: number;
   updatedAt: string;
+  validFrom?: string | null;
+  validUntil?: string | null;
+  expiresAt?: string | null;
 }
 export interface MemoryConsolidationApplyOperation {
   id?: string;

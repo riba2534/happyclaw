@@ -9,7 +9,10 @@ vi.mock('@/api/client', () => ({ api: { post } }));
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const onMutated = vi.fn();
 const path = '/api/memory/workspaces/web%3Aa/consolidate/';
-const source = (id: string) => ({
+const source = (
+  id: string,
+  extra?: { validFrom?: string; validUntil?: string; expiresAt?: string },
+) => ({
   id,
   kind: 'fact',
   content: 'original ' + id,
@@ -17,6 +20,7 @@ const source = (id: string) => ({
   revision: 3,
   expectedRevision: 3,
   updatedAt: '2026-10-01T00:00:00Z',
+  ...extra,
 });
 const proposedItem = {
   kind: 'decision',
@@ -52,7 +56,13 @@ const preview = {
       category: 'outdated',
       action: 'forget',
       reason: 'obsolete',
-      sourceItems: [source('four')],
+      sourceItems: [
+        source('four', {
+          validFrom: '2026-01-01T00:00:00',
+          validUntil: '2026-03-31T23:59:59Z',
+          expiresAt: '2026-04-01T00:00:00Z',
+        }),
+      ],
       proposedItem: null,
     },
   ],
@@ -115,6 +125,9 @@ test('opens with analysis, category badges, source metadata and diffs', async ()
     'new version',
     '该条目将被遗忘',
     '已过滤 1',
+    `生效起 ${new Date('2026-01-01T00:00:00Z').toLocaleString()}`,
+    '生效至',
+    '过期于',
   ])
     expect(text()).toContain(value);
 });
@@ -244,4 +257,39 @@ test('splits UTF-8 bodies between operations and combines feedback once', async 
   expect(text()).toContain('未应用：无法遗忘');
   expect(text()).not.toContain('same meaning');
   expect(onMutated).toHaveBeenCalledOnce();
+});
+
+test('associates conflict and rejection feedback with the affected suggestion cards', async () => {
+  post.mockResolvedValueOnce(preview).mockResolvedValueOnce({
+    ...success('a'),
+    conflicts: [
+      {
+        id: 'b',
+        itemId: 'three',
+        expectedRevision: 3,
+        currentRevision: 5,
+        message: 'stale',
+      },
+    ],
+    rejected: [
+      {
+        id: 'c',
+        code: 'contains_secret',
+        message: '建议包含敏感凭据',
+      },
+    ],
+  });
+  await render();
+  await click('全选');
+  await click('应用已选 (3)');
+  const cardB = document.querySelector<HTMLElement>(
+    'article[data-suggestion-id="b"]',
+  );
+  const cardC = document.querySelector<HTMLElement>(
+    'article[data-suggestion-id="c"]',
+  );
+  expect(cardB?.textContent).toContain('版本冲突：预期 r3，当前 r5');
+  expect(cardB?.textContent).not.toContain('建议包含敏感凭据');
+  expect(cardC?.textContent).toContain('未应用：建议包含敏感凭据');
+  expect(cardC?.textContent).not.toContain('版本冲突');
 });

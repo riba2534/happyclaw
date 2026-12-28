@@ -47,6 +47,8 @@ export interface LiveClaudeOAuthRunner {
   sessionDir: string;
   folder: string;
   agentId: string | null;
+  /** Optional hook notified with the handed-off credential snapshot. */
+  onHandoff?: (credentials: ClaudeOAuthCredentials) => void;
 }
 
 export type LiveRunnerHandoffOutcome =
@@ -64,6 +66,10 @@ export interface LiveRunnerHandoff {
 }
 
 const liveRunners = new Map<number, LiveClaudeOAuthRunner>();
+const inFlightRunnerHandoffs = new Map<
+  string,
+  Set<Promise<LiveRunnerHandoffOutcome>>
+>();
 let nextRunnerId = 1;
 
 /** Track one live runner; returns its idempotent release. */
@@ -81,9 +87,24 @@ export function liveClaudeOAuthProviderIds(): string[] {
   return [...new Set([...liveRunners.values()].map((r) => r.providerId))];
 }
 
+/**
+ * Wait for any in-flight rotation handoffs targeting `configDir` to settle
+ * before tearing down a temporary runner credential store.
+ */
+export async function waitForClaudeOAuthRunnerHandoffs(
+  configDir: string,
+): Promise<void> {
+  while (true) {
+    const pending = inFlightRunnerHandoffs.get(configDir);
+    if (!pending || pending.size === 0) return;
+    await Promise.allSettled([...pending]);
+  }
+}
+
 /** Test seam: forget every live runner. */
 export function resetLiveClaudeOAuthRunnersForTest(): void {
   liveRunners.clear();
+  inFlightRunnerHandoffs.clear();
 }
 
 function sameCredential(
@@ -121,22 +142,29 @@ export function liveRunnerMissedRotation(
   );
 }
 
-/**
- * Write the provider's current credential into one live runner's stores.
- * Never throws.
- */
-export async function handOffClaudeOAuthToRunner(
+async function runHandOffClaudeOAuthToRunner(
   runner: LiveClaudeOAuthRunner,
 ): Promise<LiveRunnerHandoffOutcome> {
   const current = currentPayload(runner.providerId);
   if (!current) return 'failed';
   const { config, payload } = current;
+  let notified = false;
+  const notifyHandoff = () => {
+    if (notified) return;
+    notified = true;
+    try {
+      runner.onHandoff?.(payload);
+    } catch {
+      // Observation hook must not block credential handoff.
+    }
+  };
   try {
     // Claude Code falls back to this file while it has no Keychain item yet,
     // and reads it everywhere but macOS. Written before anything is awaited:
     // the runner is live now, but could exit while the Keychain is slow, and
     // the session's next launch may have cleared this file by then.
     writeCredentialsFile(runner.sessionDir, config);
+    notifyHandoff();
   } catch (err) {
     logger.warn(
       {
@@ -162,7 +190,11 @@ export async function handOffClaudeOAuthToRunner(
         ),
       requireCurrentOwner: true,
     });
-    return sameCredential(result, payload) ? 'handed_off' : 'kept';
+    if (sameCredential(result, payload)) {
+      notifyHandoff();
+      return 'handed_off';
+    }
+    return 'kept';
   } catch (err) {
     if (err instanceof MacosKeychainOwnerChangedError) return 'kept';
     logger.warn(
@@ -176,6 +208,30 @@ export async function handOffClaudeOAuthToRunner(
     );
     return 'failed';
   }
+}
+
+/**
+ * Write the provider's current credential into one live runner's stores.
+ * Never throws.
+ */
+export function handOffClaudeOAuthToRunner(
+  runner: LiveClaudeOAuthRunner,
+): Promise<LiveRunnerHandoffOutcome> {
+  const task = runHandOffClaudeOAuthToRunner(runner);
+  let bucket = inFlightRunnerHandoffs.get(runner.configDir);
+  if (!bucket) {
+    bucket = new Set();
+    inFlightRunnerHandoffs.set(runner.configDir, bucket);
+  }
+  bucket.add(task);
+  const cleanup = () => {
+    bucket.delete(task);
+    if (bucket.size === 0) {
+      inFlightRunnerHandoffs.delete(runner.configDir);
+    }
+  };
+  void task.then(cleanup, cleanup);
+  return task;
 }
 
 /**

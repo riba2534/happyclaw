@@ -365,6 +365,8 @@ test('routes fail closed on missing binding, prefer smallFast, validate and appl
       id: 'p',
       type: 'third_party',
       anthropicApiKey: 'test',
+      anthropicModel: '',
+      models: [],
       roles: { smallFast: ' fast ' },
     },
     model: 'large',
@@ -427,6 +429,8 @@ test('passes the workspace OAuth account and custom environment to the SDK', asy
     provider: {
       id: 'bound',
       type: 'official',
+      anthropicModel: 'fast',
+      models: [{ id: 'fast' }],
       claudeOAuthCredentials,
       customEnv,
     },
@@ -635,6 +639,2404 @@ test.each([
     ).toHaveLength(1);
   },
 );
+
+test.each([
+  ['sk', 'live', '0123456789abcdefghij1234'].join('_'),
+  ['sk', 'test', '0123456789abcdefghij1234'].join('_'),
+  ['rk', 'live', '0123456789abcdefghij1234'].join('_'),
+  ['whsec', '0123456789abcdefghij1234'].join('_'),
+])(
+  'filters standalone Stripe credentials in preview and apply: %s',
+  async (token) => {
+    const hidden = create('Billing key ' + token);
+    const safe = create('Stripe integration notes without keys');
+    const unsafe = { ...replacement, content: 'Use ' + token };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain(token);
+        expect(prompt).not.toContain(hidden);
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:sk_api_key'),
+    );
+  },
+);
+
+test.each([
+  'https://open.feishu.cn/open-apis/bot/v2/hook/12345678-1234-1234-1234-1234567890ab',
+  'https://open.larksuite.com/open-apis/bot/v2/hook/12345678-1234-1234-1234-1234567890ab',
+  'https://discord.com/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz1234',
+  [
+    'https://hooks.slack.com/services',
+    'T12345678',
+    'B12345678',
+    'AbCdEfGhIjKlMnOpQrStUvWx',
+  ].join('/'),
+])(
+  'filters credential-bearing webhook URLs in preview and apply: %s',
+  async (url) => {
+    const hidden = create('Notify via ' + url);
+    const safe = create(
+      'Docs https://open.feishu.cn/open-apis/bot/v2/hook/<webhook-id>',
+    );
+    const unsafe = { ...replacement, content: 'Hook ' + url };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('12345678-1234-1234-1234-1234567890ab');
+        expect(prompt).not.toContain('AbCdEfGhIjKlMnOpQrStUvWx');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('<webhook-id>');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:webhook_url'),
+    );
+  },
+);
+
+test.each([
+  'https://acct.blob.core.windows.net/c/f?sv=2023-11-03&se=2027-01-01T00:00:00Z&sp=r&sig=AbCdEfGhIjKlMnOpQrStUvWxYz123456%3D',
+  'https://bucket.s3.amazonaws.com/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=0123456789abcdef0123456789abcdef',
+  'https://storage.googleapis.com/b/o?X-Goog-Signature=0123456789abcdef0123456789abcdef',
+  'https://example.com/?%74oken=private-value-123456',
+  'https://example.com/?token=%24uperSecret123',
+  'https://example.com/#access_token=private-value-123456',
+  'happyclaw://pair?server=https%3A%2F%2Fapp.example.com&code=AbCdEf0123456789_-abcdef01234567',
+])('filters signed access URLs in preview and apply: %s', async (url) => {
+  const hidden = create('Download from ' + url);
+  const safe = create(
+    'Template https://acct.blob.core.windows.net/c/f?sv=2023-11-03&sig=REDACTED and happyclaw://pair?server=https%3A%2F%2Fapp.example.com&code=REDACTED',
+  );
+  const unsafe = { ...replacement, content: 'Link ' + url };
+  const result = await preview({
+    ...context(),
+    runModel: async (prompt) => {
+      expect(prompt).not.toContain('AbCdEfGhIjKlMnOpQrStUvWxYz123456');
+      expect(prompt).not.toContain('0123456789abcdef0123456789abcdef');
+      expect(prompt).not.toContain('private-value-123456');
+      expect(prompt).not.toContain('%24uperSecret123');
+      expect(prompt).not.toContain('AbCdEf0123456789_-abcdef01234567');
+      expect(prompt).not.toContain(hidden);
+      expect(prompt).toContain('sig=REDACTED');
+      return response(
+        { ...update, sources: [hidden] },
+        { ...update, proposedItem: unsafe },
+        update,
+      );
+    },
+  });
+  expect(result).toMatchObject({
+    analyzedCount: 1,
+    filteredSecretCount: 2,
+    suggestions: [{ sourceItems: [{ id: safe }] }],
+  });
+  const batch = apply({
+    ...context(),
+    operations: [
+      op('update', hidden),
+      { ...op('update', safe), proposedItem: unsafe },
+    ],
+  });
+  expect(batch.rejected.map((r) => r.code)).toEqual(
+    Array(2).fill('contains_secret:tokenized_url'),
+  );
+});
+
+test.each([
+  'postgresql://alice:private-value@db.example.com/app',
+  'postgresql://alice:1234@db.example.com/app',
+  'postgres://alice:private-value@db.example.com:5432/app?sslmode=require',
+  'mysql://root:private-value@db.example.com:3306/app',
+  'mongodb+srv://app:private-value@cluster.example.net/prod',
+  'redis://:private-value@redis.example.com:6379/0',
+  'redis://:1234@redis.example.com:6379/0',
+  'jdbc:postgresql://alice:private-value@db.example.com/app',
+  'https://opaque-access-credential-123456@git.example.com/repo.git',
+  'https://7f3a9c2e1b4d8f0a@o123.ingest.sentry.io/456',
+  'https://secret-token:@api.example.com/v1',
+  'redis://opaque-access-credential-123456@redis.example.com:6379/0',
+  'postgresql://admin:%24uperSecret123@db.example.com/app',
+  'postgresql://admin:%24DB_PASS@db.example.com/app',
+  'postgresql://admin:$uperSecret123@db.example.com/app',
+])(
+  'filters connection URI credentials in preview and direct apply: %s',
+  async (uri) => {
+    const hidden = create('Connect via ' + uri);
+    const safe = create(
+      'Template postgresql://alice:changeme@db.example.com/app, https://<token>@git.example.com/repo.git, ssh://git@github.com/org/repo.git, postgres://postgres@localhost:5432/app, and https://example.com:8080?email=alice@example.com',
+    );
+    const unsafe = { ...replacement, content: 'Use ' + uri };
+    const placeholder = {
+      ...replacement,
+      content:
+        'Use postgresql://alice:${DB_PASS}@db.example.com/app and https://${GIT_TOKEN}@git.example.com/repo.git',
+    };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('private-value');
+        expect(prompt).not.toContain(':1234@');
+        expect(prompt).not.toContain('opaque-access-credential-123456');
+        expect(prompt).not.toContain('7f3a9c2e1b4d8f0a');
+        expect(prompt).not.toContain('secret-token:@');
+        expect(prompt).not.toContain('uperSecret123');
+        expect(prompt).not.toContain('%24DB_PASS');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('changeme@db.example.com');
+        expect(prompt).toContain('ssh://git@github.com/org/repo.git');
+        expect(prompt).toContain('postgres://postgres@localhost:5432/app');
+        expect(prompt).toContain('email=alice@example.com');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          { ...update, proposedItem: placeholder },
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }], proposedItem: placeholder }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:url_credentials'),
+    );
+    expect(
+      apply({
+        ...context(),
+        operations: [{ ...op('update', safe), proposedItem: placeholder }],
+      }).applied,
+    ).toHaveLength(1);
+  },
+);
+
+test.each([
+  'Authorization: bearer opaque_token_value_1234567890',
+  'Authorization: BEARER opaque_token_value_1234567890',
+  'Header uses bEaReR opaque_token_value_1234567890',
+])(
+  'filters case-insensitive bearer credentials in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('Authorization docs without token');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('opaque_token_value_1234567890');
+        expect(prompt).not.toContain(hidden);
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:bearer_token'),
+    );
+  },
+);
+
+test.each([
+  'Authorization: Bearer abcdef1234567890',
+  'authorization: bearer short123',
+  'Proxy-Authorization: BEARER short-tok',
+  'Authorization: Token 0123456789abcdef0123456789abcdef',
+  '{"Authorization": "Token 0123456789abcdef0123456789abcdef"}',
+  'Authorization: Bot MTIzNDU2Nzg5MDEyMzQ1Njc4.GhIjKl.MnOpQrStUvWxYz0123456789_-',
+  '{"authorization": "Bot opaque-discord-bot-credential"}',
+  'Authorization: QQBot 102000001.opaque_qq_bot_token',
+  'Authorization: opaque-raw-credential-123456',
+  'curl -H "Authorization: opaque-raw-credential-123456" https://api.example.com',
+  '{"Authorization": "opaque-raw-credential-123456"}',
+])(
+  'filters short Bearer and Token authorization headers in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create(
+      'Authorization: Bearer REDACTED and Authorization: Bot <bot-token> and Authorization: QQBot placeholder and Authorization: read-only Discord queries',
+    );
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('abcdef1234567890');
+        expect(prompt).not.toContain('short123');
+        expect(prompt).not.toContain('short-tok');
+        expect(prompt).not.toContain('0123456789abcdef0123456789abcdef');
+        expect(prompt).not.toContain('MTIzNDU2Nzg5MDEyMzQ1Njc4');
+        expect(prompt).not.toContain('opaque-discord-bot-credential');
+        expect(prompt).not.toContain('opaque_qq_bot_token');
+        expect(prompt).not.toContain('opaque-raw-credential-123456');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('REDACTED');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:bearer_auth'),
+    );
+  },
+);
+
+test.each([
+  'Authorization: Basic dXNlcjpzZWNyZXQ=',
+  'authorization: basic YWRtaW46c2VjcmV0',
+  'Proxy-Authorization: BASIC dXNlcjpzZWNyZXQ=',
+  '{"Authorization": "Basic dXNlcjpzZWNyZXQ="}',
+  'curl -u alice:example-password-123 https://example.com',
+  'curl -ualice:example-password-123 https://example.com',
+  'curl https://example.com \\\n  -ualice:example-password-123',
+  'curl --user alice:example-password-123 https://example.com',
+  'curl --proxy-user=proxy:secret123 https://example.com',
+  'curl -Uproxy:secret123 https://example.com',
+  "curl -u 'alice:p@ssword123' https://example.com",
+  "curl -u'alice:p@ssword123' https://example.com",
+  'curl -u "alice:a/b@c123" https://example.com',
+  'curl --user=alice:p@ss/123 https://example.com',
+  '{"auths":{"registry.example.com":{"auth":"dXNlcjpzZWNyZXQ="}}}',
+  '//registry.npmjs.org/:_auth=dXNlcjpzZWNyZXQ=',
+])(
+  'filters Basic authorization credentials in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create(
+      'Authorization: Basic REDACTED, {"auth":"kerberos"}, and curl -u alice:changeme https://example.com',
+    );
+    const unsafe = { ...replacement, content };
+    const placeholder = {
+      ...replacement,
+      content: 'Authorization: Basic placeholder',
+    };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('dXNlcjpzZWNyZXQ=');
+        expect(prompt).not.toContain('YWRtaW46c2VjcmV0');
+        expect(prompt).not.toContain('example-password-123');
+        expect(prompt).not.toContain('secret123');
+        expect(prompt).not.toContain('p@ssword123');
+        expect(prompt).not.toContain('a/b@c123');
+        expect(prompt).not.toContain('p@ss/123');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('REDACTED');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          { ...update, proposedItem: placeholder },
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }], proposedItem: placeholder }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:basic_auth'),
+    );
+    expect(
+      apply({
+        ...context(),
+        operations: [{ ...op('update', safe), proposedItem: placeholder }],
+      }).applied,
+    ).toHaveLength(1);
+  },
+);
+
+test.each([
+  'https://api.telegram.org/bot123456789:AAabcdefghijklmnopqrstuvwxyz0123456/sendMessage',
+  'https://api.telegram.org/file/bot123456789:AAabcdefghijklmnopqrstuvwxyz0123456/photos/file_0.jpg',
+  'https://api.telegram.org/bot123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11/sendMessage',
+  '123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11',
+])(
+  'filters Telegram bot credentials embedded in API URLs in preview and apply: %s',
+  async (url) => {
+    const hidden = create('Webhook endpoint ' + url);
+    const safe = create(
+      'Telegram docs https://api.telegram.org/bot<token>/sendMessage',
+    );
+    const unsafe = { ...replacement, content: 'Call ' + url };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('AAabcdefghijklmnopqrstuvwxyz0123456');
+        expect(prompt).not.toContain('ABC-DEF1234ghIkl-zyx57W2v1u123ew11');
+        expect(prompt).not.toContain(hidden);
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:telegram_bot_token'),
+    );
+  },
+);
+
+test('filters OpenPGP armored private key blocks in preview and direct apply', async () => {
+  const pgpKey =
+    '-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n\nlQOYBF...\n-----END PGP PRIVATE KEY BLOCK-----';
+  const hidden = create(pgpKey);
+  const safe = create(
+    'Export public keys with gpg --armor --export user@example.com',
+  );
+  const unsafe = { ...replacement, content: pgpKey };
+  const result = await preview({
+    ...context(),
+    runModel: async (prompt) => {
+      expect(prompt).not.toContain('BEGIN PGP PRIVATE KEY BLOCK');
+      expect(prompt).not.toContain(hidden);
+      return response(
+        { ...update, sources: [hidden] },
+        { ...update, proposedItem: unsafe },
+        update,
+      );
+    },
+  });
+  expect(result).toMatchObject({
+    analyzedCount: 1,
+    filteredSecretCount: 2,
+    suggestions: [{ sourceItems: [{ id: safe }] }],
+  });
+  const batch = apply({
+    ...context(),
+    operations: [
+      op('update', hidden),
+      { ...op('update', safe), proposedItem: unsafe },
+    ],
+  });
+  expect(batch.rejected.map((r) => r.code)).toEqual(
+    Array(2).fill('contains_secret:pem_private_key'),
+  );
+});
+
+test.each([
+  'SSH_PASSPHRASE="correct horse battery staple"',
+  'gpg_passphrase: private-pass-123',
+  'passphrase is set to my-secret-pass',
+  'pass phrase: correct-horse-42',
+  'vault_passcode=9876',
+  'DB_PASS=production-value-123',
+  'REDIS_PASS=production-value-123',
+  'REDISCLI_AUTH=Demo12345678',
+  'AWS_BEARER_TOKEN_BEDROCK=opaque-bedrock-token-1234',
+  'SSHPASS=my-ssh-pass',
+  'db-pass: secret123',
+  'PASS=secret123',
+])(
+  'filters passphrase and passcode credentials in preview and direct apply: %s',
+  async (snippet) => {
+    const hidden = create('Credentials: ' + snippet);
+    const safe = create(
+      'SSH_PASSPHRASE is stored in keychain, DB_PASS=${DB_PASS}, bypass=enabled, and passphrase: placeholder',
+    );
+    const unsafe = { ...replacement, content: snippet };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain(snippet);
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('stored in keychain');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  'password: |\n  correct-horse-battery-staple',
+  'api_key: |-\n  opaque-api-key-123456',
+  'passphrase: >\n  correct horse battery staple',
+  'seed_phrase: |\n  alpha beta gamma delta',
+])(
+  'filters YAML block scalar credentials in preview and direct apply: %s',
+  async (yamlSnippet) => {
+    const hidden = create('Config:\n' + yamlSnippet);
+    const safe = create(
+      'Template:\npassword: |\n  placeholder\napi_key: |-\n  ${API_KEY}',
+    );
+    const unsafe = { ...replacement, content: yamlSnippet };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('correct-horse-battery-staple');
+        expect(prompt).not.toContain('opaque-api-key-123456');
+        expect(prompt).not.toContain('correct horse battery staple');
+        expect(prompt).not.toContain('alpha beta gamma delta');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('${API_KEY}');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  '| Password | correct-horse-battery-staple |',
+  '| **API Key** | `opaque-api-key-123456` |',
+  '| 密码 | my-secret-pass |',
+  '| Service | Password |\n| --- | --- |\n| Prod DB | correct-horse-battery-staple |',
+])(
+  'filters Markdown table credentials in preview and direct apply: %s',
+  async (tableSnippet) => {
+    const hidden = create('Settings:\n' + tableSnippet);
+    const safe = create(
+      'Docs:\n| Field | Value |\n| --- | --- |\n| Password | placeholder |\n| API Key | ${API_KEY} |\n\n| Service | Password |\n| --- | --- |\n| Prod DB | placeholder |',
+    );
+    const unsafe = { ...replacement, content: tableSnippet };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('correct-horse-battery-staple');
+        expect(prompt).not.toContain('opaque-api-key-123456');
+        expect(prompt).not.toContain('my-secret-pass');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('${API_KEY}');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  [['npm', '1234567890abcdefghijklmnopqr'].join('_'), 'npm_token'],
+  ['__' + ['ghp', '1234567890abcdefghij'].join('_') + '__', 'github_token'],
+  ['_' + ['npm', '1234567890abcdefghijklmnopqr'].join('_') + '_', 'npm_token'],
+  [
+    '__' + ['sk', 'proj', '1234567890abcdefghij'].join('-') + '__',
+    'sk_api_key',
+  ],
+  [
+    ['pypi', 'AgEIcHlwaS5vcmcCJDEyMzQ1Njc4OTBhYmNkZWZnaGlqa2xtbm9w'].join('-'),
+    'pypi_token',
+  ],
+  [['hf', '1234567890abcdefghijklmnopqr'].join('_'), 'hf_token'],
+  [
+    ['lin', 'api', '0123456789abcdef0123456789abcdef'].join('_'),
+    'linear_api_key',
+  ],
+  [
+    ['hcgw', '0123456789abcdefghijklmnopqrstuvwxyzABCDEFG'].join('_'),
+    'happyclaw_token',
+  ],
+  [
+    ['hccmp', '0123456789abcdefghijklmnopqrstuvwxyzABCDEFG'].join('_'),
+    'happyclaw_token',
+  ],
+  [
+    ['ya29', 'a0AfH6SMBx0123456789abcdefghijklmnopqrstuvwxyz'].join('.'),
+    'google_oauth_token',
+  ],
+  [['dckr', 'pat', '1234567890abcdefghijklmnopqr'].join('_'), 'docker_pat'],
+  [
+    ['SG', 'abcdefghijklmnop', '1234567890abcdefghijklmnop'].join('.'),
+    'sendgrid_key',
+  ],
+  ['AS' + 'IA1234567890ABCDEF', 'aws_access_key'],
+  ['AB' + 'SKQmVkcm9ja0FwaUtleVNhbXBsZTEyMzQ1Njc4OTA=', 'aws_bedrock_key'],
+])(
+  'filters standalone vendor access tokens in preview and direct apply: %s',
+  async (token, expectedCode) => {
+    const hidden = create('Deployment note using ' + token);
+    const safe = create('Publish packages via npm publish with CI OIDC');
+    const unsafe = { ...replacement, content: 'Use ' + token };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain(token);
+        expect(prompt).not.toContain(hidden);
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill(`contains_secret:${expectedCode}`),
+    );
+  },
+);
+
+test.each([
+  '数据库密码为： correct-horse-123',
+  '数据库密码是: correct-horse-123',
+  'The password is: correct-horse-123',
+  'The password is set to: correct-horse-123',
+  'The api key is: opaque-api-key-123456',
+])(
+  'filters credentials after prose labels followed by colons in preview and apply: %s',
+  async (snippet) => {
+    const hidden = create(snippet);
+    const safe = create(
+      'The password is: placeholder and 数据库密码为： 已脱敏',
+    );
+    const unsafe = { ...replacement, content: snippet };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('correct-horse-123');
+        expect(prompt).not.toContain('opaque-api-key-123456');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('已脱敏');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  'machine example.com login alice password correct-horse-battery-staple',
+  'machine api.example.com\n  login alice\n  password correct-horse-battery-staple',
+  'default login deploy password secret123',
+])(
+  'filters netrc credentials in preview and direct apply: %s',
+  async (netrcSnippet) => {
+    const hidden = create(netrcSnippet);
+    const safe = create(
+      'machine example.com login alice password ${NETRC_PASS} and login uses password from keychain',
+    );
+    const unsafe = { ...replacement, content: netrcSnippet };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('correct-horse-battery-staple');
+        expect(prompt).not.toContain('secret123');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('${NETRC_PASS}');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  'DefaultEndpointsProtocol=https;AccountName=example;AccountKey=AbCdEf1234567890+/==;EndpointSuffix=core.windows.net',
+  'Endpoint=sb://example.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey=AbCdEf1234567890+/==',
+  'BlobEndpoint=https://example.blob.core.windows.net/;SharedAccessSignature=sv=2023-11-03&sig=AbCdEf1234567890',
+])(
+  'filters storage connection string credentials in preview and direct apply: %s',
+  async (connStr) => {
+    const hidden = create('Storage config: ' + connStr);
+    const safe = create(
+      'Template DefaultEndpointsProtocol=https;AccountName=example;AccountKey=placeholder;EndpointSuffix=core.windows.net and SharedAccessKey=${STORAGE_KEY}',
+    );
+    const unsafe = { ...replacement, content: connStr };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('AbCdEf1234567890');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('AccountKey=placeholder');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  'docker login -u alice -p my-private-password',
+  'docker login registry.example.com \\\n  -u alice \\\n  -p my-private-password',
+  "docker login -u alice -p 'p@ss word 123'",
+  'podman login -u alice -pmy-private-password registry.example.com',
+  'redis-cli -a my-private-password',
+  'redis-cli -h cache.example.com \\\n  -a my-private-password',
+  'redis-cli -p 6379 -a=my-private-password',
+  'mysql -u root -pmy-private-password mydb',
+  'sshpass -p my-private-password ssh alice@example.com',
+  "sshpass -p 'abc;my-private-password' ssh alice@example.com",
+  'docker login -u alice -p "foo&&my-private-password||bar"',
+])(
+  'filters command-specific short CLI credential flags in preview and apply: %s',
+  async (cmd) => {
+    const hidden = create('Run: ' + cmd);
+    const safe = create(
+      'Run: docker run -p 8080:80 nginx && docker login -u alice --password-stdin; mkdir -p /var/log/app; mysql -u root -p mydb; redis-cli -a ${REDIS_PASS}; ls -a /tmp',
+    );
+    const unsafe = { ...replacement, content: cmd };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('my-private-password');
+        expect(prompt).not.toContain('p@ss word 123');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('docker run -p 8080:80');
+        expect(prompt).toContain('mysql -u root -p mydb');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test('skips oversized items exceeding remaining prompt budget and still analyzes older shorter memories', async () => {
+  const shortOlder = create('short older fact that fits remaining budget');
+  // Create 3 newer 30,000-char memories (each under the 48KB restore cap):
+  // two fit in the 80,000-char budget, the third exceeds the remaining budget,
+  // and the older short memory must still be included instead of stopping early.
+  for (let i = 0; i < 3; i++) {
+    create(`large-${i}-` + 'a'.repeat(30_000));
+  }
+  let seenPrompt = '';
+  const result = await preview({
+    ...context(),
+    runModel: async (prompt) => {
+      seenPrompt = prompt;
+      return response({ ...update, sources: ['m3'] });
+    },
+  });
+  expect(seenPrompt).toContain('short older fact that fits remaining budget');
+  expect(result).toMatchObject({
+    analyzedCount: 3,
+    suggestions: [{ sourceItems: [{ id: shortOlder }] }],
+  });
+});
+
+test('filters kubeconfig client-key-data and base64-encoded private keys in preview and direct apply', async () => {
+  const b64PrivateKey = Buffer.from(
+    '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----',
+  ).toString('base64');
+  const b64PublicCert = Buffer.from(
+    '-----BEGIN CERTIFICATE-----\nMIIDXTCCAkWgAwIBAgIJALa\n-----END CERTIFICATE-----',
+  ).toString('base64');
+  const hiddenKube = create('client-key-data: opaqueBase64KeyPayload123456==');
+  const hiddenB64Pem = create('Encoded key blob: ' + b64PrivateKey);
+  const safe = create(
+    `certificate-authority-data: ${b64PublicCert}\nclient-key-data: placeholder`,
+  );
+  const unsafeKube = {
+    ...replacement,
+    content: 'client-key-data: opaqueBase64KeyPayload123456==',
+  };
+  const unsafeB64Pem = { ...replacement, content: b64PrivateKey };
+  const result = await preview({
+    ...context(),
+    runModel: async (prompt) => {
+      expect(prompt).not.toContain('opaqueBase64KeyPayload123456');
+      expect(prompt).not.toContain(b64PrivateKey);
+      expect(prompt).not.toContain(hiddenKube);
+      expect(prompt).not.toContain(hiddenB64Pem);
+      expect(prompt).toContain(b64PublicCert);
+      return response(
+        { ...update, sources: [hiddenKube] },
+        { ...update, proposedItem: unsafeKube },
+        { ...update, proposedItem: unsafeB64Pem },
+        update,
+      );
+    },
+  });
+  expect(result).toMatchObject({
+    analyzedCount: 1,
+    filteredSecretCount: 4,
+    suggestions: [{ sourceItems: [{ id: safe }] }],
+  });
+  const batch = apply({
+    ...context(),
+    operations: [
+      op('update', hiddenKube),
+      op('update', hiddenB64Pem),
+      { ...op('update', safe), proposedItem: unsafeKube },
+    ],
+  });
+  expect(batch.rejected.map((r) => r.code)).toEqual([
+    'contains_secret:credential_assignment',
+    'contains_secret:pem_private_key',
+    'contains_secret:credential_assignment',
+  ]);
+  expect(
+    apply({
+      ...context(),
+      operations: [{ ...op('update', safe), proposedItem: unsafeB64Pem }],
+    }).rejected.map((r) => r.code),
+  ).toEqual(['contains_secret:pem_private_key']);
+});
+
+test.each([
+  '<password>hunter2</password>',
+  '<apiKey>opaque-api-key-123456</apiKey>',
+  '- name: DB_PASSWORD\n  value: hunter2',
+  '- value: hunter2\n  name: DB_PASSWORD',
+  '{"name": "API_KEY", "value": "opaque-api-key-123456"}',
+  '{"value":"opaque-value-12345","name":"DB_PASSWORD"}',
+])(
+  'filters XML elements and paired name/value credentials in preview and direct apply: %s',
+  async (snippet) => {
+    const hidden = create('Config:\n' + snippet);
+    const safe = create(
+      '<password>placeholder</password>\n{"value":"production","name":"APP_ENV"}\n{"name":"DB_PASSWORD","value":"placeholder"}\n- name: DB_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: db-secret\n- name: APP_ENV\n  value: production',
+    );
+    const unsafe = { ...replacement, content: snippet };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('hunter2');
+        expect(prompt).not.toContain('opaque-api-key-123456');
+        expect(prompt).not.toContain('opaque-value-12345');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('secretKeyRef');
+        expect(prompt).toContain('APP_ENV');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test('filters memories whose canonicalKey labels credential content in preview and apply', async () => {
+  const hiddenPass = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    canonicalKey: 'database_password',
+    title: null,
+    content: 'correct-horse-battery-staple',
+  }).item.id;
+  const hiddenApiKey = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    canonicalKey: 'db.api.key',
+    title: null,
+    content: 'opaque-key-value-123456',
+  }).item.id;
+  const safePlaceholder = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    canonicalKey: 'staging_password',
+    title: null,
+    content: 'placeholder',
+  }).item.id;
+  const unsafeReplacement = {
+    kind: 'fact' as const,
+    title: null,
+    content: 'correct-horse-battery-staple',
+  };
+  const safeReplacement = {
+    kind: 'fact' as const,
+    title: null,
+    content: 'REDACTED',
+  };
+  const result = await preview({
+    ...context(),
+    runModel: async (prompt) => {
+      expect(prompt).not.toContain('correct-horse-battery-staple');
+      expect(prompt).not.toContain('opaque-key-value-123456');
+      expect(prompt).not.toContain(hiddenPass);
+      expect(prompt).not.toContain(hiddenApiKey);
+      expect(prompt).toContain(safePlaceholder);
+      return response(
+        { ...update, sources: [hiddenPass] },
+        { ...update, sources: ['m1'], proposedItem: unsafeReplacement },
+        { ...update, sources: ['m1'], proposedItem: safeReplacement },
+      );
+    },
+  });
+  expect(result).toMatchObject({
+    analyzedCount: 1,
+    filteredSecretCount: 3,
+    suggestions: [
+      {
+        sourceItems: [{ id: safePlaceholder }],
+        proposedItem: safeReplacement,
+      },
+    ],
+  });
+  const batch = apply({
+    ...context(),
+    operations: [
+      op('update', hiddenPass),
+      op('update', hiddenApiKey),
+      { ...op('update', safePlaceholder), proposedItem: unsafeReplacement },
+    ],
+  });
+  expect(batch.rejected.map((r) => r.code)).toEqual(
+    Array(3).fill('contains_secret:credential_assignment'),
+  );
+  expect(
+    apply({
+      ...context(),
+      operations: [
+        { ...op('update', safePlaceholder), proposedItem: safeReplacement },
+      ],
+    }).applied,
+  ).toHaveLength(1);
+});
+
+test('ignores legacy cross-owner agent profile mappings when resolving consolidation model', async () => {
+  create('owner memory');
+  const now = new Date().toISOString();
+  db.createUser({
+    id: 'bob-cross-owner',
+    username: 'bob-cross-owner',
+    display_name: 'Bob',
+    password_hash: 'unused',
+    role: 'member',
+    status: 'active',
+    created_at: now,
+    updated_at: now,
+  });
+  const bobProfile = db.createAgentProfile({
+    profileId: 'agent-bob-legacy',
+    ownerUserId: 'bob-cross-owner',
+    name: 'Bob Agent',
+    identityPrompt: 'Bob',
+    agentsPrompt: 'Bob',
+    modelConfigId: 'bob-private-connection',
+    model: 'bob-model',
+  });
+  const folder = workspaceJid.slice(4);
+  db.assignWorkspaceAgentProfile(folder, bobProfile.id);
+  binding.mockClear();
+  binding.mockReturnValueOnce({
+    source: 'owner_main',
+    provider: {
+      id: 'alice-connection',
+      type: 'third_party',
+      anthropicApiKey: 'test',
+      anthropicModel: 'alice-model',
+      models: ['alice-model'],
+    },
+    modelConfigId: 'alice-connection',
+    model: 'alice-model',
+  });
+  query.mockResolvedValueOnce(response());
+  expect((await post('preview')).status).toBe(200);
+  expect(binding).toHaveBeenCalledWith(
+    { modelConfigId: undefined, model: undefined },
+    { groupFolder: folder },
+    { includeSession: false, ownerUserId: actor.id },
+  );
+});
+
+test('scans long separator runs in linear time without quadratic backtracking', () => {
+  const started = Date.now();
+  expect(detectSensitiveSecret('_'.repeat(32768))).toBeNull();
+  expect(detectSensitiveSecret('-_'.repeat(16384))).toBeNull();
+  expect(detectSensitiveSecret('-----BEGIN' + ' '.repeat(16000))).toBeNull();
+  expect(
+    detectSensitiveSecret('api key' + ' '.repeat(32000) + ': placeholder'),
+  ).toBeNull();
+  expect(
+    detectSensitiveSecret('https://example.com/?a=' + '.'.repeat(32000) + 'x.'),
+  ).toBeNull();
+  expect(detectSensitiveSecret('token=x' + '}'.repeat(32000) + 'x}')).toBe(
+    'credential_assignment',
+  );
+  expect(
+    detectSensitiveSecret('_'.repeat(1000) + 'password=private-value-123'),
+  ).toBe('credential_assignment');
+  expect(Date.now() - started).toBeLessThan(250);
+});
+
+test('bounds total memories scanned during preview even when all are filtered', async () => {
+  db.runImmediateTransaction(() => {
+    for (let i = 0; i < 510; i++) {
+      create('token=private-value-' + String(i).padStart(6, '0'));
+    }
+  });
+  const runner = vi.fn();
+  const result = await preview({ ...context(), runModel: runner });
+  expect(result).toMatchObject({
+    analyzedCount: 0,
+    filteredSecretCount: 500,
+    suggestions: [],
+  });
+  expect(runner).not.toHaveBeenCalled();
+});
+
+test.each([
+  'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+  'secret_access_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+  '{"secretAccessKey":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}',
+])(
+  'filters AWS secret access key assignments in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain(
+          'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+        );
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('${AWS_SECRET_ACCESS_KEY}');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  '{"anthropicAuthToken":"private-value-123"}',
+  '{"anthropicApiKey":"private-value-123"}',
+  '{"claudeCodeOauthToken":"private-value-123"}',
+  'ACCESS_KEY=private-value-123456',
+  'accessKey: private-value-123456',
+  'dbPassword=private-value-123',
+])(
+  'filters camelCase credential assignments in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('tokenizer=private-value-123');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('tokenizer=private-value-123');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  'DB_PASSWORD：correct-horse-battery-staple',
+  'DB_PASSWORD＝correct-horse-battery-staple',
+  'DB_PASSWORD：“correct horse battery staple”',
+  'DB_PASSWORD：private-value-123，注意保密',
+])(
+  'filters credential assignments using Chinese punctuation in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('DB_PASSWORD：changeme，不要提交');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('correct-horse-battery-staple');
+        expect(prompt).not.toContain('correct horse battery staple');
+        expect(prompt).not.toContain('private-value-123');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('changeme');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  '数据库密码：correct-horse-123',
+  '数据库密码是 correct-horse-123',
+  '登录密码为 123456',
+  '管理员口令=private-pass-456',
+  'API密钥: secret-key-value-789',
+  '访问令牌：“private-token-999”',
+  'SSH私钥：private-ssh-value-111',
+])(
+  'filters Chinese credential labels in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('数据库密码：见环境变量，测试密码为随机生成');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('correct-horse-123');
+        expect(prompt).not.toContain('123456');
+        expect(prompt).not.toContain('private-pass-456');
+        expect(prompt).not.toContain('secret-key-value-789');
+        expect(prompt).not.toContain('private-token-999');
+        expect(prompt).not.toContain('private-ssh-value-111');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('见环境变量');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  'Server=db;UID=alice;PWD=private-value-123',
+  'db_pwd=private-value-123',
+])(
+  'filters abbreviated PWD password assignments in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('Shell working dir PWD=/Users/alice/project');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('private-value-123');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('/Users/alice/project');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  '**Password**: correct-horse-battery-staple',
+  '**Password:** correct-horse-battery-staple',
+  '__password__ = private-value-123',
+  '_API_KEY_: private-value-123',
+  '`DB_PASSWORD`: private-value-123',
+  '**API key**: `private-value-123456`',
+  '**数据库密码**：correct-horse-123',
+])(
+  'filters Markdown-formatted credentials in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('**Password**: `changeme`');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('correct-horse-battery-staple');
+        expect(prompt).not.toContain('private-value-123');
+        expect(prompt).not.toContain('correct-horse-123');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('changeme');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test('normalizes multi-space SQLite timestamps and excludes unrepresentable validity fields from preview', async () => {
+  const multiSpace = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    content: 'multi-space valid',
+    validFrom: '2026-01-01  12:00:00',
+  }).item.id;
+  const unrepresentable = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    content: 'date-only-z invalid in sqlite',
+    validFrom: '2026-01-01Z',
+  }).item.id;
+  const previewResult = await preview({
+    ...context(),
+    runModel: async (prompt) => {
+      const rows = JSON.parse(prompt.slice(prompt.lastIndexOf('\n') + 1));
+      expect(rows).toEqual([
+        expect.objectContaining({
+          id: multiSpace,
+          validFrom: '2026-01-01T12:00:00.000Z',
+        }),
+      ]);
+      expect(prompt).not.toContain(unrepresentable);
+      return response(update);
+    },
+  });
+  expect(previewResult.analyzedCount).toBe(1);
+});
+
+test.each([
+  'Cookie: happyclaw_session=signed-session-payload.signature12345',
+  'Cookie: __Host-happyclaw_session=signed-session-payload.signature12345',
+  '__Host-happyclaw_session=signed-session-payload.signature12345',
+  'Cookie: session=signed-session-payload.signature12345',
+  'Set-Cookie: session=signed-session-payload.signature12345; HttpOnly; Path=/',
+  'Cookie: connect.sid=signed-session-payload.signature12345',
+  'Cookie: sessionid=signed-session-payload.signature12345',
+  'Cookie: JSESSIONID=signed-session-payload.signature12345',
+  'Cookie: PHPSESSID=signed-session-payload.signature12345',
+])(
+  'filters HappyClaw session cookies in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('Cookie: theme=dark-mode-preference');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('signed-session-payload.signature12345');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('theme=dark-mode-preference');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  '助记词：abandon ability able about above absent absorb abstract absurd abuse access accident',
+  'Seed phrase: abandon ability able about above absent absorb abstract absurd abuse access accident',
+  'Recovery phrase: alpha bravo charlie delta',
+  'SEED_PHRASE="alpha bravo charlie delta"',
+  'recovery_phrase=alpha bravo charlie delta',
+  'seedPhrase: alpha bravo charlie delta',
+])(
+  'filters multi-word recovery phrases in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('助记词：已脱敏，Seed phrase: <placeholder>');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('abandon ability');
+        expect(prompt).not.toContain('alpha bravo');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('已脱敏');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  'The database password is correct-horse-battery-staple.',
+  'The database password is set to my-private-password.',
+  'The login password is 123456',
+  'The API key is secret_value_12345.',
+  'The API key is set to secret_value_12345.',
+  'The admin password is "correct horse battery staple"',
+  'API Key 为 secret_value_12345',
+  'token 是 secret_value_12345',
+])(
+  'filters English prose credential disclosures in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create(
+      'The database password is stored in Vault and the API key is configured via env.',
+    );
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('correct-horse-battery-staple');
+        expect(prompt).not.toContain('my-private-password');
+        expect(prompt).not.toContain('123456');
+        expect(prompt).not.toContain('secret_value_12345');
+        expect(prompt).not.toContain('correct horse battery staple');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('stored in Vault');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  'mysql --password private-value-123',
+  'mysql --password 123456',
+  'deploy --api-key private-value-123',
+  'deploy --token "correct horse battery staple"',
+])(
+  'filters command-line credential flags in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create(
+      'mysql --password $MYSQL_PWD --host=localhost and deploy --api-key changeme',
+    );
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('private-value-123');
+        expect(prompt).not.toContain('123456');
+        expect(prompt).not.toContain('correct horse battery staple');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('$MYSQL_PWD');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  'Server=db;UID=alice;PWD={Example;Pass123}',
+  'DB_PASSWORD={MySecret99}',
+  'DB_PASSWORD=[MySecret99]',
+])(
+  'filters braced or bracketed real passwords while keeping template placeholders: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create(
+      'DB_PASSWORD={DB_PASS}, API_KEY={{API_KEY}}, SECRET=[placeholder]',
+    );
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('Example;Pass123');
+        expect(prompt).not.toContain('MySecret99');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('{DB_PASS}');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test('supports environment-only deployments when binding source is none', async () => {
+  create('A');
+  const runtimeConfig = await import('../src/runtime-config.js');
+  const envOnlySpy = vi
+    .spyOn(runtimeConfig, 'getClaudeProviderConfig')
+    .mockReturnValueOnce({
+      anthropicBaseUrl: '',
+      anthropicAuthToken: '',
+      anthropicApiKey: 'env-only-api-key',
+      claudeCodeOauthToken: '',
+      claudeOAuthCredentials: null,
+      anthropicModel: 'env-only-model',
+      updatedAt: null,
+    });
+  try {
+    binding.mockReturnValueOnce({
+      source: 'none',
+      provider: null,
+      modelConfigId: null,
+      model: null,
+    });
+    query.mockResolvedValueOnce(response());
+    expect((await post('preview')).status).toBe(200);
+    expect(query).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        model: 'env-only-model',
+        providerConfig: expect.objectContaining({
+          anthropicApiKey: 'env-only-api-key',
+        }),
+      }),
+    );
+  } finally {
+    envOnlySpy.mockRestore();
+  }
+});
+
+test.each([
+  'DB_PASSWORD=Ab)1234567',
+  'DB_PASSWORD=Ab]1234567',
+  'DB_PASSWORD=Ab,1234567',
+  'DB_PASSWORD=Ab;1234567',
+])(
+  'filters unquoted passwords containing delimiter characters in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('(token=YOUR_TOKEN), DB_PASSWORD=[placeholder]');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('1234567');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('YOUR_TOKEN');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  'PGPASSWORD=private-value-123456',
+  'DBPASSWORD=123456',
+  'MYAPIKEY=private-value-123456',
+  'password=123456',
+  '密码：123456',
+  'Server=db;PWD=9876',
+])(
+  'filters explicitly labeled short and unseparated passwords in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('password=none and 密码：见环境变量');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('private-value-123456');
+        expect(prompt).not.toContain('123456');
+        expect(prompt).not.toContain('9876');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('password=none');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each(['2026-01-01T00:00:00+0000', '2026-01-01Z', '2026-01-01t00:00:00Z'])(
+  'rejects merging SQLite-incompatible timestamp %s with recallable Z timestamp',
+  async (nonSqliteTs) => {
+    const nonSqlite = service.createWorkspaceMemory({
+      ...context(),
+      kind: 'fact',
+      content: 'non-sqlite ts',
+      validFrom: nonSqliteTs,
+    }).item.id;
+    const sqliteUtc = service.createWorkspaceMemory({
+      ...context(),
+      kind: 'fact',
+      content: 'sqlite utc',
+      validFrom: '2026-01-01T00:00:00Z',
+    }).item.id;
+    const previewResult = await preview({
+      ...context(),
+      runModel: async () =>
+        response({
+          ...update,
+          action: 'merge',
+          sources: [nonSqlite, sqliteUtc],
+        }),
+    });
+    expect(previewResult.suggestions).toEqual([]);
+    expect(
+      apply({ ...context(), operations: [op('merge', nonSqlite, sqliteUtc)] })
+        .rejected,
+    ).toMatchObject([{ code: 'incompatible_validity_window' }]);
+  },
+);
+
+test('interprets offset-free ISO validity timestamps as UTC like SQLite julianday', async () => {
+  const utcEight = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    content: 'offset-free 08:00',
+    validFrom: '2026-01-01T08:00:00',
+  }).item.id;
+  const utcZero = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    content: 'explicit 00:00Z',
+    validFrom: '2026-01-01T00:00:00Z',
+  }).item.id;
+  const utcEightExplicit = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    content: 'explicit 08:00Z',
+    validFrom: '2026-01-01T08:00:00Z',
+  }).item.id;
+  const previewResult = await preview({
+    ...context(),
+    runModel: async (prompt) => {
+      const rows = JSON.parse(prompt.slice(prompt.lastIndexOf('\n') + 1));
+      expect(rows).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: utcEight,
+            validFrom: '2026-01-01T08:00:00.000Z',
+          }),
+        ]),
+      );
+      return response(
+        { ...update, action: 'merge', sources: [utcEight, utcZero] },
+        { ...update, action: 'merge', sources: [utcEight, utcEightExplicit] },
+      );
+    },
+  });
+  expect(previewResult.suggestions).toHaveLength(1);
+  expect(previewResult.suggestions[0].sourceItems.map((s) => s.id)).toEqual([
+    utcEight,
+    utcEightExplicit,
+  ]);
+  expect(
+    apply({ ...context(), operations: [op('merge', utcEight, utcZero)] })
+      .rejected,
+  ).toMatchObject([{ code: 'incompatible_validity_window' }]);
+  expect(
+    apply({
+      ...context(),
+      operations: [op('merge', utcEight, utcEightExplicit)],
+    }).applied,
+  ).toHaveLength(1);
+});
+
+test('merges memories whose validity timestamps represent the same instant', async () => {
+  const a = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    content: 'same window A',
+    validFrom: '2026-01-01T00:00:00Z',
+    expiresAt: '2026-06-01T00:00:00.000Z',
+  }).item.id;
+  const b = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    content: 'same window B',
+    validFrom: '2026-01-01T08:00:00+08:00',
+    expiresAt: '2026-06-01T00:00:00Z',
+  }).item.id;
+  const result = await preview({
+    ...context(),
+    runModel: async () =>
+      response({ ...update, action: 'merge', sources: [a, b] }),
+  });
+  expect(result.suggestions).toHaveLength(1);
+  expect(
+    apply({ ...context(), operations: [op('merge', a, b)] }).applied,
+  ).toHaveLength(1);
+});
+
+test('passes workspace customEnv overrides alongside bound provider customEnv', async () => {
+  create('A');
+  const runtimeConfig = await import('../src/runtime-config.js');
+  const folder = workspaceJid.slice(4);
+  runtimeConfig.saveContainerEnvConfig(folder, {
+    customEnv: { ANTHROPIC_CUSTOM_HEADERS: 'X-Tenant: ws-1' },
+  });
+  binding.mockReturnValueOnce({
+    source: 'agent',
+    provider: {
+      id: 'p-bound',
+      type: 'third_party',
+      anthropicApiKey: 'test',
+      anthropicModel: 'model-a',
+      models: [{ id: 'model-a' }],
+      customEnv: { PROVIDER_FLAG: '1' },
+    },
+    model: 'model-a',
+  });
+  query.mockResolvedValueOnce(response());
+  expect((await post('preview')).status).toBe(200);
+  expect(query).toHaveBeenLastCalledWith(
+    expect.any(String),
+    expect.objectContaining({
+      providerId: 'p-bound',
+      customEnv: { PROVIDER_FLAG: '1' },
+      workspaceCustomEnv: { ANTHROPIC_CUSTOM_HEADERS: 'X-Tenant: ws-1' },
+    }),
+  );
+});
+
+test.each([
+  'API key: private-value-123456',
+  'AWS secret access key: private-value-123456',
+  'Client secret = private-value-123456',
+  'Access token：private-value-123456',
+])(
+  'filters space-separated credential labels in preview and apply: %s',
+  async (content) => {
+    const hidden = create(content);
+    const safe = create('API key: changeme');
+    const unsafe = { ...replacement, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain('private-value-123456');
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('API key: changeme');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill('contains_secret:credential_assignment'),
+    );
+  },
+);
+
+test.each([
+  [
+    'Database password:',
+    'correct-horse-battery-staple',
+    'credential_assignment',
+  ],
+  [
+    'Database password',
+    'correct horse battery staple',
+    'credential_assignment',
+  ],
+  ['API key', 'private-value-123456', 'credential_assignment'],
+  ['数据库密码', 'correct-horse-123', 'credential_assignment'],
+  ['Authorization', 'Basic dXNlcjpzZWNyZXQ=', 'basic_auth'],
+])(
+  'filters credentials split across memory title and content in preview and apply: %s',
+  async (title, content, expectedCode) => {
+    const hidden = service.createWorkspaceMemory({
+      ...context(),
+      kind: 'fact',
+      title,
+      content,
+    }).item.id;
+    const safe = service.createWorkspaceMemory({
+      ...context(),
+      kind: 'fact',
+      title: 'Database password policy',
+      content: 'Rotate credentials quarterly via Vault',
+    }).item.id;
+    const unsafe = { kind: 'fact' as const, title, content };
+    const result = await preview({
+      ...context(),
+      runModel: async (prompt) => {
+        expect(prompt).not.toContain(content);
+        expect(prompt).not.toContain(hidden);
+        expect(prompt).toContain('Rotate credentials quarterly');
+        return response(
+          { ...update, sources: [hidden] },
+          { ...update, proposedItem: unsafe },
+          update,
+        );
+      },
+    });
+    expect(result).toMatchObject({
+      analyzedCount: 1,
+      filteredSecretCount: 2,
+      suggestions: [{ sourceItems: [{ id: safe }] }],
+    });
+    const batch = apply({
+      ...context(),
+      operations: [
+        op('update', hidden),
+        { ...op('update', safe), proposedItem: unsafe },
+      ],
+    });
+    expect(batch.rejected.map((r) => r.code)).toEqual(
+      Array(2).fill(`contains_secret:${expectedCode}`),
+    );
+  },
+);
+
+test('blocks container workspace_env custom endpoints on host while allowing host workspaces and default-endpoint keys', async () => {
+  create('A');
+  const runtimeConfig = await import('../src/runtime-config.js');
+  const folder = workspaceJid.slice(4);
+  runtimeConfig.saveContainerEnvConfig(folder, {
+    anthropicBaseUrl: 'https://workspace-gateway.example.com',
+    anthropicAuthToken: 'ws-token',
+    claudeCodeOauthToken: 'legacy-oauth-token',
+    claudeOAuthCredentials: {
+      accessToken: 'legacy-access',
+      refreshToken: 'legacy-refresh',
+      expiresAt: Date.now() + 3600000,
+      scopes: ['user:inference'],
+    },
+    anthropicModel: 'ws-model',
+    customEnv: { WORKSPACE_ONLY: '1' },
+  });
+  // Container-mode workspace must not route custom anthropicBaseUrl through host sdkQuery.
+  query.mockClear();
+  binding.mockReturnValueOnce({
+    source: 'workspace_env',
+    provider: null,
+    modelConfigId: null,
+    model: null,
+  });
+  expect((await post('preview')).status).toBe(400);
+  expect(query).not.toHaveBeenCalled();
+
+  // Container-mode workspace with only an API key inherits the centrally configured
+  // global endpoint and its connection customEnv via mergeClaudeEnvConfig.
+  const globalSpy = vi
+    .spyOn(runtimeConfig, 'getClaudeProviderConfig')
+    .mockReturnValueOnce({
+      anthropicBaseUrl: 'https://global-gateway.example.com',
+      anthropicAuthToken: 'global-token',
+      anthropicApiKey: '',
+      claudeCodeOauthToken: '',
+      claudeOAuthCredentials: null,
+      anthropicModel: 'global-model',
+      updatedAt: null,
+    });
+  const globalProviderSpy = vi
+    .spyOn(runtimeConfig, 'getGlobalProvider')
+    .mockReturnValue({
+      id: 'global-gateway',
+      name: 'Global Gateway',
+      type: 'third_party',
+      anthropicBaseUrl: 'https://global-gateway.example.com',
+      anthropicAuthToken: 'global-token',
+      anthropicApiKey: '',
+      claudeCodeOauthToken: '',
+      claudeOAuthCredentials: null,
+      anthropicModel: 'global-model',
+      customEnv: {
+        ANTHROPIC_API_KEY: 'legacy-global-api-key',
+        ANTHROPIC_AUTH_TOKEN: 'legacy-global-auth-token',
+        ANTHROPIC_CUSTOM_HEADERS:
+          'Authorization: Bearer global-header-secret\nX-Api-Key: global-key-secret\nX-Global-Gateway: required',
+      },
+      models: ['global-model'],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+  try {
+    runtimeConfig.saveContainerEnvConfig(folder, {
+      anthropicApiKey: 'ws-official-key',
+      anthropicModel: 'ws-model',
+    });
+    binding.mockReturnValueOnce({
+      source: 'workspace_env',
+      provider: null,
+      modelConfigId: null,
+      model: null,
+    });
+    query.mockResolvedValueOnce(response());
+    expect((await post('preview')).status).toBe(200);
+    expect(query).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        model: 'ws-model',
+        customEnv: { ANTHROPIC_CUSTOM_HEADERS: 'X-Global-Gateway: required' },
+        providerConfig: expect.objectContaining({
+          anthropicBaseUrl: 'https://global-gateway.example.com',
+          anthropicApiKey: 'ws-official-key',
+          anthropicAuthToken: '',
+        }),
+      }),
+    );
+  } finally {
+    globalSpy.mockRestore();
+  }
+
+  // Also works when global provider is the internal Codex subscription gateway:
+  // workspace-supplied Anthropic API key must NOT inherit the internal Codex gateway URL.
+  const { CODEX_GATEWAY_BASE_URL_PLACEHOLDER } =
+    await import('../src/codex-gateway/types.js');
+  const codexGlobalSpy = vi
+    .spyOn(runtimeConfig, 'getClaudeProviderConfig')
+    .mockReturnValueOnce({
+      anthropicBaseUrl: CODEX_GATEWAY_BASE_URL_PLACEHOLDER,
+      anthropicAuthToken: 'codex-provider-id',
+      anthropicApiKey: '',
+      claudeCodeOauthToken: '',
+      claudeOAuthCredentials: null,
+      anthropicModel: 'gpt-5.4',
+      updatedAt: null,
+    });
+  try {
+    binding.mockReturnValueOnce({
+      source: 'workspace_env',
+      provider: null,
+      modelConfigId: null,
+      model: null,
+    });
+    query.mockResolvedValueOnce(response());
+    expect((await post('preview')).status).toBe(200);
+    expect(query).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        model: 'ws-model',
+        customEnv: {},
+        providerConfig: expect.objectContaining({
+          anthropicBaseUrl: '',
+          anthropicApiKey: 'ws-official-key',
+          anthropicAuthToken: '',
+        }),
+      }),
+    );
+  } finally {
+    codexGlobalSpy.mockRestore();
+  }
+
+  // Also works when no global provider exists (getClaudeProviderConfig throws NoModelConnectionError).
+  class NoModelConnectionError extends Error {}
+  const noGlobalSpy = vi
+    .spyOn(runtimeConfig, 'getClaudeProviderConfig')
+    .mockImplementationOnce(() => {
+      throw new NoModelConnectionError('还没有模型连接，请先在设置里添加模型');
+    });
+  try {
+    binding.mockReturnValueOnce({
+      source: 'workspace_env',
+      provider: null,
+      modelConfigId: null,
+      model: null,
+    });
+    query.mockResolvedValueOnce(response());
+    expect((await post('preview')).status).toBe(200);
+    expect(query).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        model: 'ws-model',
+        customEnv: {},
+        providerConfig: expect.objectContaining({
+          anthropicBaseUrl: '',
+          anthropicApiKey: 'ws-official-key',
+        }),
+      }),
+    );
+  } finally {
+    noGlobalSpy.mockRestore();
+  }
+
+  // Admin-owned host-execution workspace may use its custom workspace_env endpoint,
+  // without forwarding global connection customEnv, while still stripping legacy OAuth credentials.
+  user = { id: actor.id, role: 'admin' };
+  db.setRegisteredGroup(workspaceJid, {
+    ...db.getRegisteredGroup(workspaceJid)!,
+    executionMode: 'host',
+  });
+  runtimeConfig.saveContainerEnvConfig(folder, {
+    anthropicBaseUrl: 'https://workspace-gateway.example.com',
+    anthropicAuthToken: 'ws-token',
+    claudeCodeOauthToken: 'legacy-oauth-token',
+    claudeOAuthCredentials: {
+      accessToken: 'legacy-access',
+      refreshToken: 'legacy-refresh',
+      expiresAt: Date.now() + 3600000,
+      scopes: ['user:inference'],
+    },
+    anthropicModel: 'ws-model',
+    customEnv: { WORKSPACE_ONLY: '1' },
+  });
+  try {
+    binding.mockReturnValueOnce({
+      source: 'workspace_env',
+      provider: null,
+      modelConfigId: null,
+      model: null,
+    });
+    query.mockResolvedValueOnce(response());
+    expect((await post('preview')).status).toBe(200);
+    expect(query).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        model: 'ws-model',
+        customEnv: {},
+        workspaceCustomEnv: { WORKSPACE_ONLY: '1' },
+        providerConfig: expect.objectContaining({
+          anthropicBaseUrl: 'https://workspace-gateway.example.com',
+          anthropicAuthToken: 'ws-token',
+          anthropicModel: 'ws-model',
+          claudeCodeOauthToken: '',
+          claudeOAuthCredentials: null,
+        }),
+      }),
+    );
+    expect(query.mock.lastCall?.[1]).not.toHaveProperty('providerId');
+
+    // Host workspace overriding ONLY anthropicBaseUrl must NOT forward global
+    // credentials (API key / auth token / OAuth) to the custom workspace endpoint.
+    const globalAuthSpy = vi
+      .spyOn(runtimeConfig, 'getClaudeProviderConfig')
+      .mockReturnValue({
+        anthropicBaseUrl: 'https://global-gateway.example.com',
+        anthropicAuthToken: 'global-secret-token',
+        anthropicApiKey: 'global-secret-key',
+        claudeCodeOauthToken: 'global-oauth-token',
+        claudeOAuthCredentials: null,
+        anthropicModel: 'global-model',
+        updatedAt: null,
+      });
+    try {
+      runtimeConfig.saveContainerEnvConfig(folder, {
+        anthropicBaseUrl: 'https://workspace-endpoint-only.example.com',
+        anthropicModel: 'ws-local-model',
+      });
+      binding.mockReturnValueOnce({
+        source: 'workspace_env',
+        provider: null,
+        modelConfigId: null,
+        model: null,
+      });
+      query.mockResolvedValueOnce(response());
+      expect((await post('preview')).status).toBe(200);
+      expect(query).toHaveBeenLastCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          model: 'ws-local-model',
+          customEnv: {},
+          providerConfig: expect.objectContaining({
+            anthropicBaseUrl: 'https://workspace-endpoint-only.example.com',
+            anthropicApiKey: '',
+            anthropicAuthToken: '',
+            claudeCodeOauthToken: '',
+            claudeOAuthCredentials: null,
+          }),
+        }),
+      );
+    } finally {
+      globalAuthSpy.mockRestore();
+    }
+  } finally {
+    globalProviderSpy.mockRestore();
+  }
+});
+
+test('falls back to provider default model when bound agent model is no longer offered', async () => {
+  create('A');
+  binding.mockReturnValueOnce({
+    source: 'agent',
+    provider: {
+      id: 'p-catalog',
+      type: 'third_party',
+      anthropicApiKey: 'test',
+      anthropicModel: 'current-default',
+      models: [{ id: 'current-default' }],
+    },
+    model: 'removed-model',
+  });
+  query.mockResolvedValueOnce(response());
+  expect((await post('preview')).status).toBe(200);
+  expect(query).toHaveBeenLastCalledWith(
+    expect.any(String),
+    expect.objectContaining({
+      providerId: 'p-catalog',
+      model: 'current-default',
+    }),
+  );
+});
+
+test('includes canonical validity window metadata and filters secrets inside validity timestamps', async () => {
+  const windowed = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    title: 'Q1 窗口',
+    content: '一季度有效配置',
+    validFrom: '2026-01-01T00:00:00Z',
+    validUntil: '2026-03-31T23:59:59Z',
+    expiresAt: '2026-04-01T00:00:00Z',
+  }).item.id;
+  const hidden = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    title: '隐蔽时间窗',
+    content: '普通正文',
+    validFrom: '2026-01-01 (DB_PASSWORD=private-value-123)',
+  }).item.id;
+  const result = await preview({
+    ...context(),
+    runModel: async (prompt) => {
+      expect(prompt).toContain('Current time:');
+      expect(prompt).not.toContain('private-value-123');
+      expect(prompt).not.toContain(hidden);
+      const rows = JSON.parse(prompt.slice(prompt.lastIndexOf('\n') + 1));
+      expect(rows).toEqual([
+        expect.objectContaining({
+          id: windowed,
+          validFrom: '2026-01-01T00:00:00.000Z',
+          validUntil: '2026-03-31T23:59:59.000Z',
+          expiresAt: '2026-04-01T00:00:00.000Z',
+        }),
+      ]);
+      return response(update);
+    },
+  });
+  expect(result).toMatchObject({
+    analyzedCount: 1,
+    filteredSecretCount: 1,
+    suggestions: [
+      {
+        sourceItems: [
+          {
+            id: windowed,
+            validFrom: '2026-01-01T00:00:00.000Z',
+            validUntil: '2026-03-31T23:59:59.000Z',
+            expiresAt: '2026-04-01T00:00:00.000Z',
+          },
+        ],
+      },
+    ],
+  });
+  expect(
+    apply({ ...context(), operations: [op('forget', hidden)] }).rejected,
+  ).toMatchObject([{ code: 'contains_secret:credential_assignment' }]);
+});
 
 test('skips sources whose serialized restore PATCH exceeds 48 KiB', async () => {
   const safe = create('文'.repeat(16000));

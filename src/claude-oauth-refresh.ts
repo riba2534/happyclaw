@@ -216,10 +216,12 @@ export function onClaudeOAuthCredentialsRefreshed(
   return () => rotationListeners.delete(listener);
 }
 
-/** Notify registered rotation listeners (e.g. cache invalidation & runner drain). */
+/** Record an external/SDK-side rotation and notify registered listeners. */
 export function notifyClaudeOAuthCredentialsRefreshed(
   providerId: string,
 ): void {
+  transientBackoff.delete(providerId);
+  lastHostRotationAt.set(providerId, Date.now());
   for (const listener of rotationListeners) {
     try {
       listener(providerId);
