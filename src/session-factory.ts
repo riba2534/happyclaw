@@ -256,7 +256,6 @@ function writeSessionDeletion({
   const applyCache = writeChannelMountUpdates(unbound);
   deleteAgent(session.id);
   forgetSessionWorktree(session.id);
-  clearSessionBackgroundTasks(laneJid);
   // Its work item ends, or its group stops routing (team mode).
   const announceTeam = onTeamSessionDeleted(session.id);
   // Bound automations of the session pause; persistent ones rebind next run.
@@ -278,10 +277,12 @@ function writeSessionDeletion({
     // late SDK session rows are cleaned up.
     stopRunner: () => getWebDeps()?.queue.stopGroup(laneJid, { force: true }),
     afterStop: {
-      // A final frame of the runner may have saved its SDK session again.
+      // A final frame of the runner may have saved its SDK session or
+      // repopulated the in-memory background task registry before stop finished.
       lateSession: () => {
         deleteSession(group.folder, session.id);
         clearSessionChannelOwner(group.folder, session.id);
+        clearSessionBackgroundTasks(laneJid);
       },
       ipcDirectory: removeDir(sessionIpcDir(group.folder, session.id)),
       sessionDirectory: removeDir(

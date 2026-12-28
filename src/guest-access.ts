@@ -194,19 +194,29 @@ export function previewForGuest(content: string): string {
   return content.startsWith('[文件: ') ? '[文件]' : content;
 }
 
-/** A message as guests see it: no token usage or cost, no hidden file. */
+/** A message as guests see it: no token usage, cost, private workflow runs, or hidden file. */
 export function messageForGuest<
   T extends {
     content?: string;
     attachments?: string | null;
     token_usage?: unknown;
     cost_usd?: unknown;
+    workflow_runs?: unknown;
   },
 >(input: T): T {
   const message = withoutHiddenFilesForGuest(input);
-  if (message.token_usage === undefined && message.cost_usd === undefined) {
+  if (
+    message.token_usage === undefined &&
+    message.cost_usd === undefined &&
+    message.workflow_runs === undefined
+  ) {
     return message;
   }
-  const { token_usage: _usage, cost_usd: _cost, ...rest } = message;
+  const {
+    token_usage: _usage,
+    cost_usd: _cost,
+    workflow_runs: _workflows,
+    ...rest
+  } = message;
   return rest as T;
 }

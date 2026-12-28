@@ -577,7 +577,12 @@ import {
 } from './billing.js';
 import { recordUsageEvent } from './usage-service.js';
 import { InputUsageProjection } from './input-usage-projection.js';
-import { streamEventForSharedTrace } from './background-tasks.js';
+import {
+  isSessionPrivateBackgroundTask,
+  isSubagentTaskType,
+  streamEventForSharedTrace,
+  TERMINAL_TASK_STATUSES,
+} from './background-tasks.js';
 import { ProactiveProgressCarry, TurnTraceTracker } from './turn-trace.js';
 import {
   AgentProfile,
@@ -7831,12 +7836,27 @@ function trackSubagentTaskEvent(input: {
     runningSubagentTasksByLane.get(laneJid)?.delete(se.toolUseId);
     return;
   }
+  const terminalPatchStatus =
+    se.eventType === 'task_updated' &&
+    se.taskPatch?.status &&
+    TERMINAL_TASK_STATUSES.has(se.taskPatch.status)
+      ? se.taskPatch.status
+      : undefined;
+  const isTrackedSubagent =
+    Boolean(
+      se.taskId && runningSubagentTasksByLane.get(laneJid)?.has(se.taskId),
+    ) || isSubagentTaskType(se.taskType ?? '');
   if (
-    se.eventType === 'task_notification' &&
+    (se.eventType === 'task_notification' ||
+      (terminalPatchStatus && isTrackedSubagent)) &&
     se.taskId &&
     !nonSubagentTaskIds.has(se.taskId) &&
     (!se.toolUseId || !nonSubagentTaskIds.has(se.toolUseId))
   ) {
+    const terminalStatus =
+      se.eventType === 'task_notification'
+        ? se.taskStatus
+        : terminalPatchStatus;
     runningSubagentTasksByLane.get(laneJid)?.delete(se.taskId);
     upsertSubagentCheckpoint({
       taskId: se.taskId,
@@ -7844,12 +7864,12 @@ function trackSubagentTaskEvent(input: {
       chatJid: laneJid,
       inputMessageId: input.inputMessageId(),
       status:
-        se.taskStatus === 'completed'
+        terminalStatus === 'completed'
           ? 'completed'
-          : se.taskStatus === 'stopped' || se.taskStatus === 'killed'
+          : terminalStatus === 'stopped' || terminalStatus === 'killed'
             ? 'stopped'
             : 'failed',
-      summary: se.taskSummary?.slice(0, 2000) ?? null,
+      summary: (se.taskSummary || se.summary)?.slice(0, 2000) ?? null,
       resultText: se.taskResult?.slice(0, 16_000) ?? null,
     });
   }
@@ -13571,6 +13591,10 @@ async function processAgentConversation(
       resetIdleTimer();
       return;
     }
+    if (output.backgroundTasksClosed) {
+      finalizeSessionBackgroundTasksOnRunnerExit(virtualChatJid);
+      return;
+    }
     // #547: warm-lifecycle bookkeeping — mark activity, and flag query-idle on
     // a substantive result / interruption so the runner can be kept warm.
     queue.markRunnerActivity(virtualJid);
@@ -13905,7 +13929,18 @@ async function processAgentConversation(
         virtualChatJid,
         output.streamEvent,
       );
-      if (traceEvent) turnTraces.observe(outputInputTurnId, traceEvent);
+      if (traceEvent) {
+        turnTraces.observe(outputInputTurnId, traceEvent);
+      } else {
+        const privateIds = [
+          output.streamEvent.toolUseId,
+          output.streamEvent.taskId,
+        ].filter(
+          (id): id is string =>
+            !!id && isSessionPrivateBackgroundTask(virtualChatJid, id),
+        );
+        if (privateIds.length > 0) turnTraces.prunePrivateIds(privateIds);
+      }
       const webStreamEvent = projectSdkStreamEventForWeb(
         interactionMode,
         processVisibility,

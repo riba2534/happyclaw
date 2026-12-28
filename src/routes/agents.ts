@@ -37,6 +37,7 @@ import {
   requestBackgroundTaskLiveOutputWithStatus,
   supportsLiveSdkTaskOutput,
 } from '../background-tasks.js';
+import { resolveTurnTraceExposure } from '../turn-trace.js';
 import { sessionIpcDir } from '../utils.js';
 import {
   getRegisteredGroup,
@@ -2060,7 +2061,12 @@ function backgroundTaskSession(
   const agent = getAgent(agentId);
   if (!agent || agent.chat_jid !== jid)
     return { error: 'Session not found', status: 404 } as const;
-  return { group, runtimeJid: `${jid}#agent:${agentId}` };
+  return {
+    group,
+    agent,
+    runtimeJid: `${jid}#agent:${agentId}`,
+    exposure: resolveTurnTraceExposure(group.folder, { agentKind: agent.kind }),
+  };
 }
 
 // GET /api/groups/:jid/agents/:agentId/background-tasks — list live & recent SDK background tasks
@@ -2075,8 +2081,8 @@ router.get(
     const session = backgroundTaskSession(user, jid, agentId);
     if (session.error !== undefined)
       return c.json({ error: session.error }, session.status);
-    const { runtimeJid } = session;
-    return c.json({ tasks: listSessionBackgroundTasks(runtimeJid) });
+    const { runtimeJid, exposure } = session;
+    return c.json({ tasks: listSessionBackgroundTasks(runtimeJid, exposure) });
   },
 );
 
@@ -2093,7 +2099,10 @@ router.get(
     const session = backgroundTaskSession(user, jid, agentId);
     if (session.error !== undefined)
       return c.json({ error: session.error }, session.status);
-    const { runtimeJid, group } = session;
+    const { runtimeJid, group, exposure } = session;
+    if (exposure.progressOnly) {
+      return c.json({ error: 'Background task output not available' }, 404);
+    }
     const task = getSessionBackgroundTaskInternal(runtimeJid, taskId);
     if (!task) {
       return c.json({ error: 'Background task output not available' }, 404);
@@ -2105,6 +2114,7 @@ router.get(
       const subagentOutput = readBackgroundTaskSubagentOutput(
         runtimeJid,
         taskId,
+        exposure,
       );
       if (!subagentOutput) {
         return c.json({ error: 'Background task output not available' }, 404);
@@ -2112,10 +2122,17 @@ router.get(
       return c.json(subagentOutput);
     }
 
-    // 1) Host-mode admin workspaces with a recorded temp outputFile can read
-    // the bounded 64 KiB file tail directly (survives runner exit too).
+    // Proactive workspaces never expose raw tool output at any visibility level.
+    if (exposure.proactive) {
+      return c.json({ error: 'Background task output not available' }, 404);
+    }
+
+    // 1) Host-mode admin workspaces with a recorded Host-origin temp outputFile
+    // can read the bounded 64 KiB file tail directly (survives runner exit too).
     const canReadHostFile =
-      group.executionMode === 'host' && user.role === 'admin';
+      group.executionMode === 'host' &&
+      user.role === 'admin' &&
+      task.originExecutionMode !== 'container';
     if (canReadHostFile && task.outputFile) {
       const fileTail = readBackgroundTaskOutputTail(runtimeJid, taskId);
       if (fileTail && !fileTail.missing) {
@@ -2127,11 +2144,48 @@ router.get(
     // (works for both Host and Container workspaces, even before outputFile
     // exists on disk).
     if (task.sdkTaskId && supportsLiveSdkTaskOutput(task.taskType)) {
+      const expectedSdkTaskId = task.sdkTaskId;
+      const expectedQueryRunId = task.ownerQueryRunId;
+      const expectedStartedAt = task.startedAt;
+      const expectedRunnerEpoch = task.runnerEpoch;
       const ipcRootDir = sessionIpcDir(group.folder, agentId);
       const liveTail = await requestBackgroundTaskLiveOutputWithStatus(
         ipcRootDir,
-        task.sdkTaskId,
+        expectedSdkTaskId,
       );
+      // Re-read the registry after awaiting IPC: if the binding was retired,
+      // reassigned to a newer run, or replaced by a rollover while pending,
+      // reject stale responses and only fall back to the file when the exact
+      // original task row identity is still intact.
+      const current = getSessionBackgroundTaskInternal(runtimeJid, taskId);
+      const sameRowIdentity = Boolean(
+        current &&
+        current.startedAt === expectedStartedAt &&
+        current.runnerEpoch === expectedRunnerEpoch &&
+        current.ownerQueryRunId === expectedQueryRunId,
+      );
+      if (
+        !current ||
+        !sameRowIdentity ||
+        current.sdkTaskId !== expectedSdkTaskId
+      ) {
+        const canReadCurrentHostFile =
+          sameRowIdentity &&
+          group.executionMode === 'host' &&
+          user.role === 'admin' &&
+          current?.originExecutionMode !== 'container';
+        if (canReadCurrentHostFile && current?.outputFile) {
+          const fileTail = readBackgroundTaskOutputTail(runtimeJid, taskId);
+          if (fileTail && !fileTail.missing) return c.json(fileTail);
+          return c.json({
+            text: '',
+            truncated: false,
+            totalBytes: 0,
+            missing: true,
+          });
+        }
+        return c.json({ error: 'Background task output not available' }, 404);
+      }
       if (liveTail.ok) return c.json(liveTail.output);
       const empty = {
         text: '',
@@ -2141,8 +2195,9 @@ router.get(
       };
       if (liveTail.reason === 'unsupported')
         return c.json({ ...empty, unavailable: true });
-      if (task.status === 'running') return c.json({ ...empty, waiting: true });
-      if (canReadHostFile && task.outputFile)
+      if (current.status === 'running')
+        return c.json({ ...empty, waiting: true });
+      if (canReadHostFile && current.outputFile)
         return c.json({ ...empty, missing: true });
       return c.json({ ...empty, unavailable: true });
     }

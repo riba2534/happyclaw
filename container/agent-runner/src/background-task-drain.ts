@@ -103,6 +103,20 @@ export class BackgroundTaskDrainTracker {
     this.provisionalTerminalTasks.delete(taskId);
   }
 
+  /** Clear per-task drain state when an SDK task ID starts a fresh run_id. */
+  resetTask(taskId: string): void {
+    if (!taskId) return;
+    this.nonBlockingTasks.delete(taskId);
+    this.knownBackgroundTasks.delete(taskId);
+    this.pending.delete(taskId);
+    this.completionDebts.delete(taskId);
+    this.settledBeforeLevel.delete(taskId);
+    this.notifiedTasks.delete(taskId);
+    this.notificationActivityTaskIds.delete(taskId);
+    this.quiescenceTaskIds.delete(taskId);
+    this.provisionalTerminalTasks.delete(taskId);
+  }
+
   markBackground(taskId: string): void {
     if (!taskId || this.nonBlockingTasks.has(taskId)) return;
     this.knownBackgroundTasks.add(taskId);

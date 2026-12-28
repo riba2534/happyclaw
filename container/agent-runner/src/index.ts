@@ -4708,7 +4708,11 @@ async function runQueryAttempt(
     queryFinished = true;
     activeTurnStopper.dispose();
     stopAfterSteerWatcher?.close();
-    taskOutputIpcWatcher?.close();
+    if (taskOutputIpcWatcher) {
+      taskOutputIpcWatcher.close();
+      taskOutputIpcWatcher = undefined;
+      emit({ status: 'stream', result: null, backgroundTasksClosed: true });
+    }
     const timingLine = queryTiming?.finish();
     if (timingLine) logInfo(timingLine);
     const cacheLine = queryCache?.finish();

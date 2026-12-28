@@ -280,6 +280,26 @@ export class TurnStepRecorder {
     );
   }
 
+  /** Remove earlier rows for tool/task IDs reclassified as private background work. */
+  prunePrivateIds(ids: ReadonlyArray<string>): void {
+    if (ids.length === 0) return;
+    const matches = (id: string | undefined) => !!id && ids.includes(id);
+    this.list = {
+      ...this.list,
+      steps: this.list.steps.filter((step) => {
+        if (step.kind === 'tool') return !matches(step.toolUseId);
+        if (step.kind === 'task') return !matches(step.taskId);
+        return true;
+      }),
+    };
+    for (const id of [...this.activeTools.keys()]) {
+      if (matches(id)) this.activeTools.delete(id);
+    }
+    for (const id of [...this.tasks.keys()]) {
+      if (matches(id)) this.tasks.delete(id);
+    }
+  }
+
   /** A progress statement the Agent sent is among the steps. */
   get hasProgress(): boolean {
     return this.list.steps.some(isProgressStep);

@@ -15,6 +15,7 @@ import {
   EARLY_INPUT_SCAN_MAX,
   extractEarlyToolInputSummary,
   extractSkillName,
+  redactInlineSecrets,
   shorten,
   summarizeToolInput,
   summarizeToolResult,
@@ -91,7 +92,13 @@ type LogFn = (message: string) => void;
 type PendingSubAgentMessage = {
   message: any;
   agentId?: string;
-  timer: ReturnType<typeof setTimeout>;
+  expiresAt: number;
+  bytes: number;
+};
+
+type PendingSubAgentQueue = {
+  items: PendingSubAgentMessage[];
+  totalBytes: number;
 };
 
 /**
@@ -144,7 +151,16 @@ export class StreamEventProcessor {
     string,
     Set<string | number>
   >();
+  private readonly retiredPublicTaskIds = new Set<string>();
+  // Keep a bounded SDK -> public ID mapping after task_notification so delayed
+  // task_progress / task_updated frames stay correlated to the original private
+  // ID instead of allocating a fresh untracked ID.
+  private readonly completedSdkTaskToPublicId = new Map<string, string>();
+  // Alias late-arriving real tool_use_ids onto an already allocated opaque
+  // public ID so child frames carrying parent_tool_use_id resolve cleanly.
+  private readonly toolUseIdAliases = new Map<string, string>();
   private readonly terminalPatchIds = new Set<string>();
+  private readonly notifiedSdkTaskIds = new Set<string>();
 
   // Text aggregation buffers — keyed by parentToolUseId (BUF_MAIN for top-level)
   private readonly BUF_MAIN = '__main__';
@@ -172,9 +188,10 @@ export class StreamEventProcessor {
   private activeSkillToolUseId: string | null = null;
 
   // Accumulate Skill tool input_json_delta to extract skillName
-  // Keyed by content block index (event.index) to match deltas correctly
+  // Keyed by `<parentToolUseId>:<blockIndex>` so interleaved sub-agent blocks
+  // never collide with main-agent (or sibling sub-agent) pending inputs.
   private readonly pendingSkillInput = new Map<
-    number,
+    string,
     {
       toolUseId: string;
       inputJson: string;
@@ -186,7 +203,7 @@ export class StreamEventProcessor {
 
   // Accumulate Task tool input_json_delta to extract description and team_name
   private readonly pendingTaskInput = new Map<
-    number,
+    string,
     {
       toolUseId: string;
       inputJson: string;
@@ -195,7 +212,7 @@ export class StreamEventProcessor {
 
   // Accumulate AskUserQuestion tool input_json_delta to extract questions/options
   private readonly pendingAskUserInput = new Map<
-    number,
+    string,
     {
       toolUseId: string;
       inputJson: string;
@@ -207,7 +224,7 @@ export class StreamEventProcessor {
 
   // Accumulate TodoWrite tool input_json_delta to extract todos
   private readonly pendingTodoInput = new Map<
-    number,
+    string,
     {
       toolUseId: string;
       inputJson: string;
@@ -218,7 +235,7 @@ export class StreamEventProcessor {
   >();
   // Accumulate generic tool input_json_delta to extract toolInputSummary
   private readonly pendingGenericInput = new Map<
-    number,
+    string,
     {
       toolUseId: string;
       inputJson: string;
@@ -249,6 +266,13 @@ export class StreamEventProcessor {
 
   // Updates and notifications can omit the visibility flags on task_started.
   private readonly hiddenTaskIds = new Set<string>();
+  // Remember SDK task IDs owned by a sub-agent across task_started /
+  // background_tasks_changed / task_updated so a subsequent task_notification
+  // omitting parent_task_id or owned_by_subagent still marks the drain non-blocking.
+  private readonly subAgentOwnedSdkTaskIds = new Set<string>();
+  // Remember SDK task IDs marked skip_transcript (housekeeping) so later level
+  // updates omitting the optional flag never recreate a blocking pending entry.
+  private readonly skippedTranscriptSdkTaskIds = new Set<string>();
 
   // Bounded map of top-level Bash/Monitor tool_use_id → raw command text so detached
   // local_bash background tasks carry their command into task_start/task_updated.
@@ -261,8 +285,35 @@ export class StreamEventProcessor {
   // can checkpoint finished sub-agent work for a replayed turn.
   private readonly subAgentFinalTextByTask = new Map<
     string,
-    { messageId: string | undefined; text: string }
+    {
+      messageId: string | undefined;
+      text: string;
+      totalBytes: number;
+      truncated: boolean;
+    }
   >();
+
+  // Track streamed sub-agent text/thinking blocks per parent task so the
+  // complete assistant frame only emits them as a fallback (avoiding duplicate
+  // live trace output and doubled byte counts).
+  private readonly subAgentStreamedBlocks = new Map<
+    string,
+    {
+      textCount: number;
+      thinkingCount: number;
+      textIndices: Set<number>;
+      thinkingIndices: Set<number>;
+    }
+  >();
+
+  // Tasks whose foreground/background visibility has been confirmed by SDK
+  // task_started (or fallback completion) so early child frames are held until
+  // visibility is established.
+  private readonly classifiedTaskToolUseIds = new Set<string>();
+  // Unclassified Agent tool calls for which processToolUseSummary already
+  // emitted a private synthetic task_notification (so cleanup() does not emit
+  // a duplicate if SDK task_started never arrives).
+  private readonly synthesizedSummaryPrivateNotificationIds = new Set<string>();
 
   // Track active nested tool per parent context (for synthetic tool_use_end)
   private readonly activeNestedToolByParent = new Map<
@@ -314,6 +365,7 @@ export class StreamEventProcessor {
     {
       description: string;
       taskType?: string;
+      outputFile?: string;
       /**
        * A foreground local_bash moved to the background (task_updated
        * patch.is_backgrounded): it may outlive the turn and holds nothing.
@@ -322,6 +374,8 @@ export class StreamEventProcessor {
        * run_in_background is a debt the main Agent must sum up.
        */
       detached: boolean;
+      /** True when the task was moved to the background by task_updated(patch.is_backgrounded). */
+      backgroundedByUpdate?: boolean;
       /** Launched by a sub-agent rather than the main Agent. */
       launchedBySubAgent: boolean;
     }
@@ -350,11 +404,23 @@ export class StreamEventProcessor {
 
   // Sub-agent messages can arrive before the corresponding task_start event.
   // SDK-identified children wait for task_started to determine visibility.
+  // Bounded per parent and swept by a single shared timer to avoid O(N^2) work.
   private readonly pendingSubAgentMessages = new Map<
     string,
-    PendingSubAgentMessage[]
+    PendingSubAgentQueue
   >();
+  private pendingSubAgentExpiryTimer: ReturnType<typeof setTimeout> | null =
+    null;
   private readonly PENDING_SUBAGENT_TIMEOUT_MS = 30_000;
+  private readonly MAX_PENDING_SUBAGENT_PARENTS = 64;
+  private readonly MAX_PENDING_SUBAGENT_FRAMES_PER_PARENT = 256;
+  private readonly MAX_PENDING_SUBAGENT_BYTES_PER_PARENT = 256 * 1024;
+  // Held Agent/Task descriptions waiting for SDK task_started classification
+  // so default-background Agent launches do not expose descriptions to guests.
+  private readonly pendingTaskDescriptionByToolUseId = new Map<
+    string,
+    { description?: string; isTeammate?: boolean }
+  >();
 
   // 主 Agent 的 thinking 块按块登记（content_block_start 起、assistant 帧消费止）。
   // 某些模型按 delta 下发 thinking，另一些只在完整 assistant 帧里给出整块：
@@ -392,20 +458,51 @@ export class StreamEventProcessor {
       // tool ends and complete assistant/user blocks from sub-agents.
       if (streamEvent) {
         const id = streamEvent.toolUseId || streamEvent.taskId;
+        // Preserve explicit isBackground: false (hidden, ambient, skip_transcript,
+        // or nested tasks) while tagging privacy via isPrivateBackground so host
+        // ACL filtering stays separate from task-list/toast eligibility.
+        const preserveNonBackground = streamEvent.isBackground === false;
         if (streamEvent.parentToolUseId) {
           const parent =
+            this.toolUseIdAliases.get(streamEvent.parentToolUseId) ??
             this.sdkTaskIdToToolUseId.get(streamEvent.parentToolUseId) ??
             streamEvent.parentToolUseId;
           streamEvent.parentToolUseId = parent;
           if (this.backgroundHierarchyToolUseIds.has(parent)) {
-            streamEvent.isBackground = true;
+            streamEvent.isPrivateBackground = true;
+            if (!preserveNonBackground) streamEvent.isBackground = true;
             if (id && id !== parent) this.markNestedBackground(id);
           }
         }
+        const pdAgentId = streamEvent.permissionDenied?.agentId;
+        if (pdAgentId) {
+          const mappedAgent =
+            this.sdkTaskIdToToolUseId.get(pdAgentId) ??
+            this.completedSdkTaskToPublicId.get(pdAgentId) ??
+            this.toolUseIdAliases.get(pdAgentId) ??
+            pdAgentId;
+          if (mappedAgent !== pdAgentId && streamEvent.permissionDenied) {
+            streamEvent.permissionDenied = {
+              ...streamEvent.permissionDenied,
+              agentId: mappedAgent,
+            };
+          }
+          if (
+            this.backgroundHierarchyToolUseIds.has(mappedAgent) ||
+            this.lastBackgroundLevelTaskIds.has(pdAgentId)
+          ) {
+            streamEvent.isPrivateBackground = true;
+            if (!preserveNonBackground) streamEvent.isBackground = true;
+            if (id && id !== mappedAgent) this.markNestedBackground(id);
+          } else if (!this.classifiedTaskToolUseIds.has(mappedAgent)) {
+            streamEvent.isPrivateBackground = true;
+          }
+        }
         if (id && this.backgroundHierarchyToolUseIds.has(id)) {
-          streamEvent.isBackground = true;
+          streamEvent.isPrivateBackground = true;
           if (this.nestedBackgroundToolUseIds.has(id))
             streamEvent.isNested = true;
+          if (!preserveNonBackground) streamEvent.isBackground = true;
         }
       }
       if (
@@ -497,9 +594,33 @@ export class StreamEventProcessor {
     });
   }
 
+  private static readonly MAX_CLASSIFICATION_HISTORY = 2_000;
+
+  private pruneInactiveIds(set: Set<string>): void {
+    if (set.size <= StreamEventProcessor.MAX_CLASSIFICATION_HISTORY) return;
+    for (const id of set) {
+      if (set.size <= StreamEventProcessor.MAX_CLASSIFICATION_HISTORY) break;
+      if (
+        !this.taskToolUseIds.has(id) &&
+        !this.toolUseIdToSdkTaskId.has(id) &&
+        !this.activeBackgroundAgents.has(id) &&
+        !this.backgroundTaskToolUseIds.has(id)
+      ) {
+        set.delete(id);
+      }
+    }
+  }
+
+  private pruneClassificationSets(): void {
+    this.pruneInactiveIds(this.classifiedTaskToolUseIds);
+    this.pruneInactiveIds(this.backgroundHierarchyToolUseIds);
+    this.pruneInactiveIds(this.nestedBackgroundToolUseIds);
+  }
+
   private markNestedBackground(id: string): void {
     this.backgroundHierarchyToolUseIds.add(id);
     this.nestedBackgroundToolUseIds.add(id);
+    this.pruneClassificationSets();
   }
 
   private registerTaskToolUse(toolUseId: string, sdkTaskId?: string): void {
@@ -510,6 +631,26 @@ export class StreamEventProcessor {
     }
   }
 
+  private isSameRunAlreadySettled(
+    taskId: string | undefined,
+    runId: string | number | undefined,
+  ): boolean {
+    return (
+      Boolean(taskId) &&
+      runId !== undefined &&
+      this.currentRunIdBySdkTaskId.get(taskId!) === runId &&
+      (this.terminalPatchIds.has(taskId!) ||
+        this.notifiedSdkTaskIds.has(taskId!) ||
+        (!this.sdkTaskIdToToolUseId.has(taskId!) &&
+          this.completedSdkTaskToPublicId.has(taskId!)))
+    );
+  }
+
+  /**
+   * Per `@anthropic-ai/claude-agent-sdk` (`sdk.d.ts`), `run_id` strings for a
+   * single task sort in the order the runs opened by plain string comparison
+   * (`runId < current` is late); nothing else about the format is promised.
+   */
   private isStaleRun(taskId: string, runId?: string | number): boolean {
     if (runId === undefined) return false;
     const current = this.currentRunIdBySdkTaskId.get(taskId);
@@ -517,84 +658,695 @@ export class StreamEventProcessor {
       this.retiredRunIdsBySdkTaskId.get(taskId)?.has(runId) === true ||
       (typeof runId === 'number' &&
         typeof current === 'number' &&
+        runId < current) ||
+      (typeof runId === 'string' &&
+        typeof current === 'string' &&
         runId < current)
     );
+  }
+
+  private retirePublicTaskId(id: string): void {
+    this.retiredPublicTaskIds.delete(id);
+    this.retiredPublicTaskIds.add(id);
+    if (this.retiredPublicTaskIds.size > TASK_BACKGROUND_STATE_MAX_TASKS) {
+      const oldest = this.retiredPublicTaskIds.values().next().value;
+      if (oldest !== undefined) this.retiredPublicTaskIds.delete(oldest);
+    }
+  }
+
+  private pruneRunHistoryMap<V>(map: Map<string, V>): void {
+    if (map.size <= TASK_BACKGROUND_STATE_MAX_TASKS) return;
+    for (const id of map.keys()) {
+      if (map.size <= TASK_BACKGROUND_STATE_MAX_TASKS) break;
+      if (!this.pendingSdkTasks.has(id) && !this.sdkTaskIdToToolUseId.has(id)) {
+        map.delete(id);
+      }
+    }
+    while (map.size > TASK_BACKGROUND_STATE_MAX_TASKS) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
   }
 
   private startTaskRun(
     taskId: string,
     runId: string | number,
-    toolUseId?: string,
+    _toolUseId?: string,
   ): void {
     const current = this.currentRunIdBySdkTaskId.get(taskId);
+    this.currentRunIdBySdkTaskId.delete(taskId);
     this.currentRunIdBySdkTaskId.set(taskId, runId);
+    this.pruneRunHistoryMap(this.currentRunIdBySdkTaskId);
     if (current === undefined || current === runId) return;
     const retired =
       this.retiredRunIdsBySdkTaskId.get(taskId) ?? new Set<string | number>();
+    retired.delete(current);
     retired.add(current);
+    while (retired.size > 16) {
+      const oldest = retired.values().next().value;
+      if (oldest === undefined) break;
+      retired.delete(oldest);
+    }
+    this.retiredRunIdsBySdkTaskId.delete(taskId);
     this.retiredRunIdsBySdkTaskId.set(taskId, retired);
+    this.pruneRunHistoryMap(this.retiredRunIdsBySdkTaskId);
+    // Clear prior pending metadata and run-specific exclusions so a resumed
+    // run (including update-first launches) cannot inherit the previous run's
+    // taskType, description, outputFile, or subagent ownership.
+    const previousPending = this.pendingSdkTasks.get(taskId);
+    const previousAlreadySettled =
+      this.notifiedSdkTaskIds.has(taskId) || this.terminalPatchIds.has(taskId);
+    this.pendingSdkTasks.delete(taskId);
+    this.backgroundDrain.resetTask(taskId);
+    this.lastBackgroundLevelTaskIds.delete(taskId);
+    this.notifiedSdkTaskIds.delete(taskId);
+    this.hiddenTaskIds.delete(taskId);
+    this.subAgentOwnedSdkTaskIds.delete(taskId);
+    this.skippedTranscriptSdkTaskIds.delete(taskId);
+    this.taskRanInBackground.delete(taskId);
     const previous = this.sdkTaskIdToToolUseId.get(taskId);
-    if (previous && toolUseId && previous !== toolUseId) {
-      this.completeBackgroundTool(taskId, previous);
+    if (previous) {
+      this.pendingSubAgentMessages.delete(previous);
+      if (this.backgroundTaskToolUseIds.has(previous)) {
+        this.completeBackgroundTool(
+          taskId,
+          previous,
+          previousPending?.taskType,
+        );
+      } else if (!previousAlreadySettled) {
+        this.closeSupersededForegroundTask(
+          taskId,
+          previous,
+          previousPending?.taskType,
+        );
+      }
       this.taskToolUseIds.delete(previous);
       this.toolUseIdToSdkTaskId.delete(previous);
       this.sdkTaskIdToToolUseId.delete(taskId);
-      // resolveTaskToolUseId will bind the new call. Keep old frames private.
+      this.retirePublicTaskId(previous);
+      // resolveTaskToolUseId will bind a fresh tool_use_id or allocate a new
+      // public ID if the resumed run omits or reuses the old tool ID.
+    }
+    // Clear after completeBackgroundTool so a new update-first run is not
+    // mistaken for an already-settled previous run.
+    const hadSettledPriorBinding =
+      Boolean(previous) || this.completedSdkTaskToPublicId.has(taskId);
+    this.completedSdkTaskToPublicId.delete(taskId);
+    this.terminalPatchIds.delete(taskId);
+    // Explicitly retire any host-side live-output sdkTaskId binding for the
+    // superseded run even when the replacement arrives via an unbound level
+    // snapshot (no tool_use_id) or is hidden.
+    if (hadSettledPriorBinding) {
+      this.emitStreamEvent({
+        eventType: 'task_updated',
+        agentScope: 'task',
+        sdkTaskId: taskId,
+        isBackground: false,
+        isPrivateBackground: true,
+        taskPatch: { is_backgrounded: true },
+        displayLevel: 'detail',
+      });
     }
   }
 
-  private completeBackgroundTool(sdkTaskId: string, publicId: string): void {
-    if (!this.backgroundTaskToolUseIds.delete(publicId)) return;
+  private rememberTerminalPatchId(sdkTaskId: string): void {
+    this.terminalPatchIds.delete(sdkTaskId);
+    this.terminalPatchIds.add(sdkTaskId);
+    if (this.terminalPatchIds.size > TASK_BACKGROUND_STATE_MAX_TASKS) {
+      const oldest = this.terminalPatchIds.values().next().value;
+      if (oldest !== undefined) this.terminalPatchIds.delete(oldest);
+    }
+  }
+
+  private rememberNotifiedSdkTaskId(sdkTaskId: string): void {
+    this.notifiedSdkTaskIds.delete(sdkTaskId);
+    this.notifiedSdkTaskIds.add(sdkTaskId);
+    if (this.notifiedSdkTaskIds.size > TASK_BACKGROUND_STATE_MAX_TASKS) {
+      const oldest = this.notifiedSdkTaskIds.values().next().value;
+      if (oldest !== undefined) this.notifiedSdkTaskIds.delete(oldest);
+    }
+  }
+
+  private closeSupersededForegroundTask(
+    sdkTaskId: string,
+    publicId: string,
+    taskType?: string,
+  ): void {
     this.bashCommandsByToolUseId.delete(publicId);
     this.activeBackgroundAgents.delete(publicId);
+    const hadTaskTool = this.taskToolUseIds.delete(publicId);
+    const captured = this.subAgentFinalTextByTask.get(publicId);
+    this.subAgentStreamedBlocks.delete(publicId);
+    this.cleanupTaskTools(publicId);
+    this.pruneClassificationSets();
     this.emitStreamEvent({
       eventType: 'task_updated',
       agentScope: 'task',
       taskId: publicId,
       toolUseId: publicId,
       sdkTaskId,
-      isBackground: true,
+      ...(taskType ? { taskType } : {}),
+      isBackground: false,
+      ...(captured
+        ? {
+            taskResult: captured.text,
+            taskResultTotalBytes: captured.totalBytes,
+            taskResultTruncated: captured.truncated,
+          }
+        : {}),
       taskPatch: { status: 'completed' },
       displayLevel: 'detail',
     });
+    if (hadTaskTool) {
+      this.emit({
+        status: 'stream',
+        result: null,
+        streamEvent: {
+          eventType: 'tool_use_end',
+          toolUseId: publicId,
+        },
+      });
+      if (this.activeTopLevelToolUseId === publicId) {
+        this.activeTopLevelToolUseId = null;
+      }
+    }
+  }
+
+  private completeBackgroundTool(
+    sdkTaskId: string,
+    publicId: string,
+    taskType?: string,
+  ): void {
+    if (!this.backgroundTaskToolUseIds.delete(publicId)) return;
+    this.bashCommandsByToolUseId.delete(publicId);
+    this.activeBackgroundAgents.delete(publicId);
+    this.rememberTerminalPatchId(sdkTaskId);
+    this.rememberCompletedSdkTask(sdkTaskId, publicId);
+    const hadTaskTool = this.taskToolUseIds.delete(publicId);
+    const captured = this.subAgentFinalTextByTask.get(publicId);
+    this.toolUseIdToSdkTaskId.delete(publicId);
+    this.sdkTaskIdToToolUseId.delete(sdkTaskId);
+    this.subAgentStreamedBlocks.delete(publicId);
+    this.cleanupTaskTools(publicId);
+    this.retirePublicTaskId(publicId);
+    this.pruneClassificationSets();
+    this.emitStreamEvent({
+      eventType: 'task_updated',
+      agentScope: 'task',
+      taskId: publicId,
+      toolUseId: publicId,
+      sdkTaskId,
+      ...(taskType ? { taskType } : {}),
+      isBackground: true,
+      ...(captured
+        ? {
+            taskResult: captured.text,
+            taskResultTotalBytes: captured.totalBytes,
+            taskResultTruncated: captured.truncated,
+          }
+        : {}),
+      taskPatch: { status: 'completed' },
+      displayLevel: 'detail',
+    });
+    if (hadTaskTool) {
+      this.emit({
+        status: 'stream',
+        result: null,
+        streamEvent: { eventType: 'tool_use_end', toolUseId: publicId },
+      });
+      if (this.activeTopLevelToolUseId === publicId) {
+        this.activeTopLevelToolUseId = null;
+      }
+    }
+  }
+
+  private rememberCompletedSdkTask(sdkTaskId: string, publicId: string): void {
+    this.completedSdkTaskToPublicId.delete(sdkTaskId);
+    this.completedSdkTaskToPublicId.set(sdkTaskId, publicId);
+    if (
+      this.completedSdkTaskToPublicId.size > TASK_BACKGROUND_STATE_MAX_TASKS
+    ) {
+      const oldest = this.completedSdkTaskToPublicId.keys().next().value;
+      if (oldest !== undefined) this.completedSdkTaskToPublicId.delete(oldest);
+    }
+  }
+
+  private rememberHiddenTaskId(sdkTaskId: string): void {
+    this.hiddenTaskIds.delete(sdkTaskId);
+    this.hiddenTaskIds.add(sdkTaskId);
+    if (this.hiddenTaskIds.size > TASK_BACKGROUND_STATE_MAX_TASKS) {
+      const oldest = this.hiddenTaskIds.values().next().value;
+      if (oldest !== undefined) this.hiddenTaskIds.delete(oldest);
+    }
+  }
+
+  private rememberSubAgentOwnedSdkTaskId(sdkTaskId: string): void {
+    this.subAgentOwnedSdkTaskIds.delete(sdkTaskId);
+    this.subAgentOwnedSdkTaskIds.add(sdkTaskId);
+    if (this.subAgentOwnedSdkTaskIds.size > TASK_BACKGROUND_STATE_MAX_TASKS) {
+      const oldest = this.subAgentOwnedSdkTaskIds.values().next().value;
+      if (oldest !== undefined) this.subAgentOwnedSdkTaskIds.delete(oldest);
+    }
+  }
+
+  private rememberSkippedTranscriptSdkTaskId(sdkTaskId: string): void {
+    this.skippedTranscriptSdkTaskIds.delete(sdkTaskId);
+    this.skippedTranscriptSdkTaskIds.add(sdkTaskId);
+    if (
+      this.skippedTranscriptSdkTaskIds.size > TASK_BACKGROUND_STATE_MAX_TASKS
+    ) {
+      const oldest = this.skippedTranscriptSdkTaskIds.values().next().value;
+      if (oldest !== undefined) {
+        this.skippedTranscriptSdkTaskIds.delete(oldest);
+      }
+    }
   }
 
   /** Never use the SDK's private identifier as the public correlation key. */
-  private resolveTaskToolUseId(message: {
-    task_id: string;
-    tool_use_id?: string;
-  }): string {
-    const id =
-      this.sdkTaskIdToToolUseId.get(message.task_id) ||
-      message.tool_use_id ||
-      `task-pub-${randomUUID()}`;
+  private resolveTaskToolUseId(
+    message: {
+      task_id: string;
+      tool_use_id?: string;
+    },
+    options: { forStart?: boolean } = {},
+  ): string {
+    if (options.forStart) {
+      const existingMapped = this.sdkTaskIdToToolUseId.get(message.task_id);
+      const wasSettledPriorRun =
+        this.completedSdkTaskToPublicId.has(message.task_id) ||
+        this.notifiedSdkTaskIds.has(message.task_id) ||
+        this.terminalPatchIds.has(message.task_id) ||
+        (Boolean(existingMapped) &&
+          this.retiredPublicTaskIds.has(existingMapped!));
+      this.completedSdkTaskToPublicId.delete(message.task_id);
+      this.notifiedSdkTaskIds.delete(message.task_id);
+      this.terminalPatchIds.delete(message.task_id);
+      if (wasSettledPriorRun) {
+        // Prior run settled under this SDK ID (even when run_id was omitted):
+        // clear per-run classifications and drain state so a fresh reuse does
+        // not inherit skip_transcript, hidden, subagent, or non-blocking flags.
+        this.pendingSdkTasks.delete(message.task_id);
+        this.backgroundDrain.resetTask(message.task_id);
+        this.lastBackgroundLevelTaskIds.delete(message.task_id);
+        this.hiddenTaskIds.delete(message.task_id);
+        this.subAgentOwnedSdkTaskIds.delete(message.task_id);
+        this.skippedTranscriptSdkTaskIds.delete(message.task_id);
+        this.taskRanInBackground.delete(message.task_id);
+      }
+      if (existingMapped && this.retiredPublicTaskIds.has(existingMapped)) {
+        // Prior run ended via terminal task_updated; retire its stale mapping
+        // on a new task_started even when run_id is omitted.
+        this.taskToolUseIds.delete(existingMapped);
+        this.toolUseIdToSdkTaskId.delete(existingMapped);
+        this.sdkTaskIdToToolUseId.delete(message.task_id);
+      }
+    }
+    const mapped = this.sdkTaskIdToToolUseId.get(message.task_id);
+    if (mapped) {
+      this.registerTaskToolUse(mapped, message.task_id);
+      if (
+        message.tool_use_id &&
+        message.tool_use_id !== mapped &&
+        !this.retiredPublicTaskIds.has(message.tool_use_id) &&
+        this.toolUseIdAliases.get(message.tool_use_id) !== mapped
+      ) {
+        this.toolUseIdAliases.delete(message.tool_use_id);
+        this.toolUseIdAliases.set(message.tool_use_id, mapped);
+        if (this.toolUseIdAliases.size > TASK_BACKGROUND_STATE_MAX_TASKS) {
+          const oldest = this.toolUseIdAliases.keys().next().value;
+          if (oldest !== undefined) this.toolUseIdAliases.delete(oldest);
+        }
+        // Propagate background, nesting, command, and held description in both
+        // directions before retiring any provisional card on message.tool_use_id.
+        if (this.backgroundHierarchyToolUseIds.has(message.tool_use_id)) {
+          this.backgroundHierarchyToolUseIds.add(mapped);
+        }
+        if (this.nestedBackgroundToolUseIds.has(message.tool_use_id)) {
+          this.markNestedBackground(mapped);
+        }
+        if (this.backgroundTaskToolUseIds.has(message.tool_use_id)) {
+          this.backgroundTaskToolUseIds.add(mapped);
+        }
+        if (this.backgroundRequestedBashToolUseIds.has(message.tool_use_id)) {
+          this.backgroundRequestedBashToolUseIds.add(mapped);
+        }
+        if (
+          this.bashCommandsByToolUseId.has(message.tool_use_id) &&
+          !this.bashCommandsByToolUseId.has(mapped)
+        ) {
+          this.bashCommandsByToolUseId.set(
+            mapped,
+            this.bashCommandsByToolUseId.get(message.tool_use_id)!,
+          );
+        }
+        if (
+          this.pendingTaskDescriptionByToolUseId.has(message.tool_use_id) &&
+          !this.pendingTaskDescriptionByToolUseId.has(mapped)
+        ) {
+          this.pendingTaskDescriptionByToolUseId.set(
+            mapped,
+            this.pendingTaskDescriptionByToolUseId.get(message.tool_use_id)!,
+          );
+        }
+        this.pendingTaskDescriptionByToolUseId.delete(message.tool_use_id);
+        if (this.backgroundHierarchyToolUseIds.has(mapped)) {
+          this.backgroundHierarchyToolUseIds.add(message.tool_use_id);
+        }
+        if (this.nestedBackgroundToolUseIds.has(mapped)) {
+          this.nestedBackgroundToolUseIds.add(message.tool_use_id);
+        }
+        // If a provisional Agent/Task card was opened under the real tool_use_id
+        // before task_started allocated the opaque ID, retire the provisional
+        // card silently so the owner's Web reducer does not keep it running.
+        if (this.taskToolUseIds.has(message.tool_use_id)) {
+          this.retireProvisionalTaskCard(message.tool_use_id);
+        }
+        if (this.classifiedTaskToolUseIds.has(mapped)) {
+          this.replayPendingSubAgentMessages(
+            mapped,
+            false,
+            message.tool_use_id,
+          );
+        }
+      }
+      return mapped;
+    }
+    if (!options.forStart) {
+      const completed = this.completedSdkTaskToPublicId.get(message.task_id);
+      if (completed) return completed;
+    }
+    const candidateToolUseId =
+      message.tool_use_id && !this.retiredPublicTaskIds.has(message.tool_use_id)
+        ? message.tool_use_id
+        : undefined;
+    const id = candidateToolUseId || `task-pub-${randomUUID()}`;
     this.registerTaskToolUse(id, message.task_id);
+    if (message.tool_use_id && message.tool_use_id !== id) {
+      // A resumed run reused a retired tool_use_id: alias it to the new public
+      // ID so child frames carrying only parent_tool_use_id reach the new row.
+      this.toolUseIdAliases.delete(message.tool_use_id);
+      this.toolUseIdAliases.set(message.tool_use_id, id);
+      if (this.toolUseIdAliases.size > TASK_BACKGROUND_STATE_MAX_TASKS) {
+        const oldest = this.toolUseIdAliases.keys().next().value;
+        if (oldest !== undefined) this.toolUseIdAliases.delete(oldest);
+      }
+    }
     return id;
+  }
+
+  /**
+   * Resolve the public parent task ID for sub-agent assistant/user messages,
+   * partial stream_event frames, and tool_progress heartbeats.
+   */
+  private resolveSubAgentParent(message: {
+    parent_tool_use_id?: string | null;
+    agent_id?: unknown;
+  }): {
+    parentToolUseId: string | null;
+    agentId?: string;
+    awaitingClassification: boolean;
+  } {
+    const rawParentIdInput =
+      typeof message.parent_tool_use_id === 'string' &&
+      message.parent_tool_use_id
+        ? message.parent_tool_use_id
+        : null;
+    const rawParentId = rawParentIdInput
+      ? (this.toolUseIdAliases.get(rawParentIdInput) ?? rawParentIdInput)
+      : null;
+    const agentId =
+      typeof message.agent_id === 'string' && message.agent_id
+        ? message.agent_id
+        : undefined;
+    // Reject frames whose explicit (post-alias) parent_tool_use_id belongs to
+    // an already-retired run before falling back to activeAgentTaskId, so late
+    // child output from a previous run cannot leak into a resumed run sharing
+    // the same SDK agent_id under a different tool_use_id.
+    if (rawParentId && this.retiredPublicTaskIds.has(rawParentId)) {
+      return {
+        parentToolUseId: rawParentId,
+        agentId,
+        awaitingClassification: true,
+      };
+    }
+    const activeAgentTaskId = agentId
+      ? this.sdkTaskIdToToolUseId.get(agentId)
+      : undefined;
+    const completedAgentTaskId = agentId
+      ? this.completedSdkTaskToPublicId.get(agentId)
+      : undefined;
+    const rawParentSdkId = rawParentId
+      ? this.toolUseIdToSdkTaskId.get(rawParentId)
+      : undefined;
+    const parentMatchesAgent =
+      !agentId || !rawParentSdkId || rawParentSdkId === agentId;
+    const parentToolUseId =
+      activeAgentTaskId ??
+      (rawParentId && parentMatchesAgent && this.taskToolUseIds.has(rawParentId)
+        ? rawParentId
+        : null) ??
+      completedAgentTaskId ??
+      (parentMatchesAgent && rawParentId
+        ? (this.sdkTaskIdToToolUseId.get(rawParentId) ??
+          this.completedSdkTaskToPublicId.get(rawParentId))
+        : undefined) ??
+      (parentMatchesAgent ? rawParentId : null) ??
+      agentId ??
+      null;
+    const awaitingClassification = Boolean(
+      parentToolUseId &&
+      parentToolUseId !== this.activeSkillToolUseId &&
+      (!this.taskToolUseIds.has(parentToolUseId) ||
+        !this.classifiedTaskToolUseIds.has(parentToolUseId) ||
+        (agentId && !activeAgentTaskId && !parentMatchesAgent)),
+    );
+    return { parentToolUseId, agentId, awaitingClassification };
+  }
+
+  private retireProvisionalTaskCard(toolUseId: string): void {
+    this.cleanupTaskTools(toolUseId);
+    this.taskToolUseIds.delete(toolUseId);
+    this.backgroundTaskToolUseIds.delete(toolUseId);
+    this.activeBackgroundAgents.delete(toolUseId);
+    this.teammateTaskToolUseIds.delete(toolUseId);
+    this.workflowRunsByToolUseId.delete(toolUseId);
+    this.subAgentFinalTextByTask.delete(toolUseId);
+    this.subAgentStreamedBlocks.delete(toolUseId);
+    this.emit({
+      status: 'stream',
+      result: null,
+      streamEvent: {
+        eventType: 'task_notification',
+        agentScope: 'task',
+        taskId: toolUseId,
+        toolUseId,
+        taskStatus: 'completed',
+        isBackground: false,
+        isSynthetic: true,
+        displayLevel: 'detail',
+      },
+    });
+    this.emit({
+      status: 'stream',
+      result: null,
+      streamEvent: { eventType: 'tool_use_end', toolUseId },
+    });
+    if (this.activeTopLevelToolUseId === toolUseId) {
+      this.activeTopLevelToolUseId = null;
+    }
+  }
+
+  private pendingBlockKey(
+    parentToolUseId: string | null,
+    blockIndex: number,
+  ): string {
+    return `${parentToolUseId ?? ''}:${blockIndex}`;
+  }
+
+  private clearPendingInputsForParent(parentToolUseId: string): void {
+    const prefix = `${parentToolUseId}:`;
+    for (const map of [
+      this.pendingSkillInput,
+      this.pendingTaskInput,
+      this.pendingAskUserInput,
+      this.pendingTodoInput,
+      this.pendingGenericInput,
+    ]) {
+      for (const key of map.keys()) {
+        if (key.startsWith(prefix)) map.delete(key);
+      }
+    }
+  }
+
+  private clearMainPendingInputs(): void {
+    this.clearPendingInputsForParent('');
+  }
+
+  private getSubAgentStreamedBlocks(parentToolUseId: string) {
+    let entry = this.subAgentStreamedBlocks.get(parentToolUseId);
+    if (!entry) {
+      entry = {
+        textCount: 0,
+        thinkingCount: 0,
+        textIndices: new Set(),
+        thinkingIndices: new Set(),
+      };
+      this.subAgentStreamedBlocks.set(parentToolUseId, entry);
+    }
+    return entry;
+  }
+
+  private estimateSubAgentMessageBytes(message: unknown): number {
+    const limit = this.MAX_PENDING_SUBAGENT_BYTES_PER_PARENT + 1;
+    let total = 0;
+    const seen = new Set<unknown>();
+    const stack: unknown[] = [message];
+    while (stack.length > 0 && total < limit) {
+      const value = stack.pop();
+      if (value == null) {
+        total += 8;
+        continue;
+      }
+      const kind = typeof value;
+      if (kind === 'string') {
+        total += 16 + (value as string).length * 2;
+        continue;
+      }
+      if (kind === 'number' || kind === 'boolean') {
+        total += 16;
+        continue;
+      }
+      if (kind !== 'object') {
+        total += 16;
+        continue;
+      }
+      if (seen.has(value)) continue;
+      seen.add(value);
+      if (Array.isArray(value)) {
+        total += 32;
+        for (let i = 0; i < value.length && total < limit; i++) {
+          stack.push(value[i]);
+        }
+        continue;
+      }
+      if (ArrayBuffer.isView(value)) {
+        total += (value as ArrayBufferView).byteLength;
+        continue;
+      }
+      total += 48;
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        total += 16 + k.length * 2;
+        if (total >= limit) break;
+        stack.push(v);
+      }
+    }
+    return total;
+  }
+
+  private schedulePendingSubAgentExpiry(): void {
+    if (this.pendingSubAgentExpiryTimer) {
+      clearTimeout(this.pendingSubAgentExpiryTimer);
+      this.pendingSubAgentExpiryTimer = null;
+    }
+    if (this.pendingSubAgentMessages.size === 0) return;
+    let earliest = Infinity;
+    for (const queue of this.pendingSubAgentMessages.values()) {
+      const first = queue.items[0];
+      if (first && first.expiresAt < earliest) earliest = first.expiresAt;
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delay = Math.max(0, earliest - Date.now());
+    this.pendingSubAgentExpiryTimer = setTimeout(() => {
+      this.pendingSubAgentExpiryTimer = null;
+      this.sweepExpiredPendingSubAgentMessages();
+    }, delay);
+  }
+
+  private sweepExpiredPendingSubAgentMessages(now = Date.now()): void {
+    for (const [parentToolUseId, queue] of this.pendingSubAgentMessages) {
+      let keepFrom = 0;
+      while (
+        keepFrom < queue.items.length &&
+        queue.items[keepFrom].expiresAt <= now
+      ) {
+        queue.totalBytes -= queue.items[keepFrom].bytes;
+        keepFrom++;
+      }
+      if (keepFrom > 0) {
+        this.log(
+          `[WARN] Sub-agent messages timed out: parent=${parentToolUseId.slice(0, 12)} count=${keepFrom}`,
+        );
+        if (keepFrom >= queue.items.length) {
+          this.pendingSubAgentMessages.delete(parentToolUseId);
+        } else {
+          queue.items = queue.items.slice(keepFrom);
+        }
+      }
+    }
+    this.schedulePendingSubAgentExpiry();
   }
 
   private queuePendingSubAgentMessage(
     parentToolUseId: string,
     message: any,
   ): void {
-    const timer = setTimeout(() => {
-      const pending = this.pendingSubAgentMessages.get(parentToolUseId) || [];
-      const remaining = pending.filter((item) => item.message !== message);
-      if (remaining.length > 0) {
-        this.pendingSubAgentMessages.set(parentToolUseId, remaining);
-      } else {
-        this.pendingSubAgentMessages.delete(parentToolUseId);
-      }
+    // Discard late child frames that resolved to an already-retired/completed
+    // run so they cannot be replayed into a subsequent resumed run sharing the
+    // same SDK agent_id.
+    if (this.retiredPublicTaskIds.has(parentToolUseId)) {
+      return;
+    }
+    const bytes = this.estimateSubAgentMessageBytes(message);
+    if (bytes > this.MAX_PENDING_SUBAGENT_BYTES_PER_PARENT) {
       this.log(
-        `[WARN] Sub-agent message timed out: parent=${parentToolUseId.slice(0, 12)} type=${message.type}`,
+        `[WARN] Dropping oversized unclassified sub-agent frame: parent=${parentToolUseId.slice(0, 12)} bytes=${bytes}`,
       );
-    }, this.PENDING_SUBAGENT_TIMEOUT_MS);
-    const list = this.pendingSubAgentMessages.get(parentToolUseId) || [];
+      return;
+    }
+    let queue = this.pendingSubAgentMessages.get(parentToolUseId);
+    if (!queue) {
+      if (
+        this.pendingSubAgentMessages.size >= this.MAX_PENDING_SUBAGENT_PARENTS
+      ) {
+        const oldestParent = this.pendingSubAgentMessages.keys().next().value;
+        if (oldestParent !== undefined) {
+          this.pendingSubAgentMessages.delete(oldestParent);
+        }
+      }
+      queue = { items: [], totalBytes: 0 };
+      this.pendingSubAgentMessages.set(parentToolUseId, queue);
+    }
+    let evictCount = 0;
+    let projectedLen = queue.items.length;
+    let projectedBytes = queue.totalBytes;
+    while (
+      evictCount < queue.items.length &&
+      (projectedLen >= this.MAX_PENDING_SUBAGENT_FRAMES_PER_PARENT ||
+        projectedBytes + bytes > this.MAX_PENDING_SUBAGENT_BYTES_PER_PARENT)
+    ) {
+      projectedBytes -= queue.items[evictCount].bytes;
+      projectedLen--;
+      evictCount++;
+    }
+    if (evictCount > 0) {
+      queue.items = queue.items.slice(evictCount);
+      queue.totalBytes = projectedBytes;
+    }
     const agentId =
       typeof message.agent_id === 'string' && message.agent_id
         ? message.agent_id
         : undefined;
-    list.push({ message, timer, agentId });
-    this.pendingSubAgentMessages.set(parentToolUseId, list);
+    queue.items.push({
+      message,
+      agentId,
+      expiresAt: Date.now() + this.PENDING_SUBAGENT_TIMEOUT_MS,
+      bytes,
+    });
+    queue.totalBytes += bytes;
+    if (!this.pendingSubAgentExpiryTimer) {
+      this.schedulePendingSubAgentExpiry();
+    }
     this.log(
       `[sub-agent] queued early message parent=${parentToolUseId.slice(0, 12)} type=${message.type}`,
     );
@@ -603,30 +1355,61 @@ export class StreamEventProcessor {
   private replayPendingSubAgentMessages(
     toolUseId: string,
     legacyOnly = false,
+    extraKey?: string,
   ): void {
     if (!this.pendingSubAgentMessages.size) return;
     const sdkId = this.toolUseIdToSdkTaskId.get(toolUseId);
+    let replayedAny = false;
     // A resumed agent can refer to a previous parent call and carry the
-    // current task's only usable correlation in agent_id.
-    for (const [key, pending] of this.pendingSubAgentMessages) {
+    // current task's only usable correlation in agent_id. Snapshot each queue
+    // before replaying so re-enqueued frames cannot be wiped by map deletion.
+    for (const [key, queue] of [...this.pendingSubAgentMessages.entries()]) {
+      const toReplay: PendingSubAgentMessage[] = [];
       const remaining: PendingSubAgentMessage[] = [];
-      for (const item of pending) {
+      let remainingBytes = 0;
+      for (const item of queue.items) {
         if (
+          (key !== toolUseId && this.retiredPublicTaskIds.has(key)) ||
           (legacyOnly && item.agentId) ||
           (key !== toolUseId &&
+            (!extraKey || key !== extraKey) &&
             (!sdkId || (key !== sdkId && item.agentId !== sdkId)))
         ) {
           remaining.push(item);
+          remainingBytes += item.bytes;
           continue;
         }
-        clearTimeout(item.timer);
-        this.processSubAgentMessage({
-          ...item.message,
-          parent_tool_use_id: toolUseId,
-        });
+        toReplay.push(item);
       }
-      if (remaining.length) this.pendingSubAgentMessages.set(key, remaining);
-      else this.pendingSubAgentMessages.delete(key);
+      if (toReplay.length === 0) continue;
+      if (remaining.length) {
+        queue.items = remaining;
+        queue.totalBytes = remainingBytes;
+      } else {
+        this.pendingSubAgentMessages.delete(key);
+      }
+      replayedAny = true;
+      for (const item of toReplay) {
+        if (item.message.type === 'stream_event') {
+          this.processStreamEvent({
+            ...item.message,
+            parent_tool_use_id: toolUseId,
+          });
+        } else if (item.message.type === 'tool_progress') {
+          this.processToolProgress({
+            ...item.message,
+            parent_tool_use_id: toolUseId,
+          });
+        } else {
+          this.processSubAgentMessage({
+            ...item.message,
+            parent_tool_use_id: toolUseId,
+          });
+        }
+      }
+    }
+    if (replayedAny) {
+      this.schedulePendingSubAgentExpiry();
     }
   }
 
@@ -886,6 +1669,7 @@ export class StreamEventProcessor {
   /** Clean up tools associated with a Task. */
   private cleanupTaskTools(taskId: string): void {
     const nested = this.activeNestedToolByParent.get(taskId);
+    const closedNestedToolId = nested?.toolUseId;
     if (nested) {
       this.emit({
         status: 'stream',
@@ -901,6 +1685,7 @@ export class StreamEventProcessor {
     const subTools = this.activeSubAgentToolsByTask.get(taskId);
     if (subTools) {
       for (const toolId of subTools) {
+        if (toolId === closedNestedToolId) continue;
         this.emit({
           status: 'stream',
           result: null,
@@ -913,6 +1698,7 @@ export class StreamEventProcessor {
       }
       this.activeSubAgentToolsByTask.delete(taskId);
     }
+    this.clearPendingInputsForParent(taskId);
   }
 
   /**
@@ -922,14 +1708,21 @@ export class StreamEventProcessor {
   processStreamEvent(message: {
     type: string;
     parent_tool_use_id?: string | null;
+    agent_id?: string | null;
     uuid?: string;
     session_id?: string;
     event: any;
   }): boolean {
-    const parentToolUseId =
-      message.parent_tool_use_id === undefined
-        ? null
-        : message.parent_tool_use_id;
+    const { parentToolUseId, awaitingClassification } =
+      this.resolveSubAgentParent(message);
+    if (
+      parentToolUseId &&
+      parentToolUseId !== this.activeSkillToolUseId &&
+      (!this.taskToolUseIds.has(parentToolUseId) || awaitingClassification)
+    ) {
+      this.queuePendingSubAgentMessage(parentToolUseId, message);
+      return true;
+    }
     const isNested = parentToolUseId !== null;
 
     const event = message.event;
@@ -951,6 +1744,15 @@ export class StreamEventProcessor {
       this.flushNow();
       if (event.type === 'content_block_start' && !isNested) {
         this.flushPendingThinkingEnds();
+      }
+    }
+    if (event.type === 'message_start' && isNested && parentToolUseId) {
+      const streamed = this.subAgentStreamedBlocks.get(parentToolUseId);
+      if (streamed) {
+        streamed.textCount = 0;
+        streamed.thinkingCount = 0;
+        streamed.textIndices.clear();
+        streamed.thinkingIndices.clear();
       }
     }
     if (event.type === 'message_start' && !isNested) {
@@ -1144,8 +1946,20 @@ export class StreamEventProcessor {
       });
     }
 
-    if (block.id) this.classifyToolInput(block.id, block.name, block.input);
-    const inputSummary = summarizeToolInput(block.input);
+    if (block.id) {
+      this.classifyToolInput(block.id, block.name, block.input);
+      if (isNested && this.backgroundHierarchyToolUseIds.has(block.id)) {
+        this.markNestedBackground(block.id);
+      }
+    }
+    const deferAgentSummary =
+      (block.name === 'Agent' || block.name === 'Task') &&
+      Boolean(block.id) &&
+      !this.classifiedTaskToolUseIds.has(block.id!) &&
+      !this.backgroundHierarchyToolUseIds.has(block.id!);
+    const inputSummary = deferAgentSummary
+      ? undefined
+      : summarizeToolInput(block.input);
     this.emit({
       status: 'stream',
       result: null,
@@ -1172,11 +1986,17 @@ export class StreamEventProcessor {
       });
     }
 
-    // Track Skill tool_use block
+    const blockKey =
+      typeof blockIndex === 'number'
+        ? this.pendingBlockKey(parentToolUseId, blockIndex)
+        : undefined;
+
+    // Track Skill tool_use block (main agent only — a sub-agent's Skill must
+    // not hijack activeSkillToolUseId or taint unrelated foreground main tools).
     if (block.name === 'Skill' && block.id) {
-      this.activeSkillToolUseId = block.id;
-      if (typeof blockIndex === 'number') {
-        this.pendingSkillInput.set(blockIndex, {
+      if (!isNested) this.activeSkillToolUseId = block.id;
+      if (blockKey !== undefined) {
+        this.pendingSkillInput.set(blockKey, {
           toolUseId: block.id,
           inputJson: '',
           resolved: false,
@@ -1190,8 +2010,8 @@ export class StreamEventProcessor {
     // put to the user (runnerCanUseTool), so its input is not streamed as
     // questions a Web or Feishu card would show.
     if (block.name === 'AskUserQuestion' && block.id && !isNested) {
-      if (typeof blockIndex === 'number') {
-        this.pendingAskUserInput.set(blockIndex, {
+      if (blockKey !== undefined) {
+        this.pendingAskUserInput.set(blockKey, {
           toolUseId: block.id,
           inputJson: '',
           resolved: false,
@@ -1201,10 +2021,11 @@ export class StreamEventProcessor {
       }
     }
 
-    // Track TodoWrite tool
-    if (block.name === 'TodoWrite' && block.id) {
-      if (typeof blockIndex === 'number') {
-        this.pendingTodoInput.set(blockIndex, {
+    // Track TodoWrite tool (main agent only — a sub-agent's TodoWrite must not
+    // overwrite the main agent's todo list or leak private background todos).
+    if (block.name === 'TodoWrite' && block.id && !isNested) {
+      if (blockKey !== undefined) {
+        this.pendingTodoInput.set(blockKey, {
           toolUseId: block.id,
           inputJson: '',
           resolved: false,
@@ -1218,9 +2039,9 @@ export class StreamEventProcessor {
     if (
       block.name &&
       !SPECIAL_TOOLS.includes(block.name) &&
-      typeof blockIndex === 'number'
+      blockKey !== undefined
     ) {
-      this.pendingGenericInput.set(blockIndex, {
+      this.pendingGenericInput.set(blockKey, {
         toolUseId: block.id || '',
         inputJson: '',
         resolved: false,
@@ -1246,14 +2067,14 @@ export class StreamEventProcessor {
           agentScope: 'task',
           toolUseId: block.id,
           toolName: block.name,
+          isBackground: false,
           displayLevel: 'primary',
         },
       });
-      // Only legacy children may replay before the SDK classifies this task.
-      if (!this.backgroundHierarchyToolUseIds.has(block.id))
-        this.replayPendingSubAgentMessages(block.id, true);
-      if (typeof blockIndex === 'number') {
-        this.pendingTaskInput.set(blockIndex, {
+      // Wait until SDK task_started classifies foreground vs background (and
+      // registers the session task row) before replaying queued child frames.
+      if (blockKey !== undefined) {
+        this.pendingTaskInput.set(blockKey, {
           toolUseId: block.id,
           inputJson: '',
         });
@@ -1307,6 +2128,14 @@ export class StreamEventProcessor {
     const delta = event.delta;
     if (delta?.type === 'text_delta' && delta.text) {
       const bufKey = parentToolUseId || this.BUF_MAIN;
+      if (parentToolUseId) {
+        const idx = typeof event.index === 'number' ? event.index : -1;
+        const streamed = this.getSubAgentStreamedBlocks(parentToolUseId);
+        if (!streamed.textIndices.has(idx)) {
+          streamed.textIndices.add(idx);
+          streamed.textCount++;
+        }
+      }
       this.getBuf(bufKey).text += delta.text;
       if (bufKey === this.BUF_MAIN) {
         this.fullTextAccumulator += delta.text;
@@ -1323,27 +2152,37 @@ export class StreamEventProcessor {
           typeof event.index === 'number' ? event.index : -1,
         );
         this.seenTextualResult = false;
+      } else {
+        const idx = typeof event.index === 'number' ? event.index : -1;
+        const streamed = this.getSubAgentStreamedBlocks(parentToolUseId);
+        if (!streamed.thinkingIndices.has(idx)) {
+          streamed.thinkingIndices.add(idx);
+          streamed.thinkingCount++;
+        }
       }
       this.getBuf(bufKey).think += delta.thinking;
       this.scheduleFlush();
     } else if (delta?.type === 'input_json_delta' && delta.partial_json) {
       const blockIndex = event.index;
       if (typeof blockIndex === 'number') {
-        this.handleInputJsonDelta(blockIndex, delta.partial_json);
+        this.handleInputJsonDelta(
+          this.pendingBlockKey(parentToolUseId, blockIndex),
+          delta.partial_json,
+        );
       }
     }
   }
 
   /** Handle input_json_delta for Skill and Task tools. */
-  private handleInputJsonDelta(blockIndex: number, partialJson: string): void {
+  private handleInputJsonDelta(blockKey: string, partialJson: string): void {
     // Accumulate Skill input JSON
-    const pending = this.pendingSkillInput.get(blockIndex);
+    const pending = this.pendingSkillInput.get(blockKey);
     if (pending && !pending.resolved) {
       pending.inputJson += partialJson;
       const skillMatch = pending.inputJson.match(/"skill"\s*:\s*"([^"]+)"/);
       if (skillMatch) {
         pending.resolved = true;
-        this.pendingSkillInput.delete(blockIndex);
+        this.pendingSkillInput.delete(blockKey);
         this.emit({
           status: 'stream',
           result: null,
@@ -1360,7 +2199,7 @@ export class StreamEventProcessor {
     }
 
     // Accumulate AskUserQuestion input JSON
-    const pendingAsk = this.pendingAskUserInput.get(blockIndex);
+    const pendingAsk = this.pendingAskUserInput.get(blockKey);
     if (pendingAsk && !pendingAsk.resolved) {
       pendingAsk.inputJson += partialJson;
       // Try to parse once we see "questions" field
@@ -1369,7 +2208,7 @@ export class StreamEventProcessor {
           const parsed = JSON.parse(pendingAsk.inputJson);
           if (parsed.question || parsed.questions) {
             pendingAsk.resolved = true;
-            this.pendingAskUserInput.delete(blockIndex);
+            this.pendingAskUserInput.delete(blockKey);
             this.emit({
               status: 'stream',
               result: null,
@@ -1390,7 +2229,7 @@ export class StreamEventProcessor {
     }
 
     // Accumulate TodoWrite input JSON
-    const pendingTodo = this.pendingTodoInput.get(blockIndex);
+    const pendingTodo = this.pendingTodoInput.get(blockKey);
     if (pendingTodo && !pendingTodo.resolved) {
       pendingTodo.inputJson += partialJson;
       if (pendingTodo.inputJson.includes('"todos"')) {
@@ -1398,12 +2237,15 @@ export class StreamEventProcessor {
           const parsed = JSON.parse(pendingTodo.inputJson);
           if (Array.isArray(parsed.todos)) {
             pendingTodo.resolved = true;
-            this.pendingTodoInput.delete(blockIndex);
+            this.pendingTodoInput.delete(blockKey);
             this.emit({
               status: 'stream',
               result: null,
               streamEvent: {
                 eventType: 'todo_update',
+                toolUseId: pendingTodo.toolUseId,
+                parentToolUseId: pendingTodo.parentToolUseId,
+                isNested: pendingTodo.isNested,
                 todos: parsed.todos,
               },
             });
@@ -1415,7 +2257,7 @@ export class StreamEventProcessor {
     }
 
     // Accumulate Task input JSON
-    const pendingTask = this.pendingTaskInput.get(blockIndex);
+    const pendingTask = this.pendingTaskInput.get(blockKey);
     if (pendingTask) {
       pendingTask.inputJson += partialJson;
       // A trailing run_in_background flag governs the entire description.
@@ -1426,25 +2268,50 @@ export class StreamEventProcessor {
       } catch {
         return;
       }
-      this.pendingTaskInput.delete(blockIndex);
+      this.pendingTaskInput.delete(blockKey);
       this.classifyToolInput(pendingTask.toolUseId, 'Task', input);
       const isTeammate = Boolean(input?.team_name);
       if (isTeammate) this.teammateTaskToolUseIds.add(pendingTask.toolUseId);
       if (typeof input?.description === 'string') {
-        this.emit({
-          status: 'stream',
-          result: null,
-          streamEvent: {
-            eventType: 'task_start',
-            agentScope: 'task',
-            toolUseId: pendingTask.toolUseId,
-            taskId: pendingTask.toolUseId,
-            toolName: 'Task',
-            taskDescription: input.description.slice(0, 200),
+        const description = input.description.slice(0, 200);
+        if (
+          this.backgroundHierarchyToolUseIds.has(pendingTask.toolUseId) ||
+          this.classifiedTaskToolUseIds.has(pendingTask.toolUseId)
+        ) {
+          this.emit({
+            status: 'stream',
+            result: null,
+            streamEvent: {
+              eventType: 'task_start',
+              agentScope: 'task',
+              toolUseId: pendingTask.toolUseId,
+              taskId: pendingTask.toolUseId,
+              toolName: 'Task',
+              taskDescription: description,
+              ...(isTeammate ? { isTeammate: true } : {}),
+              // Provisional until SDK task_started establishes correlation; privacy
+              // is still tagged by this.emit via isPrivateBackground when needed.
+              isBackground: false,
+              displayLevel: 'primary',
+            },
+          });
+        } else {
+          // Hold unclassified Agent/Task descriptions until SDK task_started
+          // confirms foreground vs default-background visibility.
+          this.pendingTaskDescriptionByToolUseId.delete(pendingTask.toolUseId);
+          this.pendingTaskDescriptionByToolUseId.set(pendingTask.toolUseId, {
+            description,
             ...(isTeammate ? { isTeammate: true } : {}),
-            displayLevel: 'primary',
-          },
-        });
+          });
+          if (this.pendingTaskDescriptionByToolUseId.size > 64) {
+            const oldest = this.pendingTaskDescriptionByToolUseId
+              .keys()
+              .next().value;
+            if (oldest !== undefined) {
+              this.pendingTaskDescriptionByToolUseId.delete(oldest);
+            }
+          }
+        }
       }
     }
 
@@ -1457,16 +2324,17 @@ export class StreamEventProcessor {
     // capped at 10KB; a larger input is summarized from the complete assistant
     // message instead (see settleToolCalls).
     const GENERIC_INPUT_MAX = 10_240;
-    const pendingGeneric = this.pendingGenericInput.get(blockIndex);
+    const pendingGeneric = this.pendingGenericInput.get(blockKey);
     if (pendingGeneric && !pendingGeneric.resolved) {
       if (pendingGeneric.inputJson.length >= GENERIC_INPUT_MAX) {
         pendingGeneric.resolved = true;
-        this.pendingGenericInput.delete(blockIndex);
+        this.pendingGenericInput.delete(blockKey);
         return;
       }
       pendingGeneric.inputJson += partialJson;
       if (
         pendingGeneric.toolName !== 'Bash' &&
+        !pendingGeneric.toolName.startsWith('mcp_') &&
         !pendingGeneric.earlySummary &&
         !pendingGeneric.scanExhausted
       ) {
@@ -1494,10 +2362,10 @@ export class StreamEventProcessor {
         pendingGeneric.toolName,
         input,
       );
+      pendingGeneric.resolved = true;
+      this.pendingGenericInput.delete(blockKey);
       const summary = summarizeToolInput(input);
       if (summary) {
-        pendingGeneric.resolved = true;
-        this.pendingGenericInput.delete(blockIndex);
         // A key that streamed after the early summary may outrank it.
         if (summary !== pendingGeneric.earlySummary) {
           this.emitToolInputSummary(
@@ -1519,10 +2387,16 @@ export class StreamEventProcessor {
    */
   processToolProgress(message: any): void {
     if (isHookToolProgress(message)) return;
-    const parentToolUseId =
-      message.parent_tool_use_id === undefined
-        ? null
-        : message.parent_tool_use_id;
+    const { parentToolUseId, awaitingClassification } =
+      this.resolveSubAgentParent(message);
+    if (
+      parentToolUseId &&
+      parentToolUseId !== this.activeSkillToolUseId &&
+      (!this.taskToolUseIds.has(parentToolUseId) || awaitingClassification)
+    ) {
+      this.queuePendingSubAgentMessage(parentToolUseId, message);
+      return;
+    }
     this.emitToolProgress({
       eventType: 'tool_progress',
       toolName: message.tool_name,
@@ -1531,6 +2405,29 @@ export class StreamEventProcessor {
       isNested: parentToolUseId !== null,
       elapsedSeconds: message.elapsed_time_seconds,
     });
+  }
+
+  private capturePendingSubAgentText(taskId: string): void {
+    const queue = this.pendingSubAgentMessages.get(taskId);
+    if (!queue) return;
+    for (const item of queue.items) {
+      if (item.message?.type === 'assistant') {
+        this.recordSubAgentText(taskId, item.message);
+      }
+    }
+  }
+
+  private isAwaitingSdkClassification(id: string): boolean {
+    const queue = this.pendingSubAgentMessages.get(id);
+    const hasSdkScopedPending =
+      queue?.items.some((item) => Boolean(item.agentId)) ?? false;
+    return (
+      !this.classifiedTaskToolUseIds.has(id) &&
+      (this.toolUseIdToSdkTaskId.has(id) ||
+        this.pendingTaskDescriptionByToolUseId.has(id) ||
+        hasSdkScopedPending ||
+        this.toolCalls.get(id)?.name === 'Agent')
+    );
   }
 
   /**
@@ -1548,16 +2445,38 @@ export class StreamEventProcessor {
     const summary = typeof message.summary === 'string' ? message.summary : '';
     for (const id of ids) {
       if (summary) this.taskSummariesByToolUseId.set(id, summary);
-      // Foreground Task completion: synthesize task_notification
+      const awaitingSdkClassification = this.isAwaitingSdkClassification(id);
+      const hasSdkScopedPending =
+        this.pendingSubAgentMessages
+          .get(id)
+          ?.items.some((item) => Boolean(item.agentId)) ?? false;
+      const hasSdkContext =
+        this.toolUseIdToSdkTaskId.has(id) || hasSdkScopedPending;
+      // Foreground Task completion: synthesize task_notification for confirmed
+      // foreground tasks (public) and for unclassified no-SDK Agent calls
+      // (private/host-only, preserving captured final text without exposing
+      // held descriptions or buffered children to guests/shared traces).
       if (
         this.taskToolUseIds.has(id) &&
+        (!awaitingSdkClassification || !hasSdkContext) &&
         !this.backgroundHierarchyToolUseIds.has(id) &&
         !this.backgroundTaskToolUseIds.has(id)
       ) {
         this.log(
           `Synthesizing task_notification for foreground Task ${id.slice(0, 12)}`,
         );
-        this.cleanupTaskTools(id);
+        if (!awaitingSdkClassification) {
+          if (!this.classifiedTaskToolUseIds.has(id)) {
+            // Legacy foreground Task without SDK task_started: mark classified
+            // and drain its legacy buffered children before capturing final text.
+            this.classifiedTaskToolUseIds.add(id);
+            this.replayPendingSubAgentMessages(id, true);
+          }
+          this.cleanupTaskTools(id);
+        } else if (!this.subAgentFinalTextByTask.has(id)) {
+          this.capturePendingSubAgentText(id);
+        }
+        const captured = this.subAgentFinalTextByTask.get(id);
         this.emit({
           status: 'stream',
           result: null,
@@ -1569,22 +2488,44 @@ export class StreamEventProcessor {
             taskStatus: 'completed',
             taskSummary: summary,
             summary,
-            taskResult: this.subAgentFinalTextByTask.get(id)?.text,
+            taskResult: captured?.text,
+            ...(captured
+              ? {
+                  taskResultTotalBytes: captured.totalBytes,
+                  taskResultTruncated: captured.truncated,
+                }
+              : {}),
+            ...(awaitingSdkClassification
+              ? { isBackground: false, isPrivateBackground: true }
+              : {}),
             isSynthetic: true,
             displayLevel: 'primary',
           },
         });
+        if (awaitingSdkClassification) {
+          this.synthesizedSummaryPrivateNotificationIds.add(id);
+        }
         this.subAgentFinalTextByTask.delete(id);
+        if (!awaitingSdkClassification) {
+          this.subAgentStreamedBlocks.delete(id);
+        }
       }
       // A launch summary ends the tool call, but its agent may keep streaming.
-      if (!this.backgroundHierarchyToolUseIds.has(id)) {
+      if (
+        !this.backgroundHierarchyToolUseIds.has(id) &&
+        !awaitingSdkClassification
+      ) {
         this.taskToolUseIds.delete(id);
         this.backgroundTaskToolUseIds.delete(id);
       }
       this.emit({
         status: 'stream',
         result: null,
-        streamEvent: { eventType: 'tool_use_end', toolUseId: id },
+        streamEvent: {
+          eventType: 'tool_use_end',
+          toolUseId: id,
+          ...(awaitingSdkClassification ? { isPrivateBackground: true } : {}),
+        },
       });
       if (this.activeTopLevelToolUseId === id) {
         this.activeTopLevelToolUseId = null;
@@ -1670,41 +2611,88 @@ export class StreamEventProcessor {
       )
     ) {
       if (this.isStaleRun(message.task_id, message.run_id)) return true;
-      if (message.subtype === 'task_started')
-        this.startTaskRun(message.task_id, message.run_id, message.tool_use_id);
+      const isNonTerminalUpdateLaunch =
+        message.subtype === 'task_updated' &&
+        message.patch?.is_backgrounded === true &&
+        !(
+          message.patch?.status &&
+          SDK_TERMINAL_TASK_STATUSES.has(message.patch.status)
+        );
+      if (
+        (message.subtype === 'task_started' || isNonTerminalUpdateLaunch) &&
+        this.isSameRunAlreadySettled(message.task_id, message.run_id)
+      ) {
+        return true;
+      }
+      this.startTaskRun(message.task_id, message.run_id, message.tool_use_id);
     }
     // task_started / task_progress — preserve the structured SDK task state.
     if (message.subtype === 'task_started') {
-      this.terminalPatchIds.delete(message.task_id);
-      const effectiveToolUseId = this.resolveTaskToolUseId(message);
-      const desc = message.description || message.prompt || '';
-      if (message.task_id && !message.skip_transcript) {
-        const subAgentOwned = this.isSubAgentOwnedTask(message);
-        this.backgroundDrain.taskStarted(message.task_id, !subAgentOwned);
+      const effectiveToolUseId = this.resolveTaskToolUseId(message, {
+        forStart: true,
+      });
+      // Keep message.description distinct from message.prompt so proactive
+      // visibility never surfaces raw subagent prompts as task titles.
+      const desc =
+        typeof message.description === 'string' ? message.description : '';
+      const logDesc =
+        desc || (typeof message.prompt === 'string' ? message.prompt : '');
+      const outputFile =
+        typeof message.output_file === 'string' && message.output_file.trim()
+          ? message.output_file.trim()
+          : undefined;
+      const isSkippedAtStart =
+        message.skip_transcript === true ||
+        (!!message.task_id &&
+          this.skippedTranscriptSdkTaskIds.has(message.task_id));
+      if (message.task_id && !isSkippedAtStart) {
+        const priorPending = this.pendingSdkTasks.get(message.task_id);
+        const subAgentOwnedAtStart =
+          this.isSubAgentOwnedTask(message) ||
+          typeof message.parent_task_id === 'string' ||
+          this.subAgentOwnedSdkTaskIds.has(message.task_id);
+        if (subAgentOwnedAtStart) {
+          this.rememberSubAgentOwnedSdkTaskId(message.task_id);
+        }
+        const taskType =
+          typeof message.task_type === 'string' && message.task_type
+            ? message.task_type
+            : priorPending?.taskType;
+        const backgroundedByUpdate =
+          priorPending?.backgroundedByUpdate === true;
+        const detached =
+          priorPending?.detached === true ||
+          (backgroundedByUpdate &&
+            !subAgentOwnedAtStart &&
+            taskType === 'local_bash');
+        this.backgroundDrain.taskStarted(
+          message.task_id,
+          !subAgentOwnedAtStart && !detached,
+        );
         // A task started in the background (run_in_background, or Claude
         // Code 2.1.328's level entry before task_started) is a debt the main
         // Agent must sum up, a Bash included: only a foreground task moved to
         // the background later (task_updated) is detached.
         this.pendingSdkTasks.set(message.task_id, {
-          description: desc,
-          taskType:
-            typeof message.task_type === 'string'
-              ? message.task_type
-              : undefined,
-          detached: false,
-          launchedBySubAgent:
-            subAgentOwned || typeof message.parent_task_id === 'string',
+          description: desc || priorPending?.description || '',
+          taskType,
+          ...(outputFile || priorPending?.outputFile
+            ? { outputFile: outputFile || priorPending?.outputFile }
+            : {}),
+          detached,
+          ...(backgroundedByUpdate ? { backgroundedByUpdate: true } : {}),
+          launchedBySubAgent: subAgentOwnedAtStart,
         });
         this.log(
-          `[pending-tasks] +${message.task_id.slice(0, 12)} (${shorten(desc, 60)}) → ${this.pendingSdkTasks.size} pending`,
+          `[pending-tasks] +${message.task_id.slice(0, 12)} (${shorten(logDesc, 60)}) → ${this.pendingSdkTasks.size} pending`,
         );
         this.recordStartedTaskBackground(message);
+      } else if (message.task_id && isSkippedAtStart) {
+        this.rememberSkippedTranscriptSdkTaskId(message.task_id);
+        this.pendingSdkTasks.delete(message.task_id);
+        this.backgroundDrain.markNonBlocking(message.task_id);
       }
       const bashCommand = this.bashCommandsByToolUseId.get(effectiveToolUseId);
-      const outputFile =
-        typeof message.output_file === 'string' && message.output_file.trim()
-          ? message.output_file.trim()
-          : undefined;
       const isMonitorTask =
         message.task_type === 'monitor' ||
         (typeof message.task_type === 'string' &&
@@ -1719,7 +2707,14 @@ export class StreamEventProcessor {
       const subAgentOwned =
         this.isSubAgentOwnedTask(message) ||
         typeof message.parent_task_id === 'string' ||
+        this.subAgentOwnedSdkTaskIds.has(message.task_id) ||
         privateParent;
+      if (subAgentOwned && message.task_id) {
+        this.rememberSubAgentOwnedSdkTaskId(message.task_id);
+        this.backgroundDrain.markNonBlocking(message.task_id);
+        const startedPending = this.pendingSdkTasks.get(message.task_id);
+        if (startedPending) startedPending.launchedBySubAgent = true;
+      }
       if (
         privateParent ||
         (this.activeBackgroundAgents.size > 0 &&
@@ -1728,11 +2723,11 @@ export class StreamEventProcessor {
         this.markNestedBackground(effectiveToolUseId);
       }
       const isAmbientOrSkipped =
-        message.skip_transcript === true || message.ambient === true;
+        message.skip_transcript === true ||
+        message.ambient === true ||
+        (!!message.task_id && this.hiddenTaskIds.has(message.task_id));
       if (message.task_id && (subAgentOwned || isAmbientOrSkipped)) {
-        this.hiddenTaskIds.add(message.task_id);
-        if (this.hiddenTaskIds.size > TASK_BACKGROUND_STATE_MAX_TASKS)
-          this.hiddenTaskIds.delete(this.hiddenTaskIds.values().next().value!);
+        this.rememberHiddenTaskId(message.task_id);
       }
       const isBgTask =
         !subAgentOwned &&
@@ -1741,9 +2736,34 @@ export class StreamEventProcessor {
           this.backgroundTaskToolUseIds.has(effectiveToolUseId) ||
           message.task_type === 'local_workflow' ||
           isMonitorTask);
+      // A background task launched by a foreground subagent is not eligible
+      // for a top-level task row or completion toast, but must still be marked
+      // nested + private so its description/prompt never leak to guests.
+      if (
+        subAgentOwned &&
+        (message.is_backgrounded === true ||
+          this.taskRanInBackground.get(message.task_id) === true ||
+          this.backgroundTaskToolUseIds.has(effectiveToolUseId) ||
+          message.task_type === 'local_workflow' ||
+          isMonitorTask)
+      ) {
+        this.markNestedBackground(effectiveToolUseId);
+      }
+      if (subAgentOwned || isAmbientOrSkipped) {
+        this.backgroundTaskToolUseIds.delete(effectiveToolUseId);
+        this.activeBackgroundAgents.delete(effectiveToolUseId);
+      }
+      if (isAmbientOrSkipped) {
+        // Hidden ambient/skip_transcript tasks are excluded from the task list
+        // (isBgTask = false) but must stay private even without prior tool input.
+        this.backgroundHierarchyToolUseIds.add(effectiveToolUseId);
+      }
       if (isBgTask) {
         this.backgroundHierarchyToolUseIds.add(effectiveToolUseId);
         this.backgroundTaskToolUseIds.add(effectiveToolUseId);
+        // Do not overwrite taskRanInBackground here: foreground local_workflow
+        // and monitor_* starts without is_backgrounded or level membership
+        // intentionally keep task_notification.isBackground=false (no toast).
       }
       if (
         this.backgroundHierarchyToolUseIds.has(effectiveToolUseId) &&
@@ -1755,13 +2775,19 @@ export class StreamEventProcessor {
         typeof message.task_id === 'string' && message.task_id
           ? message.task_id
           : undefined;
+      this.classifiedTaskToolUseIds.add(effectiveToolUseId);
+      this.synthesizedSummaryPrivateNotificationIds.delete(effectiveToolUseId);
+      const heldDesc =
+        this.pendingTaskDescriptionByToolUseId.get(effectiveToolUseId);
+      this.pendingTaskDescriptionByToolUseId.delete(effectiveToolUseId);
       this.emitStreamEvent({
         eventType: 'task_start',
         agentScope: 'task',
         taskId: effectiveToolUseId,
         ...(sdkTaskId ? { sdkTaskId } : {}),
         toolUseId: effectiveToolUseId,
-        taskDescription: desc,
+        taskDescription: desc || heldDesc?.description || '',
+        ...(heldDesc?.isTeammate ? { isTeammate: true } : {}),
         summary: message.summary,
         detail: message.prompt,
         taskType: message.task_type,
@@ -1774,11 +2800,87 @@ export class StreamEventProcessor {
           : {}),
         displayLevel: message.skip_transcript ? 'detail' : 'primary',
       });
-      this.replayPendingSubAgentMessages(effectiveToolUseId);
+      this.replayPendingSubAgentMessages(
+        effectiveToolUseId,
+        false,
+        typeof message.tool_use_id === 'string' &&
+          message.tool_use_id !== effectiveToolUseId
+          ? message.tool_use_id
+          : undefined,
+      );
       return true;
     }
     if (message.subtype === 'task_progress') {
+      // Suppress stale progress for already-settled tasks so neither the host
+      // snapshot nor Web reducer reopens a completed card back to running.
+      if (
+        message.task_id &&
+        (this.terminalPatchIds.has(message.task_id) ||
+          (!this.sdkTaskIdToToolUseId.has(message.task_id) &&
+            this.completedSdkTaskToPublicId.has(message.task_id)))
+      ) {
+        return true;
+      }
       const effectiveToolUseId = this.resolveTaskToolUseId(message);
+      const pending = this.pendingSdkTasks.get(message.task_id);
+      const isHidden =
+        message.skip_transcript === true ||
+        message.ambient === true ||
+        (!!message.task_id && this.hiddenTaskIds.has(message.task_id));
+      const knownBackground =
+        this.lastBackgroundLevelTaskIds.has(message.task_id) ||
+        this.taskRanInBackground.get(message.task_id) === true ||
+        (!!message.tool_use_id &&
+          (this.backgroundTaskToolUseIds.has(message.tool_use_id) ||
+            this.backgroundRequestedBashToolUseIds.has(message.tool_use_id)));
+      const parentId =
+        (message.parent_task_id &&
+          (this.sdkTaskIdToToolUseId.get(message.parent_task_id) ??
+            this.completedSdkTaskToPublicId.get(message.parent_task_id))) ||
+        message.parent_task_id;
+      const privateParent =
+        (parentId && this.backgroundHierarchyToolUseIds.has(parentId)) ||
+        (message.parent_tool_use_id &&
+          this.backgroundHierarchyToolUseIds.has(message.parent_tool_use_id)) ||
+        this.nestedBackgroundToolUseIds.has(effectiveToolUseId);
+      const subAgentOwned =
+        pending?.launchedBySubAgent === true ||
+        this.isSubAgentOwnedTask(message) ||
+        typeof message.parent_task_id === 'string' ||
+        this.subAgentOwnedSdkTaskIds.has(message.task_id) ||
+        Boolean(privateParent);
+      if (subAgentOwned && message.task_id) {
+        this.rememberSubAgentOwnedSdkTaskId(message.task_id);
+        this.backgroundDrain.markNonBlocking(message.task_id);
+        if (pending) pending.launchedBySubAgent = true;
+      }
+      if (message.skip_transcript === true && message.task_id) {
+        this.rememberSkippedTranscriptSdkTaskId(message.task_id);
+        this.backgroundDrain.markNonBlocking(message.task_id);
+        this.pendingSdkTasks.delete(message.task_id);
+      }
+      const hiddenProgress = isHidden || subAgentOwned;
+      if (hiddenProgress && message.task_id) {
+        this.rememberHiddenTaskId(message.task_id);
+      }
+      const retractProvisionalProgress =
+        hiddenProgress && this.backgroundTaskToolUseIds.has(effectiveToolUseId);
+      if (retractProvisionalProgress) {
+        this.backgroundTaskToolUseIds.delete(effectiveToolUseId);
+        this.activeBackgroundAgents.delete(effectiveToolUseId);
+        if (message.task_id) this.recordTaskBackground(message.task_id, false);
+      }
+      if (
+        privateParent ||
+        (subAgentOwned &&
+          (knownBackground ||
+            retractProvisionalProgress ||
+            this.activeBackgroundAgents.size > 0))
+      ) {
+        this.markNestedBackground(effectiveToolUseId);
+      } else if (knownBackground || isHidden) {
+        this.backgroundHierarchyToolUseIds.add(effectiveToolUseId);
+      }
       if (message.summary)
         this.taskSummariesByToolUseId.set(effectiveToolUseId, message.summary);
       const liveWorkflow = this.workflowRunsByToolUseId.get(effectiveToolUseId);
@@ -1796,6 +2898,21 @@ export class StreamEventProcessor {
         typeof message.task_id === 'string' && message.task_id
           ? message.task_id
           : undefined;
+      if (retractProvisionalProgress && sdkTaskId) {
+        this.emitStreamEvent({
+          eventType: 'task_updated',
+          agentScope: 'task',
+          taskId: effectiveToolUseId,
+          toolUseId: effectiveToolUseId,
+          sdkTaskId,
+          isBackground: false,
+          isPrivateBackground: true,
+          displayLevel: 'detail',
+        });
+      }
+      const unclassifiedProgress =
+        !this.classifiedTaskToolUseIds.has(effectiveToolUseId) &&
+        !this.backgroundHierarchyToolUseIds.has(effectiveToolUseId);
       this.emitStreamEvent({
         eventType: 'task_progress',
         agentScope: 'task',
@@ -1809,23 +2926,147 @@ export class StreamEventProcessor {
         lastToolName: message.last_tool_name,
         sdkTaskUsage: this.normalizeTaskUsage(message.usage),
         workflowRun,
+        // Keep unclassified progress (arriving before task_started) owner-only
+        // until foreground vs background visibility is confirmed.
+        ...(unclassifiedProgress ? { isPrivateBackground: true } : {}),
         displayLevel: 'primary',
       });
       return true;
     }
     if (message.subtype === 'task_updated') {
-      const effectiveToolUseId = this.resolveTaskToolUseId(message);
       const patchStatus = message.patch?.status;
-      const pending = this.pendingSdkTasks.get(message.task_id);
-      if (message.task_id && message.patch?.is_backgrounded === true) {
-        this.recordTaskBackground(message.task_id, true);
+      const isTerminalPatchStatus = Boolean(
+        patchStatus && SDK_TERMINAL_TASK_STATUSES.has(patchStatus),
+      );
+      const isNonTerminalBgLaunch =
+        message.patch?.is_backgrounded === true && !isTerminalPatchStatus;
+      const sameRunAlreadySettled = this.isSameRunAlreadySettled(
+        message.task_id,
+        message.run_id,
+      );
+      const taskAlreadySettledNoRunId =
+        message.run_id === undefined &&
+        Boolean(message.task_id) &&
+        !isNonTerminalBgLaunch &&
+        (this.terminalPatchIds.has(message.task_id) ||
+          this.notifiedSdkTaskIds.has(message.task_id) ||
+          (!this.sdkTaskIdToToolUseId.has(message.task_id) &&
+            this.completedSdkTaskToPublicId.has(message.task_id)));
+      const hasNonTerminalStatusPatch =
+        typeof patchStatus === 'string' &&
+        patchStatus.length > 0 &&
+        !isTerminalPatchStatus;
+      if (
+        (sameRunAlreadySettled &&
+          (isNonTerminalBgLaunch || hasNonTerminalStatusPatch)) ||
+        (taskAlreadySettledNoRunId && hasNonTerminalStatusPatch)
+      ) {
+        // Ignore a delayed is_backgrounded promotion or nonterminal status
+        // patch (e.g. status: 'running' / 'pending') for an already-settled
+        // run so neither the host registry nor Web reducer can reopen it.
+        return true;
       }
-      if (pending && message.patch?.is_backgrounded === true) {
-        if (pending.taskType === 'local_bash') {
-          this.detachBackgroundBash(message.task_id, pending);
-        } else {
-          this.backgroundDrain.markBackground(message.task_id);
+      const existingMapped = this.sdkTaskIdToToolUseId.get(message.task_id);
+      const effectiveToolUseId = this.resolveTaskToolUseId(message, {
+        forStart:
+          isNonTerminalBgLaunch &&
+          !sameRunAlreadySettled &&
+          (!existingMapped || this.retiredPublicTaskIds.has(existingMapped)),
+      });
+      if (isNonTerminalBgLaunch && message.task_id) {
+        this.terminalPatchIds.delete(message.task_id);
+      }
+      const pending = this.pendingSdkTasks.get(message.task_id);
+      const parentId =
+        (message.parent_task_id &&
+          (this.sdkTaskIdToToolUseId.get(message.parent_task_id) ??
+            this.completedSdkTaskToPublicId.get(message.parent_task_id))) ||
+        message.parent_task_id;
+      const privateParent =
+        (parentId && this.backgroundHierarchyToolUseIds.has(parentId)) ||
+        (message.parent_tool_use_id &&
+          this.backgroundHierarchyToolUseIds.has(message.parent_tool_use_id)) ||
+        this.nestedBackgroundToolUseIds.has(effectiveToolUseId);
+      const subAgentOwned =
+        pending?.launchedBySubAgent === true ||
+        this.isSubAgentOwnedTask(message) ||
+        typeof message.parent_task_id === 'string' ||
+        this.subAgentOwnedSdkTaskIds.has(message.task_id) ||
+        Boolean(privateParent);
+      const hidden =
+        subAgentOwned ||
+        this.hiddenTaskIds.has(message.task_id) ||
+        message.skip_transcript === true ||
+        message.ambient === true;
+      if (subAgentOwned && message.task_id) {
+        this.rememberSubAgentOwnedSdkTaskId(message.task_id);
+        this.backgroundDrain.markNonBlocking(message.task_id);
+        if (pending) pending.launchedBySubAgent = true;
+      }
+      if (message.skip_transcript === true && message.task_id) {
+        this.rememberSkippedTranscriptSdkTaskId(message.task_id);
+        this.backgroundDrain.markNonBlocking(message.task_id);
+        this.pendingSdkTasks.delete(message.task_id);
+      }
+      if (hidden && message.task_id) {
+        this.rememberHiddenTaskId(message.task_id);
+        this.backgroundTaskToolUseIds.delete(effectiveToolUseId);
+        this.activeBackgroundAgents.delete(effectiveToolUseId);
+      }
+      if (message.task_id && message.patch?.is_backgrounded === true) {
+        this.recordTaskBackground(message.task_id, !hidden);
+      }
+      const incomingTaskType =
+        typeof message.task_type === 'string' && message.task_type
+          ? message.task_type
+          : undefined;
+      const learnedTaskType = Boolean(
+        incomingTaskType && (!pending || !pending.taskType),
+      );
+      if (pending && incomingTaskType && !pending.taskType) {
+        pending.taskType = incomingTaskType;
+      }
+      if (
+        message.patch?.is_backgrounded === true &&
+        !hidden &&
+        message.task_id
+      ) {
+        if (pending) {
+          pending.backgroundedByUpdate = true;
+          if (pending.taskType === 'local_bash') {
+            this.detachBackgroundBash(message.task_id, pending);
+          } else {
+            this.backgroundDrain.markBackground(message.task_id);
+          }
+        } else if (isNonTerminalBgLaunch) {
+          const launchDesc =
+            typeof message.patch?.description === 'string'
+              ? message.patch.description
+              : '';
+          const isDetachedBash = incomingTaskType === 'local_bash';
+          this.pendingSdkTasks.set(message.task_id, {
+            description: launchDesc,
+            taskType: incomingTaskType,
+            detached: isDetachedBash,
+            backgroundedByUpdate: true,
+            launchedBySubAgent: false,
+          });
+          if (isDetachedBash) {
+            this.backgroundDrain.markNonBlocking(message.task_id);
+          } else {
+            this.backgroundDrain.taskStarted(message.task_id, true);
+            this.backgroundDrain.markBackground(message.task_id);
+          }
         }
+      } else if (
+        pending &&
+        !hidden &&
+        message.task_id &&
+        pending.backgroundedByUpdate &&
+        !pending.detached &&
+        pending.taskType === 'local_bash'
+      ) {
+        this.detachBackgroundBash(message.task_id, pending);
       }
       if (patchStatus && SDK_TERMINAL_TASK_STATUSES.has(patchStatus)) {
         this.backgroundDrain.taskTerminal(message.task_id);
@@ -1838,48 +3079,145 @@ export class StreamEventProcessor {
         typeof message.task_id === 'string' && message.task_id
           ? message.task_id
           : undefined;
-      const hidden =
-        pending?.launchedBySubAgent === true ||
-        this.isSubAgentOwnedTask(message) ||
-        typeof message.parent_task_id === 'string' ||
-        this.hiddenTaskIds.has(message.task_id) ||
-        message.skip_transcript === true ||
-        message.ambient === true;
+      const knownBackground =
+        this.lastBackgroundLevelTaskIds.has(message.task_id) ||
+        this.taskRanInBackground.get(message.task_id) === true ||
+        (!!message.tool_use_id &&
+          (this.backgroundTaskToolUseIds.has(message.tool_use_id) ||
+            this.backgroundRequestedBashToolUseIds.has(message.tool_use_id)));
+      if (
+        privateParent ||
+        (subAgentOwned &&
+          (knownBackground ||
+            message.patch?.is_backgrounded === true ||
+            this.activeBackgroundAgents.size > 0))
+      ) {
+        this.markNestedBackground(effectiveToolUseId);
+      } else if (knownBackground || hidden) {
+        this.backgroundHierarchyToolUseIds.add(effectiveToolUseId);
+      }
       const becameBackground =
         message.patch?.is_backgrounded === true && !hidden;
       if (becameBackground) {
         this.backgroundHierarchyToolUseIds.add(effectiveToolUseId);
+        this.classifiedTaskToolUseIds.add(effectiveToolUseId);
+        this.synthesizedSummaryPrivateNotificationIds.delete(
+          effectiveToolUseId,
+        );
         if (SUB_AGENT_TASK_TYPES.has(pending?.taskType ?? message.task_type))
           this.activeBackgroundAgents.add(effectiveToolUseId);
+      } else if (
+        learnedTaskType &&
+        !hidden &&
+        SUB_AGENT_TASK_TYPES.has(incomingTaskType!) &&
+        this.backgroundHierarchyToolUseIds.has(effectiveToolUseId)
+      ) {
+        this.activeBackgroundAgents.add(effectiveToolUseId);
       }
+      let hadTaskToolOnTerminalPatch = false;
       if (patchStatus && SDK_TERMINAL_TASK_STATUSES.has(patchStatus)) {
         this.activeBackgroundAgents.delete(effectiveToolUseId);
         this.backgroundTaskToolUseIds.delete(effectiveToolUseId);
-        this.terminalPatchIds.add(message.task_id);
+        if (message.task_id) {
+          this.rememberTerminalPatchId(message.task_id);
+          this.rememberCompletedSdkTask(message.task_id, effectiveToolUseId);
+          this.sdkTaskIdToToolUseId.delete(message.task_id);
+        }
+        this.toolUseIdToSdkTaskId.delete(effectiveToolUseId);
+        hadTaskToolOnTerminalPatch =
+          this.taskToolUseIds.delete(effectiveToolUseId);
+        this.subAgentStreamedBlocks.delete(effectiveToolUseId);
+        this.cleanupTaskTools(effectiveToolUseId);
+        this.retirePublicTaskId(effectiveToolUseId);
       }
       const bashCommand = this.bashCommandsByToolUseId.get(effectiveToolUseId);
+      const explicitPatchOutputFile =
+        typeof message.patch?.output_file === 'string' &&
+        message.patch.output_file.trim()
+          ? message.patch.output_file.trim()
+          : undefined;
+      if (explicitPatchOutputFile && pending) {
+        pending.outputFile = explicitPatchOutputFile;
+      }
+      const isTrackedBackground =
+        becameBackground ||
+        (!hidden &&
+          (this.backgroundTaskToolUseIds.has(effectiveToolUseId) ||
+            this.backgroundHierarchyToolUseIds.has(effectiveToolUseId)));
+      const patchOutputFile =
+        (isTrackedBackground ? explicitPatchOutputFile : undefined) ??
+        (becameBackground ? pending?.outputFile : undefined);
+      const sanitizedPatch =
+        message.patch &&
+        typeof message.patch === 'object' &&
+        'output_file' in message.patch
+          ? (() => {
+              const { output_file: _stripped, ...rest } = message.patch;
+              return rest;
+            })()
+          : message.patch;
+      const unclassifiedUpdate =
+        !this.classifiedTaskToolUseIds.has(effectiveToolUseId) &&
+        !this.backgroundHierarchyToolUseIds.has(effectiveToolUseId);
+      const effectiveTaskType =
+        pending?.taskType ||
+        (typeof message.task_type === 'string' && message.task_type
+          ? message.task_type
+          : undefined);
+      const isTerminalPatch = Boolean(
+        patchStatus && SDK_TERMINAL_TASK_STATUSES.has(patchStatus),
+      );
+      const terminalCaptured = isTerminalPatch
+        ? this.subAgentFinalTextByTask.get(effectiveToolUseId)
+        : undefined;
       this.emitStreamEvent({
         eventType: 'task_updated',
         agentScope: 'task',
         taskId: effectiveToolUseId,
         ...(sdkTaskId ? { sdkTaskId } : {}),
         toolUseId: effectiveToolUseId,
-        ...(becameBackground && pending?.taskType
-          ? { taskType: pending.taskType }
+        ...((becameBackground || isTerminalPatch || learnedTaskType) &&
+        effectiveTaskType
+          ? { taskType: effectiveTaskType }
           : {}),
         ...(becameBackground && pending?.description
           ? { taskDescription: pending.description }
           : {}),
-        ...(message.patch?.is_backgrounded === true
+        ...(patchOutputFile ? { outputFile: patchOutputFile } : {}),
+        ...(hidden || message.patch?.is_backgrounded === true
           ? { isBackground: becameBackground }
           : {}),
+        ...(unclassifiedUpdate ? { isPrivateBackground: true } : {}),
         ...(becameBackground && bashCommand
           ? { toolInput: { command: bashCommand } }
           : {}),
-        taskPatch: message.patch,
+        ...(terminalCaptured
+          ? {
+              taskResult: terminalCaptured.text,
+              taskResultTotalBytes: terminalCaptured.totalBytes,
+              taskResultTruncated: terminalCaptured.truncated,
+            }
+          : {}),
+        taskPatch: sanitizedPatch,
         summary: message.patch?.error || message.patch?.description,
         displayLevel: 'detail',
       });
+      if (hadTaskToolOnTerminalPatch) {
+        this.emit({
+          status: 'stream',
+          result: null,
+          streamEvent: {
+            eventType: 'tool_use_end',
+            toolUseId: effectiveToolUseId,
+          },
+        });
+        if (this.activeTopLevelToolUseId === effectiveToolUseId) {
+          this.activeTopLevelToolUseId = null;
+        }
+      }
+      if (patchStatus && SDK_TERMINAL_TASK_STATUSES.has(patchStatus)) {
+        this.pruneClassificationSets();
+      }
       if (becameBackground)
         this.replayPendingSubAgentMessages(effectiveToolUseId);
       return true;
@@ -1891,6 +3229,7 @@ export class StreamEventProcessor {
     if (message.subtype === 'background_tasks_changed') {
       type LevelTask = {
         task_id: string;
+        run_id?: string | number;
         task_type?: string;
         description?: string;
         parent_task_id?: string;
@@ -1900,7 +3239,7 @@ export class StreamEventProcessor {
         spawn_depth?: number;
         tool_use_id?: string;
       };
-      const tasks: LevelTask[] = Array.isArray(message.tasks)
+      const rawTasks: LevelTask[] = Array.isArray(message.tasks)
         ? (message.tasks as unknown[]).filter(
             (task): task is LevelTask =>
               typeof task === 'object' &&
@@ -1908,37 +3247,143 @@ export class StreamEventProcessor {
               typeof (task as LevelTask).task_id === 'string',
           )
         : [];
+      const tasks: LevelTask[] = [];
+      const staleLevelTaskIds = new Set<string>();
+      for (const task of rawTasks) {
+        if (task.run_id !== undefined) {
+          if (this.isStaleRun(task.task_id, task.run_id)) {
+            staleLevelTaskIds.add(task.task_id);
+            continue;
+          }
+          if (this.isSameRunAlreadySettled(task.task_id, task.run_id)) {
+            staleLevelTaskIds.add(task.task_id);
+            continue;
+          }
+          this.startTaskRun(task.task_id, task.run_id, task.tool_use_id);
+        } else if (
+          this.terminalPatchIds.has(task.task_id) ||
+          this.notifiedSdkTaskIds.has(task.task_id)
+        ) {
+          // Stale level entry without run_id for a task already settled by a
+          // terminal patch or task_notification: mark the snapshot stale and
+          // exclude from pendingSdkTasks, lastBackgroundLevelTaskIds, and drain.
+          staleLevelTaskIds.add(task.task_id);
+          continue;
+        }
+        tasks.push(task);
+      }
+      const snapshotIsStale = staleLevelTaskIds.size > 0;
       const nextIds = new Set(tasks.map((task) => task.task_id));
       for (const previousId of this.lastBackgroundLevelTaskIds) {
+        if (snapshotIsStale) {
+          if (
+            !this.terminalPatchIds.has(previousId) &&
+            !this.notifiedSdkTaskIds.has(previousId)
+          ) {
+            nextIds.add(previousId);
+          }
+          continue;
+        }
         if (!nextIds.has(previousId)) {
+          const prevPending = this.pendingSdkTasks.get(previousId);
           this.pendingSdkTasks.delete(previousId);
           const publicId = this.sdkTaskIdToToolUseId.get(previousId);
-          if (publicId) this.completeBackgroundTool(previousId, publicId);
+          if (publicId)
+            this.completeBackgroundTool(
+              previousId,
+              publicId,
+              prevPending?.taskType,
+            );
         }
       }
       this.lastBackgroundLevelTaskIds = nextIds;
       for (const task of tasks) {
         const existing = this.pendingSdkTasks.get(task.task_id);
-        const publicId = this.terminalPatchIds.has(task.task_id)
-          ? undefined
-          : this.sdkTaskIdToToolUseId.get(task.task_id);
         const launchedBySubAgent =
           typeof task.parent_task_id === 'string' ||
-          this.isSubAgentOwnedTask(task);
+          this.isSubAgentOwnedTask(task) ||
+          this.subAgentOwnedSdkTaskIds.has(task.task_id);
+        const isSkippedTranscript =
+          task.skip_transcript === true ||
+          this.skippedTranscriptSdkTaskIds.has(task.task_id);
+        const isHiddenFromLevel =
+          existing?.launchedBySubAgent === true ||
+          launchedBySubAgent ||
+          this.hiddenTaskIds.has(task.task_id) ||
+          task.ambient === true ||
+          isSkippedTranscript;
+        if (launchedBySubAgent) {
+          this.rememberSubAgentOwnedSdkTaskId(task.task_id);
+          this.backgroundDrain.markNonBlocking(task.task_id);
+        }
+        if (isSkippedTranscript) {
+          this.rememberSkippedTranscriptSdkTaskId(task.task_id);
+          this.backgroundDrain.markNonBlocking(task.task_id);
+          this.pendingSdkTasks.delete(task.task_id);
+        }
+        if (isHiddenFromLevel) {
+          this.rememberHiddenTaskId(task.task_id);
+        }
+        const alreadySettled =
+          this.terminalPatchIds.has(task.task_id) ||
+          this.notifiedSdkTaskIds.has(task.task_id);
+        // When a visible level-only task supplies tool_use_id without a prior
+        // task_started, bind its public ID immediately so it appears in the API.
+        // Level entries without tool_use_id wait for task_started to supply it.
+        const publicId = alreadySettled
+          ? undefined
+          : (this.sdkTaskIdToToolUseId.get(task.task_id) ??
+            (!isHiddenFromLevel && task.tool_use_id
+              ? this.resolveTaskToolUseId({
+                  task_id: task.task_id,
+                  tool_use_id: task.tool_use_id,
+                })
+              : undefined));
+        // If an earlier visible level published this task before the SDK
+        // classified it as hidden (ambient, skip_transcript, or subagent-owned),
+        // retract the provisional top-level row immediately.
+        const retractProvisional =
+          Boolean(publicId) &&
+          isHiddenFromLevel &&
+          this.backgroundTaskToolUseIds.has(publicId!);
         // recordTaskBackground also updates the tool ID set, so detect the
         // transition first. A level received before task_started has no ID yet.
         const promote =
           publicId &&
-          !this.backgroundTaskToolUseIds.has(publicId) &&
-          !existing?.launchedBySubAgent &&
-          !launchedBySubAgent &&
-          !this.hiddenTaskIds.has(task.task_id) &&
-          !task.ambient &&
-          !task.skip_transcript;
-        if (!this.terminalPatchIds.has(task.task_id))
-          this.recordTaskBackground(task.task_id, true);
-        if (publicId && promote) {
+          (!this.backgroundTaskToolUseIds.has(publicId) ||
+            !this.classifiedTaskToolUseIds.has(publicId)) &&
+          !isHiddenFromLevel;
+        const newlyTyped =
+          Boolean(publicId) &&
+          !promote &&
+          !isHiddenFromLevel &&
+          this.backgroundTaskToolUseIds.has(publicId!) &&
+          typeof task.task_type === 'string' &&
+          task.task_type.length > 0 &&
+          !existing?.taskType;
+        if (!alreadySettled)
+          this.recordTaskBackground(task.task_id, !isHiddenFromLevel);
+        if (publicId && retractProvisional) {
+          this.backgroundTaskToolUseIds.delete(publicId);
+          this.activeBackgroundAgents.delete(publicId);
+          if (launchedBySubAgent) {
+            this.markNestedBackground(publicId);
+          } else {
+            this.backgroundHierarchyToolUseIds.add(publicId);
+          }
+          this.emitStreamEvent({
+            eventType: 'task_updated',
+            agentScope: 'task',
+            taskId: publicId,
+            toolUseId: publicId,
+            sdkTaskId: task.task_id,
+            isBackground: false,
+            isPrivateBackground: true,
+            displayLevel: 'detail',
+          });
+        } else if (publicId && promote) {
           this.backgroundHierarchyToolUseIds.add(publicId);
+          this.classifiedTaskToolUseIds.add(publicId);
           const taskType = existing?.taskType || task.task_type;
           if (taskType && SUB_AGENT_TASK_TYPES.has(taskType))
             this.activeBackgroundAgents.add(publicId);
@@ -1951,23 +3396,50 @@ export class StreamEventProcessor {
             sdkTaskId: task.task_id,
             taskType,
             taskDescription: existing?.description || task.description,
+            ...(existing?.outputFile
+              ? { outputFile: existing.outputFile }
+              : {}),
             isBackground: true,
             taskPatch: { is_backgrounded: true },
             ...(command ? { toolInput: { command } } : {}),
             displayLevel: 'detail',
           });
           this.replayPendingSubAgentMessages(publicId);
-        }
-        if (!existing) {
-          this.pendingSdkTasks.set(task.task_id, {
-            description: task.description || '',
+        } else if (publicId && newlyTyped) {
+          if (SUB_AGENT_TASK_TYPES.has(task.task_type!)) {
+            this.activeBackgroundAgents.add(publicId);
+          }
+          this.emitStreamEvent({
+            eventType: 'task_updated',
+            agentScope: 'task',
+            taskId: publicId,
+            toolUseId: publicId,
+            sdkTaskId: task.task_id,
             taskType: task.task_type,
-            detached: false,
-            launchedBySubAgent,
+            ...(task.description ? { taskDescription: task.description } : {}),
+            isBackground: true,
+            displayLevel: 'detail',
           });
-        } else {
-          existing.taskType ??= task.task_type;
-          existing.launchedBySubAgent ||= launchedBySubAgent;
+        }
+        if (!isSkippedTranscript) {
+          if (!existing) {
+            this.pendingSdkTasks.set(task.task_id, {
+              description: task.description || '',
+              taskType: task.task_type,
+              detached: false,
+              launchedBySubAgent,
+            });
+          } else {
+            existing.taskType ??= task.task_type;
+            existing.launchedBySubAgent ||= launchedBySubAgent;
+            if (
+              existing.backgroundedByUpdate &&
+              !existing.detached &&
+              existing.taskType === 'local_bash'
+            ) {
+              this.detachBackgroundBash(task.task_id, existing);
+            }
+          }
         }
       }
       this.backgroundDrain.replaceBackgroundTasks([...nextIds]);
@@ -2212,10 +3684,18 @@ export class StreamEventProcessor {
     const messageId =
       typeof message.message?.id === 'string' ? message.message.id : undefined;
     const previous = this.subAgentFinalTextByTask.get(taskToolUseId);
-    const joined =
-      previous && messageId !== undefined && previous.messageId === messageId
-        ? `${previous.text}\n${text}`
-        : text;
+    const sameMessage =
+      previous !== undefined &&
+      messageId !== undefined &&
+      previous.messageId === messageId;
+    const textBytes = Buffer.byteLength(text, 'utf8');
+    const totalBytes = sameMessage
+      ? previous.totalBytes + 1 + textBytes
+      : textBytes;
+    const joined = sameMessage ? `${previous.text}\n${text}` : text;
+    const truncated =
+      (sameMessage && previous.truncated) ||
+      joined.length > SUB_AGENT_RESULT_MAX_CHARS;
     // Re-insert so Map order tracks recency for the size bound below.
     this.subAgentFinalTextByTask.delete(taskToolUseId);
     this.subAgentFinalTextByTask.set(taskToolUseId, {
@@ -2224,6 +3704,8 @@ export class StreamEventProcessor {
         joined.length > SUB_AGENT_RESULT_MAX_CHARS
           ? `${joined.slice(0, SUB_AGENT_RESULT_MAX_CHARS)}…`
           : joined,
+      totalBytes,
+      truncated,
     });
     while (this.subAgentFinalTextByTask.size > SUB_AGENT_RESULT_MAX_TASKS) {
       const oldest = this.subAgentFinalTextByTask.keys().next().value;
@@ -2237,20 +3719,13 @@ export class StreamEventProcessor {
    * Returns true if the message was handled as a sub-agent message.
    */
   processSubAgentMessage(message: any): boolean {
-    const rawParentId = message.parent_tool_use_id ?? null;
-    const mappedAgentTaskId =
-      typeof message.agent_id === 'string' && message.agent_id
-        ? this.sdkTaskIdToToolUseId.get(message.agent_id)
-        : undefined;
-    const msgParentToolUseId =
-      (rawParentId && this.taskToolUseIds.has(rawParentId)
-        ? rawParentId
-        : null) ??
-      mappedAgentTaskId ??
-      this.sdkTaskIdToToolUseId.get(rawParentId) ??
-      rawParentId ??
-      message.agent_id;
-    if (msgParentToolUseId && message.type === 'assistant') {
+    const { parentToolUseId: msgParentToolUseId, awaitingClassification } =
+      this.resolveSubAgentParent(message);
+    if (
+      msgParentToolUseId &&
+      !this.retiredPublicTaskIds.has(msgParentToolUseId) &&
+      message.type === 'assistant'
+    ) {
       const content = message.message?.content;
       if (Array.isArray(content)) {
         for (const block of content) {
@@ -2260,11 +3735,6 @@ export class StreamEventProcessor {
         }
       }
     }
-    const awaitingClassification =
-      message.agent_id &&
-      !mappedAgentTaskId &&
-      !this.toolUseIdToSdkTaskId.has(msgParentToolUseId) &&
-      !this.backgroundHierarchyToolUseIds.has(msgParentToolUseId);
     if (
       !msgParentToolUseId ||
       !this.taskToolUseIds.has(msgParentToolUseId) ||
@@ -2317,36 +3787,55 @@ export class StreamEventProcessor {
           }
           prevTools.clear();
         }
+        const streamed = this.subAgentStreamedBlocks.get(msgParentToolUseId);
         for (const block of subContent) {
           if (block.type === 'thinking' && block.thinking) {
-            this.emit({
-              status: 'stream',
-              result: null,
-              streamEvent: {
-                eventType: 'thinking_delta',
-                agentScope: 'subagent',
-                text: block.thinking,
-                parentToolUseId: msgParentToolUseId,
-                subagentType: message.subagent_type,
-                taskDescription: message.task_description,
-              },
-            });
+            if (streamed && streamed.thinkingCount > 0) {
+              streamed.thinkingCount--;
+            } else {
+              this.emit({
+                status: 'stream',
+                result: null,
+                streamEvent: {
+                  eventType: 'thinking_delta',
+                  agentScope: 'subagent',
+                  text: block.thinking,
+                  parentToolUseId: msgParentToolUseId,
+                  subagentType: message.subagent_type,
+                  taskDescription: message.task_description,
+                },
+              });
+            }
           }
           if (block.type === 'text' && block.text) {
-            this.emit({
-              status: 'stream',
-              result: null,
-              streamEvent: {
-                eventType: 'text_delta',
-                agentScope: 'subagent',
-                text: block.text,
-                parentToolUseId: msgParentToolUseId,
-                subagentType: message.subagent_type,
-                taskDescription: message.task_description,
-              },
-            });
+            if (streamed && streamed.textCount > 0) {
+              streamed.textCount--;
+            } else {
+              this.emit({
+                status: 'stream',
+                result: null,
+                streamEvent: {
+                  eventType: 'text_delta',
+                  agentScope: 'subagent',
+                  text: block.text,
+                  parentToolUseId: msgParentToolUseId,
+                  subagentType: message.subagent_type,
+                  taskDescription: message.task_description,
+                },
+              });
+            }
           }
           if (block.type === 'tool_use' && block.id) {
+            if (block.name) {
+              this.classifyToolInput(block.id, block.name, block.input);
+              if (this.backgroundHierarchyToolUseIds.has(block.id)) {
+                this.markNestedBackground(block.id);
+              }
+            }
+            const deferAgentSummary =
+              (block.name === 'Agent' || block.name === 'Task') &&
+              !this.classifiedTaskToolUseIds.has(block.id) &&
+              !this.backgroundHierarchyToolUseIds.has(block.id);
             this.emit({
               status: 'stream',
               result: null,
@@ -2359,7 +3848,9 @@ export class StreamEventProcessor {
                 agentScope: 'subagent',
                 subagentType: message.subagent_type,
                 taskDescription: message.task_description,
-                toolInputSummary: summarizeToolInput(block.input),
+                ...(deferAgentSummary
+                  ? {}
+                  : { toolInputSummary: summarizeToolInput(block.input) }),
               },
             });
             if (!this.activeSubAgentToolsByTask.has(msgParentToolUseId)) {
@@ -2457,6 +3948,12 @@ export class StreamEventProcessor {
               });
             }
             activeSub?.delete(block.tool_use_id);
+            if (
+              this.activeNestedToolByParent.get(msgParentToolUseId)
+                ?.toolUseId === block.tool_use_id
+            ) {
+              this.activeNestedToolByParent.delete(msgParentToolUseId);
+            }
           }
         }
       }
@@ -2519,20 +4016,32 @@ export class StreamEventProcessor {
         this.backgroundRequestedBashToolUseIds.has(block.tool_use_id) ||
         this.backgroundTaskToolUseIds.has(block.tool_use_id) ||
         this.backgroundHierarchyToolUseIds.has(block.tool_use_id);
+      const failedBackgroundLaunch =
+        isError &&
+        backgroundResult &&
+        !this.toolUseIdToSdkTaskId.has(block.tool_use_id);
       if (backgroundResult) {
         this.backgroundHierarchyToolUseIds.add(block.tool_use_id);
         if (
-          toolName === 'Agent' ||
-          toolName === 'Task' ||
-          structured?.isAsync === true
+          !isError &&
+          (toolName === 'Agent' ||
+            toolName === 'Task' ||
+            structured?.isAsync === true)
         )
           this.activeBackgroundAgents.add(block.tool_use_id);
+      }
+      if (failedBackgroundLaunch) {
+        this.activeBackgroundAgents.delete(block.tool_use_id);
+        this.backgroundRequestedBashToolUseIds.delete(block.tool_use_id);
+        this.backgroundTaskToolUseIds.delete(block.tool_use_id);
+        this.bashCommandsByToolUseId.delete(block.tool_use_id);
+        this.workflowRunsByToolUseId.delete(block.tool_use_id);
       }
       const resultText = launched
         ? toolName === 'Monitor'
           ? 'Monitor started'
           : 'Command running in background'
-        : backgroundResult
+        : backgroundResult && !failedBackgroundLaunch
           ? undefined
           : summarizeToolResult(block.content);
       const facts = extractToolResultFacts(toolName, structured, {
@@ -2554,6 +4063,50 @@ export class StreamEventProcessor {
             ...(facts ? { toolResultFacts: facts } : {}),
           },
         });
+      }
+      const failedPreStartTaskLaunch =
+        isError &&
+        !this.toolUseIdToSdkTaskId.has(block.tool_use_id) &&
+        (this.taskToolUseIds.has(block.tool_use_id) ||
+          this.teammateTaskToolUseIds.has(block.tool_use_id));
+      if (failedPreStartTaskLaunch) {
+        this.cleanupTaskTools(block.tool_use_id);
+        this.taskToolUseIds.delete(block.tool_use_id);
+        this.teammateTaskToolUseIds.delete(block.tool_use_id);
+        this.subAgentFinalTextByTask.delete(block.tool_use_id);
+        this.pendingTaskDescriptionByToolUseId.delete(block.tool_use_id);
+        const failLabel = failedBackgroundLaunch
+          ? 'Background task launch failed'
+          : 'Task launch failed';
+        this.emit({
+          status: 'stream',
+          result: null,
+          streamEvent: {
+            eventType: 'task_notification',
+            agentScope: 'task',
+            taskId: block.tool_use_id,
+            toolUseId: block.tool_use_id,
+            taskStatus: 'failed',
+            // Keep raw tool error text on tool_result (which proactive
+            // visibility strips) rather than taskSummary/summary.
+            taskSummary: failLabel,
+            summary: failLabel,
+            isBackground: failedBackgroundLaunch,
+            isSynthetic: true,
+            displayLevel: 'primary',
+          },
+        });
+        this.emit({
+          status: 'stream',
+          result: null,
+          streamEvent: {
+            eventType: 'tool_use_end',
+            toolUseId: block.tool_use_id,
+          },
+        });
+        if (this.activeTopLevelToolUseId === block.tool_use_id) {
+          this.activeTopLevelToolUseId = null;
+        }
       }
       const todos = isError
         ? null
@@ -2595,7 +4148,7 @@ export class StreamEventProcessor {
 
   /** Check if a tool_use was already resolved by the streaming accumulator. */
   private isPendingResolved(
-    pendingMap: Map<number, { toolUseId: string; resolved: boolean }>,
+    pendingMap: Map<string, { toolUseId: string; resolved: boolean }>,
     toolUseId: string,
   ): boolean {
     for (const pending of pendingMap.values()) {
@@ -2630,9 +4183,9 @@ export class StreamEventProcessor {
         typeof block.input === 'object' &&
         typeof (block.input as Record<string, unknown>).command === 'string'
       ) {
-        const cmd = ((block.input as Record<string, unknown>).command as string)
-          .trim()
-          .slice(0, 4000);
+        const cmd = redactInlineSecrets(
+          ((block.input as Record<string, unknown>).command as string).trim(),
+        ).slice(0, 4000);
         if (cmd) {
           this.bashCommandsByToolUseId.delete(block.id);
           this.bashCommandsByToolUseId.set(block.id, cmd);
@@ -2747,23 +4300,35 @@ export class StreamEventProcessor {
           this.log(
             `Task ${block.id.slice(0, 12)} marked as teammate (team=${taskInput.team_name})`,
           );
-          this.emit({
-            status: 'stream',
-            result: null,
-            streamEvent: {
-              eventType: 'task_start',
-              agentScope: 'task',
-              taskId: block.id,
-              toolUseId: block.id,
-              toolName: 'Task',
-              taskDescription:
-                typeof taskInput.description === 'string'
-                  ? taskInput.description
-                  : undefined,
+          const description =
+            typeof taskInput.description === 'string'
+              ? taskInput.description
+              : undefined;
+          if (
+            this.backgroundHierarchyToolUseIds.has(block.id) ||
+            this.classifiedTaskToolUseIds.has(block.id)
+          ) {
+            this.emit({
+              status: 'stream',
+              result: null,
+              streamEvent: {
+                eventType: 'task_start',
+                agentScope: 'task',
+                taskId: block.id,
+                toolUseId: block.id,
+                toolName: 'Task',
+                taskDescription: description,
+                isTeammate: true,
+                isBackground: false,
+                displayLevel: 'primary',
+              },
+            });
+          } else {
+            this.pendingTaskDescriptionByToolUseId.set(block.id, {
+              description,
               isTeammate: true,
-              displayLevel: 'primary',
-            },
-          });
+            });
+          }
         }
       }
     }
@@ -2797,14 +4362,15 @@ export class StreamEventProcessor {
             toolUseId: block.id,
             toolName: 'Workflow',
             taskType: 'local_workflow',
-            isBackground: true,
+            // Provisional plan preview until SDK task_started confirms correlation;
+            // privacy is still tagged via isPrivateBackground.
+            isBackground: false,
             workflowName: workflowRun.workflowName,
             taskDescription: workflowRun.summary,
             workflowRun,
             displayLevel: 'primary',
           },
         });
-        this.replayPendingSubAgentMessages(block.id);
       }
     }
 
@@ -2831,40 +4397,40 @@ export class StreamEventProcessor {
       }
     }
 
-    // Fallback: extract TodoWrite todos from complete assistant message
-    for (const block of content) {
-      if (
-        block.type === 'tool_use' &&
-        block.name === 'TodoWrite' &&
-        block.id &&
-        block.input
-      ) {
-        if (!this.isPendingResolved(this.pendingTodoInput, block.id)) {
-          const todoInput = block.input as Record<string, unknown>;
-          if (Array.isArray(todoInput.todos)) {
-            this.emit({
-              status: 'stream',
-              result: null,
-              streamEvent: {
-                eventType: 'todo_update',
-                todos: todoInput.todos as Array<{
-                  id: string;
-                  content: string;
-                  status: 'pending' | 'in_progress' | 'completed';
-                }>,
-              },
-            });
+    // Fallback: extract TodoWrite todos from complete assistant message (main agent only)
+    if (!isSubAgent) {
+      for (const block of content) {
+        if (
+          block.type === 'tool_use' &&
+          block.name === 'TodoWrite' &&
+          block.id &&
+          block.input
+        ) {
+          if (!this.isPendingResolved(this.pendingTodoInput, block.id)) {
+            const todoInput = block.input as Record<string, unknown>;
+            if (Array.isArray(todoInput.todos)) {
+              this.emit({
+                status: 'stream',
+                result: null,
+                streamEvent: {
+                  eventType: 'todo_update',
+                  toolUseId: block.id,
+                  todos: todoInput.todos as Array<{
+                    id: string;
+                    content: string;
+                    status: 'pending' | 'in_progress' | 'completed';
+                  }>,
+                },
+              });
+            }
           }
         }
       }
     }
 
-    // Clear pending trackers to avoid memory leaks
-    this.pendingSkillInput.clear();
-    this.pendingTaskInput.clear();
-    this.pendingAskUserInput.clear();
-    this.pendingTodoInput.clear();
-    this.pendingGenericInput.clear();
+    // Clear main-agent pending trackers to avoid memory leaks without
+    // clobbering concurrent sub-agent blocks.
+    this.clearMainPendingInputs();
   }
 
   /**
@@ -2876,6 +4442,10 @@ export class StreamEventProcessor {
     run_id?: string | number;
     task_id: string;
     tool_use_id?: string;
+    parent_task_id?: string;
+    parent_tool_use_id?: string;
+    owned_by_subagent?: boolean;
+    spawn_depth?: number;
     status: string;
     summary: string;
     output_file?: string;
@@ -2885,29 +4455,90 @@ export class StreamEventProcessor {
     reason?: string;
   }): void {
     if (this.isStaleRun(message.task_id, message.run_id)) return;
+    // Record the run identity on terminal-first notifications (and advance
+    // across a newer run_id rollover) before checking notifiedSdkTaskIds so
+    // delayed task_started / background_tasks_changed for the same run cannot
+    // spawn a phantom running task.
+    if (message.task_id && message.run_id !== undefined) {
+      this.startTaskRun(message.task_id, message.run_id, message.tool_use_id);
+    }
+    // Ignore duplicate task_notification for an already-notified run so a
+    // repeated foreground completion cannot default to background after the
+    // first notification consumed its classification flags.
+    if (message.task_id && this.notifiedSdkTaskIds.has(message.task_id)) {
+      return;
+    }
     this.terminalPatchIds.delete(message.task_id);
     // SDK 0.3.354+ emits `unfinished_at_resume` when a resumed CLI closes a
     // transcript task that lacked an end record and explicitly starts no
     // follow-up turn for it; creating a completion debt would stall the turn.
-    if (
+    const parentId =
+      (message.parent_task_id &&
+        (this.sdkTaskIdToToolUseId.get(message.parent_task_id) ??
+          this.completedSdkTaskToPublicId.get(message.parent_task_id))) ||
+      message.parent_task_id;
+    const privateParent =
+      (parentId && this.backgroundHierarchyToolUseIds.has(parentId)) ||
+      (message.parent_tool_use_id &&
+        this.backgroundHierarchyToolUseIds.has(message.parent_tool_use_id));
+    const subAgentOwned =
+      this.subAgentOwnedSdkTaskIds.delete(message.task_id) ||
+      this.pendingSdkTasks.get(message.task_id)?.launchedBySubAgent === true ||
       this.isSubAgentOwnedTask(message) ||
+      typeof message.parent_task_id === 'string' ||
+      Boolean(privateParent);
+    const hidden = this.hiddenTaskIds.delete(message.task_id);
+    if (
+      subAgentOwned ||
+      hidden ||
+      message.ambient === true ||
+      message.skip_transcript === true ||
       message.reason === 'unfinished_at_resume'
     ) {
       this.backgroundDrain.markNonBlocking(message.task_id);
     }
     this.backgroundDrain.taskNotification(message.task_id);
-    const hidden = this.hiddenTaskIds.delete(message.task_id);
     const isBackground =
-      this.takeNotificationIsBackground(message) &&
-      !hidden &&
-      !this.isSubAgentOwnedTask(message);
+      this.takeNotificationIsBackground(message) && !hidden && !subAgentOwned;
     this.settlePendingSdkTask(
       message.task_id,
       `task_notification:${message.status}`,
     );
     const effectiveToolUseId = this.resolveTaskToolUseId(message);
-    if (isBackground)
+    const hadPriorStart = this.classifiedTaskToolUseIds.has(effectiveToolUseId);
+    if (isBackground) {
       this.backgroundHierarchyToolUseIds.add(effectiveToolUseId);
+    } else if (
+      privateParent ||
+      (subAgentOwned &&
+        (this.activeBackgroundAgents.size > 0 ||
+          !hadPriorStart ||
+          this.backgroundTaskToolUseIds.has(effectiveToolUseId)))
+    ) {
+      this.markNestedBackground(effectiveToolUseId);
+    } else if (
+      hidden ||
+      message.ambient === true ||
+      message.skip_transcript === true
+    ) {
+      this.backgroundHierarchyToolUseIds.add(effectiveToolUseId);
+      if (
+        this.backgroundTaskToolUseIds.has(effectiveToolUseId) &&
+        typeof message.task_id === 'string' &&
+        message.task_id
+      ) {
+        this.emitStreamEvent({
+          eventType: 'task_updated',
+          agentScope: 'task',
+          taskId: effectiveToolUseId,
+          toolUseId: effectiveToolUseId,
+          sdkTaskId: message.task_id,
+          isBackground: false,
+          isPrivateBackground: true,
+          displayLevel: 'detail',
+        });
+      }
+    }
     if (effectiveToolUseId !== message.task_id) {
       this.log(
         `Task notification: sdkTaskId=${message.task_id} → toolUseId=${effectiveToolUseId} status=${message.status}`,
@@ -2924,6 +4555,7 @@ export class StreamEventProcessor {
       summary: message.summary,
       usage: message.usage,
     });
+    const capturedResult = this.subAgentFinalTextByTask.get(effectiveToolUseId);
     this.emit({
       status: 'stream',
       result: null,
@@ -2938,7 +4570,13 @@ export class StreamEventProcessor {
         taskStatus: message.status,
         taskSummary: message.summary,
         summary: message.summary,
-        taskResult: this.subAgentFinalTextByTask.get(effectiveToolUseId)?.text,
+        taskResult: capturedResult?.text,
+        ...(capturedResult
+          ? {
+              taskResultTotalBytes: capturedResult.totalBytes,
+              taskResultTruncated: capturedResult.truncated,
+            }
+          : {}),
         outputFile: message.output_file,
         sdkTaskUsage: this.normalizeTaskUsage(message.usage),
         workflowRun: completedWorkflowRun,
@@ -2949,6 +4587,7 @@ export class StreamEventProcessor {
     if (message.summary)
       this.taskSummariesByToolUseId.set(effectiveToolUseId, message.summary);
     this.subAgentFinalTextByTask.delete(effectiveToolUseId);
+    this.subAgentStreamedBlocks.delete(effectiveToolUseId);
     this.backgroundRequestedBashToolUseIds.delete(effectiveToolUseId);
     this.bashCommandsByToolUseId.delete(effectiveToolUseId);
     this.cleanupTaskTools(effectiveToolUseId);
@@ -2968,10 +4607,15 @@ export class StreamEventProcessor {
         this.activeTopLevelToolUseId = null;
       }
     }
-    // Clean up the mapping entry
+    // Clean up the mapping entry, retaining a bounded completed-run lookup so
+    // late task_progress/task_updated frames stay bound to this private ID.
+    this.rememberCompletedSdkTask(message.task_id, effectiveToolUseId);
+    this.rememberNotifiedSdkTaskId(message.task_id);
     this.sdkTaskIdToToolUseId.delete(message.task_id);
     this.toolUseIdToSdkTaskId.delete(effectiveToolUseId);
     this.activeBackgroundAgents.delete(effectiveToolUseId);
+    this.retirePublicTaskId(effectiveToolUseId);
+    this.pruneClassificationSets();
   }
 
   /**
@@ -3005,14 +4649,28 @@ export class StreamEventProcessor {
     task_id: string;
     tool_use_id?: string;
     is_backgrounded?: boolean;
+    ambient?: boolean;
+    skip_transcript?: boolean;
   }): void {
+    const isHidden =
+      message.ambient === true ||
+      message.skip_transcript === true ||
+      this.hiddenTaskIds.has(message.task_id) ||
+      this.subAgentOwnedSdkTaskIds.has(message.task_id);
+    const mappedPublicId = this.sdkTaskIdToToolUseId.get(message.task_id);
     this.recordTaskBackground(
       message.task_id,
-      message.is_backgrounded === true ||
-        this.lastBackgroundLevelTaskIds.has(message.task_id) ||
-        (!!message.tool_use_id &&
-          (this.backgroundTaskToolUseIds.has(message.tool_use_id) ||
-            this.backgroundRequestedBashToolUseIds.has(message.tool_use_id))),
+      !isHidden &&
+        (message.is_backgrounded === true ||
+          this.lastBackgroundLevelTaskIds.has(message.task_id) ||
+          (!!mappedPublicId &&
+            (this.backgroundTaskToolUseIds.has(mappedPublicId) ||
+              this.backgroundRequestedBashToolUseIds.has(mappedPublicId))) ||
+          (!!message.tool_use_id &&
+            (this.backgroundTaskToolUseIds.has(message.tool_use_id) ||
+              this.backgroundRequestedBashToolUseIds.has(
+                message.tool_use_id,
+              )))),
     );
   }
 
@@ -3083,12 +4741,13 @@ export class StreamEventProcessor {
   }
 
   /** Tasks which still make replay unsafe. A detached local bash command has
-   * acknowledged startup and may outlive the turn; finite Agent/workflow tasks
-   * still require their final summary. */
+   * acknowledged startup and may outlive the turn; subagent-owned tasks deliver
+   * completion to their parent subagent rather than the main agent; finite
+   * main-agent Agent/workflow tasks still require their final summary. */
   getBlockingPendingSdkTaskCount(): number {
     let count = 0;
     for (const pending of this.pendingSdkTasks.values()) {
-      if (!pending.detached) count++;
+      if (!pending.detached && !pending.launchedBySubAgent) count++;
     }
     return count;
   }
@@ -3265,14 +4924,23 @@ export class StreamEventProcessor {
       );
     }
     for (const id of this.taskToolUseIds) {
+      const unclassifiedSdkTask = this.isAwaitingSdkClassification(id);
       if (
         !this.backgroundTaskToolUseIds.has(id) &&
         !this.backgroundHierarchyToolUseIds.has(id)
       ) {
+        if (this.synthesizedSummaryPrivateNotificationIds.has(id)) {
+          this.cleanupTaskTools(id);
+          continue;
+        }
         this.log(
           `[safety-net] Synthesizing task_notification for Task ${id.slice(0, 12)}`,
         );
         this.cleanupTaskTools(id);
+        if (!this.subAgentFinalTextByTask.has(id)) {
+          this.capturePendingSubAgentText(id);
+        }
+        const captured = this.subAgentFinalTextByTask.get(id);
         const summary = this.taskSummariesByToolUseId.get(id) || '';
         this.emit({
           status: 'stream',
@@ -3285,21 +4953,62 @@ export class StreamEventProcessor {
             taskStatus: 'completed',
             taskSummary: summary,
             summary,
+            ...(captured
+              ? {
+                  taskResult: captured.text,
+                  taskResultTotalBytes: captured.totalBytes,
+                  taskResultTruncated: captured.truncated,
+                }
+              : {}),
+            ...(unclassifiedSdkTask
+              ? { isBackground: false, isPrivateBackground: true }
+              : {}),
             isSynthetic: true,
             displayLevel: 'primary',
+          },
+        });
+        this.subAgentFinalTextByTask.delete(id);
+      } else if (!this.toolUseIdToSdkTaskId.has(id)) {
+        // Unbound provisional background Agent/Workflow card (e.g., SDK started
+        // the real task under an opaque ID without tool_use_id): retire the
+        // provisional card silently without creating a registry row or toast.
+        this.cleanupTaskTools(id);
+        this.emit({
+          status: 'stream',
+          result: null,
+          streamEvent: {
+            eventType: 'task_notification',
+            agentScope: 'task',
+            taskId: id,
+            toolUseId: id,
+            taskStatus: 'completed',
+            isBackground: false,
+            isSynthetic: true,
+            displayLevel: 'detail',
           },
         });
       }
       this.emit({
         status: 'stream',
         result: null,
-        streamEvent: { eventType: 'tool_use_end', toolUseId: id },
+        streamEvent: {
+          eventType: 'tool_use_end',
+          toolUseId: id,
+          ...(unclassifiedSdkTask ? { isPrivateBackground: true } : {}),
+        },
       });
     }
     this.taskToolUseIds.clear();
+    this.pendingSkillInput.clear();
+    this.pendingTaskInput.clear();
+    this.pendingAskUserInput.clear();
+    this.pendingTodoInput.clear();
+    this.pendingGenericInput.clear();
 
     // Clean up residual nested tool tracking
+    const closedNestedByParent = new Map<string, string>();
     for (const [parentId, nested] of this.activeNestedToolByParent) {
+      closedNestedByParent.set(parentId, nested.toolUseId);
       this.emit({
         status: 'stream',
         result: null,
@@ -3314,7 +5023,9 @@ export class StreamEventProcessor {
 
     // Clean up residual sub-agent active tools
     for (const [taskId, subTools] of this.activeSubAgentToolsByTask) {
+      const alreadyClosed = closedNestedByParent.get(taskId);
       for (const toolId of subTools) {
+        if (toolId === alreadyClosed) continue;
         this.emit({
           status: 'stream',
           result: null,
@@ -3328,25 +5039,40 @@ export class StreamEventProcessor {
     }
     this.activeSubAgentToolsByTask.clear();
 
-    for (const pending of this.pendingSubAgentMessages.values()) {
-      for (const item of pending) {
-        clearTimeout(item.timer);
-        this.log('[sub-agent] dropping unmatched child frame at cleanup');
+    if (this.pendingSubAgentExpiryTimer) {
+      clearTimeout(this.pendingSubAgentExpiryTimer);
+      this.pendingSubAgentExpiryTimer = null;
+    }
+    for (const queue of this.pendingSubAgentMessages.values()) {
+      if (queue.items.length > 0) {
+        this.log(
+          `[sub-agent] dropping ${queue.items.length} unmatched child frame(s) at cleanup`,
+        );
       }
     }
     this.pendingSubAgentMessages.clear();
+    this.pendingTaskDescriptionByToolUseId.clear();
     this.taskSummariesByToolUseId.clear();
     this.backgroundRequestedBashToolUseIds.clear();
     this.bashCommandsByToolUseId.clear();
     this.lastBackgroundLevelTaskIds.clear();
     this.currentRunIdBySdkTaskId.clear();
     this.retiredRunIdsBySdkTaskId.clear();
+    this.retiredPublicTaskIds.clear();
+    this.completedSdkTaskToPublicId.clear();
+    this.toolUseIdAliases.clear();
     this.terminalPatchIds.clear();
+    this.notifiedSdkTaskIds.clear();
     this.sdkTaskIdToToolUseId.clear();
     this.toolUseIdToSdkTaskId.clear();
     this.backgroundHierarchyToolUseIds.clear();
     this.nestedBackgroundToolUseIds.clear();
     this.activeBackgroundAgents.clear();
+    this.classifiedTaskToolUseIds.clear();
+    this.synthesizedSummaryPrivateNotificationIds.clear();
+    this.subAgentStreamedBlocks.clear();
+    this.subAgentOwnedSdkTaskIds.clear();
+    this.skippedTranscriptSdkTaskIds.clear();
     this.toolCalls.clear();
     this.lastThinkingTokenStatusAt = null;
   }
@@ -3424,13 +5150,46 @@ export class StreamEventProcessor {
         : undefined);
 
     this.backgroundHierarchyToolUseIds.add(toolUseId);
+    const bashCommand = this.bashCommandsByToolUseId.get(toolUseId);
+    // If a fast task started without tool_use_id and already completed via
+    // task_notification or a terminal patch before this launch result arrived,
+    // enrich that completed row's metadata without creating a duplicate running
+    // row, reopening it as running, or restoring a retired sdkTaskId binding.
+    const completedPublicId =
+      this.completedSdkTaskToPublicId.get(sdkTaskId) ??
+      (this.terminalPatchIds.has(sdkTaskId)
+        ? this.sdkTaskIdToToolUseId.get(sdkTaskId)
+        : undefined);
+    if (
+      completedPublicId &&
+      (!this.sdkTaskIdToToolUseId.has(sdkTaskId) ||
+        this.terminalPatchIds.has(sdkTaskId))
+    ) {
+      this.backgroundHierarchyToolUseIds.add(completedPublicId);
+      this.backgroundRequestedBashToolUseIds.delete(toolUseId);
+      this.bashCommandsByToolUseId.delete(toolUseId);
+      if (outputFile || bashCommand) {
+        this.emitStreamEvent({
+          eventType: 'task_updated',
+          agentScope: 'task',
+          taskId: completedPublicId,
+          toolUseId: completedPublicId,
+          taskType: toolName === 'Monitor' ? 'monitor' : 'local_bash',
+          isBackground: true,
+          ...(outputFile ? { outputFile } : {}),
+          ...(bashCommand ? { toolInput: { command: bashCommand } } : {}),
+          displayLevel: 'detail',
+        });
+      }
+      return true;
+    }
     // A late launch result can supply the real tool ID after the SDK start
     // already allocated a public row. Keep both private and enrich that row.
     const publicId = this.sdkTaskIdToToolUseId.get(sdkTaskId) ?? toolUseId;
     this.backgroundHierarchyToolUseIds.add(publicId);
+    this.classifiedTaskToolUseIds.add(publicId);
     this.registerTaskToolUse(publicId, sdkTaskId);
     this.recordTaskBackground(sdkTaskId, true);
-    const bashCommand = this.bashCommandsByToolUseId.get(toolUseId);
     if (publicId !== toolUseId) {
       this.backgroundRequestedBashToolUseIds.delete(toolUseId);
       this.bashCommandsByToolUseId.delete(toolUseId);

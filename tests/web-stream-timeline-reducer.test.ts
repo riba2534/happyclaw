@@ -1398,3 +1398,102 @@ describe('changing the process visibility', () => {
     expect(live().thinkingText).toBe('助手的思考。');
   });
 });
+
+describe('provisional Agent cards reconciled with opaque background task IDs', () => {
+  beforeEach(() => reset());
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(['aliased_on_progress', 'retired_on_cleanup'] as const)(
+    'settles the provisional Agent task card cleanly (%s) without leaving it running',
+    async (mode) => {
+      const { StreamEventProcessor } =
+        await import('../container/agent-runner/src/stream-processor.js');
+      vi.mocked(toast.shouldEmitBackgroundTaskNotice).mockReturnValue(true);
+      useChatStore.getState().handleRunStarted(SESSION_JID, RUN);
+
+      const processor = new StreamEventProcessor(
+        ({ streamEvent }) => {
+          if (!streamEvent) return;
+          useChatStore
+            .getState()
+            .handleStreamEvent(JID, streamEvent, SESSION, RUN);
+        },
+        () => {},
+      );
+
+      // Provisional Agent start with run_in_background: true and description.
+      processor.processStreamEvent({
+        type: 'stream_event',
+        event: {
+          type: 'content_block_start',
+          index: 0,
+          content_block: {
+            type: 'tool_use',
+            id: 'provisional-agent',
+            name: 'Agent',
+            input: {},
+          },
+        },
+      });
+      processor.processStreamEvent({
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: {
+            type: 'input_json_delta',
+            partial_json: JSON.stringify({
+              description: 'Audit task',
+              prompt: 'Check repo',
+              run_in_background: true,
+            }),
+          },
+        },
+      });
+
+      // SDK starts task WITHOUT tool_use_id, allocating an opaque public ID.
+      processor.processSystemMessage({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'sdk-opaque-card',
+        task_type: 'local_agent',
+        is_backgrounded: true,
+        description: 'Audit task',
+      });
+
+      if (mode === 'aliased_on_progress') {
+        processor.processSystemMessage({
+          type: 'system',
+          subtype: 'task_progress',
+          task_id: 'sdk-opaque-card',
+          tool_use_id: 'provisional-agent',
+          summary: 'working',
+        });
+        // Provisional card is already retired while opaque task keeps running.
+        expect(live().taskStates['provisional-agent']?.status).toBe(
+          'completed',
+        );
+      }
+
+      processor.processSystemMessage({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'sdk-opaque-card',
+        status: 'completed',
+        summary: 'Audit finished',
+      });
+      if (mode === 'retired_on_cleanup') {
+        processor.cleanup();
+      }
+
+      const taskStates = live().taskStates;
+      expect(Object.keys(taskStates).length).toBeGreaterThanOrEqual(2);
+      for (const task of Object.values(taskStates)) {
+        expect(task.status).toBe('completed');
+      }
+      expect(live().activeTools).toEqual([]);
+      // Only the real opaque background task fires a completion toast (not the retired provisional card).
+      expect(vi.mocked(toast.showToast)).toHaveBeenCalledTimes(1);
+    },
+  );
+});

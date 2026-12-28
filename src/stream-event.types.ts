@@ -408,6 +408,10 @@ export interface StreamEvent {
    *  finished sub-agent work instead of redoing it. Host-only: stripped
    *  before stream events reach the Web. */
   taskResult?: string;
+  /** Host-only: original UTF-8 byte count of taskResult before runner clipping. */
+  taskResultTotalBytes?: number;
+  /** Host-only: true when taskResult was truncated by the runner. */
+  taskResultTruncated?: boolean;
   /** SDK task discriminant, e.g. `local_workflow` or `subagent`. */
   taskType?: string;
   /** Claude Code Workflow meta.name (only present for workflow tasks). */
@@ -439,6 +443,8 @@ export interface StreamEvent {
     message: string;
   };
   isBackground?: boolean;
+  /** Host-only: frame belongs to a private background hierarchy (stripped before Web). */
+  isPrivateBackground?: boolean;
   isTeammate?: boolean;
   toolInput?: Record<string, unknown>;
   rawEvent?: Record<string, unknown>;
