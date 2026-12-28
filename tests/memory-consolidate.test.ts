@@ -2749,6 +2749,43 @@ test.each([
   },
 );
 
+test('没有已保存连接时沿用工作区指定的 OAuth 令牌和模型', async () => {
+  create('A');
+  const config = await import('../src/runtime-config.js');
+  const global = vi.spyOn(config, 'getClaudeProviderConfig').mockReturnValue({
+    anthropicBaseUrl: '',
+    anthropicAuthToken: '',
+    anthropicApiKey: '',
+    claudeCodeOauthToken: 'host-account',
+    claudeOAuthCredentials: null,
+    anthropicModel: 'host-model',
+    updatedAt: null,
+  });
+  const local = vi.spyOn(config, 'getContainerEnvConfig').mockReturnValue({
+    claudeCodeOauthToken: 'workspace-account',
+    anthropicModel: 'workspace-model',
+    customEnv: { WORKSPACE_ONLY: 'ignored' },
+  });
+  try {
+    binding.mockReturnValueOnce({ source: 'none', provider: null });
+    query.mockResolvedValueOnce(response());
+    expect((await post('preview')).status).toBe(200);
+    expect(query).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        model: 'workspace-model',
+        customEnv: {},
+        providerConfig: expect.objectContaining({
+          claudeCodeOauthToken: 'workspace-account',
+        }),
+      }),
+    );
+  } finally {
+    local.mockRestore();
+    global.mockRestore();
+  }
+});
+
 test('supports environment-only deployments when binding source is none', async () => {
   create('A');
   const runtimeConfig = await import('../src/runtime-config.js');

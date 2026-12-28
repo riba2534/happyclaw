@@ -1433,11 +1433,7 @@ async function runBoundModel(
     const workspaceOverride = getContainerEnvConfig(group.folder);
     const isHostWorkspace =
       (group.executionMode || 'container') === 'host' && actor.role === 'admin';
-    if (
-      binding.source === 'workspace_env' &&
-      !isHostWorkspace &&
-      workspaceOverride.anthropicBaseUrl
-    ) {
+    if (!isHostWorkspace && workspaceOverride.anthropicBaseUrl) {
       invalid(
         '容器工作区自定义的模型端点暂不支持用于记忆整理，请为智能体绑定系统模型连接',
       );
@@ -1451,9 +1447,9 @@ async function runBoundModel(
       anthropicModel: '',
       updatedAt: null,
     };
-    const hasWorkspaceEndpoint =
-      binding.source === 'workspace_env' &&
-      Boolean(workspaceOverride.anthropicBaseUrl?.trim());
+    const hasWorkspaceEndpoint = Boolean(
+      workspaceOverride.anthropicBaseUrl?.trim(),
+    );
     let baseConfig: ReturnType<typeof getClaudeProviderConfig> =
       emptyBaseConfig;
     let hasGlobalBaseConfig = false;
@@ -1478,10 +1474,9 @@ async function runBoundModel(
         if (errName !== 'NoModelConnectionError') throw err;
       }
     }
-    const providerConfig =
-      binding.source === 'workspace_env'
-        ? mergeClaudeEnvConfig(baseConfig, workspaceOverride)
-        : baseConfig;
+    // 只有工作区模型或 OAuth 令牌时，绑定来源仍然是 none。
+    // 和普通会话一样合并专用字段，不把工作区 customEnv 传给宿主。
+    const providerConfig = mergeClaudeEnvConfig(baseConfig, workspaceOverride);
     const hasEffectiveAuth = !!(
       providerConfig.anthropicApiKey ||
       providerConfig.anthropicAuthToken ||
