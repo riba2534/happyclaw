@@ -91,6 +91,8 @@ export class WorkspaceMemoryServiceError extends Error {
     public readonly code:
       | 'not_found'
       | 'billing_access_denied'
+      | 'preview_in_progress'
+      | 'preview_timeout'
       | 'invalid_request'
       | 'revision_conflict'
       | 'idempotency_conflict'

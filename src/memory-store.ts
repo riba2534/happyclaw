@@ -1909,6 +1909,190 @@ export function forgetWorkspaceMemoryItem(input: {
   })();
 }
 
+/**
+ * A consolidation is one owner mutation, even when it changes several items.
+ * Keep its ordered revision references with the other mutation receipts, never
+ * a second copy of the contents. Ordinary (client-keyed) requests always have
+ * a hex request hash; neither their key nor user-supplied provenance can mint
+ * this internal receipt. Workspace deletion/rebuild clears these records too.
+ */
+const CONSOLIDATION_RECEIPT = 'memory_consolidate:v1';
+interface ConsolidationReceipt {
+  actorId: string;
+  sources: Array<{ itemId: string; expectedRevision: number }>;
+}
+
+/** An undo can only be offered or performed against an exact history snapshot. */
+export function consolidationHistory(item: WorkspaceMemoryItem, limit: 1 | 2) {
+  const { versions } = listWorkspaceMemoryVersions({
+    workspaceJid: item.workspaceJid,
+    itemId: item.id,
+    limit,
+  });
+  const latest = versions[0];
+  const fields = [
+    'revision',
+    'workspaceJid',
+    'kind',
+    'title',
+    'content',
+    'canonicalKey',
+    'status',
+    'importance',
+    'confidence',
+    'validFrom',
+    'validUntil',
+    'expiresAt',
+  ] as const;
+  return latest && fields.every((field) => latest[field] === item[field])
+    ? versions
+    : [];
+}
+
+/** Called in the same immediate transaction as all the component writes. */
+export function recordMemoryConsolidation(
+  workspaceJid: string,
+  receipt: ConsolidationReceipt,
+  operation: 'update' | 'forget',
+): string {
+  const store = requireStore(workspaceJid);
+  const undoId = crypto.randomUUID();
+  requireDatabase()
+    .prepare(
+      `INSERT INTO workspace_memory_mutation_requests (
+       store_id, idempotency_key, operation, item_id, request_hash, response_json, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      store.id,
+      undoId,
+      operation,
+      receipt.sources[0].itemId,
+      CONSOLIDATION_RECEIPT,
+      JSON.stringify(receipt),
+      nowIso(),
+    );
+  return undoId;
+}
+
+/** Only the exact owner-confirmed group can restore a deleted item. */
+export function undoMemoryConsolidation(
+  workspaceJid: string,
+  actorId: string,
+  undoId: string,
+) {
+  const db = requireDatabase();
+  return db.transaction(() => {
+    let store = requireStore(workspaceJid);
+    const row = db
+      .prepare(
+        `SELECT operation, response_json FROM workspace_memory_mutation_requests
+       WHERE store_id = ? AND idempotency_key = ? AND request_hash = ?`,
+      )
+      .get(store.id, undoId, CONSOLIDATION_RECEIPT) as
+      | { operation: 'update' | 'forget'; response_json: string }
+      | undefined;
+    if (!row) return null;
+    const receipt = JSON.parse(row.response_json) as ConsolidationReceipt;
+    if (receipt.actorId !== actorId) return null;
+    const at = nowIso();
+    const context = {
+      actorId,
+      sourceType: 'web_user' as const,
+      sourceId: 'memory_consolidate_undo',
+      observedAt: at,
+    };
+    function conflict(): never {
+      throw new WorkspaceMemoryStoreError(
+        'revision_conflict',
+        'Workspace memory consolidation revision conflict',
+      );
+    }
+    // Restore the primary first: it may need to release a secondary's key.
+    for (const [
+      index,
+      { itemId, expectedRevision },
+    ] of receipt.sources.entries()) {
+      const action = index === 0 ? row.operation : 'forget';
+      const current = requireItem(store, itemId);
+      rejectReservedMemoryItem(current);
+      rejectReservedCanonicalKey(current.canonicalKey);
+      const [applied, previous] = consolidationHistory(current, 2);
+      if (
+        current.revision !== expectedRevision + 1 ||
+        current.workspaceJid !== workspaceJid ||
+        current.status !== (action === 'forget' ? 'deleted' : 'active') ||
+        applied?.changeType !== action ||
+        applied.actor.type !== 'web_user' ||
+        applied.actor.id !== actorId ||
+        applied.provenance.sourceType !== 'web_user' ||
+        applied.provenance.sourceId !== 'memory_consolidate' ||
+        previous?.revision !== expectedRevision ||
+        previous.workspaceJid !== workspaceJid ||
+        previous.status !== 'active'
+      )
+        conflict();
+      rejectReservedCanonicalKey(previous.canonicalKey);
+      rejectDuplicateCanonicalKey(
+        store,
+        previous.canonicalKey,
+        'owner',
+        itemId,
+      );
+      if (action === 'forget') {
+        const deleted = db
+          .prepare(
+            `DELETE FROM workspace_memory_tombstones
+           WHERE workspace_jid = ? AND item_id = ? AND deleted_revision = ?
+             AND actor_type = 'web_user' AND actor_id = ? AND deleted_at = ?`,
+          )
+          .run(
+            workspaceJid,
+            itemId,
+            current.revision,
+            actorId,
+            current.deletedAt,
+          );
+        if (deleted.changes !== 1) conflict();
+      }
+      const changed = db
+        .prepare(
+          `UPDATE workspace_memory_items SET
+           kind = ?, title = ?, content = ?, canonical_key = ?, status = 'active',
+           importance = ?, confidence = ?, valid_from = ?, valid_until = ?, expires_at = ?,
+           revision = revision + 1, updated_at = ?, deleted_at = NULL
+         WHERE store_id = ? AND id = ? AND revision = ? AND status = ?`,
+        )
+        .run(
+          previous.kind,
+          previous.title,
+          previous.content,
+          previous.canonicalKey,
+          previous.importance,
+          previous.confidence,
+          previous.validFrom,
+          previous.validUntil,
+          previous.expiresAt,
+          at,
+          store.id,
+          itemId,
+          current.revision,
+          current.status,
+        );
+      if (changed.changes !== 1) conflict();
+      store = bumpStore(store.id, at);
+      const restored = requireItem(store, itemId);
+      appendVersion(restored, 'update', context, at);
+      replaceFts(restored);
+      appendAuditAndOutbox(store, restored, 'update', context, at);
+    }
+    return {
+      storeRevision: store.revision,
+      restoredItemIds: receipt.sources.map((s) => s.itemId),
+    };
+  })();
+}
+
 export function listWorkspaceMemoryItems(input: {
   workspaceJid: string;
   status?: WorkspaceMemoryStatus;

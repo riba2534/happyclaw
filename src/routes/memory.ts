@@ -6,6 +6,7 @@ import { authMiddleware } from '../middleware/auth.js';
 import {
   WorkspaceMemoryCreateSchema,
   WorkspaceMemoryConsolidateApplySchema,
+  WorkspaceMemoryConsolidateUndoSchema,
   WorkspaceMemoryForgetSchema,
   WorkspaceMemoryProposalAnswerSchema,
   WorkspaceMemoryListQuerySchema,
@@ -27,6 +28,7 @@ import {
 import {
   applyWorkspaceMemoryConsolidation,
   previewWorkspaceMemoryConsolidation,
+  undoWorkspaceMemoryConsolidation,
 } from '../memory-consolidate.js';
 import { logger } from '../logger.js';
 import type { AuthUser } from '../types.js';
@@ -49,7 +51,11 @@ function serviceError(c: Context, error: unknown): Response {
     if (error.code === 'not_found') {
       return c.json({ error: 'Workspace memory not found' }, 404);
     }
+    if (error.code === 'preview_timeout') {
+      return c.json({ error: error.code, message: error.message }, 504);
+    }
     if (
+      error.code === 'preview_in_progress' ||
       error.code === 'revision_conflict' ||
       error.code === 'idempotency_conflict' ||
       error.code === 'not_proposed' ||
@@ -108,6 +114,24 @@ memoryRoutes.post('/workspaces/:workspaceJid/consolidate/apply', async (c) => {
         actor: actor(c.get('user') as AuthUser),
         workspaceJid: c.req.param('workspaceJid'),
         operations: parsed.data.operations,
+      }),
+    );
+  } catch (error) {
+    return serviceError(c, error);
+  }
+});
+
+memoryRoutes.post('/workspaces/:workspaceJid/consolidate/undo', async (c) => {
+  const parsed = WorkspaceMemoryConsolidateUndoSchema.safeParse(
+    await c.req.json().catch(() => null),
+  );
+  if (!parsed.success) return validationError(c, parsed.error.format());
+  try {
+    return c.json(
+      undoWorkspaceMemoryConsolidation({
+        actor: actor(c.get('user') as AuthUser),
+        workspaceJid: c.req.param('workspaceJid'),
+        undoId: parsed.data.undoId,
       }),
     );
   } catch (error) {

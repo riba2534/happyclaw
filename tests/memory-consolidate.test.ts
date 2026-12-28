@@ -285,7 +285,7 @@ test('accounts even a malformed response before parsing it', async () => {
     });
   }
 });
-test('updates, merges and forgets with snapshots, provenance and rollback', () => {
+test('undo restores each applied operation independently and only once', async () => {
   const a = create('A'),
     b = create('B'),
     c = create('C'),
@@ -322,17 +322,260 @@ test('updates, merges and forgets with snapshots, provenance and rollback', () =
     { revision: 2, ...replacement },
     { revision: 1, kind: 'fact', title: null, content: 'A' },
   ]);
-  const { kind, title, content } = versions[1];
+  const ids = batch.applied.map(({ undoId }) => undoId);
+  expect(new Set(ids).size).toBe(3);
+  for (const [index, restoredItemIds] of [
+    [2, [d]],
+    [0, [a]],
+    [1, [b, c]],
+  ] as const) {
+    const undoId = ids[index];
+    const res = await post('undo', { undoId });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ restoredItemIds });
+    expect((await post('undo', { undoId })).status).toBe(409);
+  }
+  for (const [index, id] of [a, b, c, d].entries()) {
+    expect(item(id)).toMatchObject({
+      revision: 3,
+      status: 'active',
+      content: 'ABCD'[index],
+      deletedAt: null,
+      provenance: {
+        sourceType: 'web_user',
+        sourceId: 'memory_consolidate_undo',
+      },
+    });
+    expect(
+      service
+        .listWorkspaceMemoryVersions({ ...context(), itemId: id })
+        .versions.map((v) => v.revision),
+    ).toEqual([3, 2, 1]);
+  }
+  expect(store.getWorkspaceMemoryStore(workspaceJid)?.revision).toBe(12);
+  for (const table of [
+    'workspace_memory_audit_events',
+    'workspace_memory_outbox',
+  ]) {
+    expect(
+      probe
+        .prepare(
+          `SELECT item_id FROM ${table} WHERE workspace_jid=? AND item_revision=3`,
+        )
+        .all(workspaceJid),
+    ).toHaveLength(4);
+  }
+});
+
+test('restores every merged id, window, key and index; PATCH still cannot undelete', async () => {
+  const values = {
+    ...context(),
+    kind: 'lesson' as const,
+    importance: 0.7,
+    confidence: 0.8,
+    validFrom: '2024-01-01T00:00:00Z',
+    validUntil: '2098-01-01T00:00:00Z',
+    expiresAt: '2099-01-01T00:00:00Z',
+  };
+  const originals = ['primary', 'second', 'third'].map(
+    (title, index) =>
+      service.createWorkspaceMemory({
+        ...values,
+        title,
+        content: `${title} searchable`,
+        canonicalKey: index === 1 ? 'Work_Key' : null,
+      }).item,
+  );
+  const ids = originals.map((i) => i.id);
+  const res = await post('apply', { operations: [op('merge', ...ids)] });
+  const {
+    applied: [change],
+  } = await res.json();
+  expect(change).toMatchObject({
+    undoId: expect.any(String),
+    updatedItem: { id: ids[0], canonicalKey: 'Work_Key' },
+    forgottenItemIds: ids.slice(1),
+  });
+  const patch = await app.request(
+    `/api/memory/workspaces/${encodeURIComponent(workspaceJid)}/items/${ids[1]}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedRevision: 2,
+        status: 'active',
+        content: 'not history',
+      }),
+    },
+  );
+  expect(patch.status).toBe(409);
+  expect(item(ids[1]).status).toBe('deleted');
   expect(
-    service.updateWorkspaceMemory({
-      ...context(),
-      itemId: a,
-      expectedRevision: 2,
-      kind,
-      title,
-      content,
-    }).item,
-  ).toMatchObject({ revision: 3, content: 'A' });
+    (await post('undo', { undoId: change.undoId, content: 'not history' }))
+      .status,
+  ).toBe(400);
+  expect((await post('undo', { undoId: change.undoId })).status).toBe(200);
+  for (const { updatedAt, provenance, ...original } of originals) {
+    expect(item(original.id)).toMatchObject({ ...original, revision: 3 });
+  }
+  for (const table of ['workspace_memory_fts', 'workspace_memory_recall_fts']) {
+    expect(
+      probe
+        .prepare(
+          `SELECT item_id FROM ${table} WHERE workspace_jid=? AND ${table} MATCH 'searchable'`,
+        )
+        .all(workspaceJid),
+    ).toHaveLength(3);
+  }
+  expect(
+    probe
+      .prepare(
+        'SELECT 1 FROM workspace_memory_tombstones WHERE workspace_jid=?',
+      )
+      .get(workspaceJid),
+  ).toBeUndefined();
+  service.forgetWorkspaceMemory({
+    ...context(),
+    itemId: ids[1],
+    expectedRevision: 3,
+  });
+});
+
+test('rejects merging different canonical keys in preview and apply', async () => {
+  const ids = ['one', 'two'].map(
+    (canonicalKey) =>
+      service.createWorkspaceMemory({
+        ...context(),
+        kind: 'fact',
+        canonicalKey,
+        content: 'shared',
+      }).item.id,
+  );
+  const result = await preview({
+    ...context(),
+    runModel: async () =>
+      response({ ...update, action: 'merge', sources: ids }),
+  });
+  expect(result.suggestions).toEqual([]);
+  const batch = apply({ ...context(), operations: [op('merge', ...ids)] });
+  expect(batch.rejected).toMatchObject([
+    { code: 'incompatible_canonical_key' },
+  ]);
+  expect(ids.map((id) => item(id).revision)).toEqual([1, 1]);
+});
+
+test('undo checks the actor and whole group, not user-supplied provenance or idempotency keys', async () => {
+  const a = create('A'),
+    b = create('B'),
+    other = create('outside');
+  const { undoId } = apply({ ...context(), operations: [op('merge', a, b)] })
+    .applied[0];
+  const fake = crypto.randomUUID();
+  service.forgetWorkspaceMemory({
+    ...context(),
+    itemId: other,
+    expectedRevision: 1,
+    idempotencyKey: fake,
+    provenance: { sourceId: 'memory_consolidate', sessionId: undoId },
+  });
+  expect((await post('undo', { undoId: fake })).status).toBe(404);
+  for (const otherUser of [
+    { id: 'boss', role: 'admin' },
+    { id: 'alice', role: 'guest' },
+  ] as const) {
+    user = otherUser;
+    expect((await post('undo', { undoId })).status).toBe(
+      otherUser.role === 'guest' ? 403 : 404,
+    );
+  }
+  user = actor;
+  service.updateWorkspaceMemory({
+    ...context(),
+    itemId: a,
+    expectedRevision: 2,
+    content: 'later',
+  });
+  expect((await post('undo', { undoId })).status).toBe(409);
+  expect(item(a).content).toBe('later');
+  expect(item(b).status).toBe('deleted');
+  expect(item(other).status).toBe('deleted');
+});
+
+test('an undo receipt is scoped to the original memory store, even for the same owner', async () => {
+  const id = create('source');
+  const { undoId } = apply({ ...context(), operations: [op('forget', id)] })
+    .applied[0];
+  const original = workspaceJid;
+  workspaceJid += '-other';
+  db.setRegisteredGroup(workspaceJid, {
+    ...db.getRegisteredGroup(original)!,
+    folder: workspaceJid.slice(4),
+  });
+  expect((await post('undo', { undoId })).status).toBe(404);
+  workspaceJid = original;
+  expect(item(id).status).toBe('deleted');
+  store.resetWorkspaceMemoryData(workspaceJid);
+  expect((await post('undo', { undoId })).status).toBe(404);
+});
+
+test('undo never takes a canonical key from a newer memory', async () => {
+  const b = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    content: 'old',
+    canonicalKey: 'Work_Key',
+  }).item.id;
+  const { undoId } = apply({ ...context(), operations: [op('forget', b)] })
+    .applied[0];
+  const newer = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    content: 'new',
+    canonicalKey: 'work-key',
+  }).item;
+  expect((await post('undo', { undoId })).status).toBe(409);
+  expect(item(b).status).toBe('deleted');
+  expect(item(newer.id)).toEqual(newer);
+});
+
+test.each([
+  'DELETE FROM workspace_memory_tombstones WHERE item_id=?',
+  'DELETE FROM workspace_memory_versions WHERE revision=1 AND item_id=?',
+  "UPDATE workspace_memory_items SET content='changed outside history' WHERE id=?",
+  "UPDATE workspace_memory_provenance SET source_id='unrelated' WHERE revision=2 AND item_id=?",
+  "UPDATE workspace_memory_versions SET actor_id='other' WHERE revision=2 AND item_id=?",
+  "INSERT INTO workspace_memory_platform_items(item_id,namespace,created_at) VALUES (?, 'system', datetime('now'))",
+])('a changed secondary rolls back all undo effects: %s', async (sql) => {
+  const ids = ['A', 'B', 'C'].map((v) => create(v));
+  const { undoId } = apply({ ...context(), operations: [op('merge', ...ids)] })
+    .applied[0];
+  const writer = new Database(path.join(root, 'messages.db'));
+  try {
+    writer.prepare(sql).run(ids[2]);
+  } finally {
+    writer.close();
+  }
+  expect((await post('undo', { undoId })).status).toBe(409);
+  expect(
+    probe
+      .prepare(
+        'SELECT 1 FROM workspace_memory_items WHERE workspace_jid=? AND revision=2',
+      )
+      .all(workspaceJid),
+  ).toHaveLength(3);
+  expect(store.getWorkspaceMemoryStore(workspaceJid)?.revision).toBe(6);
+  expect(
+    probe
+      .prepare('SELECT item_id FROM workspace_memory_fts WHERE workspace_jid=?')
+      .all(workspaceJid),
+  ).toEqual([{ item_id: ids[0] }]);
+  expect(
+    probe
+      .prepare(
+        'SELECT 1 FROM workspace_memory_audit_events WHERE workspace_jid=? AND item_revision=3',
+      )
+      .get(workspaceJid),
+  ).toBeUndefined();
 });
 test('stale secondary blocks the entire merge while unrelated operations succeed', () => {
   const a = create('A'),
@@ -506,12 +749,12 @@ test('filters prefixed env-style and quoted-with-spaces credential assignments w
   }
 });
 
-test('a race after the primary update rolls back the merge including its audit events', () => {
+test('a race after forgetting a secondary rolls back the merge including its audit events', () => {
   const a = create('A'),
     b = create('B'),
     c = create('C');
-  const forget = vi
-    .spyOn(service, 'forgetWorkspaceMemory')
+  const updatePrimary = vi
+    .spyOn(service, 'updateWorkspaceMemory')
     .mockImplementationOnce(() => {
       throw new service.WorkspaceMemoryServiceError(
         'revision_conflict',
@@ -524,18 +767,22 @@ test('a race after the primary update rolls back the merge including its audit e
       ...context(),
       operations: [op('merge', a, b), op('update', c)],
     });
-    expect(result.conflicts).toMatchObject([{ itemId: b, currentRevision: 2 }]);
-    expect(item(a)).toMatchObject({ revision: 1, content: 'A' });
+    expect(result.conflicts).toMatchObject([{ itemId: a, currentRevision: 2 }]);
+    expect(item(b)).toMatchObject({
+      revision: 1,
+      content: 'B',
+      status: 'active',
+    });
     expect(item(c).revision).toBe(2);
     expect(
       probe
         .prepare(
           'SELECT action FROM workspace_memory_audit_events WHERE item_id=?',
         )
-        .all(a),
+        .all(b),
     ).toHaveLength(1);
   } finally {
-    forget.mockRestore();
+    updatePrimary.mockRestore();
   }
 });
 
@@ -549,8 +796,67 @@ test('paginates active items and caps the model input at 200', async () => {
       return response({ ...update, sources: ['m200'] });
     },
   });
-  expect(result.analyzedCount).toBe(200);
+  expect(result).toMatchObject({
+    analyzedCount: 200,
+    scannedCount: 200,
+    truncated: true,
+  });
   expect(result.suggestions).toHaveLength(1);
+});
+
+test('accepts fenced JSON, caps suggestions and reports complete coverage', async () => {
+  const suggestions = Array.from({ length: 13 }, (_, i) => ({
+    ...update,
+    sources: [create('entry ' + i)],
+  }));
+  const result = await preview({
+    ...context(),
+    runModel: async () => ({
+      ...response(),
+      text: '```JSON\n' + response(...suggestions).text + '\n```',
+    }),
+  });
+  expect(result.suggestions).toHaveLength(12);
+  expect(result).toMatchObject({
+    analyzedCount: 13,
+    scannedCount: 13,
+    truncated: false,
+  });
+});
+
+test('prevents overlapping billed previews and releases the lock on timeout', async () => {
+  create('A');
+  binding.mockReturnValue({
+    provider: {
+      id: 'test',
+      type: 'third_party',
+      anthropicApiKey: 'test',
+      anthropicModel: 'fast',
+      models: [],
+    },
+    model: 'fast',
+  });
+  let finish!: (val: unknown) => void;
+  const pending = new Promise((resolve) => {
+    finish = resolve;
+  });
+  query.mockClear().mockReturnValueOnce(pending).mockResolvedValue(response());
+  const first = post('preview');
+  await vi.waitFor(() => expect(query).toHaveBeenCalledOnce());
+  try {
+    expect((await post('preview')).status).toBe(409);
+    expect(query).toHaveBeenCalledOnce();
+  } finally {
+    finish({ ...response(), text: null, timedOut: true });
+  }
+  const timeout = await first;
+  expect(timeout.status).toBe(504);
+  expect(await timeout.json()).toMatchObject({
+    error: 'preview_timeout',
+    message: expect.stringContaining('超时'),
+  });
+  expect((await post('preview')).status).toBe(200);
+  expect(query.mock.lastCall?.[1]).toMatchObject({ timeout: 180_000 });
 });
 
 test('excludes secret sources from prompts and refs, including when none remain', async () => {
@@ -1794,6 +2100,8 @@ test('bounds total memories scanned during preview even when all are filtered', 
   expect(result).toMatchObject({
     analyzedCount: 0,
     filteredSecretCount: 500,
+    scannedCount: 500,
+    truncated: true,
     suggestions: [],
   });
   expect(runner).not.toHaveBeenCalled();
@@ -2567,7 +2875,7 @@ test('merges memories whose validity timestamps represent the same instant', asy
   ).toHaveLength(1);
 });
 
-test('passes workspace customEnv overrides alongside bound provider customEnv', async () => {
+test('passes only bound provider customEnv to the host query', async () => {
   create('A');
   const runtimeConfig = await import('../src/runtime-config.js');
   const folder = workspaceJid.slice(4);
@@ -2593,9 +2901,10 @@ test('passes workspace customEnv overrides alongside bound provider customEnv', 
     expect.objectContaining({
       providerId: 'p-bound',
       customEnv: { PROVIDER_FLAG: '1' },
-      workspaceCustomEnv: { ANTHROPIC_CUSTOM_HEADERS: 'X-Tenant: ws-1' },
+      timeout: 180_000,
     }),
   );
+  expect(query.mock.lastCall?.[1]).not.toHaveProperty('workspaceCustomEnv');
 });
 
 test.each([
@@ -2898,7 +3207,7 @@ test('blocks container workspace_env custom endpoints on host while allowing hos
       expect.objectContaining({
         model: 'ws-model',
         customEnv: {},
-        workspaceCustomEnv: { WORKSPACE_ONLY: '1' },
+        timeout: 180_000,
         providerConfig: expect.objectContaining({
           anthropicBaseUrl: 'https://workspace-gateway.example.com',
           anthropicAuthToken: 'ws-token',
@@ -3038,25 +3347,18 @@ test('includes canonical validity window metadata and filters secrets inside val
   ).toMatchObject([{ code: 'contains_secret:credential_assignment' }]);
 });
 
-test('skips sources whose serialized restore PATCH exceeds 48 KiB', async () => {
-  const safe = create('文'.repeat(16000));
-  const large = create('文'.repeat(16384));
+test('server history can undo even when the old content exceeds the PATCH size limit', async () => {
+  const content = '文'.repeat(24000);
+  const large = create(content);
   const result = await preview({
     ...context(),
-    runModel: async (prompt) => {
-      expect(prompt).not.toContain(large);
-      expect(prompt).toContain(safe);
-      return response({ ...update, sources: [large] }, update);
-    },
+    runModel: async () => response(update),
   });
-  expect(result).toMatchObject({
-    analyzedCount: 1,
-    filteredSecretCount: 0,
-    suggestions: [{ sourceItems: [{ id: safe }] }],
-  });
-  expect(
-    apply({ ...context(), operations: [op('update', large)] }).rejected,
-  ).toMatchObject([{ code: 'source_too_large' }]);
+  expect(result.suggestions).toMatchObject([{ sourceItems: [{ id: large }] }]);
+  const { undoId } = apply({ ...context(), operations: [op('update', large)] })
+    .applied[0];
+  expect((await post('undo', { undoId })).status).toBe(200);
+  expect(item(large).content).toBe(content);
 });
 
 test('quoted assignments are blocked on preview and apply but placeholders pass', async () => {

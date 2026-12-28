@@ -240,14 +240,19 @@ Memory 随 Workspace 保留，不跨 Workspace 复制。
 
 ### 4.5 Workspace Memory v2
 
-`/api/memory/workspaces/:workspaceJid/items*` 先要求 Login，再按 URL 中的
-Workspace JID 执行资源级授权：
+`/api/memory/workspaces/:workspaceJid/items*` 和 `/api/memory/workspaces/:workspaceJid/consolidate/*`
+先要求 Login，再按 URL 中的 Workspace JID 执行资源级授权：
 
-| 操作                             | 权限                                               |
-| -------------------------------- | -------------------------------------------------- |
-| GET 列表、搜索、详情、versions   | `canAccessGroup()`，当前用户必须是 Workspace owner |
-| POST、PATCH、DELETE              | `canModifyGroup()`，当前用户必须是 Workspace owner |
-| POST `.../confirm`、`.../reject` | `canModifyGroup()`，当前用户必须是 Workspace owner |
+| 操作                                                                | 权限                                               |
+| ------------------------------------------------------------------- | -------------------------------------------------- |
+| GET 列表、搜索、详情、versions                                      | `canAccessGroup()`，当前用户必须是 Workspace owner |
+| POST、PATCH、DELETE                                                 | `canModifyGroup()`，当前用户必须是 Workspace owner |
+| POST `.../confirm`、`.../reject`                                    | `canModifyGroup()`，当前用户必须是 Workspace owner |
+| POST `consolidate/preview`、`consolidate/apply`、`consolidate/undo` | `canModifyGroup()`，仅有效工作区的主人，访客拒绝   |
+
+整理仅处理 `active` 的普通记忆，不处理提议和系统保留项。预览另查计费权限；应用和撤销不调用模型。
+撤销仅认本工作区主人在本记忆库中应用整理时生成的服务端回执，逐项核对来源版本和操作人，
+不接受客户端提供的旧值、来源列表或自填 `provenance` 作为恢复依据。普通 `PATCH` 不可复活 `deleted`。
 
 admin 没有跨 owner bypass。目标 Workspace/item 不存在或授权失败均返回 404，不能据此
 枚举其他用户的 Workspace 或 Memory。客户端必须使用 `/api/workspaces` 返回的 JID，

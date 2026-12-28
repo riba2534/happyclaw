@@ -256,6 +256,8 @@ export interface MemoryConsolidationSuggestion extends Omit<
 export interface MemoryConsolidationPreviewResult {
   workspaceJid: string;
   storeRevision: number;
+  scannedCount: number;
+  truncated: boolean;
   analyzedCount: number;
   filteredSecretCount: number;
   summary: string;
@@ -266,6 +268,7 @@ export interface MemoryConsolidationApplyResult {
   storeRevision: number;
   applied: Array<{
     id?: string;
+    undoId: string;
     action: MemoryConsolidationAction;
     updatedItem?: WorkspaceMemoryItem;
     forgottenItemIds: string[];
@@ -284,4 +287,7 @@ export function memoryConsolidatePreviewPath(workspaceJid: string) {
 }
 export function memoryConsolidateApplyPath(workspaceJid: string) {
   return `/api/memory/workspaces/${encodeURIComponent(workspaceJid)}/consolidate/apply`;
+}
+export function memoryConsolidateUndoPath(workspaceJid: string) {
+  return `/api/memory/workspaces/${encodeURIComponent(workspaceJid)}/consolidate/undo`;
 }
