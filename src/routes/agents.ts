@@ -23,7 +23,21 @@ import {
 } from '../session-worktree-store.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { canAccessGroup, canModifyGroup } from '../group-acl.js';
-import { canViewGroup, previewForGuest } from '../guest-access.js';
+import {
+  canViewGroup,
+  previewForGuest,
+  GUEST_READ_ONLY_ERROR,
+} from '../guest-access.js';
+import {
+  getSessionBackgroundTaskInternal,
+  isSubagentTaskType,
+  listSessionBackgroundTasks,
+  readBackgroundTaskOutputTail,
+  readBackgroundTaskSubagentOutput,
+  requestBackgroundTaskLiveOutputWithStatus,
+  supportsLiveSdkTaskOutput,
+} from '../background-tasks.js';
+import { sessionIpcDir } from '../utils.js';
 import {
   getRegisteredGroup,
   getAllRegisteredGroups,
@@ -2026,5 +2040,135 @@ router.delete('/:jid/im-binding/:imJid', authMiddleware, async (c) => {
   );
   return c.json({ success: true, target_main_jid: restored.workspaceJid });
 });
+
+function backgroundTaskSession(
+  user: Variables['user'],
+  jid: string,
+  agentId: string,
+) {
+  if (user.role === 'guest')
+    return { error: GUEST_READ_ONLY_ERROR, status: 403 } as const;
+  const group = jid.startsWith('web:') && getRegisteredGroup(jid);
+  if (
+    !group ||
+    !canAccessGroup(user, { ...group, jid }) ||
+    !canModifyGroup(user, { ...group, jid }) ||
+    (group.executionMode === 'host' && user.role !== 'admin')
+  ) {
+    return { error: 'Group not found', status: 404 } as const;
+  }
+  const agent = getAgent(agentId);
+  if (!agent || agent.chat_jid !== jid)
+    return { error: 'Session not found', status: 404 } as const;
+  return { group, runtimeJid: `${jid}#agent:${agentId}` };
+}
+
+// GET /api/groups/:jid/agents/:agentId/background-tasks — list live & recent SDK background tasks
+router.get(
+  '/:jid/agents/:agentId/background-tasks',
+  authMiddleware,
+  async (c) => {
+    const jid = c.req.param('jid');
+    const agentId = c.req.param('agentId');
+    const user = c.get('user');
+
+    const session = backgroundTaskSession(user, jid, agentId);
+    if (session.error !== undefined)
+      return c.json({ error: session.error }, session.status);
+    const { runtimeJid } = session;
+    return c.json({ tasks: listSessionBackgroundTasks(runtimeJid) });
+  },
+);
+
+// GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output — bounded tail output
+router.get(
+  '/:jid/agents/:agentId/background-tasks/:taskId/output',
+  authMiddleware,
+  async (c) => {
+    const jid = c.req.param('jid');
+    const agentId = c.req.param('agentId');
+    const taskId = c.req.param('taskId');
+    const user = c.get('user');
+
+    const session = backgroundTaskSession(user, jid, agentId);
+    if (session.error !== undefined)
+      return c.json({ error: session.error }, session.status);
+    const { runtimeJid, group } = session;
+    const task = getSessionBackgroundTaskInternal(runtimeJid, taskId);
+    if (!task) {
+      return c.json({ error: 'Background task output not available' }, 404);
+    }
+
+    // Subagent tasks render their own retained activity trace / final report
+    // (works in both Host and Container workspaces without reading host files).
+    if (isSubagentTaskType(task.taskType)) {
+      const subagentOutput = readBackgroundTaskSubagentOutput(
+        runtimeJid,
+        taskId,
+      );
+      if (!subagentOutput) {
+        return c.json({ error: 'Background task output not available' }, 404);
+      }
+      return c.json(subagentOutput);
+    }
+
+    // 1) Host-mode admin workspaces with a recorded temp outputFile can read
+    // the bounded 64 KiB file tail directly (survives runner exit too).
+    const canReadHostFile =
+      group.executionMode === 'host' && user.role === 'admin';
+    if (canReadHostFile && task.outputFile) {
+      const fileTail = readBackgroundTaskOutputTail(runtimeJid, taskId);
+      if (fileTail && !fileTail.missing) {
+        return c.json(fileTail);
+      }
+    }
+
+    // 2) Live SDK `get_task_output` control query over the session IPC channel
+    // (works for both Host and Container workspaces, even before outputFile
+    // exists on disk).
+    if (task.sdkTaskId && supportsLiveSdkTaskOutput(task.taskType)) {
+      const ipcRootDir = sessionIpcDir(group.folder, agentId);
+      const liveTail = await requestBackgroundTaskLiveOutputWithStatus(
+        ipcRootDir,
+        task.sdkTaskId,
+      );
+      if (liveTail.ok) return c.json(liveTail.output);
+      const empty = {
+        text: '',
+        truncated: false,
+        totalBytes: 0,
+        unavailableReason: liveTail.reason,
+      };
+      if (liveTail.reason === 'unsupported')
+        return c.json({ ...empty, unavailable: true });
+      if (task.status === 'running') return c.json({ ...empty, waiting: true });
+      if (canReadHostFile && task.outputFile)
+        return c.json({ ...empty, missing: true });
+      return c.json({ ...empty, unavailable: true });
+    }
+
+    // 3) Graceful fallback while a shell/Monitor is still running before any
+    // output source is ready.
+    if (task.status === 'running' && supportsLiveSdkTaskOutput(task.taskType)) {
+      return c.json({
+        text: '',
+        truncated: false,
+        totalBytes: 0,
+        waiting: true,
+      });
+    }
+
+    if (canReadHostFile && task.outputFile) {
+      return c.json({
+        text: '',
+        truncated: false,
+        totalBytes: 0,
+        missing: true,
+      });
+    }
+
+    return c.json({ error: 'Background task output not available' }, 404);
+  },
+);
 
 export default router;

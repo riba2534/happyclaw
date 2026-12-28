@@ -124,6 +124,17 @@ import {
 } from './group-broadcast-acl.js';
 import { onConversationContextCleared } from './context-usage-events.js';
 import {
+  clearSessionBackgroundTasks,
+  hasSessionBackgroundTask,
+  isPrivateBackgroundStreamEvent,
+  isSessionPrivateBackgroundTask,
+  isTaskLifecycleEvent,
+  markSessionBackgroundTasksEndedOnRunnerExit,
+  recordBackgroundTaskEvent,
+  TERMINAL_TASK_STATUSES,
+  type PublicBackgroundTask,
+} from './background-tasks.js';
+import {
   NO_CONTEXT_USAGE,
   readSessionContextUsage,
   type SessionContextUsage,
@@ -2921,7 +2932,11 @@ interface SnapshotTool {
   toolInput?: Record<string, unknown>;
 }
 
+// Generated timeline row IDs are distinct from task IDs. Keep the association
+// local to the snapshot without adding a field to its JSON representation.
+const snapshotSourceId = Symbol('snapshotSourceId');
 interface SnapshotTimelineEvent {
+  [snapshotSourceId]?: string;
   id: string;
   timestamp: number;
   text: string;
@@ -3143,11 +3158,13 @@ function snapshotTaskId(event: StreamEvent): string | null {
 function pushTaskRecentTool(
   task: StreamingSnapshotEntry['taskStates'][string],
   kind: SnapshotTimelineEvent['kind'],
+  toolUseId: string | undefined,
   text: string,
 ): void {
   task.recentTools = [
     ...task.recentTools,
     {
+      [snapshotSourceId]: toolUseId,
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       timestamp: Date.now(),
       kind,
@@ -3282,6 +3299,7 @@ function updateSnapshotTask(
     pushTaskRecentTool(
       task,
       event.skillName ? 'skill' : 'tool',
+      event.toolUseId,
       `${event.skillName ? `技能 ${event.skillName}` : `工具 ${event.toolName || 'unknown'}`}${event.toolInputSummary ? ` (${event.toolInputSummary})` : ''}`,
     );
   } else if (event.eventType === 'tool_use_end' && event.parentToolUseId) {
@@ -3291,6 +3309,7 @@ function updateSnapshotTask(
     pushTaskRecentTool(
       task,
       'tool',
+      event.toolUseId,
       `✓ ${event.toolName || event.toolUseId || '工具'}`,
     );
   } else if (event.eventType === 'tool_progress' && event.parentToolUseId) {
@@ -3562,6 +3581,7 @@ function updateStreamingSnapshot(
 
     case 'task_start':
       pushRecentEvent(snap, {
+        [snapshotSourceId]: event.taskId,
         id: event.toolUseId || event.taskId || `task-${Date.now()}`,
         timestamp: Date.now(),
         text: `Task 启动: ${event.taskDescription || event.toolInputSummary || 'Task'}`,
@@ -3571,6 +3591,7 @@ function updateStreamingSnapshot(
 
     case 'task_progress':
       pushRecentEvent(snap, {
+        [snapshotSourceId]: event.taskId || event.toolUseId,
         id: `task-progress-${Date.now()}`,
         timestamp: Date.now(),
         text: `${event.lastToolName ? `Task 进度 [${event.lastToolName}]` : 'Task 进度'}: ${event.summary || event.taskDescription || ''}`,
@@ -3580,6 +3601,7 @@ function updateStreamingSnapshot(
 
     case 'task_notification':
       pushRecentEvent(snap, {
+        [snapshotSourceId]: event.taskId || event.toolUseId,
         id: `task-done-${event.taskId || Date.now()}`,
         timestamp: Date.now(),
         text: `Task ${event.taskStatus === 'completed' ? '完成' : '结束'}: ${event.taskSummary || event.summary || ''}`,
@@ -3688,10 +3710,95 @@ export function getActiveStreamingTexts(): Map<string, string> {
   return result;
 }
 
+function observeStreamRun(snapshotJid: string, event: StreamEvent) {
+  return event.queryRunId
+    ? streamRunFence.observeExact(snapshotJid, event.queryRunId, event.turnId)
+    : streamRunFence.observe(snapshotJid, event.turnId);
+}
+
+function prunePrivateIdsFromStreamingSnapshot(
+  snapshotJid: string,
+  ids: ReadonlyArray<string | null | undefined>,
+): void {
+  const snap = streamingSnapshots.get(snapshotJid);
+  if (!snap) return;
+  const matches = (id: string | null | undefined) => !!id && ids.includes(id);
+  const keepTool = (tool: SnapshotTool) =>
+    !matches(tool.toolUseId) && !matches(tool.parentToolUseId);
+  const keepRow = (row: SnapshotTimelineEvent) =>
+    !matches(row.id) && !matches(row[snapshotSourceId]);
+  snap.activeTools = snap.activeTools.filter(keepTool);
+  snap.recentEvents = snap.recentEvents.filter(keepRow);
+  snap.traceEvents = snap.traceEvents.filter(
+    (row) =>
+      !matches(row.toolUseId) &&
+      !matches(row.taskId) &&
+      !matches(row.parentToolUseId),
+  );
+  for (const [id, task] of Object.entries(snap.taskStates)) {
+    if (matches(id)) delete snap.taskStates[id];
+    else {
+      task.activeTools = task.activeTools.filter(keepTool);
+      task.recentTools = task.recentTools.filter(keepRow);
+    }
+  }
+}
+
+function recordFencedBackgroundEvent(
+  jid: string,
+  agentId: string,
+  snapshotJid: string,
+  event: StreamEvent,
+  accepted: boolean,
+): void {
+  if (!accepted) {
+    // A detached task may finish after the query that launched it.
+    const id = event.taskId || event.toolUseId;
+    const terminal =
+      event.eventType === 'task_notification' ||
+      (event.eventType === 'task_updated' &&
+        event.taskPatch?.status &&
+        TERMINAL_TASK_STATUSES.has(event.taskPatch.status));
+    if (!terminal || !id || !hasSessionBackgroundTask(snapshotJid, id)) return;
+  }
+  // An already private ID cannot re-enter the snapshot. Avoid filtering
+  // the whole timeline for every token of a running background agent.
+  const ids = [event.toolUseId, event.taskId, event.parentToolUseId];
+  const mayHaveSharedRows =
+    streamingSnapshots.has(snapshotJid) &&
+    ids.some((id) => id && !isSessionPrivateBackgroundTask(snapshotJid, id));
+  const update = recordBackgroundTaskEvent(snapshotJid, event);
+  if (mayHaveSharedRows && isPrivateBackgroundStreamEvent(snapshotJid, event)) {
+    prunePrivateIdsFromStreamingSnapshot(snapshotJid, ids);
+  }
+  if (update.changed)
+    broadcastBackgroundTasksUpdate(jid, agentId, update.tasks);
+}
+
+/** Capture the raw runner frame before process visibility can drop or redact it. */
+export function observeSessionBackgroundTaskStreamEvent(
+  chatJid: string,
+  event: StreamEvent,
+  agentId?: string,
+): void {
+  if (!agentId) return;
+  const jid = normalizeHomeJid(chatJid);
+  const snapshotJid = `${jid}#agent:${agentId}`;
+  const decision = observeStreamRun(snapshotJid, event);
+  recordFencedBackgroundEvent(
+    jid,
+    agentId,
+    snapshotJid,
+    event,
+    decision.accepted,
+  );
+}
+
 export function broadcastStreamEvent(
   chatJid: string,
   event: StreamEvent,
   agentId?: string,
+  options: { backgroundObserved?: boolean } = {},
 ): void {
   // Keep runtime context audits on the server side. Sending them over the
   // user WebSocket exposes paths, prompt wiring, and framework terminology.
@@ -3713,11 +3820,22 @@ export function broadcastStreamEvent(
     }
     return;
   }
-  // A finished sub-agent's answer (up to 16k characters) only feeds the
-  // host's replay checkpoint; the Web never reads it.
-  if (event.taskResult !== undefined) {
+  // Keep host-only fields (taskResult, outputFile, sdkTaskId) for the
+  // server-side background task registry, and strip them before stream events
+  // reach the Web.
+  const rawEventForBackground = event;
+  const isTaskEvent = isTaskLifecycleEvent(event);
+  if (
+    event.taskResult !== undefined ||
+    event.outputFile !== undefined ||
+    event.sdkTaskId !== undefined ||
+    (isTaskEvent && event.toolInput !== undefined)
+  ) {
     event = { ...event };
     delete event.taskResult;
+    delete event.outputFile;
+    delete event.sdkTaskId;
+    if (isTaskEvent) delete event.toolInput;
   }
 
   const jid = normalizeHomeJid(chatJid);
@@ -3725,9 +3843,16 @@ export function broadcastStreamEvent(
   // query-lifecycle key. turnId ownership survives an A→B replacement so a
   // delayed callback from A cannot be relabelled as B.
   const snapshotJid = agentId ? `${jid}#agent:${agentId}` : jid;
-  const decision = event.queryRunId
-    ? streamRunFence.observeExact(snapshotJid, event.queryRunId, event.turnId)
-    : streamRunFence.observe(snapshotJid, event.turnId);
+  const decision = observeStreamRun(snapshotJid, event);
+  if (agentId && !options.backgroundObserved) {
+    recordFencedBackgroundEvent(
+      jid,
+      agentId,
+      snapshotJid,
+      rawEventForBackground,
+      decision.accepted,
+    );
+  }
   if (!decision.accepted) {
     logger.debug(
       {
@@ -3753,19 +3878,23 @@ export function broadcastStreamEvent(
         event,
         runId: decision.runId,
       };
-  // Token usage and cost (the run's `usage` event and its live totals)
-  // stay with the owner.
+  const background = isPrivateBackgroundStreamEvent(
+    snapshotJid,
+    rawEventForBackground,
+  );
+  const ownerOnly =
+    background ||
+    event.eventType === 'usage' ||
+    event.eventType === 'usage_progress';
   broadcastToGroupAudience(
     chatJid,
     msg,
     isHostGroupJid(chatJid),
-    event.eventType === 'usage' || event.eventType === 'usage_progress'
-      ? null
-      : msg,
+    ownerOnly ? null : msg,
   );
 
-  // Accumulate snapshot for both main and agent streams.
-  updateStreamingSnapshot(snapshotJid, event, decision.runId);
+  // Snapshots are also replayed to guests.
+  if (!background) updateStreamingSnapshot(snapshotJid, event, decision.runId);
 }
 
 export function broadcastGroupCreated(
@@ -4071,9 +4200,48 @@ export async function broadcastContextUsage(
   }
 }
 
+export function broadcastBackgroundTasksUpdate(
+  chatJid: string,
+  agentId: string,
+  tasks: PublicBackgroundTask[],
+): void {
+  const jid = normalizeHomeJid(chatJid);
+  broadcastToGroupAudience(
+    chatJid,
+    {
+      type: 'background_tasks_updated',
+      chatJid: jid,
+      agentId,
+      tasks,
+    },
+    isHostGroupJid(chatJid),
+    null,
+  );
+}
+
+export function finalizeSessionBackgroundTasksOnRunnerExit(
+  runtimeJid: string,
+): void {
+  const baseJid = stripVirtualJidSuffix(runtimeJid);
+  const agentId = agentIdOfJid(runtimeJid);
+  if (!agentId) return;
+  const normalized = `${normalizeHomeJid(baseJid)}#agent:${agentId}`;
+  const res = markSessionBackgroundTasksEndedOnRunnerExit(normalized);
+  if (res.changed) {
+    broadcastBackgroundTasksUpdate(baseJid, agentId, res.tasks);
+  }
+}
+
 // A cleared conversation shows an empty ring until its next turn.
 onConversationContextCleared((groupFolder, agentId) => {
   void broadcastContextUsage(groupFolder, agentId, NO_CONTEXT_USAGE);
+  const jids = getJidsByFolder(groupFolder);
+  for (const jid of jids) {
+    const normalized = `${normalizeHomeJid(jid)}#agent:${agentId}`;
+    if (clearSessionBackgroundTasks(normalized)) {
+      broadcastBackgroundTasksUpdate(jid, agentId, []);
+    }
+  }
 });
 
 export function broadcastRunFinished(

@@ -311,6 +311,11 @@ read-only 投影按 host-issued turn ID 精确匹配当前或已接纳的 queued
 
 ### 4.7 团队模式与多任务模式
 
+只读后台任务接口 `GET /api/groups/:jid/agents/:agentId/background-tasks` 和
+`GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output` 仅限 web 工作区主人，
+Host 另需 admin。访客返回 403，非主人（含其他 admin）、无 Host 权限或会话不匹配均返回 404。
+`background_tasks_updated` 仅推送给主人。
+
 `src/routes/work-items.ts` 只服务工作区主人：URL 中的工作区（或工作项所属工作区）
 必须是 `web:*` 并通过 `canModifyGroup()`（`created_by` 等于当前用户）；Host 工作区另需
 admin。admin 没有跨 owner bypass，不存在与无权限都返回 404。

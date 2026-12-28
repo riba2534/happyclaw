@@ -476,6 +476,8 @@ describe('while the only client is away', () => {
           workspaceJid: WS,
           automationId: 'a1',
         } as any),
+      broadcastBackgroundTasksUpdate: () =>
+        web.broadcastBackgroundTasksUpdate(WS, 's1', []),
       broadcastWorkItemEvent: () =>
         web.broadcastWorkItemEvent({
           type: 'work_item_updated',

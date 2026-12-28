@@ -9,6 +9,7 @@
  * - Cleanup of residual tool states
  */
 
+import { randomUUID } from 'node:crypto';
 import type { ContainerOutput, StreamEvent } from './types.js';
 import {
   EARLY_INPUT_SCAN_MAX,
@@ -89,6 +90,7 @@ type LogFn = (message: string) => void;
 
 type PendingSubAgentMessage = {
   message: any;
+  agentId?: string;
   timer: ReturnType<typeof setTimeout>;
 };
 
@@ -136,7 +138,13 @@ export class StreamEventProcessor {
   private readonly emit: EmitFn;
   private readonly log: LogFn;
   private readonly backgroundDrain = new BackgroundTaskDrainTracker();
-  private readonly backgroundLevelTaskIds = new Set<string>();
+  private lastBackgroundLevelTaskIds = new Set<string>();
+  private readonly currentRunIdBySdkTaskId = new Map<string, string | number>();
+  private readonly retiredRunIdsBySdkTaskId = new Map<
+    string,
+    Set<string | number>
+  >();
+  private readonly terminalPatchIds = new Set<string>();
 
   // Text aggregation buffers — keyed by parentToolUseId (BUF_MAIN for top-level)
   private readonly BUF_MAIN = '__main__';
@@ -182,8 +190,6 @@ export class StreamEventProcessor {
     {
       toolUseId: string;
       inputJson: string;
-      resolved: boolean;
-      isTeammate?: boolean;
     }
   >();
 
@@ -241,6 +247,14 @@ export class StreamEventProcessor {
   // Best available completion summary per Task/Agent tool_use_id.
   private readonly taskSummariesByToolUseId = new Map<string, string>();
 
+  // Updates and notifications can omit the visibility flags on task_started.
+  private readonly hiddenTaskIds = new Set<string>();
+
+  // Bounded map of top-level Bash/Monitor tool_use_id → raw command text so detached
+  // local_bash background tasks carry their command into task_start/task_updated.
+  private readonly backgroundRequestedBashToolUseIds = new Set<string>();
+  private readonly bashCommandsByToolUseId = new Map<string, string>();
+
   // Latest text answer of each sub-agent, keyed by its Task tool_use_id. The
   // last assistant API response that carried text is the sub-agent's final
   // answer once its task settles; it rides on task_notification so the host
@@ -267,6 +281,11 @@ export class StreamEventProcessor {
   // task_notification (which carries SDK task_id) can be translated
   // back to the tool_use_id used at creation time.
   private readonly sdkTaskIdToToolUseId = new Map<string, string>();
+  private readonly toolUseIdToSdkTaskId = new Map<string, string>();
+  // Visibility follows descendants independently of the top-level task drain.
+  private readonly backgroundHierarchyToolUseIds = new Set<string>();
+  private readonly nestedBackgroundToolUseIds = new Set<string>();
+  private readonly activeBackgroundAgents = new Set<string>();
 
   // Live Workflow plan keyed by the public tool_use_id. The SDK only sends
   // cumulative task_progress samples while the Workflow is running; retaining
@@ -330,7 +349,7 @@ export class StreamEventProcessor {
   private readonly activeSubAgentToolsByTask = new Map<string, Set<string>>();
 
   // Sub-agent messages can arrive before the corresponding task_start event.
-  // Buffer briefly and replay once the Task tool is registered.
+  // SDK-identified children wait for task_started to determine visibility.
   private readonly pendingSubAgentMessages = new Map<
     string,
     PendingSubAgentMessage[]
@@ -369,6 +388,26 @@ export class StreamEventProcessor {
     // throttled heartbeat whichever of the many code paths ended it.
     this.emit = (output) => {
       const streamEvent = output.streamEvent;
+      // Cover every emission path, including throttled progress, synthetic
+      // tool ends and complete assistant/user blocks from sub-agents.
+      if (streamEvent) {
+        const id = streamEvent.toolUseId || streamEvent.taskId;
+        if (streamEvent.parentToolUseId) {
+          const parent =
+            this.sdkTaskIdToToolUseId.get(streamEvent.parentToolUseId) ??
+            streamEvent.parentToolUseId;
+          streamEvent.parentToolUseId = parent;
+          if (this.backgroundHierarchyToolUseIds.has(parent)) {
+            streamEvent.isBackground = true;
+            if (id && id !== parent) this.markNestedBackground(id);
+          }
+        }
+        if (id && this.backgroundHierarchyToolUseIds.has(id)) {
+          streamEvent.isBackground = true;
+          if (this.nestedBackgroundToolUseIds.has(id))
+            streamEvent.isNested = true;
+        }
+      }
       if (
         streamEvent?.toolUseId &&
         (streamEvent.eventType === 'tool_use_end' ||
@@ -458,10 +497,79 @@ export class StreamEventProcessor {
     });
   }
 
+  private markNestedBackground(id: string): void {
+    this.backgroundHierarchyToolUseIds.add(id);
+    this.nestedBackgroundToolUseIds.add(id);
+  }
+
   private registerTaskToolUse(toolUseId: string, sdkTaskId?: string): void {
     this.taskToolUseIds.add(toolUseId);
-    if (sdkTaskId) this.sdkTaskIdToToolUseId.set(sdkTaskId, toolUseId);
-    this.replayPendingSubAgentMessages(toolUseId);
+    if (sdkTaskId) {
+      this.sdkTaskIdToToolUseId.set(sdkTaskId, toolUseId);
+      this.toolUseIdToSdkTaskId.set(toolUseId, sdkTaskId);
+    }
+  }
+
+  private isStaleRun(taskId: string, runId?: string | number): boolean {
+    if (runId === undefined) return false;
+    const current = this.currentRunIdBySdkTaskId.get(taskId);
+    return (
+      this.retiredRunIdsBySdkTaskId.get(taskId)?.has(runId) === true ||
+      (typeof runId === 'number' &&
+        typeof current === 'number' &&
+        runId < current)
+    );
+  }
+
+  private startTaskRun(
+    taskId: string,
+    runId: string | number,
+    toolUseId?: string,
+  ): void {
+    const current = this.currentRunIdBySdkTaskId.get(taskId);
+    this.currentRunIdBySdkTaskId.set(taskId, runId);
+    if (current === undefined || current === runId) return;
+    const retired =
+      this.retiredRunIdsBySdkTaskId.get(taskId) ?? new Set<string | number>();
+    retired.add(current);
+    this.retiredRunIdsBySdkTaskId.set(taskId, retired);
+    const previous = this.sdkTaskIdToToolUseId.get(taskId);
+    if (previous && toolUseId && previous !== toolUseId) {
+      this.completeBackgroundTool(taskId, previous);
+      this.taskToolUseIds.delete(previous);
+      this.toolUseIdToSdkTaskId.delete(previous);
+      this.sdkTaskIdToToolUseId.delete(taskId);
+      // resolveTaskToolUseId will bind the new call. Keep old frames private.
+    }
+  }
+
+  private completeBackgroundTool(sdkTaskId: string, publicId: string): void {
+    if (!this.backgroundTaskToolUseIds.delete(publicId)) return;
+    this.bashCommandsByToolUseId.delete(publicId);
+    this.activeBackgroundAgents.delete(publicId);
+    this.emitStreamEvent({
+      eventType: 'task_updated',
+      agentScope: 'task',
+      taskId: publicId,
+      toolUseId: publicId,
+      sdkTaskId,
+      isBackground: true,
+      taskPatch: { status: 'completed' },
+      displayLevel: 'detail',
+    });
+  }
+
+  /** Never use the SDK's private identifier as the public correlation key. */
+  private resolveTaskToolUseId(message: {
+    task_id: string;
+    tool_use_id?: string;
+  }): string {
+    const id =
+      this.sdkTaskIdToToolUseId.get(message.task_id) ||
+      message.tool_use_id ||
+      `task-pub-${randomUUID()}`;
+    this.registerTaskToolUse(id, message.task_id);
+    return id;
   }
 
   private queuePendingSubAgentMessage(
@@ -479,30 +587,46 @@ export class StreamEventProcessor {
       this.log(
         `[WARN] Sub-agent message timed out: parent=${parentToolUseId.slice(0, 12)} type=${message.type}`,
       );
-      this.emitRawSdkEvent(
-        message,
-        `Unmatched sub-agent message ${parentToolUseId.slice(0, 12)}`,
-        'debug',
-      );
     }, this.PENDING_SUBAGENT_TIMEOUT_MS);
     const list = this.pendingSubAgentMessages.get(parentToolUseId) || [];
-    list.push({ message, timer });
+    const agentId =
+      typeof message.agent_id === 'string' && message.agent_id
+        ? message.agent_id
+        : undefined;
+    list.push({ message, timer, agentId });
     this.pendingSubAgentMessages.set(parentToolUseId, list);
     this.log(
       `[sub-agent] queued early message parent=${parentToolUseId.slice(0, 12)} type=${message.type}`,
     );
   }
 
-  private replayPendingSubAgentMessages(parentToolUseId: string): void {
-    const pending = this.pendingSubAgentMessages.get(parentToolUseId);
-    if (!pending || pending.length === 0) return;
-    this.pendingSubAgentMessages.delete(parentToolUseId);
-    this.log(
-      `[sub-agent] replaying ${pending.length} queued message(s) for parent=${parentToolUseId.slice(0, 12)}`,
-    );
-    for (const item of pending) {
-      clearTimeout(item.timer);
-      this.processSubAgentMessage(item.message);
+  private replayPendingSubAgentMessages(
+    toolUseId: string,
+    legacyOnly = false,
+  ): void {
+    if (!this.pendingSubAgentMessages.size) return;
+    const sdkId = this.toolUseIdToSdkTaskId.get(toolUseId);
+    // A resumed agent can refer to a previous parent call and carry the
+    // current task's only usable correlation in agent_id.
+    for (const [key, pending] of this.pendingSubAgentMessages) {
+      const remaining: PendingSubAgentMessage[] = [];
+      for (const item of pending) {
+        if (
+          (legacyOnly && item.agentId) ||
+          (key !== toolUseId &&
+            (!sdkId || (key !== sdkId && item.agentId !== sdkId)))
+        ) {
+          remaining.push(item);
+          continue;
+        }
+        clearTimeout(item.timer);
+        this.processSubAgentMessage({
+          ...item.message,
+          parent_tool_use_id: toolUseId,
+        });
+      }
+      if (remaining.length) this.pendingSubAgentMessages.set(key, remaining);
+      else this.pendingSubAgentMessages.delete(key);
     }
   }
 
@@ -938,6 +1062,29 @@ export class StreamEventProcessor {
     });
   }
 
+  /** Classify before publishing any input-derived summaries or descriptions. */
+  private classifyToolInput(id: string, name: string, input: unknown): void {
+    if (name === 'Monitor' || name === 'Workflow') {
+      this.backgroundHierarchyToolUseIds.add(id);
+      return;
+    }
+    if (
+      (input as { run_in_background?: boolean } | undefined)
+        ?.run_in_background !== true
+    )
+      return;
+    if (name === 'Bash') {
+      const requested = this.backgroundRequestedBashToolUseIds;
+      requested.delete(id);
+      requested.add(id);
+      if (requested.size > 64)
+        requested.delete(requested.values().next().value!);
+    } else if (name === 'Task' || name === 'Agent' || name.startsWith('mcp_')) {
+      this.backgroundTaskToolUseIds.add(id);
+    } else return;
+    this.backgroundHierarchyToolUseIds.add(id);
+  }
+
   /** Handle tool_use content_block_start. */
   private handleToolUseStart(
     block: { type: string; name: string; id?: string; input?: unknown },
@@ -997,6 +1144,7 @@ export class StreamEventProcessor {
       });
     }
 
+    if (block.id) this.classifyToolInput(block.id, block.name, block.input);
     const inputSummary = summarizeToolInput(block.input);
     this.emit({
       status: 'stream',
@@ -1084,6 +1232,11 @@ export class StreamEventProcessor {
 
     // Track Task / Agent tool (both spawn sub-agents whose messages need forwarding)
     if ((block.name === 'Task' || block.name === 'Agent') && block.id) {
+      if (
+        parentToolUseId &&
+        this.backgroundHierarchyToolUseIds.has(parentToolUseId)
+      )
+        this.markNestedBackground(block.id);
       this.registerTaskToolUse(block.id);
       this.emit({
         status: 'stream',
@@ -1096,11 +1249,13 @@ export class StreamEventProcessor {
           displayLevel: 'primary',
         },
       });
+      // Only legacy children may replay before the SDK classifies this task.
+      if (!this.backgroundHierarchyToolUseIds.has(block.id))
+        this.replayPendingSubAgentMessages(block.id, true);
       if (typeof blockIndex === 'number') {
         this.pendingTaskInput.set(blockIndex, {
           toolUseId: block.id,
           inputJson: '',
-          resolved: false,
         });
       }
     }
@@ -1261,26 +1416,21 @@ export class StreamEventProcessor {
 
     // Accumulate Task input JSON
     const pendingTask = this.pendingTaskInput.get(blockIndex);
-    if (pendingTask && !pendingTask.resolved) {
+    if (pendingTask) {
       pendingTask.inputJson += partialJson;
-      // Detect team_name
-      if (!pendingTask.isTeammate) {
-        const teamMatch = pendingTask.inputJson.match(
-          /"team_name"\s*:\s*"((?:[^"\\]|\\.)*)"/,
-        );
-        if (teamMatch) {
-          pendingTask.isTeammate = true;
-          this.teammateTaskToolUseIds.add(pendingTask.toolUseId);
-        }
+      // A trailing run_in_background flag governs the entire description.
+      if (!pendingTask.inputJson.trimEnd().endsWith('}')) return;
+      let input;
+      try {
+        input = JSON.parse(pendingTask.inputJson);
+      } catch {
+        return;
       }
-      const descMatch = pendingTask.inputJson.match(
-        /"description"\s*:\s*"((?:[^"\\]|\\.)*)"/,
-      );
-      if (descMatch) {
-        pendingTask.resolved = true;
-        this.pendingTaskInput.delete(blockIndex);
-        const isTeammate = pendingTask.isTeammate || false;
-        if (isTeammate) this.teammateTaskToolUseIds.add(pendingTask.toolUseId);
+      this.pendingTaskInput.delete(blockIndex);
+      this.classifyToolInput(pendingTask.toolUseId, 'Task', input);
+      const isTeammate = Boolean(input?.team_name);
+      if (isTeammate) this.teammateTaskToolUseIds.add(pendingTask.toolUseId);
+      if (typeof input?.description === 'string') {
         this.emit({
           status: 'stream',
           result: null,
@@ -1290,7 +1440,7 @@ export class StreamEventProcessor {
             toolUseId: pendingTask.toolUseId,
             taskId: pendingTask.toolUseId,
             toolName: 'Task',
-            taskDescription: descMatch[1].replace(/\\"/g, '"').slice(0, 200),
+            taskDescription: input.description.slice(0, 200),
             ...(isTeammate ? { isTeammate: true } : {}),
             displayLevel: 'primary',
           },
@@ -1315,7 +1465,11 @@ export class StreamEventProcessor {
         return;
       }
       pendingGeneric.inputJson += partialJson;
-      if (!pendingGeneric.earlySummary && !pendingGeneric.scanExhausted) {
+      if (
+        pendingGeneric.toolName !== 'Bash' &&
+        !pendingGeneric.earlySummary &&
+        !pendingGeneric.scanExhausted
+      ) {
         const early = extractEarlyToolInputSummary(pendingGeneric.inputJson);
         if (early) {
           pendingGeneric.earlySummary = early;
@@ -1328,18 +1482,19 @@ export class StreamEventProcessor {
           pendingGeneric.scanExhausted = true;
         }
       }
-      const trimmed = pendingGeneric.inputJson.trimEnd();
-      const summary = trimmed.endsWith('}')
-        ? summarizeToolInput(
-            (() => {
-              try {
-                return JSON.parse(pendingGeneric.inputJson);
-              } catch {
-                return null;
-              }
-            })(),
-          )
-        : undefined;
+      if (!pendingGeneric.inputJson.trimEnd().endsWith('}')) return;
+      let input;
+      try {
+        input = JSON.parse(pendingGeneric.inputJson);
+      } catch {
+        return;
+      }
+      this.classifyToolInput(
+        pendingGeneric.toolUseId,
+        pendingGeneric.toolName,
+        input,
+      );
+      const summary = summarizeToolInput(input);
       if (summary) {
         pendingGeneric.resolved = true;
         this.pendingGenericInput.delete(blockIndex);
@@ -1396,6 +1551,7 @@ export class StreamEventProcessor {
       // Foreground Task completion: synthesize task_notification
       if (
         this.taskToolUseIds.has(id) &&
+        !this.backgroundHierarchyToolUseIds.has(id) &&
         !this.backgroundTaskToolUseIds.has(id)
       ) {
         this.log(
@@ -1420,8 +1576,11 @@ export class StreamEventProcessor {
         });
         this.subAgentFinalTextByTask.delete(id);
       }
-      this.taskToolUseIds.delete(id);
-      this.backgroundTaskToolUseIds.delete(id);
+      // A launch summary ends the tool call, but its agent may keep streaming.
+      if (!this.backgroundHierarchyToolUseIds.has(id)) {
+        this.taskToolUseIds.delete(id);
+        this.backgroundTaskToolUseIds.delete(id);
+      }
       this.emit({
         status: 'stream',
         result: null,
@@ -1503,15 +1662,21 @@ export class StreamEventProcessor {
       });
       return true;
     }
+    if (
+      message.task_id &&
+      message.run_id !== undefined &&
+      ['task_started', 'task_progress', 'task_updated'].includes(
+        message.subtype,
+      )
+    ) {
+      if (this.isStaleRun(message.task_id, message.run_id)) return true;
+      if (message.subtype === 'task_started')
+        this.startTaskRun(message.task_id, message.run_id, message.tool_use_id);
+    }
     // task_started / task_progress — preserve the structured SDK task state.
     if (message.subtype === 'task_started') {
-      if (message.task_id && message.tool_use_id) {
-        this.registerTaskToolUse(message.tool_use_id, message.task_id);
-      }
-      const effectiveToolUseId =
-        message.tool_use_id ||
-        this.sdkTaskIdToToolUseId.get(message.task_id) ||
-        message.task_id;
+      this.terminalPatchIds.delete(message.task_id);
+      const effectiveToolUseId = this.resolveTaskToolUseId(message);
       const desc = message.description || message.prompt || '';
       if (message.task_id && !message.skip_transcript) {
         const subAgentOwned = this.isSubAgentOwnedTask(message);
@@ -1535,10 +1700,66 @@ export class StreamEventProcessor {
         );
         this.recordStartedTaskBackground(message);
       }
+      const bashCommand = this.bashCommandsByToolUseId.get(effectiveToolUseId);
+      const outputFile =
+        typeof message.output_file === 'string' && message.output_file.trim()
+          ? message.output_file.trim()
+          : undefined;
+      const isMonitorTask =
+        message.task_type === 'monitor' ||
+        (typeof message.task_type === 'string' &&
+          message.task_type.startsWith('monitor_'));
+      const parentId =
+        this.sdkTaskIdToToolUseId.get(message.parent_task_id) ||
+        message.parent_task_id;
+      const privateParent =
+        this.backgroundHierarchyToolUseIds.has(parentId) ||
+        this.backgroundHierarchyToolUseIds.has(message.parent_tool_use_id) ||
+        this.nestedBackgroundToolUseIds.has(effectiveToolUseId);
+      const subAgentOwned =
+        this.isSubAgentOwnedTask(message) ||
+        typeof message.parent_task_id === 'string' ||
+        privateParent;
+      if (
+        privateParent ||
+        (this.activeBackgroundAgents.size > 0 &&
+          (message.owned_by_subagent === true || message.spawn_depth >= 2))
+      ) {
+        this.markNestedBackground(effectiveToolUseId);
+      }
+      const isAmbientOrSkipped =
+        message.skip_transcript === true || message.ambient === true;
+      if (message.task_id && (subAgentOwned || isAmbientOrSkipped)) {
+        this.hiddenTaskIds.add(message.task_id);
+        if (this.hiddenTaskIds.size > TASK_BACKGROUND_STATE_MAX_TASKS)
+          this.hiddenTaskIds.delete(this.hiddenTaskIds.values().next().value!);
+      }
+      const isBgTask =
+        !subAgentOwned &&
+        !isAmbientOrSkipped &&
+        (this.taskRanInBackground.get(message.task_id) === true ||
+          this.backgroundTaskToolUseIds.has(effectiveToolUseId) ||
+          message.task_type === 'local_workflow' ||
+          isMonitorTask);
+      if (isBgTask) {
+        this.backgroundHierarchyToolUseIds.add(effectiveToolUseId);
+        this.backgroundTaskToolUseIds.add(effectiveToolUseId);
+      }
+      if (
+        this.backgroundHierarchyToolUseIds.has(effectiveToolUseId) &&
+        SUB_AGENT_TASK_TYPES.has(message.task_type)
+      ) {
+        this.activeBackgroundAgents.add(effectiveToolUseId);
+      }
+      const sdkTaskId =
+        typeof message.task_id === 'string' && message.task_id
+          ? message.task_id
+          : undefined;
       this.emitStreamEvent({
         eventType: 'task_start',
         agentScope: 'task',
         taskId: effectiveToolUseId,
+        ...(sdkTaskId ? { sdkTaskId } : {}),
         toolUseId: effectiveToolUseId,
         taskDescription: desc,
         summary: message.summary,
@@ -1546,18 +1767,18 @@ export class StreamEventProcessor {
         taskType: message.task_type,
         workflowName: message.workflow_name,
         subagentType: message.subagent_type,
+        ...(outputFile ? { outputFile } : {}),
+        isBackground: isBgTask,
+        ...(isBgTask && bashCommand
+          ? { toolInput: { command: bashCommand } }
+          : {}),
         displayLevel: message.skip_transcript ? 'detail' : 'primary',
       });
+      this.replayPendingSubAgentMessages(effectiveToolUseId);
       return true;
     }
     if (message.subtype === 'task_progress') {
-      if (message.task_id && message.tool_use_id) {
-        this.registerTaskToolUse(message.tool_use_id, message.task_id);
-      }
-      const effectiveToolUseId =
-        message.tool_use_id ||
-        this.sdkTaskIdToToolUseId.get(message.task_id) ||
-        message.task_id;
+      const effectiveToolUseId = this.resolveTaskToolUseId(message);
       if (message.summary)
         this.taskSummariesByToolUseId.set(effectiveToolUseId, message.summary);
       const liveWorkflow = this.workflowRunsByToolUseId.get(effectiveToolUseId);
@@ -1571,10 +1792,15 @@ export class StreamEventProcessor {
       if (workflowRun) {
         this.workflowRunsByToolUseId.set(effectiveToolUseId, workflowRun);
       }
+      const sdkTaskId =
+        typeof message.task_id === 'string' && message.task_id
+          ? message.task_id
+          : undefined;
       this.emitStreamEvent({
         eventType: 'task_progress',
         agentScope: 'task',
         taskId: effectiveToolUseId,
+        ...(sdkTaskId ? { sdkTaskId } : {}),
         toolUseId: effectiveToolUseId,
         taskDescription: message.description,
         summary: message.summary,
@@ -1588,8 +1814,7 @@ export class StreamEventProcessor {
       return true;
     }
     if (message.subtype === 'task_updated') {
-      const effectiveToolUseId =
-        this.sdkTaskIdToToolUseId.get(message.task_id) || message.task_id;
+      const effectiveToolUseId = this.resolveTaskToolUseId(message);
       const patchStatus = message.patch?.status;
       const pending = this.pendingSdkTasks.get(message.task_id);
       if (message.task_id && message.patch?.is_backgrounded === true) {
@@ -1609,15 +1834,54 @@ export class StreamEventProcessor {
           `task_updated:${patchStatus}`,
         );
       }
+      const sdkTaskId =
+        typeof message.task_id === 'string' && message.task_id
+          ? message.task_id
+          : undefined;
+      const hidden =
+        pending?.launchedBySubAgent === true ||
+        this.isSubAgentOwnedTask(message) ||
+        typeof message.parent_task_id === 'string' ||
+        this.hiddenTaskIds.has(message.task_id) ||
+        message.skip_transcript === true ||
+        message.ambient === true;
+      const becameBackground =
+        message.patch?.is_backgrounded === true && !hidden;
+      if (becameBackground) {
+        this.backgroundHierarchyToolUseIds.add(effectiveToolUseId);
+        if (SUB_AGENT_TASK_TYPES.has(pending?.taskType ?? message.task_type))
+          this.activeBackgroundAgents.add(effectiveToolUseId);
+      }
+      if (patchStatus && SDK_TERMINAL_TASK_STATUSES.has(patchStatus)) {
+        this.activeBackgroundAgents.delete(effectiveToolUseId);
+        this.backgroundTaskToolUseIds.delete(effectiveToolUseId);
+        this.terminalPatchIds.add(message.task_id);
+      }
+      const bashCommand = this.bashCommandsByToolUseId.get(effectiveToolUseId);
       this.emitStreamEvent({
         eventType: 'task_updated',
         agentScope: 'task',
         taskId: effectiveToolUseId,
+        ...(sdkTaskId ? { sdkTaskId } : {}),
         toolUseId: effectiveToolUseId,
+        ...(becameBackground && pending?.taskType
+          ? { taskType: pending.taskType }
+          : {}),
+        ...(becameBackground && pending?.description
+          ? { taskDescription: pending.description }
+          : {}),
+        ...(message.patch?.is_backgrounded === true
+          ? { isBackground: becameBackground }
+          : {}),
+        ...(becameBackground && bashCommand
+          ? { toolInput: { command: bashCommand } }
+          : {}),
         taskPatch: message.patch,
         summary: message.patch?.error || message.patch?.description,
         displayLevel: 'detail',
       });
+      if (becameBackground)
+        this.replayPendingSubAgentMessages(effectiveToolUseId);
       return true;
     }
     if (message.subtype === 'task_notification') {
@@ -1625,41 +1889,78 @@ export class StreamEventProcessor {
       return true;
     }
     if (message.subtype === 'background_tasks_changed') {
-      const tasks: Array<{
+      type LevelTask = {
         task_id: string;
         task_type?: string;
         description?: string;
         parent_task_id?: string;
-      }> = Array.isArray(message.tasks)
+        owned_by_subagent?: boolean;
+        ambient?: boolean;
+        skip_transcript?: boolean;
+        spawn_depth?: number;
+        tool_use_id?: string;
+      };
+      const tasks: LevelTask[] = Array.isArray(message.tasks)
         ? (message.tasks as unknown[]).filter(
-            (
-              task: unknown,
-            ): task is {
-              task_id: string;
-              task_type?: string;
-              description?: string;
-              parent_task_id?: string;
-            } =>
+            (task): task is LevelTask =>
               typeof task === 'object' &&
               task !== null &&
-              typeof (task as { task_id?: unknown }).task_id === 'string',
+              typeof (task as LevelTask).task_id === 'string',
           )
         : [];
       const nextIds = new Set(tasks.map((task) => task.task_id));
-      for (const previousId of this.backgroundLevelTaskIds) {
+      for (const previousId of this.lastBackgroundLevelTaskIds) {
         if (!nextIds.has(previousId)) {
           this.pendingSdkTasks.delete(previousId);
+          const publicId = this.sdkTaskIdToToolUseId.get(previousId);
+          if (publicId) this.completeBackgroundTool(previousId, publicId);
         }
       }
-      this.backgroundLevelTaskIds.clear();
+      this.lastBackgroundLevelTaskIds = nextIds;
       for (const task of tasks) {
-        this.backgroundLevelTaskIds.add(task.task_id);
-        this.recordTaskBackground(task.task_id, true);
         const existing = this.pendingSdkTasks.get(task.task_id);
-        const launchedBySubAgent = typeof task.parent_task_id === 'string';
+        const publicId = this.terminalPatchIds.has(task.task_id)
+          ? undefined
+          : this.sdkTaskIdToToolUseId.get(task.task_id);
+        const launchedBySubAgent =
+          typeof task.parent_task_id === 'string' ||
+          this.isSubAgentOwnedTask(task);
+        // recordTaskBackground also updates the tool ID set, so detect the
+        // transition first. A level received before task_started has no ID yet.
+        const promote =
+          publicId &&
+          !this.backgroundTaskToolUseIds.has(publicId) &&
+          !existing?.launchedBySubAgent &&
+          !launchedBySubAgent &&
+          !this.hiddenTaskIds.has(task.task_id) &&
+          !task.ambient &&
+          !task.skip_transcript;
+        if (!this.terminalPatchIds.has(task.task_id))
+          this.recordTaskBackground(task.task_id, true);
+        if (publicId && promote) {
+          this.backgroundHierarchyToolUseIds.add(publicId);
+          const taskType = existing?.taskType || task.task_type;
+          if (taskType && SUB_AGENT_TASK_TYPES.has(taskType))
+            this.activeBackgroundAgents.add(publicId);
+          const command = this.bashCommandsByToolUseId.get(publicId);
+          this.emitStreamEvent({
+            eventType: 'task_updated',
+            agentScope: 'task',
+            taskId: publicId,
+            toolUseId: publicId,
+            sdkTaskId: task.task_id,
+            taskType,
+            taskDescription: existing?.description || task.description,
+            isBackground: true,
+            taskPatch: { is_backgrounded: true },
+            ...(command ? { toolInput: { command } } : {}),
+            displayLevel: 'detail',
+          });
+          this.replayPendingSubAgentMessages(publicId);
+        }
         if (!existing) {
           this.pendingSdkTasks.set(task.task_id, {
-            description: task.description || task.task_id,
+            description: task.description || '',
             taskType: task.task_type,
             detached: false,
             launchedBySubAgent,
@@ -1936,7 +2237,19 @@ export class StreamEventProcessor {
    * Returns true if the message was handled as a sub-agent message.
    */
   processSubAgentMessage(message: any): boolean {
-    const msgParentToolUseId = message.parent_tool_use_id ?? null;
+    const rawParentId = message.parent_tool_use_id ?? null;
+    const mappedAgentTaskId =
+      typeof message.agent_id === 'string' && message.agent_id
+        ? this.sdkTaskIdToToolUseId.get(message.agent_id)
+        : undefined;
+    const msgParentToolUseId =
+      (rawParentId && this.taskToolUseIds.has(rawParentId)
+        ? rawParentId
+        : null) ??
+      mappedAgentTaskId ??
+      this.sdkTaskIdToToolUseId.get(rawParentId) ??
+      rawParentId ??
+      message.agent_id;
     if (msgParentToolUseId && message.type === 'assistant') {
       const content = message.message?.content;
       if (Array.isArray(content)) {
@@ -1947,7 +2260,16 @@ export class StreamEventProcessor {
         }
       }
     }
-    if (!msgParentToolUseId || !this.taskToolUseIds.has(msgParentToolUseId)) {
+    const awaitingClassification =
+      message.agent_id &&
+      !mappedAgentTaskId &&
+      !this.toolUseIdToSdkTaskId.has(msgParentToolUseId) &&
+      !this.backgroundHierarchyToolUseIds.has(msgParentToolUseId);
+    if (
+      !msgParentToolUseId ||
+      !this.taskToolUseIds.has(msgParentToolUseId) ||
+      awaitingClassification
+    ) {
       if (
         msgParentToolUseId &&
         (message.type === 'assistant' || message.type === 'user')
@@ -2175,15 +2497,50 @@ export class StreamEventProcessor {
       is_error?: boolean;
     }>) {
       if (!block.tool_use_id) continue;
-      const resultText = summarizeToolResult(block.content);
       const isError = block.is_error === true;
       const call = this.toolCalls.get(block.tool_use_id);
-      const facts = extractToolResultFacts(call?.name, structured, {
+      const toolName = call?.name;
+      // Launch notices can contain the same private ID and path as the task
+      // metadata. Keep them out of the ordinary tool_result text as well.
+      const launched =
+        !isError &&
+        (toolName === 'Bash' || toolName === 'Monitor') &&
+        this.emitBackgroundLaunchFromResult(
+          block.tool_use_id,
+          block.content,
+          structured,
+          toolName,
+        );
+      const backgroundResult =
+        launched ||
+        structured?.isAsync === true ||
+        typeof structured?.backgroundTaskId === 'string' ||
+        toolName === 'Monitor' ||
+        this.backgroundRequestedBashToolUseIds.has(block.tool_use_id) ||
+        this.backgroundTaskToolUseIds.has(block.tool_use_id) ||
+        this.backgroundHierarchyToolUseIds.has(block.tool_use_id);
+      if (backgroundResult) {
+        this.backgroundHierarchyToolUseIds.add(block.tool_use_id);
+        if (
+          toolName === 'Agent' ||
+          toolName === 'Task' ||
+          structured?.isAsync === true
+        )
+          this.activeBackgroundAgents.add(block.tool_use_id);
+      }
+      const resultText = launched
+        ? toolName === 'Monitor'
+          ? 'Monitor started'
+          : 'Command running in background'
+        : backgroundResult
+          ? undefined
+          : summarizeToolResult(block.content);
+      const facts = extractToolResultFacts(toolName, structured, {
         isError,
         content: block.content,
       });
       // A failure is reported even when the tool printed nothing.
-      if (resultText || isError || facts) {
+      if (backgroundResult || resultText || isError || facts) {
         // is_error marks a failed tool call — prefix so failures stand out.
         const shown = resultText && isError ? `⚠️ ${resultText}` : resultText;
         this.emit({
@@ -2265,7 +2622,27 @@ export class StreamEventProcessor {
   ): void {
     for (const block of content) {
       if (block?.type !== 'tool_use' || !block.id || !block.name) continue;
+      this.classifyToolInput(block.id, block.name, block.input);
       const taskUpdate = block.name === 'TaskUpdate' ? block.input : undefined;
+      if (
+        (block.name === 'Bash' || block.name === 'Monitor') &&
+        block.input &&
+        typeof block.input === 'object' &&
+        typeof (block.input as Record<string, unknown>).command === 'string'
+      ) {
+        const cmd = ((block.input as Record<string, unknown>).command as string)
+          .trim()
+          .slice(0, 4000);
+        if (cmd) {
+          this.bashCommandsByToolUseId.delete(block.id);
+          this.bashCommandsByToolUseId.set(block.id, cmd);
+          while (this.bashCommandsByToolUseId.size > 64) {
+            const oldest = this.bashCommandsByToolUseId.keys().next().value;
+            if (oldest === undefined) break;
+            this.bashCommandsByToolUseId.delete(oldest);
+          }
+        }
+      }
       const call = this.toolCalls.get(block.id);
       if (!call) {
         this.rememberToolCall(block.id, {
@@ -2365,10 +2742,6 @@ export class StreamEventProcessor {
         block.input
       ) {
         const taskInput = block.input as Record<string, unknown>;
-        if (taskInput.run_in_background === true) {
-          this.backgroundTaskToolUseIds.add(block.id);
-          this.log(`Task ${block.id.slice(0, 12)} marked as background`);
-        }
         if (taskInput.team_name && !this.teammateTaskToolUseIds.has(block.id)) {
           this.teammateTaskToolUseIds.add(block.id);
           this.log(
@@ -2401,11 +2774,13 @@ export class StreamEventProcessor {
     for (const block of content) {
       if (
         block.type === 'tool_use' &&
+        !isSubAgent &&
         block.name === 'Workflow' &&
         block.id &&
         block.input &&
         typeof block.input === 'object'
       ) {
+        this.backgroundHierarchyToolUseIds.add(block.id);
         this.registerTaskToolUse(block.id);
         const workflowRun = workflowRunFromToolInput(
           block.id,
@@ -2422,12 +2797,14 @@ export class StreamEventProcessor {
             toolUseId: block.id,
             toolName: 'Workflow',
             taskType: 'local_workflow',
+            isBackground: true,
             workflowName: workflowRun.workflowName,
             taskDescription: workflowRun.summary,
             workflowRun,
             displayLevel: 'primary',
           },
         });
+        this.replayPendingSubAgentMessages(block.id);
       }
     }
 
@@ -2493,9 +2870,10 @@ export class StreamEventProcessor {
   /**
    * Process a task_notification system message.
    * The SDK's task_id differs from the API's tool_use_id used at task creation.
-   * We resolve the effective toolUseId via: message.tool_use_id → sdkTaskId map → raw task_id.
+   * Reuse the public correlation ID even when the CLI omits the tool ID.
    */
   processTaskNotification(message: {
+    run_id?: string | number;
     task_id: string;
     tool_use_id?: string;
     status: string;
@@ -2506,6 +2884,8 @@ export class StreamEventProcessor {
     ambient?: boolean;
     reason?: string;
   }): void {
+    if (this.isStaleRun(message.task_id, message.run_id)) return;
+    this.terminalPatchIds.delete(message.task_id);
     // SDK 0.3.354+ emits `unfinished_at_resume` when a resumed CLI closes a
     // transcript task that lacked an end record and explicitly starts no
     // follow-up turn for it; creating a completion debt would stall the turn.
@@ -2516,15 +2896,18 @@ export class StreamEventProcessor {
       this.backgroundDrain.markNonBlocking(message.task_id);
     }
     this.backgroundDrain.taskNotification(message.task_id);
-    const isBackground = this.takeNotificationIsBackground(message);
+    const hidden = this.hiddenTaskIds.delete(message.task_id);
+    const isBackground =
+      this.takeNotificationIsBackground(message) &&
+      !hidden &&
+      !this.isSubAgentOwnedTask(message);
     this.settlePendingSdkTask(
       message.task_id,
       `task_notification:${message.status}`,
     );
-    const effectiveToolUseId =
-      message.tool_use_id ||
-      this.sdkTaskIdToToolUseId.get(message.task_id) ||
-      message.task_id;
+    const effectiveToolUseId = this.resolveTaskToolUseId(message);
+    if (isBackground)
+      this.backgroundHierarchyToolUseIds.add(effectiveToolUseId);
     if (effectiveToolUseId !== message.task_id) {
       this.log(
         `Task notification: sdkTaskId=${message.task_id} → toolUseId=${effectiveToolUseId} status=${message.status}`,
@@ -2548,6 +2931,9 @@ export class StreamEventProcessor {
         eventType: 'task_notification',
         agentScope: 'task',
         taskId: effectiveToolUseId,
+        ...(typeof message.task_id === 'string' && message.task_id
+          ? { sdkTaskId: message.task_id }
+          : {}),
         toolUseId: effectiveToolUseId,
         taskStatus: message.status,
         taskSummary: message.summary,
@@ -2563,6 +2949,8 @@ export class StreamEventProcessor {
     if (message.summary)
       this.taskSummariesByToolUseId.set(effectiveToolUseId, message.summary);
     this.subAgentFinalTextByTask.delete(effectiveToolUseId);
+    this.backgroundRequestedBashToolUseIds.delete(effectiveToolUseId);
+    this.bashCommandsByToolUseId.delete(effectiveToolUseId);
     this.cleanupTaskTools(effectiveToolUseId);
     this.backgroundTaskToolUseIds.delete(effectiveToolUseId);
     this.workflowRunsByToolUseId.delete(effectiveToolUseId);
@@ -2582,6 +2970,8 @@ export class StreamEventProcessor {
     }
     // Clean up the mapping entry
     this.sdkTaskIdToToolUseId.delete(message.task_id);
+    this.toolUseIdToSdkTaskId.delete(effectiveToolUseId);
+    this.activeBackgroundAgents.delete(effectiveToolUseId);
   }
 
   /**
@@ -2619,9 +3009,10 @@ export class StreamEventProcessor {
     this.recordTaskBackground(
       message.task_id,
       message.is_backgrounded === true ||
-        this.backgroundLevelTaskIds.has(message.task_id) ||
+        this.lastBackgroundLevelTaskIds.has(message.task_id) ||
         (!!message.tool_use_id &&
-          this.backgroundTaskToolUseIds.has(message.tool_use_id)),
+          (this.backgroundTaskToolUseIds.has(message.tool_use_id) ||
+            this.backgroundRequestedBashToolUseIds.has(message.tool_use_id))),
     );
   }
 
@@ -2874,7 +3265,10 @@ export class StreamEventProcessor {
       );
     }
     for (const id of this.taskToolUseIds) {
-      if (!this.backgroundTaskToolUseIds.has(id)) {
+      if (
+        !this.backgroundTaskToolUseIds.has(id) &&
+        !this.backgroundHierarchyToolUseIds.has(id)
+      ) {
         this.log(
           `[safety-net] Synthesizing task_notification for Task ${id.slice(0, 12)}`,
         );
@@ -2937,22 +3331,150 @@ export class StreamEventProcessor {
     for (const pending of this.pendingSubAgentMessages.values()) {
       for (const item of pending) {
         clearTimeout(item.timer);
-        this.emitRawSdkEvent(
-          item.message,
-          `Unmatched sub-agent message ${(item.message.parent_tool_use_id || '').slice(0, 12)}`,
-          'debug',
-        );
+        this.log('[sub-agent] dropping unmatched child frame at cleanup');
       }
     }
     this.pendingSubAgentMessages.clear();
     this.taskSummariesByToolUseId.clear();
+    this.backgroundRequestedBashToolUseIds.clear();
+    this.bashCommandsByToolUseId.clear();
+    this.lastBackgroundLevelTaskIds.clear();
+    this.currentRunIdBySdkTaskId.clear();
+    this.retiredRunIdsBySdkTaskId.clear();
+    this.terminalPatchIds.clear();
     this.sdkTaskIdToToolUseId.clear();
+    this.toolUseIdToSdkTaskId.clear();
+    this.backgroundHierarchyToolUseIds.clear();
+    this.nestedBackgroundToolUseIds.clear();
+    this.activeBackgroundAgents.clear();
     this.toolCalls.clear();
     this.lastThinkingTokenStatusAt = null;
+  }
+
+  /**
+   * When a Bash tool call returns a background-launch notice (e.g.
+   * `Command running in background with ID: <id>. Output is being written to: <path>.`),
+   * bind its SDK task id to `toolUseId` and publish `outputFile` + `command`
+   * immediately so the host and Web UI can show live status and tail output
+   * while the command runs (even after the turn settles).
+   */
+  private emitBackgroundLaunchFromResult(
+    toolUseId: string,
+    content: unknown,
+    structured: unknown,
+    toolName: 'Bash' | 'Monitor',
+  ): boolean {
+    const rawText = extractPlainTextFromToolContent(content);
+    const structuredObj =
+      structured && typeof structured === 'object' && !Array.isArray(structured)
+        ? (structured as Record<string, unknown>)
+        : undefined;
+    const structuredTaskId =
+      typeof structuredObj?.backgroundTaskId === 'string'
+        ? structuredObj.backgroundTaskId.trim()
+        : undefined;
+    // Bash stdout is controlled by the command. Even an exact CLI banner
+    // needs independent evidence from the tool input or SDK task lifecycle.
+    if (
+      toolName === 'Bash' &&
+      !structuredTaskId &&
+      !this.backgroundRequestedBashToolUseIds.has(toolUseId) &&
+      !this.backgroundTaskToolUseIds.has(toolUseId)
+    )
+      return false;
+    const anchoredTextMatch =
+      toolName === 'Monitor'
+        ? rawText.match(/^Monitor started \(task:?\s*([A-Za-z0-9_-]+)/)
+        : rawText.match(
+            /^Command running in background with ID:[ \t]*([A-Za-z0-9_-]+)/im,
+          ) ||
+          rawText.match(
+            /^Command\b[^\n]*?moved to the background \(ID:[ \t]*([A-Za-z0-9_-]+)\)/im,
+          ) ||
+          rawText.match(
+            /^Command\b[^\n]*?manually backgrounded by user with ID:[ \t]*([A-Za-z0-9_-]+)/im,
+          );
+    const sdkTaskId = structuredTaskId || anchoredTextMatch?.[1];
+    const boundId = this.toolUseIdToSdkTaskId.get(toolUseId);
+    if (
+      boundId &&
+      (boundId !== sdkTaskId ||
+        (anchoredTextMatch && anchoredTextMatch[1] !== boundId))
+    )
+      return false;
+    if (
+      !sdkTaskId ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(sdkTaskId) ||
+      this.hiddenTaskIds.has(sdkTaskId)
+    )
+      return false;
+
+    const structuredPath =
+      typeof structuredObj?.outputFile === 'string'
+        ? structuredObj.outputFile.trim()
+        : undefined;
+    const outputFile =
+      structuredPath ||
+      (toolName === 'Bash' && anchoredTextMatch?.[1] === sdkTaskId
+        ? rawText
+            .slice(anchoredTextMatch.index)
+            .split(/\r?\n/, 1)[0]
+            .match(/Output is being written to:[ \t]*([^\s]+)/i)?.[1]
+            ?.replace(/[.,;)\]]+$/, '')
+        : undefined);
+
+    this.backgroundHierarchyToolUseIds.add(toolUseId);
+    // A late launch result can supply the real tool ID after the SDK start
+    // already allocated a public row. Keep both private and enrich that row.
+    const publicId = this.sdkTaskIdToToolUseId.get(sdkTaskId) ?? toolUseId;
+    this.backgroundHierarchyToolUseIds.add(publicId);
+    this.registerTaskToolUse(publicId, sdkTaskId);
+    this.recordTaskBackground(sdkTaskId, true);
+    const bashCommand = this.bashCommandsByToolUseId.get(toolUseId);
+    if (publicId !== toolUseId) {
+      this.backgroundRequestedBashToolUseIds.delete(toolUseId);
+      this.bashCommandsByToolUseId.delete(toolUseId);
+    }
+    this.emitStreamEvent({
+      eventType: 'task_updated',
+      agentScope: 'task',
+      taskId: publicId,
+      sdkTaskId,
+      toolUseId: publicId,
+      taskType: toolName === 'Monitor' ? 'monitor' : 'local_bash',
+      isBackground: true,
+      taskPatch: { is_backgrounded: true },
+      ...(outputFile ? { outputFile } : {}),
+      ...(bashCommand ? { toolInput: { command: bashCommand } } : {}),
+      displayLevel: 'detail',
+    });
+    this.replayPendingSubAgentMessages(publicId);
+    return true;
   }
 
   /** Get the accumulated full text (for result comparison). */
   getFullText(): string {
     return this.fullTextAccumulator;
   }
+}
+
+function extractPlainTextFromToolContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      if (typeof block === 'string') {
+        parts.push(block);
+      } else if (
+        block &&
+        typeof block === 'object' &&
+        (block as Record<string, unknown>).type === 'text' &&
+        typeof (block as Record<string, unknown>).text === 'string'
+      ) {
+        parts.push((block as Record<string, unknown>).text as string);
+      }
+    }
+    return parts.join('\n');
+  }
+  return '';
 }

@@ -396,6 +396,10 @@ export interface StreamEvent {
   statusText?: string;
   taskDescription?: string;
   taskId?: string;
+  /** CLI/SDK internal task_id (distinct from API tool_use_id), used by host
+   *  for `get_task_output` control queries and stable subagent correlation.
+   *  Host-only: stripped before stream events reach the Web. */
+  sdkTaskId?: string;
   taskStatus?: string;
   taskSummary?: string;
   /** Final text answer of a finished sub-agent Task, captured by the runner

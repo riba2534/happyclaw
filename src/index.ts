@@ -577,6 +577,7 @@ import {
 } from './billing.js';
 import { recordUsageEvent } from './usage-service.js';
 import { InputUsageProjection } from './input-usage-projection.js';
+import { streamEventForSharedTrace } from './background-tasks.js';
 import { ProactiveProgressCarry, TurnTraceTracker } from './turn-trace.js';
 import {
   AgentProfile,
@@ -645,6 +646,7 @@ import {
   broadcastContextUsage,
   broadcastTyping,
   broadcastStreamEvent,
+  observeSessionBackgroundTaskStreamEvent,
   broadcastAgentStatus,
   broadcastTitleGenerating,
   broadcastBillingUpdate,
@@ -654,6 +656,7 @@ import {
   shutdownWebServer,
   getActiveStreamingTexts,
   clearStreamingSnapshot,
+  finalizeSessionBackgroundTasksOnRunnerExit,
   broadcastAutomationEvent,
   broadcastWorkItemEvent,
   broadcastFollowUpUpdate,
@@ -13893,7 +13896,16 @@ async function processAgentConversation(
       )) {
         broadcastStreamEvent(chatJid, note, agentId);
       }
-      turnTraces.observe(outputInputTurnId, output.streamEvent);
+      observeSessionBackgroundTaskStreamEvent(
+        chatJid,
+        inputStreamEvent,
+        agentId,
+      );
+      const traceEvent = streamEventForSharedTrace(
+        virtualChatJid,
+        output.streamEvent,
+      );
+      if (traceEvent) turnTraces.observe(outputInputTurnId, traceEvent);
       const webStreamEvent = projectSdkStreamEventForWeb(
         interactionMode,
         processVisibility,
@@ -13905,6 +13917,7 @@ async function processAgentConversation(
             chatJid,
             usageProjectionEvent ?? webStreamEvent,
             agentId,
+            { backgroundObserved: true },
           );
         }
       }
@@ -15616,6 +15629,7 @@ async function processAgentConversation(
       unregisterStreamingSession(entry.jid, entry.session);
     }
     agentStreamingSessionsByInput.clear();
+    finalizeSessionBackgroundTasksOnRunnerExit(virtualChatJid);
 
     // ── 无卡片场景（纯 Web agent 会话）的挂起序列 DB 收口 ──
     // 上方卡片分支已处理的场景 parts 已清空，此处天然跳过。

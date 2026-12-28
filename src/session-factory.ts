@@ -10,6 +10,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { getAutomationService } from './automation-run-ledger.js';
+import { clearSessionBackgroundTasks } from './background-tasks.js';
 import { DATA_DIR } from './config.js';
 import { channelConversationJid } from './channel-address.js';
 import {
@@ -255,6 +256,7 @@ function writeSessionDeletion({
   const applyCache = writeChannelMountUpdates(unbound);
   deleteAgent(session.id);
   forgetSessionWorktree(session.id);
+  clearSessionBackgroundTasks(laneJid);
   // Its work item ends, or its group stops routing (team mode).
   const announceTeam = onTeamSessionDeleted(session.id);
   // Bound automations of the session pause; persistent ones rebind next run.

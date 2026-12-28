@@ -946,6 +946,8 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 
 - `GET|POST /api/groups/:jid/agents`
 - `PATCH|DELETE /api/groups/:jid/agents/:agentId`
+- `GET /api/groups/:jid/agents/:agentId/background-tasks` 返回会话内存中的后台任务列表。仅限 web 工作区主人，Host 另需 admin。访客返回 403，其他无权用户返回 404。
+- `GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output` 权限同上。子代理返回活动轨迹和最终结果。Host 优先读取已登记临时文件末尾 64 KiB，Bash 和 Monitor 可通过会话 IPC 调用 `get_task_output` 获取末尾 8 KiB。Container 不读宿主文件。JSON 中的 `text` 为纯文本，二进制内容返回空文本及 `binary`。等待中、文件缺失或不支持时返回 200 和 `waiting`、`missing` 或 `unavailable`，IPC 失败附 `unavailableReason`。任务不存在或无可用输出来源时返回 404。
 - `PUT /api/groups/:jid/agents/:agentId/im-binding`
 - `DELETE /api/groups/:jid/agents/:agentId/im-binding/:imJid`
 

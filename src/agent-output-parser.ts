@@ -57,6 +57,7 @@ const STREAM_EVENT_STRING_FIELD_MAP: Record<StreamEventStringKey, true> = {
   statusText: true,
   taskDescription: true,
   taskId: true,
+  sdkTaskId: true,
   taskStatus: true,
   taskSummary: true,
   taskResult: true,
