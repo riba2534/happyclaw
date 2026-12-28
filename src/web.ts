@@ -125,14 +125,14 @@ import {
 import { onConversationContextCleared } from './context-usage-events.js';
 import {
   clearSessionBackgroundTasks,
-  listSessionBackgroundTasks,
+  projectSessionBackgroundTasks,
   markSessionBackgroundTasksEndedOnRunnerExit,
   matchesSessionBackgroundTaskRun,
   isTaskLifecycleEvent,
   recordBackgroundTaskEvent,
   registerSessionBackgroundTaskRun,
 } from './background-tasks.js';
-import { resolveTurnTraceExposure } from './turn-trace.js';
+import { resolveBackgroundTaskExposure } from './turn-trace.js';
 import {
   NO_CONTEXT_USAGE,
   readSessionContextUsage,
@@ -147,6 +147,7 @@ import { agentIdOfJid, stripVirtualJidSuffix } from './utils.js';
 import { isSessionExpired } from './auth.js';
 import type {
   AgentStatus,
+  InteractionMode,
   NewMessage,
   FollowUpMode,
   FollowUpTransition,
@@ -4112,20 +4113,18 @@ export function broadcastBackgroundTasksUpdate(
     const group = getRegisteredGroup(chatJid);
     const agent = getAgent(agentId);
     if (!group || agent?.chat_jid !== chatJid) return;
-    const exposure = resolveTurnTraceExposure(group.folder, {
-      agentKind: agent.kind,
-    });
-    if (exposure.progressOnly) return;
+    const tasks = projectSessionBackgroundTasks(
+      `${chatJid}#agent:${agentId}`,
+      resolveBackgroundTaskExposure(group.folder, agent.kind),
+    );
+    if (!tasks) return;
     broadcastToGroupAudience(
       chatJid,
       {
         type: 'background_tasks_updated',
         chatJid,
         agentId,
-        tasks: listSessionBackgroundTasks(
-          `${chatJid}#agent:${agentId}`,
-          exposure,
-        ),
+        tasks,
       },
       isHostGroupJid(chatJid),
       null,
@@ -4144,6 +4143,7 @@ export function observeSessionBackgroundTaskStreamEvent(
   runtimeJid: string,
   event: StreamEvent,
   executionMode: 'host' | 'container' = 'container',
+  interactionMode: InteractionMode = 'assistant',
 ): void {
   const jid = normalizeRuntimeJid(runtimeJid);
   const id = event.parentToolUseId || event.taskId;
@@ -4155,7 +4155,12 @@ export function observeSessionBackgroundTaskStreamEvent(
     !matchesSessionBackgroundTaskRun(jid, id, event.queryRunId)
   )
     return;
-  if (recordBackgroundTaskEvent(jid, event, Date.now(), { executionMode })) {
+  if (
+    recordBackgroundTaskEvent(jid, event, Date.now(), {
+      executionMode,
+      interactionMode,
+    })
+  ) {
     broadcastBackgroundTasksUpdate(stripVirtualJidSuffix(jid), agentId);
   }
 }

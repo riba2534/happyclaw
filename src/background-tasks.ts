@@ -3,6 +3,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { StreamEvent } from './stream-event.types.js';
+import type { InteractionMode } from './types.js';
+import type { TurnTraceExposure } from './turn-trace.js';
 import { isMessageDeliveryTool } from './workspace-interaction-runtime.js';
 
 export type BackgroundTaskStatus =
@@ -72,12 +74,21 @@ interface InternalBackgroundTask extends Omit<
   titleFromCommand?: boolean;
   /** Execution mode that produced this task (prevents reading container paths on host). */
   originExecutionMode?: 'host' | 'container';
+  /** Actual mode of the launching turn; later callbacks can be from another turn. */
+  originProactive?: boolean;
 }
 
-export interface BackgroundTaskVisibilityPolicy {
-  proactive?: boolean;
-  progressOnly?: boolean;
-  includeThinking?: boolean;
+export interface BackgroundTaskVisibilityPolicy extends Partial<TurnTraceExposure> {
+  proactiveOverride?: TurnTraceExposure;
+}
+
+function taskExposure(
+  task: InternalBackgroundTask,
+  policy: BackgroundTaskVisibilityPolicy,
+): BackgroundTaskVisibilityPolicy {
+  if (policy.progressOnly || policy.proactive || !task.originProactive)
+    return policy;
+  return policy.proactiveOverride ?? { progressOnly: true };
 }
 
 export interface BackgroundTaskOutputTail {
@@ -366,20 +377,26 @@ function toPublic(
   };
 }
 
-function sortTasks(
-  map: Map<string, InternalBackgroundTask>,
-  policy: BackgroundTaskVisibilityPolicy = {},
-): PublicBackgroundTask[] {
-  if (policy.progressOnly) return [];
-  const running: InternalBackgroundTask[] = [];
-  const ended: InternalBackgroundTask[] = [];
+/** null suppresses a hidden update; [] is an actual list clear. */
+export function projectSessionBackgroundTasks(
+  runtimeJid: string,
+  policy: BackgroundTaskVisibilityPolicy,
+): PublicBackgroundTask[] | null {
+  if (policy.progressOnly) return null;
+  const map = sessionTasks.get(runtimeJid);
+  if (!map?.size) return [];
+  const running: PublicBackgroundTask[] = [];
+  const ended: PublicBackgroundTask[] = [];
   for (const task of map.values()) {
-    if (isRunning(task.status)) running.push(task);
-    else ended.push(task);
+    const exposure = taskExposure(task, policy);
+    if (exposure.progressOnly) continue;
+    const rows = isRunning(task.status) ? running : ended;
+    rows.push(toPublic(task, exposure));
   }
+  if (!running.length && !ended.length) return null;
   running.sort((a, b) => a.startedAt - b.startedAt);
   ended.sort((a, b) => (b.endedAt ?? b.updatedAt) - (a.endedAt ?? a.updatedAt));
-  return [...running, ...ended].map((task) => toPublic(task, policy));
+  return [...running, ...ended];
 }
 
 function pruneSessionMap(map: Map<string, InternalBackgroundTask>): void {
@@ -480,10 +497,7 @@ export function listSessionBackgroundTasks(
   runtimeJid: string,
   policy: BackgroundTaskVisibilityPolicy = {},
 ): PublicBackgroundTask[] {
-  if (policy.progressOnly) return [];
-  const map = sessionTasks.get(runtimeJid);
-  if (!map || map.size === 0) return [];
-  return sortTasks(map, policy);
+  return projectSessionBackgroundTasks(runtimeJid, policy) ?? [];
 }
 
 export function matchesSessionBackgroundTaskRun(
@@ -535,6 +549,7 @@ export function getSessionBackgroundTaskInternal(
   ownerQueryRunId?: string;
   runnerEpoch?: number;
   originExecutionMode?: 'host' | 'container';
+  originProactive?: boolean;
   hasSubagentTrace: boolean;
 } | null {
   const task = sessionTasks.get(runtimeJid)?.get(taskId);
@@ -553,6 +568,7 @@ export function getSessionBackgroundTaskInternal(
     ...(task.originExecutionMode
       ? { originExecutionMode: task.originExecutionMode }
       : {}),
+    originProactive: task.originProactive,
     hasSubagentTrace: traceHasContent(task.subagentTrace),
   };
 }
@@ -562,14 +578,15 @@ export function readBackgroundTaskSubagentOutput(
   taskId: string,
   policy: BackgroundTaskVisibilityPolicy = {},
 ): BackgroundTaskOutputTail | null {
-  if (policy.progressOnly) return null;
   const task = sessionTasks.get(runtimeJid)?.get(taskId);
   if (!task || !isSubagentTaskType(task.taskType)) return null;
+  const exposure = taskExposure(task, policy);
+  if (exposure.progressOnly) return null;
   const trace = cloneSubagentTrace(task.subagentTrace);
-  if (policy.proactive) {
+  if (exposure.proactive) {
     delete trace.finalResult;
     trace.textTail = '';
-    if (!policy.includeThinking) {
+    if (!exposure.includeThinking) {
       trace.thinkingTail = '';
     }
     trace.activeTools = trace.activeTools.map((tool) => {
@@ -621,7 +638,7 @@ export async function readSessionBackgroundTaskOutput(
   if (isSubagentTaskType(task.taskType)) {
     return readBackgroundTaskSubagentOutput(runtimeJid, taskId, exposure);
   }
-  if (exposure.proactive) return null;
+  if (exposure.proactive || task.originProactive) return null;
 
   const hasHostFile = (
     row: Pick<InternalBackgroundTask, 'originExecutionMode' | 'outputFile'>,
@@ -812,7 +829,10 @@ export function recordBackgroundTaskEvent(
   runtimeJid: string,
   event: StreamEvent,
   now = Date.now(),
-  options: { executionMode?: 'host' | 'container' } = {},
+  options: {
+    executionMode?: 'host' | 'container';
+    interactionMode?: InteractionMode;
+  } = {},
 ): boolean {
   // Capture live subagent text/thinking/tool deltas into the tracked task's
   // bounded trace. Broadcast `background_tasks_updated` only when a task first
@@ -1054,6 +1074,7 @@ export function recordBackgroundTaskEvent(
       updatedAt: now,
       ...(event.queryRunId ? { ownerQueryRunId: event.queryRunId } : {}),
       runnerEpoch: currentRunnerEpoch(runtimeJid),
+      originProactive: options.interactionMode === 'proactive',
       ...(options.executionMode
         ? { originExecutionMode: options.executionMode }
         : {}),
@@ -1066,9 +1087,13 @@ export function recordBackgroundTaskEvent(
 
   if (event.queryRunId) {
     if (!task.ownerQueryRunId) task.ownerQueryRunId = event.queryRunId;
+    // The host may announce a warm run before the previous query closes.
+    // Bind its first accepted task to the actual epoch. Never move a known
+    // run to a newer epoch merely because a late progress/terminal frame came.
+    const epoch = sessionQueryRunEpochs.get(runtimeJid)?.get(event.queryRunId);
     if (
       !task.fromPriorRunner &&
-      !sessionQueryRunEpochs.get(runtimeJid)?.has(event.queryRunId)
+      (epoch === undefined || (!existing && epoch !== task.runnerEpoch))
     ) {
       registerSessionBackgroundTaskRun(runtimeJid, event.queryRunId);
     }
@@ -1131,7 +1156,14 @@ export function recordBackgroundTaskEvent(
       const trimmedResult = event.taskResult.trim();
       const trace = ensureSubagentTrace(task);
       trace.activeTools = [];
-      const rawBytes = Buffer.byteLength(trimmedResult, 'utf8');
+      // The Runner adds a display ellipsis *after* clipping. The original
+      // may exceed the retained prefix by fewer than the ellipsis's 3 bytes.
+      const rawBytes = Buffer.byteLength(
+        event.taskResultTruncated && trimmedResult.endsWith('…')
+          ? trimmedResult.slice(0, -1)
+          : trimmedResult,
+        'utf8',
+      );
       task.subagentFinalTotalBytes =
         typeof event.taskResultTotalBytes === 'number' &&
         Number.isFinite(event.taskResultTotalBytes) &&

@@ -468,12 +468,29 @@ export function resolveTurnTraceExposure(
   ) {
     return { includeThinking: true };
   }
+  return proactiveExposure(folder);
+}
+
+function proactiveExposure(folder: string): TurnTraceExposure {
   const visibility = getWorkspaceProcessVisibility(folder);
   return {
     progressOnly: visibility === 'hidden',
     includeThinking: visibility === 'full',
     proactive: true,
   };
+}
+
+/** One session may contain both ordinary Assistant tasks and tasks launched
+ * in a proactive turn (team or channel override). Resolve both policies at
+ * read time, without changing the contract for stored turn traces. */
+export function resolveBackgroundTaskExposure(
+  folder: string,
+  agentKind?: string | null,
+) {
+  const workspace = resolveTurnTraceExposure(folder, { agentKind });
+  return workspace.proactive
+    ? workspace
+    : { ...workspace, proactiveOverride: proactiveExposure(folder) };
 }
 
 /** The GET /turn-traces/:turnId body. */
