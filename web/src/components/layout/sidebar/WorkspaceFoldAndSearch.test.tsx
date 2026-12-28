@@ -528,6 +528,64 @@ test('desktop keeps the stored workspace off the chat route without highlighting
   ).toBeNull();
 });
 
+function renderSessionSearch() {
+  seed(8);
+  useChatStore.setState({
+    agents: {
+      'web:w3': Array.from({ length: 8 }, (_, index) => ({
+        ...conversation('2026-01-04'),
+        id: `sketch-${index}`,
+      })),
+    },
+  });
+  useShellStore.setState({ expandedWorkspaces: { 'web:w3': true } });
+  render('desktop');
+  return container.querySelector<HTMLInputElement>(
+    'input[placeholder="搜索 8 个会话…"]',
+  )!;
+}
+
+test('focused session search keeps the fifth workspace until the empty field blurs', () => {
+  const input = renderSessionSearch();
+  act(() => input.focus());
+  act(() => useChatStore.setState({ unreadReplies: { 'web:w0': 1 } }));
+  expect(studios()).toContain('Studio 0');
+  expect(document.activeElement).toBe(input);
+  expect(input.isConnected).toBe(true);
+  act(() => input.blur());
+  expect(studios()).not.toContain('Studio 3');
+});
+
+test('session search survives keyboard dismissal and a temporary row menu until cleared', async () => {
+  const input = renderSessionSearch();
+  act(() => input.focus());
+  act(() => typeInto(input, 'Sketch'));
+  act(() => input.blur());
+  await openMenu('Studio 3');
+  await act(async () => {
+    document.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+    );
+  });
+  expect(document.querySelector('[role="menu"]')).toBeNull();
+  act(() => useChatStore.setState({ unreadReplies: { 'web:w0': 1 } }));
+  expect(studios()).toContain('Studio 0');
+  expect(input.isConnected).toBe(true);
+  expect(input.value).toBe('Sketch');
+  // Deleting a result can drop the session count below the search threshold.
+  act(() =>
+    useChatStore.setState((s) => ({
+      agents: { 'web:w3': s.agents['web:w3'].slice(1) },
+    })),
+  );
+  expect(input.isConnected).toBe(true);
+  act(() => input.focus());
+  act(() => typeInto(input, ''));
+  expect(input.isConnected).toBe(true);
+  act(() => input.blur());
+  expect(studios()).not.toContain('Studio 3');
+});
+
 test.each(['desktop', 'phone'] as const)(
   '%s keeps the session rename draft through a new reply elsewhere',
   async (layout) => {
