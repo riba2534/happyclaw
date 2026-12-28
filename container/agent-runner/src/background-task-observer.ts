@@ -22,6 +22,7 @@ interface ObservedTask {
   toolId?: string;
   run?: string;
   type?: string;
+  classified: boolean;
   hidden: boolean;
   background: boolean;
   terminal: boolean;
@@ -72,14 +73,23 @@ export class BackgroundTaskObserver {
       previous &&
       ((run && previous.run && run !== previous.run) ||
         (!run && previous.terminal && event.eventType === 'task_start'));
+    // Only task_started or a structured main-tool launch establishes ownership.
+    // A provisional public ID must not match a child stream's parent tool ID.
+    const classified =
+      event.eventType === 'task_start' ||
+      event.toolName === 'Bash' ||
+      event.toolName === 'Monitor';
     const task: ObservedTask =
       previous && !newRun
         ? previous
         : {
             id:
-              message.tool_use_id && previous?.id !== message.tool_use_id
+              classified &&
+              message.tool_use_id &&
+              previous?.id !== message.tool_use_id
                 ? message.tool_use_id
                 : `bg-${randomUUID()}`,
+            classified: false,
             hidden: false,
             background: false,
             terminal: false,
@@ -94,7 +104,8 @@ export class BackgroundTaskObserver {
     const previouslyVisible = task.background && !task.hidden;
     const priorType = task.type;
     task.run ??= run;
-    task.toolId ??= message.tool_use_id;
+    task.classified ||= classified;
+    if (task.classified) task.toolId ??= message.tool_use_id;
     task.type ??= message.task_type;
     task.hidden ||= !!(
       message.skip_transcript ||
@@ -117,8 +128,17 @@ export class BackgroundTaskObserver {
       this.terminalStatuses.has(event.taskPatch?.status ?? '');
     this.tasks.delete(sdkTaskId);
     this.tasks.set(sdkTaskId, task);
-    if (this.tasks.size > 512)
-      this.tasks.delete(this.tasks.keys().next().value!);
+    if (this.tasks.size > 512) {
+      // An idle but live task may next send only its SDK ID and terminal state.
+      let victim = this.tasks.keys().next().value!;
+      for (const [id, entry] of this.tasks) {
+        if (entry.terminal || !entry.background || entry.listed === false) {
+          victim = id;
+          break;
+        }
+      }
+      this.tasks.delete(victim);
+    }
     if (event.backgroundListed !== undefined) {
       if (
         event.backgroundListed === task.listed &&
@@ -136,6 +156,28 @@ export class BackgroundTaskObserver {
       event.eventType !== 'task_start'
     )
       return;
+    const identity = {
+      eventType: event.eventType,
+      taskId: task.id,
+      sdkTaskId,
+      isNested: task.hidden,
+      isBackground: task.background && !task.hidden,
+      backgroundListed: event.backgroundListed,
+      taskStatus: event.taskStatus,
+    };
+    if (!task.classified || task.hidden) {
+      // Keep level membership and retire reused SDK IDs. Withholding the type
+      // disables live output and child traces until the launch is classified.
+      const patch = event.taskPatch;
+      return {
+        ...identity,
+        taskPatch: patch && {
+          is_backgrounded: patch.is_backgrounded,
+          status: patch.status,
+          end_time: patch.end_time,
+        },
+      };
+    }
     const outputFile =
       task.type === 'local_bash' && call?.name === 'Bash' && task.background
         ? bashOutputFile(sdkTaskId, message.session_id)
@@ -145,23 +187,17 @@ export class BackgroundTaskObserver {
         ? redactInlineSecrets(call.command).slice(0, 4000)
         : undefined;
     return {
-      eventType: event.eventType,
-      taskId: task.id,
+      ...identity,
       toolUseId: task.toolId,
-      sdkTaskId,
       sessionId: message.session_id,
       taskType: task.type,
-      isNested: task.hidden,
-      isBackground: task.background && !task.hidden,
       taskPatch: event.taskPatch,
-      backgroundListed: event.backgroundListed,
       // task_start's presentation description can fall back to the prompt.
       // Do not copy that fallback into a proactive workspace's task list.
       taskDescription: message.description,
       subagentType: message.subagent_type,
       lastToolName: event.lastToolName,
       sdkTaskUsage: event.sdkTaskUsage,
-      taskStatus: event.taskStatus,
       summary: event.summary,
       taskResult: event.taskResult,
       taskResultTotalBytes: event.taskResultTotalBytes,

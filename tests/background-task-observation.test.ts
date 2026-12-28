@@ -47,10 +47,36 @@ function capture() {
   );
   const system = (subtype: string, fields: Record<string, unknown>) =>
     processor.processSystemMessage({ type: 'system', subtype, ...fields });
+  const launch = (
+    name: string,
+    id: string,
+    structured: unknown,
+    failed = false,
+  ) => {
+    const input = { command: 'run', run_in_background: name === 'Bash' };
+    processor.processAssistantMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id, name, input }] },
+    });
+    const result = {
+      type: 'tool_result',
+      tool_use_id: id,
+      is_error: failed,
+      content:
+        'Command running in background with ID: sdk. Output is being written to: /tmp/unrelated.output',
+    };
+    processor.processMainToolResults({
+      type: 'user',
+      session_id: 'session-id',
+      tool_use_result: structured,
+      message: { content: [result] },
+    });
+  };
   return {
     events,
     processor,
     system,
+    launch,
     list: () => listSessionBackgroundTasks(jid),
   };
 }
@@ -235,9 +261,21 @@ describe('SDK task identity and history', () => {
         task_type: 'local_agent',
         tool_use_id: 'tool',
         is_backgrounded: true,
+        description: 'private description',
+        subagent_type: 'private type',
       };
       system('background_tasks_changed', { tasks: [task] });
+      expect(list()).toMatchObject([{ title: '后台任务', status: 'running' }]);
+      expect(list()[0].id).not.toBe('tool');
+      expect(readBackgroundTaskSubagentOutput(jid, list()[0].id)).toBeNull();
+      system('task_progress', { ...task, summary: 'private progress' });
+      system('task_updated', {
+        task_id: task.task_id,
+        patch: { description: 'private patch' },
+      });
+      expect(JSON.stringify(list())).not.toContain('private');
       system('task_started', { ...task, ...flags });
+      expect(list()).toEqual([]);
       system('task_updated', {
         task_id: 'id',
         patch: { is_backgrounded: true },
@@ -297,6 +335,59 @@ describe('SDK task identity and history', () => {
     expect(result?.subagentTrace?.activeTools).toEqual([]);
     processor.cleanup();
   });
+  it.each([
+    ['Bash', 'local_bash'],
+    ['Monitor', 'monitor_ws'],
+  ])('gates %s output by run', (name, task_type) => {
+    const { processor, list, system, launch } = capture();
+    const task = { task_id: 'sdk', task_type, run_id: 'a', description: 'job' };
+    system('background_tasks_changed', { tasks: [task] });
+    const id = list()[0].id;
+    expect(list()).toMatchObject([
+      { title: '后台任务', taskType: 'unknown', hasOutputFile: false },
+    ]);
+    expect(list()[0].hasLiveOutput).toBeFalsy();
+    system('background_tasks_changed', { tasks: [] });
+    expect(list()).toMatchObject([{ id, status: 'stopped' }]);
+    system('background_tasks_changed', { tasks: [task] });
+    expect(list()).toMatchObject([{ id, status: 'running' }]);
+    expect(list()[0].hasLiveOutput).toBeFalsy();
+    launch(name, 'main', {
+      [name === 'Bash' ? 'backgroundTaskId' : 'taskId']: 'sdk',
+    });
+    expect(list()).toMatchObject([
+      { id, taskType: task_type, command: 'run', hasLiveOutput: true },
+    ]);
+    system('background_tasks_changed', { tasks: [{ ...task, run_id: 'b' }] });
+    expect(
+      list().every((row) => !row.hasLiveOutput && !row.hasOutputFile),
+    ).toBe(true);
+    system('task_started', { ...task, run_id: 'b', owned_by_subagent: true });
+    expect(list()).toMatchObject([{ id, status: 'stopped' }]);
+    processor.cleanup();
+  });
+  it('keeps a live task identity under foreground and terminal churn', () => {
+    const { processor, system, list } = capture();
+    const task = { task_id: 'long', task_type: 'local_bash', run_id: 'a' };
+    system('background_tasks_changed', { tasks: [task] });
+    const id = list()[0].id;
+    system('task_started', { ...task, tool_use_id: 'main' });
+    expect(list()).toMatchObject([{ id, hasLiveOutput: true }]);
+    for (let i = 0; i < 520; i++) {
+      const task_id = `fg-${i}`;
+      system('task_started', { task_id, task_type: 'local_bash' });
+      system('task_updated', { task_id, patch: { status: 'completed' } });
+    }
+    system('task_notification', {
+      task_id: 'long',
+      status: 'completed',
+      summary: 'done',
+    });
+    expect(list()).toMatchObject([
+      { id, status: 'completed', summary: 'done' },
+    ]);
+    processor.cleanup();
+  });
   it('rejects stale run observations and retires prior live-output bindings', () => {
     const { system, list, processor } = capture();
     const task = {
@@ -325,45 +416,14 @@ describe('SDK task identity and history', () => {
   it.each(['Bash', 'Monitor'])(
     'uses %s structured data, never a path in stdout, even on an explicit request',
     (name) => {
-      const { processor, system, list } = capture();
-      const run = (id: string, structured: unknown, failed = false) => {
-        processor.processAssistantMessage({
-          type: 'assistant',
-          message: {
-            content: [
-              {
-                type: 'tool_use',
-                id,
-                name,
-                input: { command: 'run', run_in_background: true },
-              },
-            ],
-          },
-        });
-        processor.processMainToolResults({
-          type: 'user',
-          session_id: 'session-id',
-          tool_use_result: structured,
-          message: {
-            content: [
-              {
-                type: 'tool_result',
-                tool_use_id: id,
-                is_error: failed,
-                content:
-                  'Command running in background with ID: sdk. Output is being written to: /tmp/unrelated.output',
-              },
-            ],
-          },
-        });
-      };
+      const { processor, system, list, launch } = capture();
       const metadata = {
         backgroundTaskId: 'sdk',
         taskId: 'sdk',
         outputFile: '/tmp/unrelated.output',
       };
-      run('no-structured', {});
-      run('failed', metadata, true);
+      launch(name, 'no-structured', {});
+      launch(name, 'failed', metadata, true);
       expect(list()).toEqual([]);
       system('task_started', {
         task_type: 'local_bash',
@@ -372,7 +432,7 @@ describe('SDK task identity and history', () => {
         is_backgrounded: true,
         session_id: 'session-id',
       });
-      run('real', metadata);
+      launch(name, 'real', metadata);
       expect(list()).toMatchObject([
         {
           taskType: 'local_bash',
@@ -388,6 +448,28 @@ describe('SDK task identity and history', () => {
       processor.cleanup();
     },
   );
+  it.each([
+    ['Bash', { timedOutAfterMs: 1250 }, /timed out after 1250 ms/],
+    ['Bash', { backgroundedByUser: true }, /moved to background by user/],
+    ['Monitor', { timeoutMs: 300000 }, /timeout 300000 ms/],
+    ['Monitor', { persistent: true }, /persistent/],
+    ['Monitor', { timeoutMs: 0 }, /persistent/],
+    ['Monitor', { timeoutMs: '/tmp/private' }, /^Monitor started$/],
+    ['Bash', { timedOutAfterMs: Infinity }, /^Command running in background$/],
+  ] as const)('%s launch facts %o', (name, fields, expected) => {
+    const { processor, events, launch, list } = capture();
+    launch(name, 'main', {
+      ...fields,
+      [name === 'Bash' ? 'backgroundTaskId' : 'taskId']: 'sdk',
+      backgroundCwdHint: '/tmp/internal',
+    });
+    const result = events.find((e) => e.eventType === 'tool_result');
+    expect(result?.toolResult).toMatch(expected);
+    expect(result?.detail).toBe(result?.toolResult);
+    expect(result?.toolResult).not.toMatch(/sdk|\/tmp/);
+    expect(list()).toMatchObject([{ id: 'main', hasLiveOutput: true }]);
+    processor.cleanup();
+  });
   it('reads a bounded UTF-8 suffix and refuses binary, symlinked and non-temp files', () => {
     const dir = path.join(tempDir(), 'session-id', 'tasks');
     fs.mkdirSync(dir, { recursive: true });

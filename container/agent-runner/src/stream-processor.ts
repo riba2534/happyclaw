@@ -131,6 +131,24 @@ type ToolCallRecord = {
   backgroundRequested?: boolean;
 };
 
+/** Launch banners contain internal task IDs and paths. Render only SDK facts. */
+function backgroundLaunchSummary(
+  monitor: boolean,
+  result: Record<string, unknown>,
+): string {
+  const ms = monitor ? result.timeoutMs : result.timedOutAfterMs;
+  const timed = typeof ms === 'number' && Number.isSafeInteger(ms) && ms > 0;
+  if (monitor) {
+    if (result.persistent === true || ms === 0)
+      return 'Monitor started (persistent)';
+    return timed ? `Monitor started (timeout ${ms} ms)` : 'Monitor started';
+  }
+  if (timed) return `Command running in background (timed out after ${ms} ms)`;
+  return result.backgroundedByUser === true
+    ? 'Command moved to background by user'
+    : 'Command running in background';
+}
+
 /** SDK `tool_progress` heartbeats are forwarded at most once per interval. */
 type ToolProgressThrottle = {
   lastEmitAt: number;
@@ -2252,10 +2270,11 @@ export class StreamEventProcessor {
       const call = this.toolCalls.get(block.tool_use_id);
       // Only the SDK's structured, single-call result can establish a binding.
       // Bash stdout (even a verbatim CLI launch banner) is never a file source.
+      const monitor = call?.name === 'Monitor';
       const taskId =
         call?.name === 'Bash'
           ? structured?.backgroundTaskId
-          : call?.name === 'Monitor'
+          : monitor
             ? structured?.taskId
             : undefined;
       if (!isError && typeof taskId === 'string' && taskId) {
@@ -2263,17 +2282,17 @@ export class StreamEventProcessor {
           {
             task_id: taskId,
             tool_use_id: block.tool_use_id,
-            task_type: call?.name === 'Monitor' ? 'monitor' : 'local_bash',
+            task_type: monitor ? 'monitor' : 'local_bash',
             session_id: message.session_id,
           },
-          { eventType: 'task_updated', taskPatch: { is_backgrounded: true } },
+          {
+            eventType: 'task_updated',
+            toolName: call?.name,
+            taskPatch: { is_backgrounded: true },
+          },
           true,
         );
-        // Keep the tool result step but not the launch banner's local path.
-        resultText =
-          call?.name === 'Monitor'
-            ? 'Monitor started'
-            : 'Command running in background';
+        resultText = backgroundLaunchSummary(monitor, structured);
       }
       const facts = extractToolResultFacts(call?.name, structured, {
         isError,
