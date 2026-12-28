@@ -186,6 +186,22 @@ test('a former admin cannot consolidate a Host workspace they still own', async 
   expect((await post('undo', { undoId: applied[0].undoId })).status).toBe(404);
 });
 
+test('rechecks Host access when a preview finishes', async () => {
+  create('private fact');
+  await expect(
+    preview({
+      ...context(),
+      runModel: async () => {
+        db.setRegisteredGroup(workspaceJid, {
+          ...db.getRegisteredGroup(workspaceJid)!,
+          executionMode: 'host',
+        });
+        return response(update);
+      },
+    }),
+  ).rejects.toMatchObject({ code: 'not_found' });
+});
+
 test('isolates proposals and platform items in both directions', async () => {
   const active = create('active fact');
   const proposed = create('private proposal', true);
@@ -2391,6 +2407,62 @@ test.each([
     );
   },
 );
+
+test('resolves SQLite timestamps per page, including for a cross-page merge suggestion', async () => {
+  const items = db.runImmediateTransaction(() =>
+    Array.from(
+      { length: 101 },
+      (_, i) =>
+        service.createWorkspaceMemory({
+          ...context(),
+          kind: 'fact',
+          content: `fact ${i}`,
+          validFrom:
+            i === 0 ? '2026-01-01  12:00:00' : '2026-01-01T20:00:00+08:00',
+          validUntil: '2027-01-01T00:00:00Z',
+          expiresAt: '2028-01-01T00:00:00Z',
+        }).item.id,
+    ),
+  );
+  const prepare = vi.spyOn(Database.prototype, 'prepare');
+  try {
+    const result = await preview({
+      ...context(),
+      runModel: async () =>
+        response({
+          ...update,
+          action: 'merge',
+          sources: [items[0], items[100]],
+        }),
+    });
+    expect(result.analyzedCount).toBe(101);
+    expect(result.suggestions[0].sourceItems.map((i) => i.validFrom)).toEqual([
+      '2026-01-01T12:00:00.000Z',
+      '2026-01-01T12:00:00.000Z',
+    ]);
+    expect(
+      prepare.mock.calls.filter(([sql]) => /julianday\(/i.test(sql)).length,
+    ).toBeLessThanOrEqual(2);
+  } finally {
+    prepare.mockRestore();
+  }
+});
+
+test('does not turn dynamic SQLite time keywords into fixed preview dates', async () => {
+  for (const validFrom of ['NOW', 'subsec', 'SubSecond']) {
+    store.createWorkspaceMemoryItem({
+      workspaceJid,
+      value: { kind: 'fact', content: 'dynamic', validFrom },
+      context: { actorId: actor.id, sourceType: 'migration' },
+    });
+  }
+  const runModel = vi.fn(async () => response());
+  expect(await preview({ ...context(), runModel })).toMatchObject({
+    scannedCount: 3,
+    analyzedCount: 0,
+  });
+  expect(runModel).not.toHaveBeenCalled();
+});
 
 test('normalizes multi-space SQLite timestamps and excludes unrepresentable validity fields from preview', async () => {
   const multiSpace = service.createWorkspaceMemory({

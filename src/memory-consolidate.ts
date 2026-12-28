@@ -1,11 +1,5 @@
 import crypto from 'node:crypto';
-import {
-  getWorkspaceRecord,
-  getRegisteredGroup,
-  peekAgentProfileForWorkspace,
-  runImmediateTransaction,
-} from './db.js';
-import { canModifyGroup } from './group-acl.js';
+import { peekAgentProfileForWorkspace, runImmediateTransaction } from './db.js';
 import { normalizeCanonicalKey } from './workspace-memory-recall.js';
 import {
   consolidationHistory,
@@ -13,13 +7,15 @@ import {
   getWorkspaceMemoryStore,
   HAPPYCLAW_OWNER_PREFERRED_ADDRESS_CANONICAL_KEY,
   recordMemoryConsolidation,
-  resolveWorkspaceMemoryValidityTimestamp,
+  resolveWorkspaceMemoryTimestamps,
   undoMemoryConsolidation,
   WorkspaceMemoryStoreError,
   type WorkspaceMemoryItem,
   type WorkspaceMemoryKind,
+  type WorkspaceMemoryTimestamps,
 } from './memory-store.js';
 import {
+  authorizeWorkspace,
   listWorkspaceMemory,
   updateWorkspaceMemory,
   forgetWorkspaceMemory,
@@ -1274,16 +1270,14 @@ export type MemoryConsolidateModelRunner = typeof sdkQueryWithUsage;
 const MODEL_TIMEOUT_MS = 180_000;
 const MAX_SUGGESTIONS = 12;
 
-function authorize({ workspaceJid, actor }: ConsolidationRequest) {
-  const group = getRegisteredGroup(workspaceJid);
+function authorize(input: ConsolidationRequest) {
+  const group = authorizeWorkspace(input, 'write');
+  const { actor, workspaceJid } = input;
   if (
     actor.role === 'guest' ||
     !workspaceJid.startsWith('web:') ||
-    !group ||
     (group.executionMode === 'host' && actor.role !== 'admin') ||
-    group.created_by !== actor.id ||
-    getWorkspaceRecord(workspaceJid)?.status !== 'active' ||
-    !canModifyGroup(actor, { ...group, jid: workspaceJid })
+    group.created_by !== actor.id
   ) {
     throw new WorkspaceMemoryServiceError(
       'not_found',
@@ -1563,11 +1557,6 @@ function mergedKey(items: WorkspaceMemoryItem[]) {
   return keys[0] ?? null;
 }
 
-function canonicalIso(value: string | null): string | undefined {
-  if (!value) return undefined;
-  return resolveWorkspaceMemoryValidityTimestamp(value)?.iso;
-}
-
 function detectCanonicalKeyContentSecret(
   canonicalKey: string | null | undefined,
   content: string | null | undefined,
@@ -1591,28 +1580,30 @@ function sourceSecret(item: WorkspaceMemoryItem) {
   );
 }
 
-function comparableValidityTimestamp(value: string | null): string | null {
-  if (value === null) return null;
-  const resolved = resolveWorkspaceMemoryValidityTimestamp(value);
-  return resolved !== null ? `jd:${resolved.julianDay}` : `raw:${value}`;
-}
-
-function sameValidityWindow(items: WorkspaceMemoryItem[]) {
-  const first = items[0];
-  const from = comparableValidityTimestamp(first.validFrom);
-  const until = comparableValidityTimestamp(first.validUntil);
-  const expires = comparableValidityTimestamp(first.expiresAt);
-  return items.every(
-    (item) =>
-      comparableValidityTimestamp(item.validFrom) === from &&
-      comparableValidityTimestamp(item.validUntil) === until &&
-      comparableValidityTimestamp(item.expiresAt) === expires,
-  );
+function sameValidityWindow(
+  items: WorkspaceMemoryItem[],
+  timestamps = resolveWorkspaceMemoryTimestamps(items),
+) {
+  for (const field of ['validFrom', 'validUntil', 'expiresAt'] as const) {
+    const first = items[0][field];
+    if (first === null) {
+      if (items.some((item) => item[field] !== null)) return false;
+    } else {
+      const day = timestamps.get(first)?.julianDay;
+      if (
+        day === undefined ||
+        items.some((item) => timestamps.get(item[field])?.julianDay !== day)
+      )
+        return false;
+    }
+  }
+  return true;
 }
 
 function parseSuggestions(
   text: string | null,
   refs: Map<string, WorkspaceMemoryItem>,
+  timestamps: WorkspaceMemoryTimestamps,
 ) {
   if (!text) invalid('模型分析失败，请重试');
   let data: unknown;
@@ -1641,7 +1632,8 @@ function parseSuggestions(
     if (
       sourceItems.length !== sources.length ||
       sourceItems.some((item) => used.has(item.id)) ||
-      (fields.action === 'merge' && !sameValidityWindow(sourceItems))
+      (fields.action === 'merge' &&
+        !sameValidityWindow(sourceItems, timestamps))
     )
       continue;
     const canonicalKey = mergedKey(sourceItems);
@@ -1700,9 +1692,9 @@ function parseSuggestions(
           content,
           revision,
           updatedAt,
-          validFrom: canonicalIso(validFrom) ?? validFrom,
-          validUntil: canonicalIso(validUntil) ?? validUntil,
-          expiresAt: canonicalIso(expiresAt) ?? expiresAt,
+          validFrom: timestamps.get(validFrom)?.iso ?? validFrom,
+          validUntil: timestamps.get(validUntil)?.iso ?? validUntil,
+          expiresAt: timestamps.get(expiresAt)?.iso ?? expiresAt,
           expectedRevision: revision,
         }),
       ),
@@ -1741,6 +1733,7 @@ async function runPreview(
 ): Promise<MemoryConsolidationPreviewResult> {
   const { workspaceJid, actor } = input;
   const refs = new Map<string, WorkspaceMemoryItem>();
+  const timestamps: WorkspaceMemoryTimestamps = new Map();
   const rows: string[] = [];
   let inputChars = 2; // JSON array brackets
   let filteredSources = 0;
@@ -1757,6 +1750,7 @@ async function runPreview(
       cursor,
     });
     storeRevision = page.storeRevision;
+    resolveWorkspaceMemoryTimestamps(page.items, timestamps);
     for (const item of page.items) {
       if (
         scannedCount >= MAX_PREVIEW_SCANNED_ITEMS ||
@@ -1768,10 +1762,10 @@ async function runPreview(
       scannedCount++;
       if (protectedItem(item)) continue;
       const { id, kind, title, content } = item;
-      const updatedAt = canonicalIso(item.updatedAt) ?? item.updatedAt;
-      const validFrom = canonicalIso(item.validFrom);
-      const validUntil = canonicalIso(item.validUntil);
-      const expiresAt = canonicalIso(item.expiresAt);
+      const updatedAt = timestamps.get(item.updatedAt)?.iso ?? item.updatedAt;
+      const validFrom = timestamps.get(item.validFrom)?.iso;
+      const validUntil = timestamps.get(item.validUntil)?.iso;
+      const expiresAt = timestamps.get(item.expiresAt)?.iso;
       if (sourceSecret(item)) {
         filteredSources++;
         continue;
@@ -1869,7 +1863,7 @@ async function runPreview(
       '记忆分析超时，未修改任何记忆，请稍后重试',
     );
   }
-  const parsed = parseSuggestions(result.text, refs);
+  const parsed = parseSuggestions(result.text, refs, timestamps);
   return {
     ...base,
     suggestions: parsed.suggestions,
