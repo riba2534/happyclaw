@@ -14,6 +14,7 @@ import { cn } from '@/lib/utils';
 import { TeamSessionTag } from '../../team/TeamSessionTag';
 import { isTeamSession } from '../../../lib/team-mode';
 import { useShellStore } from '../../../stores/shell';
+import { useHoldWorkspaceRows } from '../../../lib/sidebar-workspace-fold';
 import { useAutomationsStore } from '../../../stores/automations';
 import { useIsGuest } from '../../../stores/auth';
 import {
@@ -92,6 +93,7 @@ export const SessionTreeList = memo(function SessionTreeList({
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
   const [query, setQuery] = useState('');
   const [renameTarget, setRenameTarget] = useState<AgentInfo | null>(null);
+  useHoldWorkspaceRows(!!renameTarget);
 
   const normalizedQuery = query.trim().toLocaleLowerCase();
   // Lowercased name and preview per session, built once per list while

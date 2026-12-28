@@ -6,7 +6,12 @@ import { useChatStore } from '../stores/chat';
 import { useAuthStore, useIsGuest } from '../stores/auth';
 import { ChatView } from '../components/chat/ChatView';
 import { DeleteWorkspaceDialog } from '../components/chat/DeleteWorkspaceDialog';
-import { WorkspaceTree } from '../components/layout/sidebar/WorkspaceTree';
+import {
+  WorkspaceTree,
+  WorkspaceFilterBar,
+  WorkspaceFilterButton,
+  useWorkspaceSearch,
+} from '../components/layout/sidebar/WorkspaceTree';
 import {
   PhoneWorkspaceList,
   type PhoneWorkspaceActions,
@@ -126,6 +131,7 @@ export function ChatPage() {
 
   // Mobile and desktop share the same Agent-first navigation contract.
   const { agentSections, agentPartitions } = useWorkspaceTree();
+  const filter = useWorkspaceSearch(agentPartitions, currentGroup);
   const { startNewConversation, creatingSession } = useNewConversation();
   // One create-workspace dialog for the app, hosted by AppLayout.
   const setCreateOpen = useShellStore((s) => s.setCreateWorkspaceOpen);
@@ -351,6 +357,10 @@ export function ChatPage() {
               />
               {brand}
             </div>
+            <WorkspaceFilterButton
+              filter={filter}
+              className="pointer-coarse:size-10"
+            />
             {isGuest ? (
               <GuestBadge />
             ) : (
@@ -392,10 +402,13 @@ export function ChatPage() {
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
+          <WorkspaceFilterBar filter={filter} variant="narrow" />
           {hasAnyGroup ? (
             <div className="px-2 pb-nav-safe">
               <WorkspaceTree
                 variant="mobile"
+                matches={filter.matches}
+                onResetSearch={filter.resetSearch}
                 primary={agentPartitions.primary}
                 custom={agentPartitions.custom}
                 currentGroupJid={currentGroup}
