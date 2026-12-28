@@ -1,18 +1,17 @@
 import { PhoneBarButton } from '../components/layout/PhonePageHeader';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import {
-  FolderPlus,
-  Plus,
-  Search,
-  SlidersHorizontal,
-  SquarePen,
-} from 'lucide-react';
+import { FolderPlus, Plus, Search, SquarePen } from 'lucide-react';
 import { useChatStore } from '../stores/chat';
 import { useAuthStore, useIsGuest } from '../stores/auth';
 import { ChatView } from '../components/chat/ChatView';
 import { DeleteWorkspaceDialog } from '../components/chat/DeleteWorkspaceDialog';
-import { WorkspaceTree } from '../components/layout/sidebar/WorkspaceTree';
+import {
+  WorkspaceTree,
+  WorkspaceFilterBar,
+  WorkspaceFilterButton,
+  useWorkspaceSearch,
+} from '../components/layout/sidebar/WorkspaceTree';
 import {
   PhoneWorkspaceList,
   type PhoneWorkspaceActions,
@@ -36,8 +35,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { SearchInput } from '../components/common/SearchInput';
-import { useWorkspaceFilter } from '../lib/sidebar-workspace-fold';
 import { IconButton } from '../components/common/IconButton';
 import { EmptyState } from '../components/common/EmptyState';
 import { AccountMenuItems, GuestBadge } from '../components/layout/AccountMenu';
@@ -133,17 +130,8 @@ export function ChatPage() {
   // fresh over WebSocket, so returning to /chat does not refetch it.
 
   // Mobile and desktop share the same Agent-first navigation contract.
-  const { allGroups, agentSections, agentPartitions } = useWorkspaceTree();
-  const {
-    filterButtonRef,
-    onFilterKeyDown,
-    filterQuery,
-    setFilterQuery,
-    filterManuallyOpen,
-    setFilterManuallyOpen,
-    showSearchBar,
-    resetSearch,
-  } = useWorkspaceFilter(user?.id, allGroups.length);
+  const { agentSections, agentPartitions } = useWorkspaceTree();
+  const filter = useWorkspaceSearch(agentPartitions, currentGroup);
   const { startNewConversation, creatingSession } = useNewConversation();
   // One create-workspace dialog for the app, hosted by AppLayout.
   const setCreateOpen = useShellStore((s) => s.setCreateWorkspaceOpen);
@@ -369,16 +357,10 @@ export function ChatPage() {
               />
               {brand}
             </div>
-            {!showSearchBar && allGroups.length > 1 && (
-              <IconButton
-                ref={filterButtonRef}
-                label="筛选工作区"
-                icon={<SlidersHorizontal />}
-                size="icon-xs"
-                onClick={() => setFilterManuallyOpen(true)}
-                className="text-muted-foreground pointer-coarse:size-10"
-              />
-            )}
+            <WorkspaceFilterButton
+              filter={filter}
+              className="pointer-coarse:size-10"
+            />
             {isGuest ? (
               <GuestBadge />
             ) : (
@@ -420,25 +402,13 @@ export function ChatPage() {
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
-          {showSearchBar && allGroups.length > 0 && (
-            <div className="px-4 pb-2" onKeyDown={onFilterKeyDown}>
-              <SearchInput
-                key={user?.id}
-                value={filterQuery}
-                onChange={setFilterQuery}
-                placeholder="筛选工作区…"
-                ariaLabel="筛选工作区"
-                debounce={0}
-                autoFocus={filterManuallyOpen}
-              />
-            </div>
-          )}
+          <WorkspaceFilterBar filter={filter} variant="narrow" />
           {hasAnyGroup ? (
             <div className="px-2 pb-nav-safe">
               <WorkspaceTree
                 variant="mobile"
-                searchQuery={filterQuery}
-                onResetSearch={resetSearch}
+                matches={filter.matches}
+                onResetSearch={filter.resetSearch}
                 primary={agentPartitions.primary}
                 custom={agentPartitions.custom}
                 currentGroupJid={currentGroup}

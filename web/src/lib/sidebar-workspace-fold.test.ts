@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { Storage } from 'happy-dom';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { resetUserScopedStores } from '../stores/user-scope';
 import type { GroupEntry } from '../utils/group-utils';
 import {
@@ -152,6 +153,16 @@ describe('workspace search', () => {
     },
   );
 
+  test('ignores generated folder ids without excluding user-facing names', () => {
+    const group = { ...groups(1)[0], folder: 'flow-mxr5pyg1-q7w9' };
+    const search = (query: string) =>
+      matchesWorkspaceSearch(group, { displayName: 'Design', query });
+    expect(search('flow')).toBe(false);
+    expect(search('q7w9')).toBe(false);
+    group.name = 'Workflow';
+    expect(search('flow')).toBe(true);
+  });
+
   test('missing agent name does not match unrelated queries', () => {
     expect(
       matchesWorkspaceSearch(groups(1)[0], {
@@ -163,10 +174,13 @@ describe('workspace search', () => {
 });
 
 describe('per-account expansion', () => {
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', new Storage());
+  });
+
   afterEach(() => {
-    vi.unstubAllGlobals();
-    localStorage.clear();
     resetUserScopedStores();
+    vi.unstubAllGlobals();
   });
 
   test('normalizes owners, deduplicates ids and removes empty keys independently', () => {

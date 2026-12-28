@@ -12,7 +12,6 @@ import {
   PanelLeft,
   Plus,
   Search,
-  SlidersHorizontal,
   SquarePen,
 } from 'lucide-react';
 import { useChatStore } from '../../stores/chat';
@@ -27,8 +26,6 @@ import { useWorkspaceTree } from '../../hooks/useWorkspaceTree';
 import { useStableCallback } from '../../hooks/useStableCallback';
 import { ConfirmDialog } from '@/components/common';
 import { EmojiAvatar } from '../common/EmojiAvatar';
-import { SearchInput } from '../common/SearchInput';
-import { useWorkspaceFilter } from '../../lib/sidebar-workspace-fold';
 import { IconButton } from '../common/IconButton';
 import {
   DropdownMenu,
@@ -52,7 +49,12 @@ import { enterWorkspace } from '../../lib/chat-navigation';
 import { filterNavItems } from './nav-items';
 import { withBasePath } from '../../utils/url';
 import { SidebarItem } from './sidebar/SidebarItem';
-import { WorkspaceTree } from './sidebar/WorkspaceTree';
+import {
+  WorkspaceTree,
+  WorkspaceFilterBar,
+  WorkspaceFilterButton,
+  useWorkspaceSearch,
+} from './sidebar/WorkspaceTree';
 import { SessionTreeList } from './sidebar/SessionTreeList';
 import { SidebarResizeHandle } from './sidebar/SidebarResizeHandle';
 import type { GroupEntry } from '../../utils/group-utils';
@@ -115,16 +117,6 @@ export function UnifiedSidebar() {
   const togglePin = useChatStore((s) => s.togglePin);
   const { allGroups, agentSections, agentPartitions } = useWorkspaceTree();
   const {
-    filterButtonRef,
-    onFilterKeyDown,
-    filterQuery,
-    setFilterQuery,
-    filterManuallyOpen,
-    setFilterManuallyOpen,
-    showSearchBar,
-    resetSearch,
-  } = useWorkspaceFilter(user?.id, allGroups.length);
-  const {
     clearState,
     clearMessage,
     clearLoading,
@@ -151,6 +143,7 @@ export function UnifiedSidebar() {
   const isChatRoute = location.pathname.startsWith('/chat');
   const activeSessionId = isChatRoute ? searchParams.get('agent') : null;
   const currentGroupJid = isChatRoute ? currentGroup : null;
+  const filter = useWorkspaceSearch(agentPartitions, currentGroupJid);
 
   // The tree and its rows are memoized; hand them stable callbacks. Opening
   // a workspace expands it because it becomes current, without persisting.
@@ -354,16 +347,7 @@ export function UnifiedSidebar() {
               工作区
             </span>
             <div className="flex items-center gap-0.5">
-              {!showSearchBar && allGroups.length > 1 && (
-                <IconButton
-                  ref={filterButtonRef}
-                  label="筛选工作区"
-                  icon={<SlidersHorizontal />}
-                  size="icon-xs"
-                  onClick={() => setFilterManuallyOpen(true)}
-                  className="text-muted-foreground"
-                />
-              )}
+              <WorkspaceFilterButton filter={filter} />
               {isGuest ? (
                 <GuestBadge />
               ) : (
@@ -377,20 +361,7 @@ export function UnifiedSidebar() {
               )}
             </div>
           </div>
-          {showSearchBar && allGroups.length > 0 && (
-            <div className="shrink-0 px-3 py-1" onKeyDown={onFilterKeyDown}>
-              <SearchInput
-                key={user?.id}
-                value={filterQuery}
-                onChange={setFilterQuery}
-                placeholder="筛选工作区…"
-                ariaLabel="筛选工作区"
-                debounce={0}
-                autoFocus={filterManuallyOpen}
-                className="[&_input]:h-8 [&_input]:text-caption"
-              />
-            </div>
-          )}
+          <WorkspaceFilterBar filter={filter} variant="desktop" />
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pt-1 pb-3">
             {loading && allGroups.length === 0 ? (
               <SkeletonCardList count={6} compact />
@@ -401,8 +372,8 @@ export function UnifiedSidebar() {
             ) : (
               <WorkspaceTree
                 variant="sidebar"
-                searchQuery={filterQuery}
-                onResetSearch={resetSearch}
+                matches={filter.matches}
+                onResetSearch={filter.resetSearch}
                 primary={agentPartitions.primary}
                 custom={agentPartitions.custom}
                 currentGroupJid={currentGroupJid}

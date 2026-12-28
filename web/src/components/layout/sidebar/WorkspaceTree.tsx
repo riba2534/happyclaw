@@ -8,15 +8,18 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { useShallow } from 'zustand/react/shallow';
 import {
+  HoldWorkspaceRows,
   WORKSPACE_FOLD_LIMIT,
   isWorkspaceSearchActive,
   matchesWorkspaceSearch,
-  sliceFoldableWorkspaces,
   toggleAgentGroupExpandedAll,
-  useAgentGroupExpandedAll,
+  useHoldWorkspaceRows,
+  useWorkspaceFilter,
+  useWorkspaceFolds,
 } from '../../../lib/sidebar-workspace-fold';
+import { IconButton } from '../../common/IconButton';
+import { SearchInput } from '../../common/SearchInput';
 import { AnimatePresence, m } from 'motion/react';
 import {
   Bot,
@@ -34,6 +37,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   DropdownMenu,
@@ -157,8 +161,8 @@ export type WorkspaceMenuActions = Omit<WorkspaceActions, 'onSelect'>;
 
 interface WorkspaceTreeProps extends WorkspaceActions {
   variant: WorkspaceTreeVariant;
-  searchQuery?: string;
-  onResetSearch?: () => void;
+  matches: ReturnType<typeof useFilteredWorkspaces>;
+  onResetSearch: () => void;
   primary: AgentWorkspaceSection | null;
   custom: AgentWorkspaceSection[];
   currentGroupJid: string | null;
@@ -186,7 +190,7 @@ export const WorkspaceTree = memo(function WorkspaceTree({
   variant,
   primary,
   custom,
-  searchQuery = '',
+  matches,
   onResetSearch,
   currentGroupJid,
   activeSessionId = null,
@@ -274,11 +278,8 @@ export const WorkspaceTree = memo(function WorkspaceTree({
     persistAgentState(id, next.has(id));
   };
 
-  const { primaryRows, customRows, isSearching } = useFilteredWorkspaces(
-    primary,
-    custom,
-    searchQuery,
-  );
+  const { primaryRows, customRows, isSearching } = matches;
+  const { groups, holdRows } = useWorkspaceFolds(customRows, isSearching);
   if (isSearching && !primaryRows.length && !customRows.length) {
     return <WorkspaceFilterEmpty onReset={onResetSearch} />;
   }
@@ -328,12 +329,11 @@ export const WorkspaceTree = memo(function WorkspaceTree({
             自定义智能体
           </h2>
           <ul>
-            {customRows.map(({ section, matchedItems }) => {
+            {groups.map((fold) => {
+              const { section } = fold;
               const identity = customIdentities.get(section.id)!;
-              const singleWorkspace =
-                section.items.length === 1 && matchedItems.length === 1;
-              if (singleWorkspace) {
-                const group = matchedItems[0];
+              if (section.items.length === 1) {
+                const group = section.items[0];
                 return (
                   <WorkspaceRow
                     key={group.jid}
@@ -349,12 +349,12 @@ export const WorkspaceTree = memo(function WorkspaceTree({
               return (
                 <AgentGroup
                   key={section.id}
-                  section={section}
+                  fold={fold}
+                  holdRows={holdRows}
                   identity={identity}
                   variant={variant}
                   currentGroupJid={currentGroupJid}
                   actions={actions}
-                  matchedItems={matchedItems}
                   storedExpanded={!collapsedAgents.has(section.id)}
                   onToggle={toggleAgent}
                   forceExpanded={isSearching}
@@ -378,7 +378,116 @@ export const WorkspaceTree = memo(function WorkspaceTree({
   );
 });
 
-export function useFilteredWorkspaces(
+export function useWorkspaceSearch(
+  { primary, custom }: Pick<WorkspaceTreeProps, 'primary' | 'custom'>,
+  selectedJid: string | null,
+) {
+  const userId = useAuthStore((s) => s.user?.id);
+  const total = custom.reduce(
+    (n, section) => n + section.items.length,
+    primary?.items.length ?? 0,
+  );
+  const filter = useWorkspaceFilter(userId, total);
+  const matches = useFilteredWorkspaces(primary, custom, filter.filterQuery);
+  // Typing may intentionally hide the current workspace. Only a subsequent
+  // navigation (including the command palette) should override the filter.
+  const previous = useRef(selectedJid);
+  const { resetSearch } = filter;
+  useEffect(() => {
+    if (previous.current === selectedJid) return;
+    previous.current = selectedJid;
+    if (!selectedJid || !matches.isSearching) return;
+    const selected = (group: GroupEntry) => group.jid === selectedJid;
+    if (
+      !matches.primaryRows.some(selected) &&
+      !matches.customRows.some(({ matchedItems }) =>
+        matchedItems.some(selected),
+      )
+    ) {
+      resetSearch();
+    }
+  }, [selectedJid, matches, resetSearch]);
+  return { ...filter, matches, total, userId };
+}
+
+type WorkspaceSearch = ReturnType<typeof useWorkspaceSearch>;
+
+export function WorkspaceFilterButton({
+  filter,
+  className,
+}: {
+  filter: WorkspaceSearch;
+  className?: string;
+}) {
+  const {
+    showSearchBar,
+    total,
+    filterButtonRef,
+    resetSearch,
+    setFilterManuallyOpen,
+  } = filter;
+  if (total > WORKSPACE_FOLD_LIMIT || (total <= 1 && !showSearchBar))
+    return null;
+  return (
+    <IconButton
+      ref={filterButtonRef}
+      label={showSearchBar ? '关闭筛选' : '筛选工作区'}
+      icon={showSearchBar ? <X /> : <SlidersHorizontal />}
+      size="icon-xs"
+      onClick={showSearchBar ? resetSearch : () => setFilterManuallyOpen(true)}
+      className={cn('text-muted-foreground', className)}
+    />
+  );
+}
+
+export function WorkspaceFilterBar({
+  filter,
+  variant,
+}: {
+  filter: WorkspaceSearch;
+  variant: 'desktop' | 'narrow' | 'phone';
+}) {
+  if (!filter.showSearchBar || !filter.total) return null;
+  const phone = variant === 'phone';
+  return (
+    <div
+      data-hc-phone-workspace-search={phone || undefined}
+      className={
+        phone
+          ? 'flex items-center gap-2 px-4 pt-3 pb-1'
+          : variant === 'desktop'
+            ? 'shrink-0 px-3 py-1'
+            : 'px-4 pb-2'
+      }
+      onKeyDown={filter.onFilterKeyDown}
+    >
+      <SearchInput
+        key={filter.userId}
+        value={filter.filterQuery}
+        onChange={filter.setFilterQuery}
+        placeholder="筛选工作区…"
+        ariaLabel="筛选工作区"
+        debounce={0}
+        autoFocus={filter.filterManuallyOpen}
+        className={cn(
+          phone && 'min-w-0 flex-1',
+          variant === 'desktop' && '[&_input]:h-8 [&_input]:text-caption',
+        )}
+      />
+      {phone && filter.total <= WORKSPACE_FOLD_LIMIT && (
+        <button
+          type="button"
+          onClick={filter.resetSearch}
+          className="flex h-11 shrink-0 cursor-pointer items-center px-1 text-body text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+        >
+          取消
+        </button>
+      )}
+    </div>
+  );
+}
+
+function useFilteredWorkspaces(
   primary: AgentWorkspaceSection | null,
   custom: AgentWorkspaceSection[],
   query: string,
@@ -561,61 +670,35 @@ function LeadingSlot({
 
 /** A custom agent with several workspaces: its row, then the workspaces. */
 function AgentGroup({
-  section,
+  fold,
+  holdRows,
   identity,
   variant,
   currentGroupJid,
   actions,
-  matchedItems,
   storedExpanded,
   onToggle,
   forceExpanded,
   renderWorkspace,
 }: {
-  section: AgentWorkspaceSection;
+  fold: ReturnType<typeof useWorkspaceFolds>['groups'][number];
+  holdRows: ReturnType<typeof useWorkspaceFolds>['holdRows'];
   identity: AgentDisplayIdentity;
   variant: WorkspaceTreeVariant;
   currentGroupJid: string | null;
   actions: WorkspaceActions;
-  matchedItems: GroupEntry[];
   storedExpanded: boolean;
   onToggle: (id: string) => void;
   forceExpanded: boolean;
   renderWorkspace: (group: GroupEntry) => ReactNode;
 }) {
   const contentId = useId();
+  const { section, directGroup, count, running } = fold;
   const collapsible = isAgentSectionCollapsible(section);
   const canToggle = collapsible && !forceExpanded;
   const expanded = forceExpanded || !collapsible || storedExpanded;
 
   const userId = useAuthStore((s) => s.user?.id);
-  const expandedAll = useAgentGroupExpandedAll(section.id, userId);
-  const { directGroup, workspaces } = getAgentNavigationTargets({
-    ...section,
-    items: matchedItems,
-  });
-  const running = useGroupsStore(
-    useShallow(
-      (s) =>
-        new Set(
-          matchedItems
-            .filter((item) => isWorkspaceRunning(s.runnerStates, item.jid))
-            .map((item) => item.jid),
-        ),
-    ),
-  );
-  const needsUnread =
-    !forceExpanded && workspaces.length > WORKSPACE_FOLD_LIMIT;
-  const unreadReplies = useChatStore((s) =>
-    needsUnread ? s.unreadReplies : undefined,
-  );
-  const slice = sliceFoldableWorkspaces(workspaces, {
-    currentGroupJid,
-    isRunning: (jid) => running.has(jid),
-    getUnread: (jid) => unreadReplies?.[jid] ?? 0,
-    expandedAll,
-    isSearching: forceExpanded,
-  });
   // An agent that owns the home workspace opens it from its own row, like
   // the primary agent; otherwise the row only expands and collapses.
   const homeGroup = directGroup?.is_my_home ? directGroup : null;
@@ -666,17 +749,17 @@ function AgentGroup({
         >
           <span className="truncate">{section.name}</span>
         </button>
-        {running.size > 0 && (
+        {running > 0 && (
           <Spinner
             className="size-3 text-muted-foreground"
-            aria-label={`${running.size} 个工作区运行中`}
+            aria-label={`${running} 个工作区运行中`}
           />
         )}
         <span
           className="shrink-0 px-1 text-micro text-faint-foreground tabular-nums"
-          aria-label={`${workspaces.length} 个工作区`}
+          aria-label={`${count} 个工作区`}
         >
-          {workspaces.length}
+          {count}
         </span>
         {touch && canToggle && (
           <ChevronRight
@@ -729,12 +812,14 @@ function AgentGroup({
             exit={{ height: 0, opacity: 0 }}
             className="overflow-hidden"
           >
-            {slice.visible.map(renderWorkspace)}
-            {slice.collapsibleCount > 0 && (
+            <HoldWorkspaceRows.Provider value={holdRows}>
+              {fold.visible.map(renderWorkspace)}
+            </HoldWorkspaceRows.Provider>
+            {fold.collapsibleCount > 0 && (
               <AgentFoldToggle
                 userId={userId}
                 agentId={section.id}
-                hiddenCount={slice.hiddenCount}
+                hiddenCount={fold.hiddenCount}
                 touch={touch}
               />
             )}
@@ -943,6 +1028,7 @@ export function WorkspaceRowMenu({
   // Which item opened the dialog; kept while it closes.
   const [newSessionWorktree, setNewSessionWorktree] = useState(false);
   const newSessionMounted = useOpenedOnce(newSessionOpen);
+  useHoldWorkspaceRows(newSessionOpen);
   const openNewSession = (worktree: boolean) => {
     setNewSessionWorktree(worktree);
     setNewSessionOpen(true);
@@ -1226,6 +1312,7 @@ function MountedRowMenu({
   children?: ReactNode;
 }) {
   const isPhone = useIsPhone();
+  useHoldWorkspaceRows(open);
   const [content, setContent] = useState<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!content || !openedByKeyboardRef.current) return;

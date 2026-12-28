@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 
+import { Storage } from 'happy-dom';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
@@ -14,6 +15,7 @@ import { useAuthStore, type UserPublic } from '../../../stores/auth';
 import { useChatStore } from '../../../stores/chat';
 import { useGroupsStore } from '../../../stores/groups';
 import { useShellStore } from '../../../stores/shell';
+import type { AgentInfo } from '../../../types';
 import type { GroupEntry } from '../../../utils/group-utils';
 import { emulatePointer } from '../../ui/overlay-test-utils';
 import { UnifiedSidebar } from '../UnifiedSidebar';
@@ -40,6 +42,7 @@ function signIn(id: string) {
 }
 
 beforeEach(() => {
+  vi.stubGlobal('localStorage', new Storage());
   signIn('user-a');
   useGroupsStore.setState({ runnerStates: {} });
   useChatStore.setState({
@@ -62,7 +65,7 @@ afterEach(() => {
   useGroupsStore.setState({ runnerStates: {} });
   clearExpandedAgentGroups('user-a');
   clearExpandedAgentGroups('user-b');
-  localStorage.clear();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -79,7 +82,7 @@ function Phone() {
 const layouts = ['desktop', 'narrow', 'phone'] as const;
 type Layout = (typeof layouts)[number];
 
-function render(layout: Layout) {
+function render(layout: Layout, path = '/chat') {
   emulatePointer(layout === 'phone' ? 'phone' : 'desktop');
   const List = {
     desktop: UnifiedSidebar,
@@ -88,7 +91,7 @@ function render(layout: Layout) {
   }[layout];
   act(() =>
     root.render(
-      <MemoryRouter initialEntries={['/chat']}>
+      <MemoryRouter initialEntries={[path]}>
         <List />
       </MemoryRouter>,
     ),
@@ -106,6 +109,7 @@ function seed(count: number, pinned = 0, extras: GroupEntry[] = []) {
       interaction_mode: 'assistant',
       agent_profile_id: 'design',
       agent_profile_name: 'Design',
+      can_modify: true,
       pinned_at: index < pinned ? '2026-02-01' : undefined,
     }),
   ).concat(extras);
@@ -117,6 +121,18 @@ function seed(count: number, pinned = 0, extras: GroupEntry[] = []) {
       items.map(({ jid }) => [jid, false]),
     ),
   });
+}
+
+function conversation(lastActive: string): AgentInfo {
+  return {
+    id: 'session',
+    kind: 'conversation',
+    name: 'Sketch',
+    prompt: '',
+    status: 'idle',
+    created_at: '2026-01-01',
+    last_active_at: lastActive,
+  };
 }
 
 const toggle = () =>
@@ -136,14 +152,24 @@ function click(selector: string) {
   act(() => button.click());
 }
 
+async function openMenu(label: string) {
+  const trigger = container.querySelector<HTMLButtonElement>(
+    `button[aria-label="${label}的更多操作"]`,
+  )!;
+  await act(async () => trigger.click());
+}
+
+function typeInto(input: HTMLInputElement, value: string) {
+  Object.getOwnPropertyDescriptor(
+    HTMLInputElement.prototype,
+    'value',
+  )!.set!.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 async function filter(query: string) {
-  const input = search()!;
   await act(async () => {
-    Object.getOwnPropertyDescriptor(
-      HTMLInputElement.prototype,
-      'value',
-    )!.set!.call(input, query);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
+    typeInto(search()!, query);
     // SearchInput schedules even its zero-delay change.
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
@@ -172,6 +198,91 @@ describe.each(layouts)('%s workspace navigation', (layout) => {
     expect(search()).not.toBeNull();
     act(() => signIn('user-b'));
     expect(search()).toBeNull();
+  });
+
+  test('the manual filter can be dismissed with a click', async () => {
+    seed(5);
+    render(layout);
+    click('button[aria-label="筛选工作区"]');
+    await filter('studio 0');
+    const dismiss = Array.from(container.querySelectorAll('button')).find(
+      (button) =>
+        button.getAttribute('aria-label') === '关闭筛选' ||
+        button.textContent === '取消',
+    );
+    expect(dismiss).toBeDefined();
+    act(() => dismiss!.click());
+    expect(search()).toBeNull();
+    expect(studios()).toHaveLength(5);
+  });
+
+  test('navigation only resets a filter when it hides the new selection', async () => {
+    seed(8);
+    useChatStore.setState({ currentGroup: 'web:w7' });
+    render(layout);
+    await filter('studio 0');
+    expect(studios()).toEqual(['Studio 0']);
+    act(() => useChatStore.setState({ currentGroup: 'web:w0' }));
+    expect(search()?.value).toBe('studio 0');
+    act(() => useChatStore.setState({ currentGroup: 'web:w1' }));
+    expect(search()?.value).toBe('');
+    expect(studios()).toContain('Studio 1');
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  test('live conversation activity contributes to the five recent workspaces', () => {
+    seed(8);
+    render(layout);
+    expect(studios()).not.toContain('Studio 0');
+    act(() =>
+      useChatStore.setState({
+        agents: {
+          'web:w0': [
+            {
+              ...conversation('2026-01-01'),
+              id: 'pinned',
+              pinned_at: '2026-03-01',
+            },
+            conversation('2026-02-01'),
+          ],
+        },
+      }),
+    );
+    expect(studios()).toEqual([
+      'Studio 0',
+      'Studio 4',
+      'Studio 5',
+      'Studio 6',
+      'Studio 7',
+    ]);
+  });
+
+  test('an open workspace menu survives other workspaces starting or becoming unread', async () => {
+    seed(8);
+    render(layout);
+    const visible = studios();
+    await openMenu('Studio 3');
+    const menu = document.querySelector('[role="menu"], [role="dialog"]');
+    expect(menu).not.toBeNull();
+    act(() =>
+      useGroupsStore.getState().setRunnerState('web:w0#agent:s', 'running'),
+    );
+    act(() =>
+      useChatStore.setState({
+        unreadReplies: { 'web:w1': 1 },
+        agents: { 'web:w1': [conversation('2026-02-01')] },
+      }),
+    );
+    expect(studios()).toEqual(['Studio 0', 'Studio 1', ...visible]);
+    expect(menu!.isConnected).toBe(true);
+  });
+
+  test('opening a menu in an expanded group leaves the collapse control in place', async () => {
+    seed(8);
+    render(layout);
+    act(() => toggle()!.click());
+    await openMenu('Studio 3');
+    expect(toggle()?.getAttribute('aria-expanded')).toBe('true');
   });
 
   test('Escape clears, then dismisses the manual filter without reaching page shortcuts', async () => {
@@ -405,6 +516,56 @@ describe.each(layouts)('%s workspace navigation', (layout) => {
   });
 });
 
+test('desktop keeps the stored workspace off the chat route without highlighting it', () => {
+  seed(8);
+  useChatStore.setState({ currentGroup: 'web:w0' });
+  render('desktop', '/settings');
+  expect(studios()).toContain('Studio 0');
+  expect(
+    container.querySelector(
+      '[data-hc-agent-group="design"] [aria-current="page"]',
+    ),
+  ).toBeNull();
+});
+
+test.each(['desktop', 'phone'] as const)(
+  '%s keeps the session rename draft through a new reply elsewhere',
+  async (layout) => {
+    seed(8);
+    useChatStore.setState({
+      agents: { 'web:w3': [conversation('2026-01-04')] },
+    });
+    useShellStore.setState({ expandedWorkspaces: { 'web:w3': true } });
+    render(layout);
+    await openMenu('Sketch');
+    const rename = [
+      ...document.querySelectorAll<HTMLElement>(
+        '[role="menuitem"], [role="dialog"] button',
+      ),
+    ].find((item) => item.textContent === '重命名');
+    await act(async () => rename!.click());
+    const input = document.querySelector<HTMLInputElement>(
+      'input[placeholder="输入新名称"]',
+    )!;
+    act(() => typeInto(input, 'Draft'));
+    act(() =>
+      useChatStore.setState((s) => ({
+        unreadReplies: { 'web:w0': 1 },
+        agents: { ...s.agents, 'web:w0': [conversation('2026-03-01')] },
+      })),
+    );
+    expect(studios()).toContain('Studio 0');
+    expect(input.isConnected).toBe(true);
+    expect(input.value).toBe('Draft');
+    const cancel = [
+      ...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+    ].find((button) => button.textContent === '取消');
+    await act(async () => cancel!.click());
+    expect(studios()).toHaveLength(5);
+    expect(studios()).not.toContain('Studio 3');
+  },
+);
+
 test('an unmatched search preserves a manually collapsed active agent until selection changes', async () => {
   seed(8);
   useChatStore.setState({ currentGroup: 'web:w0' });
@@ -508,7 +669,9 @@ test('phone identifies the agent and reveals a folded workspace even through a f
   const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
   act(() => useShellStore.getState().revealOnPhoneHome('w0'));
   expect(container.querySelector('[data-phone-workspace="w0"]')).not.toBeNull();
-  expect(localStorage.getItem(key)).toBe('["design"]');
+  expect(localStorage.getItem(key)).toBeNull();
+  expect(studios()).not.toContain('Studio 1');
+  expect(toggle()?.getAttribute('aria-expanded')).toBe('false');
   expect(useShellStore.getState().phoneHomeReveal).toBeNull();
   await act(async () => {
     await new Promise<void>((resolve) =>
@@ -518,4 +681,7 @@ test('phone identifies the agent and reveals a folded workspace even through a f
   expect(scroll.mock.contexts).toContain(
     container.querySelector('[data-phone-workspace="w0"]'),
   );
+  act(() => useChatStore.setState({ currentGroup: 'web:w1' }));
+  expect(studios()).toContain('Studio 1');
+  expect(studios()).not.toContain('Studio 0');
 });

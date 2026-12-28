@@ -1,5 +1,9 @@
 import {
+  createContext,
   useCallback,
+  useContext,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -7,12 +11,25 @@ import {
 } from 'react';
 import { useAuthStore } from '../stores/auth';
 import { registerUserScopedReset } from '../stores/user-scope';
-import { compareByLastActivity, type GroupEntry } from '../utils/group-utils';
+import { useStableCallback } from '../hooks/useStableCallback';
+import { useChatStore } from '../stores/chat';
+import { isWorkspaceRunning, useGroupsStore } from '../stores/groups';
+import type { AgentInfo } from '../types';
+import {
+  getAgentNavigationTargets,
+  type AgentWorkspaceSection,
+} from '../utils/agent-product';
+import type { GroupEntry } from '../utils/group-utils';
+import { mostRecentSession } from './session-entry';
+import { sessionActivityAt } from './session-order';
 
 export const WORKSPACE_FOLD_LIMIT = 5;
 
 interface FoldOptions {
   currentGroupJid: string | null;
+  revealedJid?: string;
+  retained?: ReadonlySet<string> | null;
+  sessions?: Record<string, AgentInfo[]>;
   isRunning: (jid: string) => boolean;
   getUnread: (jid: string) => number;
   expandedAll: boolean;
@@ -24,6 +41,9 @@ export function sliceFoldableWorkspaces(
   workspaces: GroupEntry[],
   {
     currentGroupJid,
+    revealedJid,
+    retained,
+    sessions,
     isRunning,
     getUnread,
     expandedAll,
@@ -40,6 +60,8 @@ export function sliceFoldableWorkspaces(
     const { jid, pinned_at } = workspace;
     if (
       jid === currentGroupJid ||
+      jid === revealedJid ||
+      (!expandedAll && retained?.has(jid)) ||
       pinned_at ||
       isRunning(jid) ||
       getUnread(jid) > 0
@@ -51,11 +73,20 @@ export function sliceFoldableWorkspaces(
   }
   // Activity determines membership only. Keep the sidebar's original order.
   if (keep.size < limit) {
-    for (const group of remaining
-      .sort(compareByLastActivity)
-      .slice(0, limit - keep.size)) {
-      keep.add(group.jid);
-    }
+    // Incoming messages update the cached conversation before the next group
+    // refresh. An older, partially loaded list must not lower group activity.
+    const recent = remaining.map(({ jid, lastMessageTime, added_at }) => {
+      const session = mostRecentSession(sessions?.[jid] ?? []);
+      return {
+        jid,
+        time: Math.max(
+          Date.parse(lastMessageTime || added_at) || 0,
+          session ? Date.parse(sessionActivityAt(session)) || 0 : 0,
+        ),
+      };
+    });
+    recent.sort((a, b) => b.time - a.time);
+    for (const { jid } of recent.slice(0, limit - keep.size)) keep.add(jid);
   }
   const collapsedVisible = workspaces.filter(({ jid }) => keep.has(jid));
   const collapsibleCount = workspaces.length - collapsedVisible.length;
@@ -67,6 +98,88 @@ export function sliceFoldableWorkspaces(
         hiddenCount: collapsibleCount,
         collapsibleCount,
       };
+}
+
+// A menu or dialog is mounted inside its workspace, even when its content
+// renders in a portal. Keep the rows in place until the interaction ends.
+export const HoldWorkspaceRows = createContext<(() => () => void) | null>(null);
+
+export function useHoldWorkspaceRows(open: boolean) {
+  const hold = useContext(HoldWorkspaceRows);
+  useLayoutEffect(() => {
+    if (open && hold) return hold();
+  }, [open, hold]);
+}
+
+export function useWorkspaceFolds(
+  rows: { section: AgentWorkspaceSection; matchedItems: GroupEntry[] }[],
+  isSearching: boolean,
+  revealedJid?: string,
+) {
+  const enabled =
+    !isSearching &&
+    rows.some(({ matchedItems }) => matchedItems.length > WORKSPACE_FOLD_LIMIT);
+  const currentGroupJid = useChatStore((s) => s.currentGroup);
+  const sessions = useChatStore((s) => (enabled ? s.agents : undefined));
+  const unread = useChatStore((s) => (enabled ? s.unreadReplies : undefined));
+  const runners = useGroupsStore((s) => s.runnerStates);
+  const expanded = useExpandedAgentGroups();
+  const [retained, setRetained] = useState<ReadonlySet<string> | null>(null);
+  // Activity updates need not scan the runner map again.
+  const targets = useMemo(
+    () =>
+      rows.map(({ section, matchedItems }) => {
+        const { directGroup, workspaces } = getAgentNavigationTargets({
+          ...section,
+          items: matchedItems,
+        });
+        const running = new Set(
+          matchedItems
+            .filter(({ jid }) => isWorkspaceRunning(runners, jid))
+            .map(({ jid }) => jid),
+        );
+        return { section, directGroup, workspaces, running };
+      }),
+    [rows, runners],
+  );
+  const groups = useMemo(
+    () =>
+      targets.map(({ section, directGroup, workspaces, running }) => ({
+        section,
+        directGroup,
+        count: workspaces.length,
+        running: running.size,
+        ...sliceFoldableWorkspaces(workspaces, {
+          currentGroupJid,
+          revealedJid,
+          retained,
+          sessions,
+          isRunning: (jid) => running.has(jid),
+          getUnread: (jid) => unread?.[jid] ?? 0,
+          expandedAll: expanded.has(section.id),
+          isSearching,
+        }),
+      })),
+    [
+      targets,
+      currentGroupJid,
+      revealedJid,
+      retained,
+      sessions,
+      unread,
+      expanded,
+      isSearching,
+    ],
+  );
+  const holdRows = useStableCallback(() => {
+    const snapshot = new Set(
+      groups.flatMap(({ visible }) => visible.map(({ jid }) => jid)),
+    );
+    setRetained(snapshot);
+    return () =>
+      setRetained((current) => (current === snapshot ? null : current));
+  });
+  return { groups, holdRows: enabled ? holdRows : null };
 }
 
 export function isWorkspaceSearchActive(query: string): boolean {
@@ -100,8 +213,10 @@ export function matchesWorkspaceSearch(
   }: { displayName: string; agentName?: string; query: string },
 ): boolean {
   const needle = query.trim().toLowerCase();
-  return [displayName, group.name, group.folder, agentName ?? ''].some(
-    (field) => field.toLowerCase().includes(needle),
+  // Host-generated flow-<timestamp>-<random> folders are routing ids.
+  const folder = group.folder.startsWith('flow-') ? '' : group.folder;
+  return [displayName, group.name, folder, agentName ?? ''].some((field) =>
+    field.toLowerCase().includes(needle),
   );
 }
 
@@ -297,29 +412,8 @@ export function clearExpandedAgentGroups(userId?: string | null): void {
   if (key) write(key, empty);
 }
 
-function useStorageKey(overrideUserId?: string | null) {
-  const userId = useAuthStore((s) =>
-    overrideUserId === undefined ? s.user?.id : overrideUserId,
-  );
-  return workspaceFoldStorageKey(userId);
-}
-
-export function useAgentGroupExpandedAll(
-  agentId: string,
-  overrideUserId?: string | null,
-): boolean {
-  const key = useStorageKey(overrideUserId);
-  return useSyncExternalStore(
-    subscribe,
-    () => snapshot(key).has(agentId),
-    () => false,
-  );
-}
-
-export function useExpandedAgentGroups(
-  overrideUserId?: string | null,
-): ReadonlySet<string> {
-  const key = useStorageKey(overrideUserId);
+function useExpandedAgentGroups(): ReadonlySet<string> {
+  const key = useAuthStore((s) => workspaceFoldStorageKey(s.user?.id));
   return useSyncExternalStore(
     subscribe,
     () => snapshot(key),
