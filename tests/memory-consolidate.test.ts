@@ -186,6 +186,27 @@ test('a former admin cannot consolidate a Host workspace they still own', async 
   expect((await post('undo', { undoId: applied[0].undoId })).status).toBe(404);
 });
 
+test('预览等待期间失去宿主机权限，不再返回建议和原始记忆', async () => {
+  create('private fact');
+  db.setRegisteredGroup(workspaceJid, {
+    ...db.getRegisteredGroup(workspaceJid)!,
+    executionMode: 'host',
+  });
+  db.updateUserFields(actor.id, { role: 'admin' });
+  const runModel = vi.fn(async () => {
+    db.updateUserFields(actor.id, { role: 'member' });
+    return response(update);
+  });
+  try {
+    await expect(
+      preview({ workspaceJid, actor: { ...actor, role: 'admin' }, runModel }),
+    ).rejects.toMatchObject({ code: 'not_found' });
+    expect(runModel).toHaveBeenCalledOnce();
+  } finally {
+    db.updateUserFields(actor.id, { role: actor.role });
+  }
+});
+
 test('isolates proposals and platform items in both directions', async () => {
   const active = create('active fact');
   const proposed = create('private proposal', true);
@@ -3194,6 +3215,7 @@ test('blocks container workspace_env custom endpoints on host while allowing hos
   // Admin-owned host-execution workspace may use its custom workspace_env endpoint,
   // without forwarding global connection customEnv, while still stripping legacy OAuth credentials.
   user = { id: actor.id, role: 'admin' };
+  db.updateUserFields(actor.id, { role: user.role });
   db.setRegisteredGroup(workspaceJid, {
     ...db.getRegisteredGroup(workspaceJid)!,
     executionMode: 'host',
@@ -3281,6 +3303,7 @@ test('blocks container workspace_env custom endpoints on host while allowing hos
       globalAuthSpy.mockRestore();
     }
   } finally {
+    db.updateUserFields(actor.id, { role: actor.role });
     globalProviderSpy.mockRestore();
   }
 });

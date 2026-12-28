@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   getWorkspaceRecord,
   getRegisteredGroup,
+  getUserById,
   peekAgentProfileForWorkspace,
   runImmediateTransaction,
 } from './db.js';
@@ -1861,8 +1862,16 @@ async function runPreview(
       recordUsageEventConnection(recorded.eventId, result.providerId);
     }
   }
-  // The owner may have changed while the model was running.
-  authorize(input);
+  // 模型调用期间，工作区可能已转移，原主人也可能已停用或降权。
+  // 已经发生的用量仍记给发起人，但不能用请求开始时的角色返回原文。
+  const current = getUserById(actor.id);
+  if (current?.status !== 'active') {
+    throw new WorkspaceMemoryServiceError(
+      'not_found',
+      'Workspace memory not found',
+    );
+  }
+  authorize({ workspaceJid, actor: current });
   if ('timedOut' in result && result.timedOut) {
     throw new WorkspaceMemoryServiceError(
       'preview_timeout',
