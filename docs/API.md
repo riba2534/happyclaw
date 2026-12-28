@@ -946,6 +946,8 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 
 - `GET|POST /api/groups/:jid/agents`
 - `PATCH|DELETE /api/groups/:jid/agents/:agentId`
+- `GET /api/groups/:jid/agents/:agentId/background-tasks` 返回 `{tasks}`，仅限 Web 工作区主人，Host 另需 admin。访客返回 403，其余无权或会话不匹配返回 404。每会话在内存中保留最近 30 项，运行中的优先，按任务的 `id` 查询输出。`background_tasks_updated` 只发给主人；进度合并推送。任务从 SDK 后台列表消失时暂记 `stopped`（可能只是暂停），不会据此结算回合或写入完成断点。重启服务、删除会话或清空上下文后不再保留。
+- `GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output` 权限同上。子代理返回活动轨迹和最终结果。Host 优先读取同一 SDK 会话的 Bash 任务文件末尾 64 KiB；Bash 和 Monitor 可经会话 IPC 调用 `get_task_output` 获取末尾 8 KiB。Container 不读宿主文件。`text` 是纯文本，二进制内容返回空文本及 `binary`。等待中、文件缺失或不支持时返回 200 和 `waiting`、`missing` 或 `unavailable`，IPC 失败附 `unavailableReason`（例如 `not_found`、`unsupported`）。任务不存在或无可用输出来源时返回 404。主动模式不返回原始输出，`hidden` 下列表为空、输出返回 404。
 - `PUT /api/groups/:jid/agents/:agentId/im-binding`
 - `DELETE /api/groups/:jid/agents/:agentId/im-binding/:imJid`
 

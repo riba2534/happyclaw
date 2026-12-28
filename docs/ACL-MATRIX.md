@@ -229,6 +229,14 @@ Memory 随 Workspace 保留，不跨 Workspace 复制。
 列表相同：只有能读取该聊天历史的用户可读；admin 没有跨 owner bypass，无权限与不存在
 都返回 404。
 
+### 4.3.2 后台任务观测
+
+`GET /api/groups/:jid/agents/:agentId/background-tasks` 和
+`GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output` 仅限 Web 工作区主人，
+Host 另需 admin。访客返回 403，非主人（含其他 admin）、无 Host 权限或会话不匹配均返回 404。
+`background_tasks_updated` 只推送给主人，断线续传同样。主动模式沿用当前过程可见性，不返回原始输出。
+访客仍能看到原有的工具、工作流和子代理活动；任务输出文件路径、控制请求标识和断点答复不进共享快照。
+
 ### 4.4 环境变量
 
 `GET|PUT /api/groups/:jid/env`：

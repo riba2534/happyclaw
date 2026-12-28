@@ -58,6 +58,8 @@ describe('guest route allowlist', () => {
     ['DELETE', '/api/automations/a1'],
     ['PATCH', '/api/auth/password'],
     // Reads deliberately left out.
+    ['GET', `/api/groups/${WS}/agents/a/background-tasks`],
+    ['GET', `/api/groups/${WS}/agents/a/background-tasks/t/output`],
     ['GET', '/api/tasks'],
     ['GET', '/api/tasks/runs/r1'],
     ['GET', '/api/automations/for-session'],

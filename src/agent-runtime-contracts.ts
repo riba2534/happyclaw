@@ -67,6 +67,11 @@ export interface ContainerOutput {
   /** Liveness only, from a Runner holding its result for background work:
    * the idle close starts over and nothing else happens. */
   backgroundHoldKeepalive?: true;
+  /** Emitted when a query attempt closes its SDK query and task-output IPC
+   * watcher so the host immediately retires that query's live task bindings. */
+  backgroundTasksClosed?: true;
+  /** Observation only. Never an SDK stream event, result or checkpoint. */
+  backgroundTaskEvent?: StreamEvent;
   inputTurnCompleted?: boolean;
   queryIdle?: boolean;
   ipcReceipts?: RuntimeIpcReceipt[];

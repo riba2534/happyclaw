@@ -396,6 +396,10 @@ export interface StreamEvent {
   statusText?: string;
   taskDescription?: string;
   taskId?: string;
+  /** CLI/SDK internal task_id (distinct from API tool_use_id), used by host
+   *  for `get_task_output` control queries and stable subagent correlation.
+   *  Host-only: stripped before stream events reach the Web. */
+  sdkTaskId?: string;
   taskStatus?: string;
   taskSummary?: string;
   /** Final text answer of a finished sub-agent Task, captured by the runner
@@ -404,6 +408,10 @@ export interface StreamEvent {
    *  finished sub-agent work instead of redoing it. Host-only: stripped
    *  before stream events reach the Web. */
   taskResult?: string;
+  /** Host-only: original UTF-8 byte count of taskResult before runner clipping. */
+  taskResultTotalBytes?: number;
+  /** Host-only: true when taskResult was truncated by the runner. */
+  taskResultTruncated?: boolean;
   /** SDK task discriminant, e.g. `local_workflow` or `subagent`. */
   taskType?: string;
   /** Claude Code Workflow meta.name (only present for workflow tasks). */
@@ -435,6 +443,8 @@ export interface StreamEvent {
     message: string;
   };
   isBackground?: boolean;
+  /** Host-only membership edge. Absence is not a task completion. */
+  backgroundListed?: boolean;
   isTeammate?: boolean;
   toolInput?: Record<string, unknown>;
   rawEvent?: Record<string, unknown>;

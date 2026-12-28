@@ -169,6 +169,10 @@ import {
   SdkFirstResponseWatchdog,
 } from './sdk-control.js';
 import {
+  startTaskOutputIpcWatcher,
+  type QueryWithTaskOutput,
+} from './task-output-ipc.js';
+import {
   MAX_PENDING_IDLE_RESULTS,
   ResultUsageReconciler,
   runningPendingWindowMs,
@@ -2068,6 +2072,9 @@ async function runQueryAttempt(
   const logCorrelation = (): string =>
     `turnId=${containerInput.turnId ?? '-'} inputTurnId=${outputCorrelation.currentInputTurnId} queryRunId=${containerInput.queryRunId ?? '-'}`;
   const emit = (output: ContainerOutput): void => {
+    if (output.backgroundTaskEvent) {
+      output.backgroundTaskEvent.queryRunId = containerInput.queryRunId;
+    }
     if (output.streamEvent) {
       output = outputCorrelation.correlate({
         ...output,
@@ -2464,6 +2471,7 @@ async function runQueryAttempt(
   // IPC polling stops once a steer interrupts the query, so a stop the user
   // sends while it winds down is watched for on its own.
   let stopAfterSteerWatcher: { close: () => void } | undefined;
+  let taskOutputIpcWatcher: { close: () => void } | undefined;
   const watchForStopAfterSteer = (
     activeQuery: Pick<Query, 'interrupt' | 'close'>,
   ): void => {
@@ -3311,6 +3319,13 @@ async function runQueryAttempt(
       options: sdkCompat.options,
     });
     queryRef = q;
+    // The watcher also handles process.exit() from signal and EPIPE handlers,
+    // which bypass this attempt's finally block.
+    taskOutputIpcWatcher = startTaskOutputIpcWatcher(
+      WORKSPACE_IPC,
+      q as unknown as QueryWithTaskOutput,
+      log,
+    );
     firstResponseWatchdog = new SdkFirstResponseWatchdog(
       SDK_FIRST_RESPONSE_TIMEOUT_MS,
       (phase, timeoutMs) => {
@@ -4696,6 +4711,11 @@ async function runQueryAttempt(
     queryFinished = true;
     activeTurnStopper.dispose();
     stopAfterSteerWatcher?.close();
+    if (taskOutputIpcWatcher) {
+      taskOutputIpcWatcher.close();
+      taskOutputIpcWatcher = undefined;
+      emit({ status: 'stream', result: null, backgroundTasksClosed: true });
+    }
     const timingLine = queryTiming?.finish();
     if (timingLine) logInfo(timingLine);
     const cacheLine = queryCache?.finish();

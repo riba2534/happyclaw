@@ -154,6 +154,7 @@ import path from 'node:path';
 // SSRF helpers 抽到 ../url-safety.ts；本文件 re-export isPrivateHostname 以保留旧导入路径。
 import { getStreamingSession } from '../feishu-streaming-card.js';
 import { attachSessionWorkflowRuns } from '../session-workflows.js';
+import { clearWorkspaceBackgroundTasks } from '../background-tasks.js';
 import {
   markMessagesWithTrace,
   resolveTurnTraceExposure,
@@ -1945,6 +1946,7 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
         // into a container, or an assistant/proactive transcript across output
         // authorities, after the old runner is stopped.
         deleteWorkspaceSessions(existing.folder);
+        clearWorkspaceBackgroundTasks(jid);
       }
     };
 

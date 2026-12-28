@@ -499,6 +499,12 @@ export interface ContainerOutput {
    * alive (BackgroundHoldKeepalive). The host starts its idle close over and
    * does nothing else with it: no output, trace, card or Web frame. */
   backgroundHoldKeepalive?: true;
+  /** Emitted when a query attempt closes its SDK query and task-output IPC
+   * watcher so the host immediately retires live background task bindings
+   * even if the runner stays alive for a subsequent query. */
+  backgroundTasksClosed?: true;
+  /** Observation only. Never an SDK stream event, result or checkpoint. */
+  backgroundTaskEvent?: StreamEvent;
   /** This SDK result durably completed the user-input turn associated with it.
    * False/absent for truncated, background-pending, interrupted, and error paths. */
   inputTurnCompleted?: boolean;

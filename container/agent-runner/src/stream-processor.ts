@@ -27,6 +27,10 @@ import {
 } from './workflow-run.js';
 import type { WorkflowRunSnapshot } from './stream-event.types.js';
 import { BackgroundTaskDrainTracker } from './background-task-drain.js';
+import {
+  BackgroundTaskObserver,
+  type TaskIdentity,
+} from './background-task-observer.js';
 
 // Bounds for the per-Task final-answer capture forwarded on task_notification.
 const SUB_AGENT_RESULT_MAX_CHARS = 16_000;
@@ -123,6 +127,8 @@ type ToolCallRecord = {
   summary?: string;
   /** A TaskUpdate's input: its result does not repeat the new subject. */
   taskUpdate?: unknown;
+  command?: string;
+  backgroundRequested?: boolean;
 };
 
 /** SDK `tool_progress` heartbeats are forwarded at most once per interval. */
@@ -137,6 +143,9 @@ export class StreamEventProcessor {
   private readonly log: LogFn;
   private readonly backgroundDrain = new BackgroundTaskDrainTracker();
   private readonly backgroundLevelTaskIds = new Set<string>();
+  private readonly taskObserver = new BackgroundTaskObserver(
+    SDK_TERMINAL_TASK_STATUSES,
+  );
 
   // Text aggregation buffers — keyed by parentToolUseId (BUF_MAIN for top-level)
   private readonly BUF_MAIN = '__main__';
@@ -247,7 +256,7 @@ export class StreamEventProcessor {
   // can checkpoint finished sub-agent work for a replayed turn.
   private readonly subAgentFinalTextByTask = new Map<
     string,
-    { messageId: string | undefined; text: string }
+    { messageId: string | undefined; text: string; totalBytes: number }
   >();
 
   // Track active nested tool per parent context (for synthetic tool_use_end)
@@ -383,6 +392,44 @@ export class StreamEventProcessor {
 
   private emitStreamEvent(streamEvent: StreamEvent): void {
     this.emit({ status: 'stream', result: null, streamEvent });
+  }
+
+  /** Keep observations out of the SDK event stream: a level change or a
+   * structured launch result must never synthesize notifications or tools. */
+  private emitTaskEvent(
+    message: TaskIdentity,
+    event: StreamEvent,
+    observationOnly = false,
+  ): void {
+    const toolId =
+      message.tool_use_id ?? this.sdkTaskIdToToolUseId.get(message.task_id);
+    const result =
+      toolId &&
+      (event.eventType === 'task_notification' ||
+        SDK_TERMINAL_TASK_STATUSES.has(event.taskPatch?.status ?? ''))
+        ? this.subAgentFinalTextByTask.get(toolId)
+        : undefined;
+    const backgroundTaskEvent = this.taskObserver.observe(
+      message,
+      result
+        ? {
+            ...event,
+            taskResult: result.text,
+            taskResultTotalBytes: result.totalBytes,
+            taskResultTruncated:
+              result.text.length > SUB_AGENT_RESULT_MAX_CHARS,
+          }
+        : event,
+      this.isSubAgentOwnedTask(message),
+      toolId ? this.toolCalls.get(toolId) : undefined,
+    );
+    if (observationOnly && !backgroundTaskEvent) return;
+    this.emit({
+      status: 'stream',
+      result: null,
+      ...(!observationOnly ? { streamEvent: event } : {}),
+      ...(backgroundTaskEvent ? { backgroundTaskEvent } : {}),
+    });
   }
 
   private normalizeTaskUsage(
@@ -1535,7 +1582,7 @@ export class StreamEventProcessor {
         );
         this.recordStartedTaskBackground(message);
       }
-      this.emitStreamEvent({
+      this.emitTaskEvent(message, {
         eventType: 'task_start',
         agentScope: 'task',
         taskId: effectiveToolUseId,
@@ -1571,7 +1618,7 @@ export class StreamEventProcessor {
       if (workflowRun) {
         this.workflowRunsByToolUseId.set(effectiveToolUseId, workflowRun);
       }
-      this.emitStreamEvent({
+      this.emitTaskEvent(message, {
         eventType: 'task_progress',
         agentScope: 'task',
         taskId: effectiveToolUseId,
@@ -1609,7 +1656,7 @@ export class StreamEventProcessor {
           `task_updated:${patchStatus}`,
         );
       }
-      this.emitStreamEvent({
+      this.emitTaskEvent(message, {
         eventType: 'task_updated',
         agentScope: 'task',
         taskId: effectiveToolUseId,
@@ -1646,6 +1693,26 @@ export class StreamEventProcessor {
           )
         : [];
       const nextIds = new Set(tasks.map((task) => task.task_id));
+      for (const task of tasks) {
+        this.emitTaskEvent(
+          task,
+          {
+            eventType: 'task_updated',
+            backgroundListed: true,
+            taskPatch: { is_backgrounded: true },
+            taskDescription: task.description,
+          },
+          true,
+        );
+      }
+      for (const id of this.backgroundLevelTaskIds) {
+        if (!nextIds.has(id))
+          this.emitTaskEvent(
+            { task_id: id },
+            { eventType: 'task_updated', backgroundListed: false },
+            true,
+          );
+      }
       for (const previousId of this.backgroundLevelTaskIds) {
         if (!nextIds.has(previousId)) {
           this.pendingSdkTasks.delete(previousId);
@@ -1919,6 +1986,11 @@ export class StreamEventProcessor {
     this.subAgentFinalTextByTask.delete(taskToolUseId);
     this.subAgentFinalTextByTask.set(taskToolUseId, {
       messageId,
+      totalBytes:
+        Buffer.byteLength(text) +
+        (previous && messageId !== undefined && previous.messageId === messageId
+          ? previous.totalBytes + 1
+          : 0),
       text:
         joined.length > SUB_AGENT_RESULT_MAX_CHARS
           ? `${joined.slice(0, SUB_AGENT_RESULT_MAX_CHARS)}…`
@@ -2175,9 +2247,34 @@ export class StreamEventProcessor {
       is_error?: boolean;
     }>) {
       if (!block.tool_use_id) continue;
-      const resultText = summarizeToolResult(block.content);
+      let resultText = summarizeToolResult(block.content);
       const isError = block.is_error === true;
       const call = this.toolCalls.get(block.tool_use_id);
+      // Only the SDK's structured, single-call result can establish a binding.
+      // Bash stdout (even a verbatim CLI launch banner) is never a file source.
+      const taskId =
+        call?.name === 'Bash'
+          ? structured?.backgroundTaskId
+          : call?.name === 'Monitor'
+            ? structured?.taskId
+            : undefined;
+      if (!isError && typeof taskId === 'string' && taskId) {
+        this.emitTaskEvent(
+          {
+            task_id: taskId,
+            tool_use_id: block.tool_use_id,
+            task_type: call?.name === 'Monitor' ? 'monitor' : 'local_bash',
+            session_id: message.session_id,
+          },
+          { eventType: 'task_updated', taskPatch: { is_backgrounded: true } },
+          true,
+        );
+        // Keep the tool result step but not the launch banner's local path.
+        resultText =
+          call?.name === 'Monitor'
+            ? 'Monitor started'
+            : 'Command running in background';
+      }
       const facts = extractToolResultFacts(call?.name, structured, {
         isError,
         content: block.content,
@@ -2266,6 +2363,15 @@ export class StreamEventProcessor {
     for (const block of content) {
       if (block?.type !== 'tool_use' || !block.id || !block.name) continue;
       const taskUpdate = block.name === 'TaskUpdate' ? block.input : undefined;
+      const input = block.input as
+        | { command?: unknown; run_in_background?: unknown }
+        | undefined;
+      const command =
+        (block.name === 'Bash' || block.name === 'Monitor') &&
+        typeof input?.command === 'string'
+          ? input.command.slice(0, 4096)
+          : undefined;
+      const backgroundRequested = input?.run_in_background === true;
       const call = this.toolCalls.get(block.id);
       if (!call) {
         this.rememberToolCall(block.id, {
@@ -2274,10 +2380,14 @@ export class StreamEventProcessor {
           parentToolUseId: null,
           isNested: false,
           taskUpdate,
+          command,
+          backgroundRequested,
         });
         continue;
       }
       call.taskUpdate = taskUpdate;
+      call.command = command;
+      call.backgroundRequested = backgroundRequested;
       if (!call.announced || SPECIAL_TOOLS.includes(block.name)) continue;
       const summary = summarizeToolInput(block.input);
       if (summary && summary !== call.summary) {
@@ -2541,24 +2651,20 @@ export class StreamEventProcessor {
       summary: message.summary,
       usage: message.usage,
     });
-    this.emit({
-      status: 'stream',
-      result: null,
-      streamEvent: {
-        eventType: 'task_notification',
-        agentScope: 'task',
-        taskId: effectiveToolUseId,
-        toolUseId: effectiveToolUseId,
-        taskStatus: message.status,
-        taskSummary: message.summary,
-        summary: message.summary,
-        taskResult: this.subAgentFinalTextByTask.get(effectiveToolUseId)?.text,
-        outputFile: message.output_file,
-        sdkTaskUsage: this.normalizeTaskUsage(message.usage),
-        workflowRun: completedWorkflowRun,
-        isBackground,
-        displayLevel: 'primary',
-      },
+    this.emitTaskEvent(message, {
+      eventType: 'task_notification',
+      agentScope: 'task',
+      taskId: effectiveToolUseId,
+      toolUseId: effectiveToolUseId,
+      taskStatus: message.status,
+      taskSummary: message.summary,
+      summary: message.summary,
+      taskResult: this.subAgentFinalTextByTask.get(effectiveToolUseId)?.text,
+      outputFile: message.output_file,
+      sdkTaskUsage: this.normalizeTaskUsage(message.usage),
+      workflowRun: completedWorkflowRun,
+      isBackground,
+      displayLevel: 'primary',
     });
     if (message.summary)
       this.taskSummariesByToolUseId.set(effectiveToolUseId, message.summary);

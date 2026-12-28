@@ -1242,6 +1242,12 @@ export type WsMessageOut =
         activeHook?: { hookName: string; hookEvent: string } | null;
         turnId?: string;
       };
+    }
+  | {
+      type: 'background_tasks_updated';
+      chatJid: string;
+      agentId: string;
+      tasks: import('./background-tasks.js').PublicBackgroundTask[];
     };
 
 export type WsMessageIn =

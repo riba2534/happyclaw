@@ -10,6 +10,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { getAutomationService } from './automation-run-ledger.js';
+import { clearSessionBackgroundTasks } from './background-tasks.js';
 import { DATA_DIR } from './config.js';
 import { channelConversationJid } from './channel-address.js';
 import {
@@ -276,10 +277,12 @@ function writeSessionDeletion({
     // late SDK session rows are cleaned up.
     stopRunner: () => getWebDeps()?.queue.stopGroup(laneJid, { force: true }),
     afterStop: {
-      // A final frame of the runner may have saved its SDK session again.
+      // A final frame of the runner may have saved its SDK session or
+      // repopulated the in-memory background task registry before stop finished.
       lateSession: () => {
         deleteSession(group.folder, session.id);
         clearSessionChannelOwner(group.folder, session.id);
+        clearSessionBackgroundTasks(laneJid);
       },
       ipcDirectory: removeDir(sessionIpcDir(group.folder, session.id)),
       sessionDirectory: removeDir(

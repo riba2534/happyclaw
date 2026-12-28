@@ -124,6 +124,17 @@ import {
 } from './group-broadcast-acl.js';
 import { onConversationContextCleared } from './context-usage-events.js';
 import {
+  clearSessionBackgroundTasks,
+  listSessionBackgroundTasks,
+  markSessionBackgroundTasksEndedOnRunnerExit,
+  matchesSessionBackgroundTaskRun,
+  isTaskLifecycleEvent,
+  recordBackgroundTaskEvent,
+  registerSessionBackgroundTaskRun,
+  type PublicBackgroundTask,
+} from './background-tasks.js';
+import { resolveTurnTraceExposure } from './turn-trace.js';
+import {
   NO_CONTEXT_USAGE,
   readSessionContextUsage,
   type SessionContextUsage,
@@ -3713,11 +3724,33 @@ export function broadcastStreamEvent(
     }
     return;
   }
-  // A finished sub-agent's answer (up to 16k characters) only feeds the
-  // host's replay checkpoint; the Web never reads it.
-  if (event.taskResult !== undefined) {
+  // Keep the original tool/task timeline, including workflows, for both
+  // audiences. Checkpoint answers and registry metadata never reach the Web.
+  if (
+    isTaskLifecycleEvent(event) ||
+    event.taskResult !== undefined ||
+    event.outputFile !== undefined ||
+    event.sdkTaskId !== undefined ||
+    event.taskResultTotalBytes !== undefined ||
+    event.taskResultTruncated !== undefined ||
+    event.backgroundListed !== undefined
+  ) {
     event = { ...event };
     delete event.taskResult;
+    delete event.taskResultTotalBytes;
+    delete event.taskResultTruncated;
+    delete event.outputFile;
+    delete event.sdkTaskId;
+    delete event.backgroundListed;
+    if (isTaskLifecycleEvent(event)) delete event.toolInput;
+    if (
+      event.taskPatch &&
+      typeof event.taskPatch === 'object' &&
+      'output_file' in event.taskPatch
+    ) {
+      const { output_file: _file, ...patch } = event.taskPatch;
+      event.taskPatch = patch;
+    }
   }
 
   const jid = normalizeHomeJid(chatJid);
@@ -4019,6 +4052,7 @@ export function broadcastRunStarted(
   const allowedUserIds = getGroupAllowedUserIds(baseJid);
   activeLogicalRuns.set(jid, { runId, startedAt });
   streamRunFence.start(jid, runId);
+  registerSessionBackgroundTaskRun(jid, runId);
   // New exact attempt supersedes the previous attempt's late-event tombstone.
   snapshotTombstones.delete(jid);
   safeBroadcast(
@@ -4071,9 +4105,94 @@ export async function broadcastContextUsage(
   }
 }
 
+export function broadcastBackgroundTasksUpdate(
+  chatJid: string,
+  agentId: string,
+  tasks: PublicBackgroundTask[],
+): void {
+  try {
+    const group = getRegisteredGroup(chatJid);
+    const agent = getAgent(agentId);
+    if (!group || agent?.chat_jid !== chatJid) return;
+    const exposure = resolveTurnTraceExposure(group.folder, {
+      agentKind: agent.kind,
+    });
+    if (exposure.progressOnly) return;
+    broadcastToGroupAudience(
+      chatJid,
+      {
+        type: 'background_tasks_updated',
+        chatJid,
+        agentId,
+        tasks: exposure.proactive
+          ? listSessionBackgroundTasks(`${chatJid}#agent:${agentId}`, exposure)
+          : tasks,
+      },
+      isHostGroupJid(chatJid),
+      null,
+    );
+  } catch (err) {
+    logger.warn(
+      { err, chatJid, agentId },
+      'Failed to publish background task update',
+    );
+  }
+}
+
+// The observer cannot advance a stream fence, restore a snapshot or affect
+// settlement. A detached task may outlive its initiating Web turn.
+export function observeSessionBackgroundTaskStreamEvent(
+  runtimeJid: string,
+  event: StreamEvent,
+  executionMode: 'host' | 'container' = 'container',
+): void {
+  const jid = normalizeRuntimeJid(runtimeJid);
+  const id = event.parentToolUseId || event.taskId;
+  const agentId = agentIdOfJid(jid);
+  if (!id || !agentId) return;
+  if (
+    event.queryRunId &&
+    activeLogicalRuns.get(jid)?.runId !== event.queryRunId &&
+    !matchesSessionBackgroundTaskRun(jid, id, event.queryRunId)
+  )
+    return;
+  const update = recordBackgroundTaskEvent(jid, event, Date.now(), {
+    executionMode,
+  });
+  if (update.changed)
+    broadcastBackgroundTasksUpdate(
+      stripVirtualJidSuffix(jid),
+      agentId,
+      update.tasks,
+    );
+}
+
+export function finalizeSessionBackgroundTasksOnRunnerExit(
+  runtimeJid: string,
+): void {
+  const jid = normalizeRuntimeJid(runtimeJid);
+  const agentId = agentIdOfJid(jid);
+  if (!agentId) return;
+  const update = markSessionBackgroundTasksEndedOnRunnerExit(jid);
+  if (update.changed)
+    broadcastBackgroundTasksUpdate(
+      stripVirtualJidSuffix(jid),
+      agentId,
+      update.tasks,
+    );
+}
+
 // A cleared conversation shows an empty ring until its next turn.
 onConversationContextCleared((groupFolder, agentId) => {
   void broadcastContextUsage(groupFolder, agentId, NO_CONTEXT_USAGE);
+  for (const jid of getJidsByFolder(groupFolder)) {
+    if (
+      jid.startsWith('web:') &&
+      clearSessionBackgroundTasks(`${jid}#agent:${agentId}`)
+    ) {
+      broadcastBackgroundTasksUpdate(jid, agentId, []);
+    }
+  }
 });
 
 export function broadcastRunFinished(
