@@ -13583,6 +13583,7 @@ async function processAgentConversation(
         virtualChatJid,
         output.backgroundTaskEvent,
         effectiveGroup.executionMode,
+        interactionMode,
       );
       return;
     }
@@ -13917,6 +13918,7 @@ async function processAgentConversation(
           virtualChatJid,
           output.backgroundTaskEvent ?? output.streamEvent,
           effectiveGroup.executionMode,
+          interactionMode,
         );
       }
       const webStreamEvent = projectSdkStreamEventForWeb(

@@ -32,7 +32,7 @@ import {
   listSessionBackgroundTasks,
   readSessionBackgroundTaskOutput,
 } from '../background-tasks.js';
-import { resolveTurnTraceExposure } from '../turn-trace.js';
+import { resolveBackgroundTaskExposure } from '../turn-trace.js';
 import { sessionIpcDir } from '../utils.js';
 import {
   getRegisteredGroup,
@@ -2059,7 +2059,7 @@ function backgroundTaskSession(
     group,
     agent,
     runtimeJid: `${jid}#agent:${agentId}`,
-    exposure: resolveTurnTraceExposure(group.folder, { agentKind: agent.kind }),
+    exposure: resolveBackgroundTaskExposure(group.folder, agent.kind),
   };
 }
 

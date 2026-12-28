@@ -49,6 +49,7 @@ const sessions = {
   container: 'member',
   restricted: 'member',
   shared: 'owner',
+  override: 'owner',
   hidden: 'owner',
   activity: 'owner',
 } as const;
@@ -492,6 +493,147 @@ it.each(['hidden', 'activity'] as const)(
     );
   },
 );
+
+it.each(['hidden', 'activity', 'full'] as const)(
+  'applies %s to an actual proactive turn in an assistant workspace without hiding ordinary tasks',
+  async (visibility) => {
+    const folder = 'override';
+    db.assignWorkspaceAgentProfile(
+      folder,
+      db.getOrCreateDefaultAgentProfile('owner').id,
+      'assistant',
+      visibility,
+    );
+    const jid = runtime(folder);
+    const frames = listen('owner');
+    const send = (event: StreamEvent) =>
+      web.observeSessionBackgroundTaskStreamEvent(
+        jid,
+        event,
+        'container',
+        'proactive',
+      );
+    const getTaskOutput = vi.fn(async () => ({ output: 'raw command output' }));
+    serve(folder, { getTaskOutput });
+    send({ ...task, toolInput: { command: 'private command' } });
+    send({
+      ...task,
+      taskId: 'sub',
+      taskType: 'local_agent',
+      sdkTaskId: 'sdk-sub',
+    });
+    send({
+      eventType: 'thinking_delta',
+      parentToolUseId: 'sub',
+      text: 'private thought',
+    });
+    send({
+      eventType: 'text_delta',
+      parentToolUseId: 'sub',
+      text: 'private text',
+    });
+    // Later frames must not relax the originating mode.
+    web.observeSessionBackgroundTaskStreamEvent(
+      jid,
+      {
+        eventType: 'task_notification',
+        taskId: 'sub',
+        taskStatus: 'completed',
+        taskResult: 'private answer',
+        summary: 'private summary',
+      },
+      'container',
+    );
+    const list = (await get('owner', url(folder))).body.tasks;
+    const result = await get('owner', url(folder) + '/sub/output');
+    const updates = () =>
+      frames.filter((f) => f.type === 'background_tasks_updated');
+    expect(list).toHaveLength(visibility === 'hidden' ? 0 : 2);
+    if (visibility === 'hidden') {
+      expect(result.status).toBe(404);
+      expect(updates()).toHaveLength(0);
+    } else {
+      expect(result.status).toBe(200);
+      expect(result.body.subagentTrace.thinkingTail).toBe(
+        visibility === 'full' ? 'private thought' : '',
+      );
+      expect(updates().at(-1).tasks).toEqual(list);
+      expect(list[0]).toMatchObject({ hasOutputFile: false });
+      expect(list[0].hasLiveOutput).toBeUndefined();
+    }
+    expect((await get('owner', url(folder) + output)).status).toBe(404);
+    expect(getTaskOutput).not.toHaveBeenCalled();
+    expect(JSON.stringify([frames, list, result])).not.toMatch(
+      /private command|private text|private answer|private summary/,
+    );
+    db.setWorkspaceProcessVisibility(folder, 'hidden');
+    web.observeSessionBackgroundTaskStreamEvent(
+      jid,
+      {
+        ...task,
+        taskId: 'normal',
+        sdkTaskId: 'ordinary',
+        toolInput: { command: 'ordinary command' },
+      },
+      'container',
+      'assistant',
+    );
+    const normal = (await get('owner', url(folder))).body.tasks;
+    expect(normal).toMatchObject([
+      { id: 'normal', command: 'ordinary command', hasLiveOutput: true },
+    ]);
+    expect(updates().at(-1).tasks).toEqual(normal);
+    expect((await get('owner', url(folder) + '/sub/output')).status).toBe(404);
+    db.setWorkspaceInteractionMode(folder, 'proactive');
+    expect((await get('owner', url(folder))).body.tasks).toEqual([]);
+  },
+);
+
+it('rebinds a pre-announced warm run after the previous SDK query closes, without admitting late frames', () => {
+  const jid = runtime('shared');
+  const send = (event: StreamEvent) =>
+    web.observeSessionBackgroundTaskStreamEvent(jid, event, 'container');
+  web.broadcastRunStarted(jid, 'before', Date.now());
+  send({ ...task, queryRunId: 'before' });
+  web.broadcastRunFinished(jid, 'before', 'completed', Date.now());
+  web.broadcastRunStarted(jid, 'after', Date.now());
+  web.finalizeSessionBackgroundTasksOnRunnerExit(jid);
+  send({ ...task, queryRunId: 'after' });
+  web.broadcastRunFinished(jid, 'after', 'completed', Date.now());
+  const done = {
+    eventType: 'task_notification',
+    taskId: 'tool',
+    taskStatus: 'completed',
+  } as const;
+  send({ ...done, queryRunId: 'before', summary: 'stale' });
+  expect(bg.listSessionBackgroundTasks(jid)[0].status).toBe('running');
+  send({ ...done, queryRunId: 'after', summary: 'real' });
+  expect(
+    bg.listSessionBackgroundTasks(jid).find((t) => t.id === 'tool'),
+  ).toMatchObject({ status: 'completed', summary: 'real' });
+  send({ ...done, queryRunId: 'before', summary: 'stale' });
+  expect(
+    bg.listSessionBackgroundTasks(jid).find((t) => t.id === 'tool')?.summary,
+  ).toBe('real');
+});
+
+it('does not count the Runner truncation ellipsis as part of the original answer', async () => {
+  const jid = runtime('shared');
+  const text = 'x'.repeat(16000);
+  bg.recordBackgroundTaskEvent(jid, { ...task, taskType: 'local_agent' });
+  bg.recordBackgroundTaskEvent(jid, {
+    eventType: 'task_notification',
+    taskId: 'tool',
+    taskStatus: 'completed',
+    taskResult: text + '…',
+    taskResultTotalBytes: 16001,
+    taskResultTruncated: true,
+  });
+  const result = await get('owner', url('shared') + output);
+  expect(result.body.totalBytes).toBe(16001);
+  expect(result.body.truncated).toBe(true);
+  expect(result.body.text).toBe(text);
+});
 
 it('admits a late matching completion without restoring a snapshot or modifying a later runner', () => {
   const jid = runtime('shared');
