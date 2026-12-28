@@ -10,6 +10,7 @@ import {
   getMutableWorkspaceMemoryItem,
   getWorkspaceMemoryStore,
   HAPPYCLAW_OWNER_PREFERRED_ADDRESS_CANONICAL_KEY,
+  recentMemoryConsolidations,
   recordMemoryConsolidation,
   resolveWorkspaceMemoryTimestamps,
   undoMemoryConsolidation,
@@ -2052,6 +2053,13 @@ export function applyWorkspaceMemoryConsolidation(
   }
   result.storeRevision = getWorkspaceMemoryStore(workspaceJid)?.revision ?? 0;
   return result;
+}
+
+export function recentWorkspaceMemoryConsolidations(
+  input: ConsolidationRequest,
+) {
+  authorize(input);
+  return recentMemoryConsolidations(input.workspaceJid, input.actor.id);
 }
 
 export function undoWorkspaceMemoryConsolidation(

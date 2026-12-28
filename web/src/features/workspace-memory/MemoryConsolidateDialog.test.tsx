@@ -1,11 +1,22 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { MemoryConsolidateDialog } from './MemoryConsolidateDialog';
 
-const post = vi.hoisted(() => vi.fn());
-vi.mock('@/api/client', () => ({ api: { post } }));
+const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
+vi.mock('@/api/client', () => ({ api: { get, post } }));
+function recent(...labels: string[]) {
+  return {
+    storeRevision: 10,
+    recent: labels.map((label, index) => ({
+      undoId: 'server-' + index,
+      action: 'merge',
+      label,
+      createdAt: '2026-10-01T00:00:00Z',
+    })),
+  };
+}
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const onMutated = vi.fn();
 const path = '/api/memory/workspaces/web%3Aa/consolidate/';
@@ -84,13 +95,7 @@ beforeEach(() => {
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
-  const records = new Map<string, string>();
-  vi.stubGlobal('localStorage', {
-    getItem: (key: string) => records.get(key) ?? null,
-    setItem: (key: string, value: string) => records.set(key, value),
-    removeItem: (key: string) => records.delete(key),
-    toJSON: () => [...records],
-  });
+  get.mockReset().mockResolvedValue(recent());
   post.mockReset().mockResolvedValue(preview);
   onMutated.mockClear();
 });
@@ -102,13 +107,15 @@ afterEach(() => {
 function render(workspaceJid = 'web:a', open = true, ownerId = 'alice') {
   return act(async () =>
     root.render(
-      <MemoryConsolidateDialog
-        ownerId={ownerId}
-        open={open}
-        workspaceJid={workspaceJid}
-        onOpenChange={vi.fn()}
-        onMutated={onMutated}
-      />,
+      <StrictMode>
+        <MemoryConsolidateDialog
+          ownerId={ownerId}
+          open={open}
+          workspaceJid={workspaceJid}
+          onOpenChange={vi.fn()}
+          onMutated={onMutated}
+        />
+      </StrictMode>,
     ),
   );
 }
@@ -124,7 +131,12 @@ test('opens with analysis, category badges, source metadata and diffs', async ()
   await render('web:a', false);
   expect(post).not.toHaveBeenCalled();
   await render();
-  expect(post).toHaveBeenCalledWith(path + 'preview', undefined, 195_000);
+  expect(get).toHaveBeenCalledExactlyOnceWith(path + 'recent');
+  expect(post).toHaveBeenCalledExactlyOnceWith(
+    path + 'preview',
+    undefined,
+    195_000,
+  );
   expect(text()).toContain('已扫描 500');
   expect(text()).toContain('未覆盖全部');
   for (const value of [
@@ -151,6 +163,7 @@ test('opens with analysis, category badges, source metadata and diffs', async ()
 test('applies a merge with both revisions and undoes it with only the server receipt', async () => {
   await render();
   post.mockResolvedValueOnce(success('a'));
+  get.mockResolvedValueOnce(recent('title one'));
   await click('确认应用');
   expect(post).toHaveBeenLastCalledWith(path + 'apply', {
     operations: [
@@ -175,7 +188,7 @@ test('applies a merge with both revisions and undoes it with only the server rec
     restoredItemIds: ['one', 'two'],
   });
   await click('撤销');
-  expect(post).toHaveBeenLastCalledWith(path + 'undo', { undoId: 'undo-a' });
+  expect(post).toHaveBeenLastCalledWith(path + 'undo', { undoId: 'server-0' });
   expect(text()).toContain('已撤销');
   expect(onMutated).toHaveBeenCalledTimes(2);
 });
@@ -183,6 +196,9 @@ test('applies a merge with both revisions and undoes it with only the server rec
 test('retains earlier undo buttons and shows conflicts without replaying old content', async () => {
   await render();
   post.mockResolvedValueOnce(success('a')).mockResolvedValueOnce(success('b'));
+  get
+    .mockResolvedValueOnce(recent('第一项'))
+    .mockResolvedValueOnce(recent('第二项', '第一项'));
   await click('确认应用');
   await click('确认应用');
   expect(
@@ -199,30 +215,111 @@ test('retains earlier undo buttons and shows conflicts without replaying old con
   expect(onMutated).toHaveBeenCalledTimes(2);
   expect(post).toHaveBeenCalledTimes(4);
 });
-test('reopens saved receipts for this workspace and owner without another paid preview', async () => {
+test('reopens after a lost apply response with server labels and no paid preview', async () => {
   await render();
-  post.mockResolvedValueOnce(success('a'));
+  post.mockRejectedValueOnce(new Error('lost response'));
+  get.mockResolvedValue(recent('第一条', '第二条'));
   await click('确认应用');
+  expect(text()).toContain('第一条');
   await render('web:a', false);
-  expect(JSON.stringify(window.localStorage)).not.toMatch(
-    /original one|title one|new version/,
-  );
   await render();
   expect(post).toHaveBeenCalledTimes(2);
-  expect(text()).toContain('撤销');
-  await render('web:b');
-  expect(post).toHaveBeenCalledTimes(3);
-  expect(text()).not.toContain('撤销');
-  await render('web:a', true, 'bob');
-  expect(post).toHaveBeenCalledTimes(4);
-  expect(text()).not.toContain('撤销');
-  await render();
-  post.mockResolvedValueOnce({ storeRevision: 9 });
+  expect(text()).toContain('第一条');
+  expect(text()).toContain('第二条');
+  get.mockResolvedValue(recent());
+  post.mockResolvedValueOnce({ storeRevision: 11 });
   await click('撤销');
-  expect(post).toHaveBeenLastCalledWith(path + 'undo', { undoId: 'undo-a' });
+  expect(post).toHaveBeenLastCalledWith(path + 'undo', { undoId: 'server-0' });
+  expect(post).toHaveBeenCalledTimes(3);
   await click('开始分析');
-  expect(post).toHaveBeenCalledTimes(6);
   expect(post.mock.lastCall?.[0]).toBe(path + 'preview');
+});
+
+test('failed receipt reads never start paid analysis, including on focus or retry', async () => {
+  get.mockRejectedValueOnce(new Error('failed to load'));
+  await render();
+  expect(text()).toContain('failed to load');
+  expect(post).not.toHaveBeenCalled();
+  await click('重新读取');
+  expect(post).not.toHaveBeenCalled();
+  expect(text()).toContain('开始分析');
+  get.mockResolvedValueOnce(recent('另一个标签页'));
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'));
+  });
+  expect(text()).toContain('另一个标签页');
+  await act(async () => {
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  expect(text()).not.toContain('另一个标签页');
+  expect(post).not.toHaveBeenCalled();
+});
+
+test('ignores stale receipt replies across account and workspace switches', async () => {
+  let finish!: (result: ReturnType<typeof recent>) => void;
+  get
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    )
+    .mockResolvedValueOnce(recent('新账号'));
+  await render();
+  await render('web:a', true, 'bob');
+  await act(async () => finish(recent('旧账号')));
+  expect(text()).toContain('新账号');
+  expect(text()).not.toContain('旧账号');
+  expect(post).not.toHaveBeenCalled();
+  await render('web:b', true, 'bob');
+  expect(get.mock.lastCall?.[0]).toContain('web%3Ab/consolidate/recent');
+  expect(text()).not.toContain('新账号');
+  expect(post).toHaveBeenCalledOnce();
+});
+
+test('reopening after navigation recovers a committed batch before its delayed response', async () => {
+  await render();
+  let finish!: (result: ReturnType<typeof success>) => void;
+  post.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  await click('确认应用');
+  await render('web:a', false);
+  get.mockResolvedValueOnce(recent('服务端已提交'));
+  await render();
+  await act(async () => finish(success('a')));
+  expect(text()).toContain('服务端已提交');
+  expect(text()).not.toContain('title one');
+  expect(post).toHaveBeenCalledTimes(2);
+  expect(onMutated).not.toHaveBeenCalled();
+});
+
+test('renders completed chunks while the next request is still pending', async () => {
+  const large = { ...proposedItem, content: '文'.repeat(10000) };
+  let finish!: (result: ReturnType<typeof success>) => void;
+  post
+    .mockResolvedValueOnce({
+      ...preview,
+      suggestions: preview.suggestions
+        .slice(0, 2)
+        .map((s) => ({ ...s, proposedItem: large })),
+    })
+    .mockResolvedValueOnce(success('a'))
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+  await render();
+  await click('全选');
+  await click('应用已选 (2)');
+  expect(text()).toContain('已应用 1');
+  expect(text()).toContain('撤销');
+  expect(text()).not.toContain('same meaning');
+  await act(async () => finish(success('b')));
+  expect(text()).toContain('已应用 2');
+  expect(onMutated).toHaveBeenCalledOnce();
 });
 test('applies only checked cards together', async () => {
   await render();

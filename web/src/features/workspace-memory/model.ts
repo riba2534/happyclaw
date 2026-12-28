@@ -282,6 +282,18 @@ export interface MemoryConsolidationApplyResult {
   }>;
   rejected: Array<{ id?: string; code: string; message: string }>;
 }
+export interface RecentMemoryConsolidations {
+  storeRevision: number;
+  recent: Array<{
+    undoId: string;
+    action: MemoryConsolidationAction;
+    label: string;
+    createdAt: string;
+  }>;
+}
+export function memoryConsolidateRecentPath(workspaceJid: string) {
+  return `/api/memory/workspaces/${encodeURIComponent(workspaceJid)}/consolidate/recent`;
+}
 export function memoryConsolidatePreviewPath(workspaceJid: string) {
   return `/api/memory/workspaces/${encodeURIComponent(workspaceJid)}/consolidate/preview`;
 }

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useCallback, useState, useEffect, useRef } from 'react';
 import { api } from '@/api/client';
 import { apiErrorBody, errorMessageOr } from '@/utils/error';
 import {
@@ -16,6 +16,8 @@ import { Spinner } from '@/components/ui/spinner';
 import {
   KIND_META,
   memoryConsolidatePreviewPath,
+  memoryConsolidateRecentPath,
+  type RecentMemoryConsolidations,
   memoryConsolidateApplyPath,
   memoryConsolidateUndoPath,
   type MemoryConsolidationSuggestion as Suggestion,
@@ -172,79 +174,85 @@ function applyBatches(items: Suggestion[]) {
   return batches;
 }
 
-interface Receipt {
-  undoId: string;
-  action: Suggestion['action'];
-  at: number;
-  label?: string;
-  undone?: boolean;
-}
-
-const RECENT_LIMIT = 12;
-function recentReceipts(key: string): Receipt[] {
-  try {
-    const saved = JSON.parse(window.localStorage.getItem(key) ?? '[]');
-    if (!Array.isArray(saved)) return [];
-    return saved
-      .slice(0, RECENT_LIMIT)
-      .flatMap((r) =>
-        typeof r?.undoId === 'string' &&
-        typeof r.action === 'string' &&
-        Object.hasOwn(actions, r.action) &&
-        Number.isFinite(r.at)
-          ? [{ undoId: r.undoId, action: r.action, at: r.at }]
-          : [],
-      );
-  } catch {
-    return [];
-  }
-}
-
 export function MemoryConsolidateDialog(props: Props) {
-  const receiptKey =
-    'memory-consolidation:' +
-    JSON.stringify([props.ownerId, props.workspaceJid]);
   return props.open ? (
-    <Review key={receiptKey} receiptKey={receiptKey} {...props} />
+    <Review
+      key={JSON.stringify([props.ownerId, props.workspaceJid])}
+      {...props}
+    />
   ) : null;
 }
 
-function Review({
-  workspaceJid,
-  receiptKey,
-  onOpenChange,
-  onMutated,
-}: Props & { receiptKey: string }) {
-  const [receipts, setReceipts] = useState(() => recentReceipts(receiptKey));
-  function showReceipts(next: Receipt[]) {
-    setReceipts(next);
-    // Store no memory contents or titles. The server rechecks owner and revisions.
-    const recent = next
-      .filter((r) => !r.undone)
-      .slice(0, RECENT_LIMIT)
-      .map(({ undoId, action, at }) => ({ undoId, action, at }));
-    try {
-      if (recent.length)
-        window.localStorage.setItem(receiptKey, JSON.stringify(recent));
-      else window.localStorage.removeItem(receiptKey);
-    } catch {
-      // Storage may be disabled. In-dialog undo remains available.
-    }
-  }
+function Review({ workspaceJid, onOpenChange, onMutated }: Props) {
+  const [receipts, setReceipts] =
+    useState<RecentMemoryConsolidations['recent']>();
+  const [recentError, setRecentError] = useState('');
+  const [undone, setUndone] = useState(false);
+  const recentGeneration = useRef(0);
   const [preview, setPreview] = useState<MemoryConsolidationPreviewResult>();
-  const [attempt, setAttempt] = useState(receipts.length ? 0 : 1);
+  const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<MemoryConsolidationApplyResult>();
   const generation = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
+  const syncReceipts = useCallback(
+    async (opening = false) => {
+      const current = ++recentGeneration.current;
+      try {
+        const { recent } = await api.get<RecentMemoryConsolidations>(
+          memoryConsolidateRecentPath(workspaceJid),
+        );
+        if (current !== recentGeneration.current) return;
+        if (!Array.isArray(recent)) throw new Error('无法读取最近的整理操作');
+        setReceipts(recent);
+        setRecentError('');
+        // Only the first successful read on an explicit open may start a paid request.
+        if (opening && !recent.length) setAttempt(1);
+      } catch (err) {
+        if (current === recentGeneration.current) {
+          setRecentError(
+            errorMessageOr(
+              apiErrorBody(err),
+              errorMessageOr(err, '读取最近的整理操作失败'),
+            ),
+          );
+        }
+      }
+    },
+    [workspaceJid],
+  );
+  useEffect(() => {
+    let closed = false;
+    queueMicrotask(() => {
+      if (!closed) void syncReceipts(true);
+    });
+    return () => {
+      closed = true;
+      recentGeneration.current++;
+    };
+  }, [syncReceipts]);
+  const canSync = !busy && (!!receipts || !!recentError);
+  useEffect(() => {
+    if (!canSync) return;
+    function syncVisible() {
+      if (!document.hidden) void syncReceipts();
+    }
+    window.addEventListener('focus', syncVisible);
+    document.addEventListener('visibilitychange', syncVisible);
+    return () => {
+      window.removeEventListener('focus', syncVisible);
+      document.removeEventListener('visibilitychange', syncVisible);
+    };
+  }, [canSync, syncReceipts]);
   useEffect(() => {
     const current = ++generation.current;
     setPreview(undefined);
     setError('');
     setSelected([]);
     setFeedback(undefined);
+    setUndone(false);
     async function analyze() {
       if (current !== generation.current) return;
       try {
@@ -313,12 +321,9 @@ function Review({
     setBusy(true);
     setError('');
     setFeedback(undefined);
-    const result: MemoryConsolidationApplyResult = {
-      storeRevision: 0,
-      applied: [],
-      conflicts: [],
-      rejected: [],
-    };
+    setUndone(false);
+    recentGeneration.current++;
+    let refresh = false;
     try {
       for (const operations of applyBatches(items)) {
         const chunk = await api.post<MemoryConsolidationApplyResult>(
@@ -326,41 +331,48 @@ function Review({
           { operations },
         );
         if (current !== generation.current) return;
-        result.storeRevision = chunk.storeRevision;
-        result.applied.push(...chunk.applied);
-        result.conflicts.push(...chunk.conflicts);
-        result.rejected.push(...chunk.rejected);
+        setFeedback((prev) =>
+          prev
+            ? {
+                storeRevision: chunk.storeRevision,
+                applied: [...prev.applied, ...chunk.applied],
+                conflicts: [...prev.conflicts, ...chunk.conflicts],
+                rejected: [...prev.rejected, ...chunk.rejected],
+              }
+            : chunk,
+        );
+        if (listRef.current) listRef.current.scrollTop = 0;
+        if (chunk.applied.length) {
+          refresh = true;
+          dismiss(new Set(chunk.applied.map((a) => a.id)));
+          // Show each completed batch immediately, even if the next one stalls.
+          const added = chunk.applied.map(({ id, action, undoId }) => {
+            const source = items.find((s) => s.id === id)?.sourceItems[0];
+            return {
+              undoId,
+              action,
+              createdAt: new Date().toISOString(),
+              label:
+                source?.title || source?.content.slice(0, 48) || '无标题记忆',
+            };
+          });
+          setReceipts((prev) => [...added, ...(prev ?? [])].slice(0, 12));
+        }
       }
     } catch (err) {
-      if (current === generation.current)
+      if (current === generation.current) {
+        // The server may have committed before the response was lost.
+        refresh = true;
         setError(
           errorMessageOr(apiErrorBody(err), errorMessageOr(err, '应用失败')),
         );
+      }
     } finally {
       if (current === generation.current) {
         setBusy(false);
-        if (
-          result.applied.length ||
-          result.conflicts.length ||
-          result.rejected.length
-        ) {
-          dismiss(new Set(result.applied.map((a) => a.id)));
-          setFeedback(result);
-          if (listRef.current) listRef.current.scrollTop = 0;
-          if (result.applied.length) {
-            const at = Date.now();
-            const added = result.applied.map(({ id, action, undoId }) => {
-              const source = items.find((s) => s.id === id)?.sourceItems[0];
-              return {
-                undoId,
-                action,
-                at,
-                label: source?.title || source?.content.slice(0, 48),
-              };
-            });
-            showReceipts([...added, ...receipts]);
-            onMutated();
-          }
+        if (refresh) {
+          void syncReceipts();
+          onMutated();
         }
       }
     }
@@ -369,12 +381,13 @@ function Review({
     const current = generation.current;
     setBusy(true);
     setError('');
+    recentGeneration.current++;
+    setUndone(false);
     try {
       await api.post(memoryConsolidateUndoPath(workspaceJid), { undoId });
       if (current !== generation.current) return;
-      showReceipts(
-        receipts.map((r) => (r.undoId === undoId ? { ...r, undone: true } : r)),
-      );
+      setReceipts((prev) => prev?.filter((r) => r.undoId !== undoId));
+      setUndone(true);
       onMutated();
     } catch (err) {
       if (current === generation.current)
@@ -382,32 +395,35 @@ function Review({
           errorMessageOr(apiErrorBody(err), errorMessageOr(err, '撤销失败')),
         );
     } finally {
-      if (current === generation.current) setBusy(false);
+      if (current === generation.current) {
+        setBusy(false);
+        void syncReceipts();
+      }
     }
   }
-  const receiptList = receipts.length > 0 && (
+  const receiptList = receipts && receipts.length > 0 && (
     <div className="space-y-2 rounded-lg bg-surface-selected p-3">
       <p className="text-label">最近的整理操作</p>
       {receipts.map((r) => (
         <div key={r.undoId} className="flex items-center gap-2">
           <Badge variant="outline">{actions[r.action]}</Badge>
-          <span className="min-w-0 flex-1 truncate text-caption">
-            {r.label || new Date(r.at).toLocaleString()}
-          </span>
-          {r.undone ? (
-            <span role="status" className="text-caption text-muted-foreground">
-              已撤销
-            </span>
-          ) : (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy}
-              onClick={() => void undo(r.undoId)}
-            >
-              撤销
-            </Button>
-          )}
+          <div className="min-w-0 flex-1 text-caption">
+            <p className="truncate" title={r.label}>
+              {r.label}
+            </p>
+            <time className="text-muted-foreground" dateTime={r.createdAt}>
+              {new Date(r.createdAt).toLocaleString()}
+            </time>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            aria-label={`撤销${actions[r.action]}：${r.label}`}
+            onClick={() => void undo(r.undoId)}
+          >
+            撤销
+          </Button>
         </div>
       ))}
     </div>
@@ -438,7 +454,27 @@ function Review({
             )}
           </div>
         )}
-        {attempt === 0 && (
+        {recentError && (
+          <div role="alert" className="rounded-lg bg-error/10 p-3 text-error">
+            {recentError}{' '}
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => void syncReceipts()}
+            >
+              重新读取
+            </Button>
+          </div>
+        )}
+        {undone && (
+          <p role="status" className="text-caption text-muted-foreground">
+            已撤销
+          </p>
+        )}
+        {!receipts && !recentError && (
+          <p className="text-body">正在读取最近的整理操作…</p>
+        )}
+        {attempt === 0 && receipts && (
           <>
             <div className="min-h-0 overflow-y-auto">{receiptList}</div>
             <DialogFooter>
@@ -477,7 +513,7 @@ function Review({
             </div>
             <div
               ref={listRef}
-              className="min-h-0 space-y-3 overflow-y-auto text-sm [overflow-wrap:anywhere]"
+              className="min-h-0 space-y-3 overflow-y-auto text-body [overflow-wrap:anywhere]"
             >
               {feedback && (
                 <div

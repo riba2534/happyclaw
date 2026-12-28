@@ -125,6 +125,16 @@ function op(action: Operation['action'], ...ids: string[]): Operation {
     proposedItem: action === 'forget' ? null : replacement,
   };
 }
+function getRecent() {
+  return app.request(
+    `/api/memory/workspaces/${encodeURIComponent(workspaceJid)}/consolidate/recent`,
+  );
+}
+async function recent() {
+  const res = await getRecent();
+  expect(res.status).toBe(200);
+  return (await res.json()).recent;
+}
 function post(route: string, body?: unknown) {
   return app.request(
     '/api/memory/workspaces/' +
@@ -162,6 +172,7 @@ test('only the owner can analyze and apply, including behind the guest guard', a
     const request = { workspaceJid, actor: user, operations };
     await expect(preview(request)).rejects.toMatchObject({ code: 'not_found' });
     expect(() => apply(request)).toThrow('Workspace memory not found');
+    expect((await getRecent()).status).toBe(user.role === 'guest' ? 403 : 404);
     for (const endpoint of ['preview', 'apply'])
       expect((await post(endpoint, { operations })).status).toBe(
         user.role === 'guest' ? 403 : 404,
@@ -184,6 +195,7 @@ test('a former admin cannot consolidate a Host workspace they still own', async 
     (await post('apply', { operations: [op('forget', item)] })).status,
   ).toBe(404);
   expect((await post('undo', { undoId: applied[0].undoId })).status).toBe(404);
+  expect((await getRecent()).status).toBe(404);
 });
 
 test('预览等待期间失去宿主机权限，不再返回建议和原始记忆', async () => {
@@ -340,6 +352,92 @@ test('accounts even a malformed response before parsing it', async () => {
     });
   }
 });
+test('recovers lost apply responses from server history with original short labels', async () => {
+  const a = service.createWorkspaceMemory({
+    ...context(),
+    kind: 'fact',
+    title: '原始标题',
+    content: '不应复制的正文',
+  }).item.id;
+  const b = create('另一条记忆\n第二行不应出现');
+  const c = create('长'.repeat(120));
+  await post('apply', {
+    operations: [op('update', a), op('update', b), op('forget', c)],
+  }); // Discard response.
+  const res = await getRecent();
+  expect(res.status).toBe(200);
+  expect(res.headers.get('cache-control')).toContain('no-store');
+  const { recent: entries, storeRevision } = await res.json();
+  expect(storeRevision).toBe(6);
+  expect(entries).toMatchObject([
+    { action: 'forget', label: '长'.repeat(79) + '…' },
+    { action: 'update', label: '另一条记忆' },
+    { action: 'update', label: '原始标题' },
+  ]);
+  expect(JSON.stringify(entries)).not.toMatch(/不应复制|第二行|new content/);
+  const stored = probe
+    .prepare(
+      'SELECT response_json FROM workspace_memory_mutation_requests WHERE idempotency_key=?',
+    )
+    .get(entries[2].undoId);
+  expect(JSON.stringify(stored)).not.toMatch(/原始标题|不应复制/);
+  service.updateWorkspaceMemory({
+    ...context(),
+    itemId: b,
+    expectedRevision: 2,
+    content: 'hand edit',
+  });
+  expect((await post('undo', { undoId: entries[0].undoId })).status).toBe(200);
+  expect(await recent()).toEqual([entries[2]]);
+});
+
+test('a new workspace owner cannot see or undo the previous owner’s receipts', async () => {
+  const { applied } = apply({
+    ...context(),
+    operations: [op('forget', create('previous owner'))],
+  });
+  const now = new Date().toISOString();
+  user = { id: 'new-owner', role: 'member' };
+  db.createUser({
+    id: user.id,
+    username: user.id,
+    display_name: user.id,
+    password_hash: 'unused',
+    role: user.role,
+    status: 'active',
+    created_at: now,
+    updated_at: now,
+  });
+  db.setRegisteredGroup(workspaceJid, {
+    ...db.getRegisteredGroup(workspaceJid)!,
+    created_by: user.id,
+  });
+  expect(await recent()).toEqual([]);
+  expect((await post('undo', { undoId: applied[0].undoId })).status).toBe(404);
+});
+
+test('recent returns the newest 12 eligible receipts, not just the newest 12 records', async () => {
+  const ids = Array.from({ length: 15 }, (_, i) => create('entry ' + i));
+  const { applied } = apply({
+    ...context(),
+    operations: ids.map((id) => op('update', id)),
+  });
+  expect(await recent()).toHaveLength(12);
+  for (const id of ids.slice(12))
+    service.updateWorkspaceMemory({
+      ...context(),
+      itemId: id,
+      expectedRevision: 2,
+      content: 'changed',
+    });
+  expect(await recent()).toMatchObject(
+    applied
+      .slice(0, 12)
+      .reverse()
+      .map(({ undoId }) => ({ undoId })),
+  );
+});
+
 test('undo restores each applied operation independently and only once', async () => {
   const a = create('A'),
     b = create('B'),
@@ -451,6 +549,9 @@ test('restores every merged id, window, key and index; PATCH still cannot undele
     updatedItem: { id: ids[0], canonicalKey: 'Work_Key' },
     forgottenItemIds: ids.slice(1),
   });
+  expect(await recent()).toMatchObject([
+    { undoId: change.undoId, action: 'merge', label: 'primary' },
+  ]);
   const patch = await app.request(
     `/api/memory/workspaces/${encodeURIComponent(workspaceJid)}/items/${ids[1]}`,
     {
@@ -534,6 +635,7 @@ test('undo checks the actor and whole group, not user-supplied provenance or ide
     provenance: { sourceId: 'memory_consolidate', sessionId: undoId },
   });
   expect((await post('undo', { undoId: fake })).status).toBe(404);
+  expect(await recent()).toMatchObject([{ undoId }]);
   for (const otherUser of [
     { id: 'boss', role: 'admin' },
     { id: 'alice', role: 'guest' },
@@ -567,7 +669,9 @@ test('an undo receipt is scoped to the original memory store, even for the same 
     folder: workspaceJid.slice(4),
   });
   expect((await post('undo', { undoId })).status).toBe(404);
+  expect(await recent()).toEqual([]);
   workspaceJid = original;
+  expect(await recent()).toMatchObject([{ undoId }]);
   expect(item(id).status).toBe('deleted');
   store.resetWorkspaceMemoryData(workspaceJid);
   expect((await post('undo', { undoId })).status).toBe(404);
@@ -591,6 +695,7 @@ test('undo never takes a canonical key from a newer memory', async () => {
   expect((await post('undo', { undoId })).status).toBe(409);
   expect(item(b).status).toBe('deleted');
   expect(item(newer.id)).toEqual(newer);
+  expect(await recent()).toEqual([]);
 });
 
 test.each([
@@ -610,6 +715,7 @@ test.each([
   } finally {
     writer.close();
   }
+  expect(await recent()).toEqual([]);
   expect((await post('undo', { undoId })).status).toBe(409);
   expect(
     probe
