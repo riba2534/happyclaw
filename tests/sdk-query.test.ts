@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { ClaudeProviderConfig } from '../src/runtime-config.js';
+import {
+  estimateKabooModelCostUSD,
+  priceKabooUsageByModel,
+} from '../src/kaboo-pricing.js';
 
 const query = vi.hoisted(() => vi.fn());
 const refresh = vi.hoisted(() => vi.fn());
@@ -93,6 +97,9 @@ describe('sdkQuery', () => {
     const env = query.mock.calls[0][0].options.env;
     expect(env.ANTHROPIC_API_KEY).toBe('test-key');
     expect(env).not.toHaveProperty('CLAUDE_CODE_EFFORT_LEVEL');
+    expect(
+      query.mock.calls[0][0].options.includePartialMessages,
+    ).toBeUndefined();
   });
 
   test("without a caller's model, the global connection's background model runs", async () => {
@@ -393,6 +400,198 @@ describe('sdkQueryWithUsage', () => {
       strictMcpConfig: true,
       persistSession: false,
     });
+  });
+
+  test('a gateway-served model gets the single matching request row and rate, not a second charge', async () => {
+    const model = 'claude-haiku-5-5';
+    const served = 'claude-opus-5-5';
+    const usage = {
+      input_tokens: 30,
+      output_tokens: 5,
+      cache_read_input_tokens: 7,
+      cache_creation_input_tokens: 2,
+    };
+    const row = {
+      inputTokens: 30,
+      outputTokens: 5,
+      cacheReadInputTokens: 7,
+      cacheCreationInputTokens: 2,
+      thinkingTokens: 2,
+      costUSD: 0.01,
+    };
+    // A live assistant can carry the start estimate rather than the final
+    // usage. With no main-loop total we need an exact assistant snapshot.
+    for (const includeMainTotal of [true, false]) {
+      query.mockReturnValue([
+        {
+          type: 'assistant',
+          message: {
+            id: 'reply',
+            model: served,
+            usage: includeMainTotal
+              ? { input_tokens: 400, output_tokens: 1 }
+              : usage,
+          },
+        },
+        {
+          type: 'result',
+          subtype: 'success',
+          num_turns: 1,
+          result: 'ok',
+          modelUsage: { [model]: row },
+          usage: includeMainTotal ? usage : undefined,
+        },
+      ]);
+      const result = await sdkQueryWithUsage('preview', {
+        providerConfig: bound,
+        model,
+      });
+      expect(result.model).toBe(model);
+      const bill = result.usage!;
+      expect(Object.keys(bill.modelUsage!)).toEqual([served]);
+      const expected = {
+        inputTokens: 30,
+        outputTokens: 3,
+        reasoningTokens: 2,
+        cacheReadInputTokens: 7,
+        cacheCreationInputTokens: 2,
+        costUSD: 0.01,
+      };
+      expect(bill).toMatchObject(expected);
+      expect(bill.modelUsage![served]).toEqual(expected);
+      const priced = priceKabooUsageByModel(bill, bill.modelUsage);
+      expect(priced.unroundedCostUSD).toBe(
+        estimateKabooModelCostUSD(served, expected),
+      );
+      expect(priced.unroundedCostUSD).not.toBe(
+        estimateKabooModelCostUSD(model, expected),
+      );
+    }
+  });
+
+  test('does not relabel unproven gateway usage or auxiliary calls', async () => {
+    const model = 'requested';
+    const usage = { input_tokens: 30, output_tokens: 5 };
+    const row = { inputTokens: 30, outputTokens: 5 };
+    const terminal = {
+      type: 'result',
+      subtype: 'success',
+      result: 'ok',
+      usage,
+      modelUsage: { [model]: row },
+    };
+    for (const events of [
+      [
+        assistant,
+        { ...terminal, usage: { ...usage, cache_read_input_tokens: 1 } },
+      ],
+      [assistant, { ...terminal, usage: undefined }],
+      [assistant, { ...terminal, modelUsage: { [model]: row, extra: row } }],
+      [assistant, { ...terminal, num_turns: 2 }],
+      [
+        assistant,
+        { ...assistant, message: { ...assistant.message, id: 'other' } },
+        terminal,
+      ],
+      [{ ...assistant, parent_tool_use_id: 'child' }, terminal],
+      [
+        {
+          ...assistant,
+          message: { ...assistant.message, model: '<synthetic>' },
+        },
+        terminal,
+      ],
+    ]) {
+      query.mockReturnValue(events);
+      const result = await sdkQueryWithUsage('preview', {
+        providerConfig: bound,
+        model,
+      });
+      expect(result.usage?.modelUsage?.[model]).toMatchObject(row);
+    }
+  });
+
+  test('only a confirmed fully cached final delta can replace the SDK start estimate', async () => {
+    // SDK 0.3.358 retains the start estimate as fresh input when the
+    // terminal delta says zero, even though it also adds the cache hit.
+    const model = 'claude-haiku-5-5';
+    const served = 'claude-opus-5-5';
+    const start = {
+      input_tokens: 120,
+      output_tokens: 1,
+      cache_read_input_tokens: 0,
+    };
+    const counted = {
+      input_tokens: 120,
+      output_tokens: 24,
+      cache_read_input_tokens: 120,
+    };
+    const last = { ...counted, input_tokens: 0 };
+    const row = {
+      inputTokens: 120,
+      outputTokens: 24,
+      cacheReadInputTokens: 120,
+    };
+    async function run({
+      initial = start,
+      delta = last,
+      rows = { [model]: row },
+      extraStart = false,
+    } = {}) {
+      const message = { id: 'reply', model: served, usage: initial };
+      const begin = {
+        type: 'stream_event',
+        event: { type: 'message_start', message },
+      };
+      query.mockReturnValue([
+        begin,
+        ...(extraStart ? [begin] : []),
+        { type: 'assistant', message },
+        {
+          type: 'stream_event',
+          event: {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn' },
+            usage: delta,
+          },
+        },
+        {
+          type: 'result',
+          subtype: 'success',
+          result: 'ok',
+          num_turns: 1,
+          usage: counted,
+          modelUsage: rows,
+        },
+      ]);
+      const result = await sdkQueryWithUsage('preview', {
+        providerConfig: bound,
+        model,
+      });
+      return result.usage!;
+    }
+    const bill = await run();
+    expect(bill).toMatchObject({
+      inputTokens: 0,
+      cacheReadInputTokens: 120,
+      outputTokens: 24,
+      modelUsage: { [served]: { ...row, inputTokens: 0 } },
+    });
+    expect(query.mock.calls[0][0].options.includePartialMessages).toBe(true);
+    expect(Object.keys(bill.modelUsage!)).toEqual([served]);
+    for (const options of [
+      { delta: { ...last, input_tokens: 1 } },
+      { delta: { ...last, cache_read_input_tokens: 0 } },
+      { delta: { ...last, cache_read_input_tokens: 119 } },
+      { initial: { ...start, cache_read_input_tokens: 120 } },
+      { initial: { ...start, input_tokens: 119 } },
+      { extraStart: true },
+      { rows: { [model]: { ...row, inputTokens: 121 } } },
+      { rows: { [model]: row, extra: row } },
+    ]) {
+      const unchanged = await run(options);
+      expect(unchanged.inputTokens).toBeGreaterThanOrEqual(120);
+    }
   });
 
   test('keeps aggregate usage but not upstream error text when model totals have no tokens', async () => {

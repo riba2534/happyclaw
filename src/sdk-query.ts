@@ -11,6 +11,7 @@ import {
   query,
   type ModelUsage,
   type SDKAssistantMessage,
+  type SDKPartialAssistantMessage,
   type SDKResultMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import {
@@ -79,7 +80,11 @@ function textQuery(
     prompt,
     options: {
       ...(model && { model }),
-      ...(dir && { cwd: dir, strictMcpConfig: true }),
+      ...(dir && {
+        cwd: dir,
+        strictMcpConfig: true,
+        includePartialMessages: true,
+      }),
       env,
       maxTurns: options.maxTurns ?? 2,
       // allowedTools controls permission prompts, not tool visibility.
@@ -166,17 +171,85 @@ export async function sdkQuery(
   }
 }
 
-type AssistantUsage = Pick<SDKAssistantMessage['message'], 'model' | 'usage'>;
+interface AssistantUsage {
+  model: string;
+  usage: SDKAssistantMessage['message']['usage'];
+  main: boolean;
+}
+
+interface StreamUsage {
+  starts: number;
+  id?: string;
+  final?: Extract<
+    SDKPartialAssistantMessage['event'],
+    { type: 'message_delta' }
+  >['usage'];
+}
 type SdkCounters = Partial<ModelUsage> &
   Partial<AssistantUsage['usage']> & {
     // ChatGPT gateway's Messages API extension.
     output_tokens_details?: { thinking_tokens?: number };
   };
 
+// SDK totals can use the requested model while the reply names the model
+// the gateway served. Only relabel a single row covering exactly that call.
+function meteredModelRows(
+  result: SDKResultMessage | undefined,
+  assistant: Map<string, AssistantUsage>,
+  model: string | null,
+  stream: StreamUsage,
+) {
+  const rows = Object.entries(result?.modelUsage ?? {});
+  if (
+    rows.length !== 1 ||
+    assistant.size !== 1 ||
+    (result?.num_turns ?? 1) !== 1 ||
+    stream.starts > 1 ||
+    (stream.id && !assistant.has(stream.id))
+  ) {
+    return rows;
+  }
+  const [name, row] = rows[0];
+  const [reply] = assistant.values();
+  const served = typeof reply.model === 'string' ? reply.model.trim() : '';
+  const main = result?.usage ?? reply.usage;
+  const created = row?.cacheCreationInputTokens ?? 0;
+  if (
+    !row ||
+    !reply.main ||
+    !served ||
+    served === 'unknown' ||
+    served === '<synthetic>' ||
+    (name !== model && name !== served) ||
+    row.inputTokens !== main.input_tokens ||
+    row.outputTokens !== main.output_tokens ||
+    (row.cacheReadInputTokens ?? 0) !== (main.cache_read_input_tokens ?? 0) ||
+    created !== (main.cache_creation_input_tokens ?? 0)
+  ) {
+    return rows;
+  }
+
+  // SDK 0.3.358 keeps the start estimate alongside the final cache hit for
+  // a fully cached prompt. A zero alone can be a placeholder, not evidence.
+  const final = stream.final;
+  const fullyCached =
+    final?.input_tokens === 0 &&
+    row.cacheReadInputTokens > 0 &&
+    final.cache_read_input_tokens === row.cacheReadInputTokens &&
+    (final.cache_creation_input_tokens ?? 0) === created &&
+    final.output_tokens === row.outputTokens &&
+    reply.usage.input_tokens === row.inputTokens &&
+    !reply.usage.cache_read_input_tokens &&
+    !reply.usage.cache_creation_input_tokens;
+  rows[0] = [served, fullyCached ? { ...row, inputTokens: 0 } : row];
+  return rows;
+}
+
 function queryUsage(
   result: SDKResultMessage | undefined,
   assistant: Map<string, AssistantUsage>,
   model: string | null,
+  stream: StreamUsage,
 ): UsagePayload | null {
   const empty = () => ({ ...normalizeKabooTokenUsage({}), costUSD: 0 });
   const total = empty();
@@ -212,7 +285,8 @@ function queryUsage(
 
   // A one-shot query has one authoritative total. Never add its overlapping
   // model, main-loop and assistant counters together or infer model aliases.
-  for (const [name, row] of Object.entries(result?.modelUsage ?? {})) {
+  const rows = meteredModelRows(result, assistant, model, stream);
+  for (const [name, row] of rows) {
     if (row) add(name, row);
   }
   if (!Object.keys(modelUsage).length && result?.usage) {
@@ -281,6 +355,7 @@ export async function sdkQueryWithUsage(
   const lease = new CodexGatewayRunnerLease({ kind: 'sdk-query' });
   const controller = new AbortController();
   const assistant = new Map<string, AssistantUsage>();
+  const stream: StreamUsage = { starts: 0 };
   let result: SDKResultMessage | undefined;
   let model = opts.model || null;
   let dir: string | undefined;
@@ -326,10 +401,20 @@ export async function sdkQueryWithUsage(
     for await (const event of conversation) {
       if (controller.signal.aborted) return null;
       if (event.type === 'result') result = event;
+      if (event.type === 'stream_event' && !event.parent_tool_use_id) {
+        const part = event.event;
+        if (part.type === 'message_start') {
+          stream.starts++;
+          stream.id = part.message.id;
+        } else if (part.type === 'message_delta' && part.delta.stop_reason) {
+          stream.final = part.usage;
+        }
+      }
       if (event.type === 'assistant' && event.message.usage) {
         // Several content blocks can carry snapshots of the same message.
         const { id, model, usage } = event.message;
-        assistant.set(id || event.uuid, { model, usage });
+        const main = !event.parent_tool_use_id && !event.error;
+        assistant.set(id || event.uuid, { model, usage, main });
       }
     }
     return result?.subtype === 'success' && !result.is_error
@@ -368,7 +453,7 @@ export async function sdkQueryWithUsage(
   return {
     text,
     model,
-    usage: queryUsage(result, assistant, model),
+    usage: queryUsage(result, assistant, model, stream),
     ...(timedOut ? { timedOut: true } : {}),
   };
 }
