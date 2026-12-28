@@ -297,7 +297,6 @@ afterEach(() => {
 
 describe('Workspace Memory v2 page', () => {
   test('returns to the list after applying consolidation from a tablet detail route', async () => {
-    vi.stubGlobal('localStorage', undefined);
     mocks.mediaQuery.mockImplementation(
       (query: string) => query === '(max-width: 1023px)',
     );
@@ -308,7 +307,22 @@ describe('Workspace Memory v2 page', () => {
       content: '旧描述',
       revision: 1,
     };
+    let applied = false;
     mocks.get.mockImplementation(async (path: string) => {
+      if (path.endsWith('/consolidate/recent'))
+        return {
+          storeRevision: applied ? 9 : 8,
+          recent: applied
+            ? [
+                {
+                  undoId: 'undo-1',
+                  action: 'forget',
+                  label: otherItem.title,
+                  createdAt: '2026-10-01T00:00:00Z',
+                },
+              ]
+            : [],
+        };
       if (path === '/api/workspaces') {
         return {
           workspaces: [
@@ -380,6 +394,7 @@ describe('Workspace Memory v2 page', () => {
         };
       }
       if (path.endsWith('/consolidate/apply')) {
+        applied = true;
         return {
           storeRevision: 9,
           applied: [
@@ -448,7 +463,6 @@ describe('Workspace Memory v2 page', () => {
         container!.querySelector('button[aria-label="返回记忆列表"]'),
       ).not.toBeNull();
     } finally {
-      vi.unstubAllGlobals();
       mocks.mediaQuery.mockReset();
       mocks.mediaQuery.mockReturnValue(false);
     }

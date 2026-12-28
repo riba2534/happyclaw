@@ -28,6 +28,7 @@ import {
 import {
   applyWorkspaceMemoryConsolidation,
   previewWorkspaceMemoryConsolidation,
+  recentWorkspaceMemoryConsolidations,
   undoWorkspaceMemoryConsolidation,
 } from '../memory-consolidate.js';
 import { logger } from '../logger.js';
@@ -86,6 +87,20 @@ memoryRoutes.use(
       ),
   }),
 );
+
+memoryRoutes.get('/workspaces/:workspaceJid/consolidate/recent', (c) => {
+  c.header('Cache-Control', 'private, no-store');
+  try {
+    return c.json(
+      recentWorkspaceMemoryConsolidations({
+        actor: actor(c.get('user') as AuthUser),
+        workspaceJid: c.req.param('workspaceJid'),
+      }),
+    );
+  } catch (error) {
+    return serviceError(c, error);
+  }
+});
 
 memoryRoutes.post(
   '/workspaces/:workspaceJid/consolidate/preview',
