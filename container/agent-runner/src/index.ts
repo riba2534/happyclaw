@@ -2072,8 +2072,27 @@ async function runQueryAttempt(
   const logCorrelation = (): string =>
     `turnId=${containerInput.turnId ?? '-'} inputTurnId=${outputCorrelation.currentInputTurnId} queryRunId=${containerInput.queryRunId ?? '-'}`;
   const emit = (output: ContainerOutput): void => {
-    if (output.backgroundTaskEvent) {
-      output.backgroundTaskEvent.queryRunId = containerInput.queryRunId;
+    const task = output.backgroundTaskEvent;
+    if (task) {
+      task.queryRunId = containerInput.queryRunId;
+      // 只有后台 shell 和 Monitor 能提供实时输出。在发布第一条这样的事件前
+      // 开始监听，避免普通会话也每 750 ms 扫描一次空目录。
+      if (
+        emitOutput &&
+        !taskOutputIpcWatcher &&
+        queryRef &&
+        !queryFinished &&
+        task.isBackground &&
+        (task.taskType === 'local_bash' ||
+          task.taskType === 'monitor' ||
+          task.taskType?.startsWith('monitor_'))
+      ) {
+        taskOutputIpcWatcher = startTaskOutputIpcWatcher(
+          WORKSPACE_IPC,
+          queryRef as unknown as QueryWithTaskOutput,
+          log,
+        );
+      }
     }
     if (output.streamEvent) {
       output = outputCorrelation.correlate({
@@ -3319,13 +3338,6 @@ async function runQueryAttempt(
       options: sdkCompat.options,
     });
     queryRef = q;
-    // The watcher also handles process.exit() from signal and EPIPE handlers,
-    // which bypass this attempt's finally block.
-    taskOutputIpcWatcher = startTaskOutputIpcWatcher(
-      WORKSPACE_IPC,
-      q as unknown as QueryWithTaskOutput,
-      log,
-    );
     firstResponseWatchdog = new SdkFirstResponseWatchdog(
       SDK_FIRST_RESPONSE_TIMEOUT_MS,
       (phase, timeoutMs) => {
@@ -4711,9 +4723,9 @@ async function runQueryAttempt(
     queryFinished = true;
     activeTurnStopper.dispose();
     stopAfterSteerWatcher?.close();
-    if (taskOutputIpcWatcher) {
-      taskOutputIpcWatcher.close();
-      taskOutputIpcWatcher = undefined;
+    taskOutputIpcWatcher?.close();
+    // 子代理等没有实时输出通道的任务也需要在查询结束时注销。
+    if (queryRef) {
       emit({ status: 'stream', result: null, backgroundTasksClosed: true });
     }
     const timingLine = queryTiming?.finish();
