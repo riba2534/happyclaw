@@ -17,6 +17,7 @@ import {
   KIND_META,
   memoryConsolidatePreviewPath,
   memoryConsolidateApplyPath,
+  memoryConsolidateUndoPath,
   type MemoryConsolidationSuggestion as Suggestion,
   type MemoryConsolidationApplyOperation,
   type MemoryConsolidationApplyResult,
@@ -31,6 +32,7 @@ const categories = {
 } as const;
 const actions = { merge: '合并', update: '更新', forget: '遗忘' };
 interface Props {
+  ownerId: string;
   workspaceJid: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -170,13 +172,67 @@ function applyBatches(items: Suggestion[]) {
   return batches;
 }
 
-export function MemoryConsolidateDialog(props: Props) {
-  return props.open ? <Review key={props.workspaceJid} {...props} /> : null;
+interface Receipt {
+  undoId: string;
+  action: Suggestion['action'];
+  at: number;
+  label?: string;
+  undone?: boolean;
 }
 
-function Review({ workspaceJid, onOpenChange, onMutated }: Props) {
+const RECENT_LIMIT = 12;
+function recentReceipts(key: string): Receipt[] {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(key) ?? '[]');
+    if (!Array.isArray(saved)) return [];
+    return saved
+      .slice(0, RECENT_LIMIT)
+      .flatMap((r) =>
+        typeof r?.undoId === 'string' &&
+        typeof r.action === 'string' &&
+        Object.hasOwn(actions, r.action) &&
+        Number.isFinite(r.at)
+          ? [{ undoId: r.undoId, action: r.action, at: r.at }]
+          : [],
+      );
+  } catch {
+    return [];
+  }
+}
+
+export function MemoryConsolidateDialog(props: Props) {
+  const receiptKey =
+    'memory-consolidation:' +
+    JSON.stringify([props.ownerId, props.workspaceJid]);
+  return props.open ? (
+    <Review key={receiptKey} receiptKey={receiptKey} {...props} />
+  ) : null;
+}
+
+function Review({
+  workspaceJid,
+  receiptKey,
+  onOpenChange,
+  onMutated,
+}: Props & { receiptKey: string }) {
+  const [receipts, setReceipts] = useState(() => recentReceipts(receiptKey));
+  function showReceipts(next: Receipt[]) {
+    setReceipts(next);
+    // Store no memory contents or titles. The server rechecks owner and revisions.
+    const recent = next
+      .filter((r) => !r.undone)
+      .slice(0, RECENT_LIMIT)
+      .map(({ undoId, action, at }) => ({ undoId, action, at }));
+    try {
+      if (recent.length)
+        window.localStorage.setItem(receiptKey, JSON.stringify(recent));
+      else window.localStorage.removeItem(receiptKey);
+    } catch {
+      // Storage may be disabled. In-dialog undo remains available.
+    }
+  }
   const [preview, setPreview] = useState<MemoryConsolidationPreviewResult>();
-  const [attempt, setAttempt] = useState(0);
+  const [attempt, setAttempt] = useState(receipts.length ? 0 : 1);
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -195,7 +251,7 @@ function Review({ workspaceJid, onOpenChange, onMutated }: Props) {
         const data = await api.post<MemoryConsolidationPreviewResult>(
           memoryConsolidatePreviewPath(workspaceJid),
           undefined,
-          75000,
+          195_000,
         );
         if (current === generation.current) setPreview(data);
       } catch (err) {
@@ -206,7 +262,7 @@ function Review({ workspaceJid, onOpenChange, onMutated }: Props) {
       }
     }
     // Defer the paid request until the effect survives Strict Mode's cleanup.
-    queueMicrotask(() => void analyze());
+    if (attempt > 0) queueMicrotask(() => void analyze());
     return () => {
       generation.current++;
     };
@@ -291,11 +347,71 @@ function Review({ workspaceJid, onOpenChange, onMutated }: Props) {
           dismiss(new Set(result.applied.map((a) => a.id)));
           setFeedback(result);
           if (listRef.current) listRef.current.scrollTop = 0;
-          if (result.applied.length) onMutated();
+          if (result.applied.length) {
+            const at = Date.now();
+            const added = result.applied.map(({ id, action, undoId }) => {
+              const source = items.find((s) => s.id === id)?.sourceItems[0];
+              return {
+                undoId,
+                action,
+                at,
+                label: source?.title || source?.content.slice(0, 48),
+              };
+            });
+            showReceipts([...added, ...receipts]);
+            onMutated();
+          }
         }
       }
     }
   }
+  async function undo(undoId: string) {
+    const current = generation.current;
+    setBusy(true);
+    setError('');
+    try {
+      await api.post(memoryConsolidateUndoPath(workspaceJid), { undoId });
+      if (current !== generation.current) return;
+      showReceipts(
+        receipts.map((r) => (r.undoId === undoId ? { ...r, undone: true } : r)),
+      );
+      onMutated();
+    } catch (err) {
+      if (current === generation.current)
+        setError(
+          errorMessageOr(apiErrorBody(err), errorMessageOr(err, '撤销失败')),
+        );
+    } finally {
+      if (current === generation.current) setBusy(false);
+    }
+  }
+  const receiptList = receipts.length > 0 && (
+    <div className="space-y-2 rounded-lg bg-surface-selected p-3">
+      <p className="text-label">最近的整理操作</p>
+      {receipts.map((r) => (
+        <div key={r.undoId} className="flex items-center gap-2">
+          <Badge variant="outline">{actions[r.action]}</Badge>
+          <span className="min-w-0 flex-1 truncate text-caption">
+            {r.label || new Date(r.at).toLocaleString()}
+          </span>
+          {r.undone ? (
+            <span role="status" className="text-caption text-muted-foreground">
+              已撤销
+            </span>
+          ) : (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => void undo(r.undoId)}
+            >
+              撤销
+            </Button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
   const retry = () => setAttempt((n) => n + 1);
   return (
     <Dialog
@@ -308,20 +424,31 @@ function Review({ workspaceJid, onOpenChange, onMutated }: Props) {
         <DialogHeader>
           <DialogTitle>整理记忆</DialogTitle>
           <DialogDescription>
-            仅分析当前工作区已生效的记忆。请核对每条建议，确认后才会修改。
+            按最近更新顺序扫描最多 500 条生效记忆，模型分析最多 200 条、80,000
+            字符，给出最多 12 条建议。确认后才会修改。
           </DialogDescription>
         </DialogHeader>
         {error && (
           <div role="alert" className="rounded-lg bg-error/10 p-3 text-error">
             {error}{' '}
-            {!preview && (
-              <Button variant="outline" onClick={retry}>
+            {attempt > 0 && !preview && (
+              <Button variant="outline" disabled={busy} onClick={retry}>
                 重试分析
               </Button>
             )}
           </div>
         )}
-        {!preview && !error && (
+        {attempt === 0 && (
+          <>
+            <div className="min-h-0 overflow-y-auto">{receiptList}</div>
+            <DialogFooter>
+              <Button disabled={busy} onClick={retry}>
+                开始分析
+              </Button>
+            </DialogFooter>
+          </>
+        )}
+        {attempt > 0 && !preview && !error && (
           <div className="flex items-center justify-center gap-2 py-10">
             <Spinner />
             正在分析工作区记忆…
@@ -330,7 +457,13 @@ function Review({ workspaceJid, onOpenChange, onMutated }: Props) {
         {preview && (
           <>
             <div className="flex flex-wrap items-center gap-2 text-caption">
-              已分析 {preview.analyzedCount} 条记忆
+              已扫描 {preview.scannedCount} 条，已分析 {preview.analyzedCount}{' '}
+              条记忆
+              {preview.truncated && (
+                <span className="text-warning">
+                  已达上限，本次未覆盖全部记忆
+                </span>
+              )}
               {Object.entries(categories).map(([key, [label, variant]]) => (
                 <Badge key={key} variant={variant}>
                   {label} {pending.filter((s) => s.category === key).length}
@@ -352,11 +485,6 @@ function Review({ workspaceJid, onOpenChange, onMutated }: Props) {
                   className="space-y-1 rounded-lg bg-surface-selected p-3"
                 >
                   <p>已应用 {feedback.applied.length} 条建议</p>
-                  {!!feedback.applied.length && (
-                    <p className="text-muted-foreground">
-                      所有变更均已记录。仍生效的条目可随时从修订记录恢复旧版本。
-                    </p>
-                  )}
                   {feedback.conflicts.map((c) => (
                     <p key={c.itemId} className="text-warning">
                       版本冲突：{c.itemId}，预期 r{c.expectedRevision}，当前{' '}
@@ -373,6 +501,7 @@ function Review({ workspaceJid, onOpenChange, onMutated }: Props) {
                   ))}
                 </div>
               )}
+              {receiptList}
               {!pending.length && (
                 <p className="py-6 text-center text-muted-foreground">
                   暂无待处理的整理建议

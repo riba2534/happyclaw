@@ -1757,12 +1757,14 @@ Workspace Memory 是 Workspace 范围内、跨 Session 复用的结构化知识�
 ### 手动整理记忆
 
 - `POST /api/memory/workspaces/:workspaceJid/consolidate/preview`
-  仅工作区所有者可手动调用，无需请求体。使用工作区智能体的模型连接分析最多 200 条
-  active 记忆（序列化数组最多 80,000 字符），记录模型用量，不更改记忆。
-  调用模型前检查计费权限，未通过时返回 HTTP 402 和 `{ error: "billing_access_denied", message }`。
-  `filteredSecretCount` 统计发送前过滤的敏感记忆与返回后过滤的敏感建议总数。
-  仅返回单条应用请求不超过 48 KiB 的建议。返回 `workspaceJid`、`storeRevision`、
-  `analyzedCount`、`filteredSecretCount`、`summary`、`model` 和 `suggestions`。
+  仅工作区所有者可手动调用，无需请求体。按最近更新顺序扫描最多 500 条 `active` 记忆，
+  过滤后用工作区模型连接分析最多 200 条（序列化数组最多 80,000 字符），记录模型用量，不改记忆。
+  宿主调用不传工作区自由填写的环境变量或请求头。容器工作区自定义的模型地址不用于宿主分析。
+  计费检查未通过返回 HTTP 402 `billing_access_denied`。同一进程内同一工作区有预览在途时
+  返回 409 `preview_in_progress`，不再次调用模型。模型超时（180 秒）返回 504 `preview_timeout`。
+  返回 `workspaceJid`、`storeRevision`、`scannedCount`（扫描数）、`analyzedCount`（送模型条数）、
+  `truncated`（因扫描、条数或字符上限未覆盖全部）、`filteredSecretCount`（过滤的敏感记忆和建议合计）、
+  `summary`、`model` 和 `suggestions`（最多 12 条，每条的单独应用请求不超过 48 KiB）。
   建议包含 `id`、`category`（duplicate/conflict/outdated）、`action`、`reason`、
   带 `expectedRevision` 的 `sourceItems` 和 `proposedItem`。
 - `POST /api/memory/workspaces/:workspaceJid/consolidate/apply`
@@ -1772,7 +1774,16 @@ Workspace Memory 是 Workspace 范围内、跨 Session 复用的结构化知识�
   两者提供 `{ kind, title, content }`。forget 遗忘一条，建议值为 null。
   返回 `storeRevision`、`applied`、`conflicts` 和 `rejected`。逐操作原子校验全部来源，
   任一版本冲突则跳过整个操作。merge 要求来源的 `validFrom`、`validUntil`、`expiresAt`
-  分别相同，否则以 `incompatible_validity_window` 拒绝。变更保留修订与审计记录。
+  分别相同，否则以 `incompatible_validity_window` 拒绝。有唯一的 `canonicalKey` 时保留在第一条上，
+  不同键的合并以 `incompatible_canonical_key` 拒绝。每项 `applied` 返回 `undoId`，与客户端建议 `id` 无关。
+- `POST /api/memory/workspaces/:workspaceJid/consolidate/undo`
+  仅接受 `{ undoId }`，按一项已应用的操作撤销，不调用模型。服务端在同一事务里核对操作人和全部来源的
+  版本、状态及删除记录，再从原修订恢复原条目，保留原 ID、有效期和 `canonicalKey`，刷新搜索与召回索引。
+  合并的主条目和被遗忘的所有次条目一并恢复。撤销追加新修订和审计，不回退版本号，返回
+  `{ storeRevision, restoredItemIds }`。操作不存在或不属于当前工作区和主人返回 404；已撤销、
+  条目已变更或键已被占用返回 409，整项不写入。普通 `PATCH` 仍不能恢复已删除条目。
+  Web 在本机按账号和工作区保留最近 12 项未撤销操作的 `undoId`、动作和时间，不保存记忆正文或标题。
+  有记录时重新打开「整理记忆」先显示撤销入口，点「开始分析」才调用模型。
 
 ### 读取与搜索
 

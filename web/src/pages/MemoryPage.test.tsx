@@ -17,7 +17,10 @@ const mocks = vi.hoisted(() => ({
   toastError: vi.fn(),
 }));
 
-vi.mock('../stores/auth', () => ({ useIsGuest: mocks.guest }));
+vi.mock('../stores/auth', () => ({
+  useIsGuest: mocks.guest,
+  useAuthStore: () => 'admin-user',
+}));
 vi.mock('@/stores/confirm', () => ({ confirmDialog: mocks.confirm }));
 vi.mock('../api/client', () => ({
   api: {
@@ -294,6 +297,7 @@ afterEach(() => {
 
 describe('Workspace Memory v2 page', () => {
   test('returns to the list after applying consolidation from a tablet detail route', async () => {
+    vi.stubGlobal('localStorage', undefined);
     mocks.mediaQuery.mockImplementation(
       (query: string) => query === '(max-width: 1023px)',
     );
@@ -347,6 +351,8 @@ describe('Workspace Memory v2 page', () => {
         return {
           workspaceJid: 'workspace:alpha',
           storeRevision: 8,
+          scannedCount: 2,
+          truncated: false,
           analyzedCount: 2,
           filteredSecretCount: 0,
           summary: '发现 1 条整理建议',
@@ -379,6 +385,7 @@ describe('Workspace Memory v2 page', () => {
           applied: [
             {
               id: 'sug-1',
+              undoId: 'undo-1',
               action: 'forget',
               forgottenItemIds: [otherItem.id],
             },
@@ -422,6 +429,8 @@ describe('Workspace Memory v2 page', () => {
           new URLSearchParams(router.state.location.search).get('item'),
         ).toBeNull(),
       );
+      // The in-dialog undo remains available even without browser storage.
+      expect(document.body.textContent).toContain('撤销');
       // Returns to the list rather than leaving an empty detail screen.
       expect(container!.textContent).toContain(item.title);
       expect(
@@ -439,6 +448,7 @@ describe('Workspace Memory v2 page', () => {
         container!.querySelector('button[aria-label="返回记忆列表"]'),
       ).not.toBeNull();
     } finally {
+      vi.unstubAllGlobals();
       mocks.mediaQuery.mockReset();
       mocks.mediaQuery.mockReturnValue(false);
     }

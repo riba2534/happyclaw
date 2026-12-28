@@ -851,6 +851,10 @@ export const WorkspaceMemoryConsolidateApplySchema = z
   })
   .strict();
 
+export const WorkspaceMemoryConsolidateUndoSchema = z
+  .object({ undoId: z.string().uuid() })
+  .strict();
+
 export const WorkspaceMemoryListQuerySchema = z
   .object({
     status: WorkspaceMemoryStatusSchema.optional(),

@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, apiFetch } from '../api/client';
-import { useIsGuest } from '../stores/auth';
+import { useAuthStore, useIsGuest } from '../stores/auth';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
 import { errorMessageOr } from '@/utils/error';
@@ -351,6 +351,7 @@ export function MemoryPage() {
   );
   // Read-only guests view memory but never create, edit or forget it.
   const isGuest = useIsGuest();
+  const ownerId = useAuthStore((state) => state.user?.id);
   const canModify = !isGuest && selectedWorkspace?.can_modify === true;
   const proposedView = statusView === 'proposed';
   // The proposals view holds the list the counter would count.
@@ -1418,8 +1419,9 @@ export function MemoryPage() {
       data-memory-v2="true"
     >
       {phoneHeader}
-      {!isGuest && canModify && selectedWorkspaceJid && (
+      {ownerId && canModify && selectedWorkspaceJid && (
         <MemoryConsolidateDialog
+          ownerId={ownerId}
           workspaceJid={selectedWorkspaceJid}
           open={consolidateOpen}
           onOpenChange={setConsolidateOpen}

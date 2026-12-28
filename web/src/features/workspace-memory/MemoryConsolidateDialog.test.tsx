@@ -31,6 +31,8 @@ const preview = {
   workspaceJid: 'web:a',
   storeRevision: 4,
   analyzedCount: 4,
+  scannedCount: 500,
+  truncated: true,
   filteredSecretCount: 1,
   summary: '',
   model: 'test',
@@ -68,7 +70,11 @@ const preview = {
   ],
 };
 const success = (...ids: string[]) => ({
-  applied: ids.map((id) => ({ id })),
+  applied: ids.map((id) => ({
+    id,
+    action: preview.suggestions.find((s) => s.id === id)?.action,
+    undoId: 'undo-' + id,
+  })),
   conflicts: [],
   rejected: [],
 });
@@ -78,17 +84,26 @@ beforeEach(() => {
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
+  const records = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => records.get(key) ?? null,
+    setItem: (key: string, value: string) => records.set(key, value),
+    removeItem: (key: string) => records.delete(key),
+    toJSON: () => [...records],
+  });
   post.mockReset().mockResolvedValue(preview);
   onMutated.mockClear();
 });
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  vi.unstubAllGlobals();
 });
-function render(workspaceJid = 'web:a', open = true) {
+function render(workspaceJid = 'web:a', open = true, ownerId = 'alice') {
   return act(async () =>
     root.render(
       <MemoryConsolidateDialog
+        ownerId={ownerId}
         open={open}
         workspaceJid={workspaceJid}
         onOpenChange={vi.fn()}
@@ -109,7 +124,9 @@ test('opens with analysis, category badges, source metadata and diffs', async ()
   await render('web:a', false);
   expect(post).not.toHaveBeenCalled();
   await render();
-  expect(post.mock.calls[0][0]).toBe(path + 'preview');
+  expect(post).toHaveBeenCalledWith(path + 'preview', undefined, 195_000);
+  expect(text()).toContain('已扫描 500');
+  expect(text()).toContain('未覆盖全部');
   for (const value of [
     '重复',
     '冲突',
@@ -131,7 +148,7 @@ test('opens with analysis, category badges, source metadata and diffs', async ()
   ])
     expect(text()).toContain(value);
 });
-test('applies a single merge with both revisions and shows history hint', async () => {
+test('applies a merge with both revisions and undoes it with only the server receipt', async () => {
   await render();
   post.mockResolvedValueOnce(success('a'));
   await click('确认应用');
@@ -151,8 +168,61 @@ test('applies a single merge with both revisions and shows history hint', async 
     ],
   });
   expect(text()).not.toContain('same meaning');
-  expect(text()).toContain('恢复旧版本');
+  expect(text()).toContain('title one');
   expect(onMutated).toHaveBeenCalledOnce();
+  post.mockResolvedValueOnce({
+    storeRevision: 8,
+    restoredItemIds: ['one', 'two'],
+  });
+  await click('撤销');
+  expect(post).toHaveBeenLastCalledWith(path + 'undo', { undoId: 'undo-a' });
+  expect(text()).toContain('已撤销');
+  expect(onMutated).toHaveBeenCalledTimes(2);
+});
+
+test('retains earlier undo buttons and shows conflicts without replaying old content', async () => {
+  await render();
+  post.mockResolvedValueOnce(success('a')).mockResolvedValueOnce(success('b'));
+  await click('确认应用');
+  await click('确认应用');
+  expect(
+    Array.from(document.querySelectorAll('button')).filter(
+      (b) => b.textContent === '撤销',
+    ),
+  ).toHaveLength(2);
+  post.mockRejectedValueOnce({
+    status: 409,
+    body: { message: '记忆已更改，无法撤销' },
+  });
+  await click('撤销');
+  expect(text()).toContain('记忆已更改，无法撤销');
+  expect(onMutated).toHaveBeenCalledTimes(2);
+  expect(post).toHaveBeenCalledTimes(4);
+});
+test('reopens saved receipts for this workspace and owner without another paid preview', async () => {
+  await render();
+  post.mockResolvedValueOnce(success('a'));
+  await click('确认应用');
+  await render('web:a', false);
+  expect(JSON.stringify(window.localStorage)).not.toMatch(
+    /original one|title one|new version/,
+  );
+  await render();
+  expect(post).toHaveBeenCalledTimes(2);
+  expect(text()).toContain('撤销');
+  await render('web:b');
+  expect(post).toHaveBeenCalledTimes(3);
+  expect(text()).not.toContain('撤销');
+  await render('web:a', true, 'bob');
+  expect(post).toHaveBeenCalledTimes(4);
+  expect(text()).not.toContain('撤销');
+  await render();
+  post.mockResolvedValueOnce({ storeRevision: 9 });
+  await click('撤销');
+  expect(post).toHaveBeenLastCalledWith(path + 'undo', { undoId: 'undo-a' });
+  await click('开始分析');
+  expect(post).toHaveBeenCalledTimes(6);
+  expect(post.mock.lastCall?.[0]).toBe(path + 'preview');
 });
 test('applies only checked cards together', async () => {
   await render();
