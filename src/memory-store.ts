@@ -2351,3 +2351,23 @@ export function listWorkspaceMemoryVersions(input: {
     versions: rows.map(mapVersion),
   };
 }
+
+/**
+ * Evaluate a stored validity timestamp using the exact SQLite `julianday()`
+ * semantics that memory recall predicates use. Returns null when SQLite
+ * cannot parse the value (or for dynamic keywords like `now`).
+ */
+export function resolveWorkspaceMemoryValidityTimestamp(
+  value: string,
+): { julianDay: number; iso: string } | null {
+  if (value.trim().toLowerCase() === 'now') return null;
+  const row = requireDatabase()
+    .prepare('SELECT julianday(?) AS jd')
+    .get(value) as { jd: number | null } | undefined;
+  if (typeof row?.jd !== 'number' || !Number.isFinite(row.jd)) return null;
+  const ms = Math.round((row.jd - 2440587.5) * 86_400_000);
+  if (!Number.isFinite(ms)) return null;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return null;
+  return { julianDay: row.jd, iso: date.toISOString() };
+}
