@@ -443,8 +443,8 @@ export interface StreamEvent {
     message: string;
   };
   isBackground?: boolean;
-  /** Host-only: frame belongs to a private background hierarchy (stripped before Web). */
-  isPrivateBackground?: boolean;
+  /** Host-only membership edge. Absence is not a task completion. */
+  backgroundListed?: boolean;
   isTeammate?: boolean;
   toolInput?: Record<string, unknown>;
   rawEvent?: Record<string, unknown>;

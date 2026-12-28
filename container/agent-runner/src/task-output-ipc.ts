@@ -85,12 +85,17 @@ function classifyError(err: unknown): TaskOutputUnavailableReason {
   if (err instanceof SdkControlTimeoutError || /timed out/i.test(message))
     return 'timeout';
   if (
-    /unknown control|unsupported|not implemented|invalid.*subtype/i.test(
+    /unknown control|unsupported|not implemented|invalid.*subtype|get_task_output is not available on this connection/i.test(
       message,
     )
   )
     return 'unsupported';
-  if (/not found|no such task/i.test(message)) return 'not_found';
+  if (
+    /not found|no such task|no shell or Monitor task with that task_id in this session/i.test(
+      message,
+    )
+  )
+    return 'not_found';
   return 'error';
 }
 

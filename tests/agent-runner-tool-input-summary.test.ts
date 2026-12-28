@@ -385,27 +385,6 @@ describe('the input summary of a streaming tool call', () => {
 
   test('a sub-agent tool is summarized where it belongs, tracked or not', () => {
     const { processor, events } = makeProcessor();
-    processor.processStreamEvent({
-      type: 'stream_event',
-      event: {
-        type: 'content_block_start',
-        index: 0,
-        content_block: {
-          type: 'tool_use',
-          name: 'Task',
-          id: 'toolu_task',
-          input: {},
-        },
-      },
-    });
-    processor.processSystemMessage({
-      type: 'system',
-      subtype: 'task_started',
-      task_id: 'sdk-toolu-task',
-      tool_use_id: 'toolu_task',
-      task_type: 'local_agent',
-      is_backgrounded: false,
-    });
     const nested = (event: Record<string, unknown>) =>
       processor.processStreamEvent({
         type: 'stream_event',

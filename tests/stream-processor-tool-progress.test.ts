@@ -146,22 +146,6 @@ describe('tool_progress heartbeat throttle', () => {
 
   test('a sub-Agent heartbeat is throttled by its own tool_use_id', () => {
     const { processor, events } = makeProcessor();
-    processor.processStreamEvent(
-      blockStart(0, {
-        type: 'tool_use',
-        id: 'task-1',
-        name: 'Task',
-        input: {},
-      }),
-    );
-    processor.processSystemMessage({
-      type: 'system',
-      subtype: 'task_started',
-      task_id: 'sdk-task-1',
-      tool_use_id: 'task-1',
-      task_type: 'local_agent',
-      is_backgrounded: false,
-    });
     processor.processToolProgress(heartbeat('sub-1', 1, 'task-1'));
     processor.processToolProgress(heartbeat('sub-1', 2, 'task-1'));
     vi.advanceTimersByTime(1_000);

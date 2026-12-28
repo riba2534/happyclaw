@@ -689,14 +689,6 @@ describe('StreamEventProcessor observability mapping', () => {
         },
       },
     });
-    processor.processSystemMessage({
-      type: 'system',
-      subtype: 'task_started',
-      task_id: 'sdk-task-tool-2',
-      tool_use_id: 'task-tool-2',
-      task_type: 'local_agent',
-      is_backgrounded: false,
-    });
 
     expect(outputs.map((o) => o.streamEvent).filter(Boolean)).toContainEqual(
       expect.objectContaining({
@@ -841,29 +833,6 @@ describe('StreamEventProcessor card-consumer data contracts', () => {
 
   test('sub-agent text_delta carries parentToolUseId so consumers can isolate it from the main card', () => {
     const { processor, outputs } = makeProcessor();
-
-    // Register and classify the foreground parent Task so child stream_events flow.
-    processor.processStreamEvent({
-      type: 'stream_event',
-      event: {
-        type: 'content_block_start',
-        index: 0,
-        content_block: {
-          type: 'tool_use',
-          name: 'Task',
-          id: 'task-parent-1',
-          input: {},
-        },
-      },
-    });
-    processor.processSystemMessage({
-      type: 'system',
-      subtype: 'task_started',
-      task_id: 'sdk-task-parent-1',
-      tool_use_id: 'task-parent-1',
-      task_type: 'local_agent',
-      is_backgrounded: false,
-    });
 
     // A nested (sub-agent) text block: parent_tool_use_id is set.
     processor.processStreamEvent({

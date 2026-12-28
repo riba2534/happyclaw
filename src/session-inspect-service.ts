@@ -131,10 +131,7 @@ export interface SessionLiveActivity {
 
 export interface SessionInspectDeps {
   queueStatus: () => { groups: QueueLane[]; waitingGroupJids: string[] };
-  liveActivity: (
-    laneJid: string,
-    options?: { audience?: 'owner' | 'guest' },
-  ) => SessionLiveActivity | null;
+  liveActivity: (laneJid: string) => SessionLiveActivity | null;
   now?: () => number;
 }
 
@@ -504,10 +501,7 @@ function classify(
         Math.round((snapshot.nowMs - queue.queryStartedAt) / 1000),
       );
     }
-    const activity = liveView(
-      deps.liveActivity(laneJid, { audience: clamped ? 'guest' : 'owner' }),
-      clamped,
-    );
+    const activity = liveView(deps.liveActivity(laneJid), clamped);
     if (activity) fields.activity = activity;
   } else if (waitingIndex !== undefined && !queue?.active) {
     state = 'queued_slot';

@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 
-import { streamEventForSharedTrace } from '../../src/background-tasks.js';
 import { isAutomationTurnInput } from '../../src/agent-builder-turn-auth.js';
 import * as automationLedger from '../../src/automation-run-ledger.js';
 import { canDeleteAcknowledgedIpcSource } from '../../src/host-ipc-output-router.js';
@@ -147,7 +146,6 @@ function automationDefaults(): Record<string, unknown> {
     runningSubagentTasksByLane: new Map(),
     trackSubagentTaskEvent: () => {},
     observeSessionBackgroundTaskStreamEvent: () => {},
-    streamEventForSharedTrace,
     finalizeSessionBackgroundTasksOnRunnerExit: () => {},
     nonSubagentTaskIds: new Set(),
     subagentTaskInputMessageId: () => '',

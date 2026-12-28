@@ -2053,7 +2053,6 @@ function backgroundTaskSession(
   if (
     !group ||
     !canAccessGroup(user, { ...group, jid }) ||
-    !canModifyGroup(user, { ...group, jid }) ||
     (group.executionMode === 'host' && user.role !== 'admin')
   ) {
     return { error: 'Group not found', status: 404 } as const;

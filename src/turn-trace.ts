@@ -145,19 +145,6 @@ export class TurnTraceAccumulator {
     }
   }
 
-  /** Remove earlier rows/steps for IDs reclassified as private background work. */
-  prunePrivateIds(ids: ReadonlyArray<string>): void {
-    if (ids.length === 0) return;
-    const matches = (id: string | null | undefined) => !!id && ids.includes(id);
-    this.trace = this.trace.filter(
-      (row) =>
-        !matches(row.toolUseId) &&
-        !matches(row.taskId) &&
-        !matches(row.parentToolUseId),
-    );
-    if (!this.stepsFailed) this.steps.prunePrivateIds(ids);
-  }
-
   /** Append what `other` collected after this one (a held reply sequence). */
   absorb(other: TurnTraceAccumulator, now: number = Date.now()): void {
     this.thinking.absorb(other.thinking);
@@ -280,14 +267,6 @@ export class TurnTraceTracker {
     now: number = Date.now(),
   ): void {
     this.turnOf(inputId, now).observe(event, now);
-  }
-
-  /** Remove earlier trace/step rows for IDs reclassified as private background work. */
-  prunePrivateIds(ids: ReadonlyArray<string>): void {
-    if (ids.length === 0) return;
-    for (const turn of this.turns.values()) {
-      turn.prunePrivateIds(ids);
-    }
   }
 
   /** The id `inputId`'s Runner events carry, once one has arrived. */

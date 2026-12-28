@@ -2072,6 +2072,9 @@ async function runQueryAttempt(
   const logCorrelation = (): string =>
     `turnId=${containerInput.turnId ?? '-'} inputTurnId=${outputCorrelation.currentInputTurnId} queryRunId=${containerInput.queryRunId ?? '-'}`;
   const emit = (output: ContainerOutput): void => {
+    if (output.backgroundTaskEvent) {
+      output.backgroundTaskEvent.queryRunId = containerInput.queryRunId;
+    }
     if (output.streamEvent) {
       output = outputCorrelation.correlate({
         ...output,

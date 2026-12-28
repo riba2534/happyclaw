@@ -50,6 +50,9 @@ export interface PublicBackgroundTask {
 }
 
 interface InternalBackgroundTask extends PublicBackgroundTask {
+  toolUseId?: string;
+  lastPublishedAt?: number;
+  leftLevel?: boolean;
   outputFile?: string;
   sdkTaskId?: string;
   subagentTrace?: BackgroundTaskSubagentTrace;
@@ -89,7 +92,7 @@ export interface BackgroundTaskOutputTail {
 
 const MAX_TASKS_PER_SESSION = 30;
 const MAX_TRACKED_SESSIONS = 200;
-const MAX_PRIVATE_IDS_PER_SESSION = 2000;
+const PROGRESS_BROADCAST_INTERVAL_MS = 1_000;
 const MAX_COMMAND_CHARS = 4000;
 const MAX_SUMMARY_CHARS = 500;
 const MAX_TITLE_CHARS = 200;
@@ -117,8 +120,6 @@ const SUBAGENT_TASK_TYPES = new Set([
 ]);
 
 const sessionTasks = new Map<string, Map<string, InternalBackgroundTask>>();
-// Privacy outlives the bounded list, including late frames after completion.
-const sessionPrivateBackgroundTaskIds = new Map<string, Set<string>>();
 // Per-session runner epoch incremented whenever a runner/query closes so warm
 // turns within the same runner share an epoch while prior runners are fenced.
 const sessionRunnerEpoch = new Map<string, number>();
@@ -156,28 +157,6 @@ export function registerSessionBackgroundTaskRun(
   }
 }
 
-export function isSessionPrivateBackgroundTask(
-  runtimeJid: string,
-  taskId: string,
-): boolean {
-  return sessionPrivateBackgroundTaskIds.get(runtimeJid)?.has(taskId) ?? false;
-}
-
-export function isPrivateBackgroundStreamEvent(
-  runtimeJid: string,
-  event: StreamEvent,
-): boolean {
-  return (
-    event.isPrivateBackground === true ||
-    event.isBackground === true ||
-    (event.isNested === true && isTaskLifecycleEvent(event)) ||
-    event.taskPatch?.is_backgrounded === true ||
-    [event.parentToolUseId, event.taskId, event.toolUseId].some(
-      (id) => id && isSessionPrivateBackgroundTask(runtimeJid, id),
-    )
-  );
-}
-
 export function isTaskLifecycleEvent(event: StreamEvent): boolean {
   return (
     event.eventType === 'task_start' ||
@@ -185,69 +164,6 @@ export function isTaskLifecycleEvent(event: StreamEvent): boolean {
     event.eventType === 'task_updated' ||
     event.eventType === 'task_notification'
   );
-}
-
-/** Turn traces are readable by workspace guests, including after reconnect. */
-export function streamEventForSharedTrace(
-  runtimeJid: string,
-  event: StreamEvent,
-): StreamEvent | null {
-  if (isPrivateBackgroundStreamEvent(runtimeJid, event)) return null;
-  const stripInput =
-    isTaskLifecycleEvent(event) && event.toolInput !== undefined;
-  const stripPatchOutputFile = Boolean(
-    event.taskPatch &&
-    typeof event.taskPatch === 'object' &&
-    'output_file' in event.taskPatch,
-  );
-  if (
-    !stripInput &&
-    !stripPatchOutputFile &&
-    event.outputFile === undefined &&
-    event.sdkTaskId === undefined &&
-    event.taskResult === undefined &&
-    event.taskResultTotalBytes === undefined &&
-    event.taskResultTruncated === undefined &&
-    event.isPrivateBackground === undefined
-  )
-    return event;
-  const {
-    outputFile: _file,
-    sdkTaskId: _sdk,
-    taskResult: _result,
-    taskResultTotalBytes: _resultBytes,
-    taskResultTruncated: _resultTrunc,
-    isPrivateBackground: _privateBg,
-    ...shared
-  } = event;
-  if (stripInput) delete shared.toolInput;
-  if (stripPatchOutputFile && shared.taskPatch) {
-    const { output_file: _patchFile, ...cleanPatch } =
-      shared.taskPatch as Record<string, unknown>;
-    shared.taskPatch = cleanPatch as StreamEvent['taskPatch'];
-  }
-  return shared;
-}
-
-function rememberPrivateIds(runtimeJid: string, event: StreamEvent): void {
-  if (!event.taskId && !event.toolUseId) return;
-  let ids = sessionPrivateBackgroundTaskIds.get(runtimeJid);
-  if (!ids) {
-    ids = new Set();
-    sessionPrivateBackgroundTaskIds.set(runtimeJid, ids);
-  }
-  if (event.taskId) ids.add(event.taskId);
-  if (event.toolUseId) ids.add(event.toolUseId);
-  if (ids.size > MAX_PRIVATE_IDS_PER_SESSION) {
-    const tasks = sessionTasks.get(runtimeJid);
-    for (const id of ids) {
-      if (tasks?.get(id)?.status !== 'running') ids.delete(id);
-      if (ids.size <= MAX_PRIVATE_IDS_PER_SESSION) break;
-    }
-  }
-  // Nested tools can have private IDs without any public task rows.
-  if (sessionPrivateBackgroundTaskIds.size > MAX_TRACKED_SESSIONS)
-    pruneTrackedSessions(runtimeJid);
 }
 
 let recentToolSeq = 0;
@@ -262,19 +178,6 @@ export function supportsLiveSdkTaskOutput(taskType: string): boolean {
     taskType === 'monitor' ||
     taskType.startsWith('monitor_')
   );
-}
-
-function allowedOutputTempRoots(): string[] {
-  const candidates = [os.tmpdir(), '/tmp', '/private/tmp'];
-  const roots = new Set<string>();
-  for (const dir of candidates) {
-    try {
-      roots.add(fs.realpathSync(dir));
-    } catch {
-      roots.add(path.resolve(dir));
-    }
-  }
-  return [...roots];
 }
 
 function isPathInsideDir(targetPath: string, rootDir: string): boolean {
@@ -330,9 +233,22 @@ function resolveSafeTempOutputFile(
   } catch {
     return null;
   }
-  const roots = allowedOutputTempRoots();
-  if (!roots.some((root) => isPathInsideDir(real, root))) return null;
-  return { real, stat: lstat };
+  // A system alias of the temp root is OK (e.g. /tmp -> /private/tmp),
+  // but a symlink inside the task tree must not redirect an established
+  // session/task slot to a different file elsewhere under the same root.
+  for (const root of [os.tmpdir(), '/tmp', '/private/tmp']) {
+    if (!isPathInsideDir(filePath, root)) continue;
+    try {
+      const expected = path.join(
+        fs.realpathSync(root),
+        path.relative(root, filePath),
+      );
+      if (real === expected) return { real, stat: lstat };
+    } catch {
+      /* temp root not present */
+    }
+  }
+  return null;
 }
 
 function pruneTrackedSessions(recordingJid?: string): void {
@@ -345,14 +261,9 @@ function pruneTrackedSessions(recordingJid?: string): void {
     if (sessionTasks.size <= MAX_TRACKED_SESSIONS) break;
     if (idle(jid)) {
       sessionTasks.delete(jid);
-      sessionPrivateBackgroundTaskIds.delete(jid);
       sessionRunnerEpoch.delete(jid);
       sessionQueryRunEpochs.delete(jid);
     }
-  }
-  for (const jid of sessionPrivateBackgroundTaskIds.keys()) {
-    if (sessionPrivateBackgroundTaskIds.size <= MAX_TRACKED_SESSIONS) break;
-    if (idle(jid)) sessionPrivateBackgroundTaskIds.delete(jid);
   }
   for (const jid of sessionQueryRunEpochs.keys()) {
     if (sessionQueryRunEpochs.size <= MAX_TRACKED_SESSIONS) break;
@@ -587,19 +498,13 @@ export function listSessionBackgroundTasks(
   return sortTasks(map, policy);
 }
 
-export function hasSessionBackgroundTask(
-  runtimeJid: string,
-  taskId: string,
-): boolean {
-  return Boolean(sessionTasks.get(runtimeJid)?.has(taskId));
-}
-
 export function matchesSessionBackgroundTaskRun(
   runtimeJid: string,
   taskId: string,
   queryRunId: string | undefined,
 ): boolean {
-  const task = sessionTasks.get(runtimeJid)?.get(taskId);
+  const map = sessionTasks.get(runtimeJid);
+  const task = map && findTask(map, taskId);
   if (!task || task.fromPriorRunner) return false;
   if (task.runnerEpoch !== undefined && queryRunId) {
     const incomingEpoch = sessionQueryRunEpochs
@@ -615,31 +520,18 @@ export function matchesSessionBackgroundTaskRun(
   return true;
 }
 
-export function matchesSessionBackgroundSdkTaskRun(
-  runtimeJid: string,
-  sdkTaskId: string,
-  queryRunId: string | undefined,
-): boolean {
-  const map = sessionTasks.get(runtimeJid);
-  if (!map || !sdkTaskId) return false;
-  const incomingEpoch = queryRunId
-    ? sessionQueryRunEpochs.get(runtimeJid)?.get(queryRunId)
-    : undefined;
+// A level can arrive before task_started supplies a tool ID. Keep the initial
+// public ID stable, but correlate child events using the tool ID once known.
+function findTask(
+  map: Map<string, InternalBackgroundTask>,
+  id: string,
+): InternalBackgroundTask | undefined {
+  const direct = map.get(id);
+  if (direct?.status === 'running') return direct;
   for (const task of map.values()) {
-    if (task.fromPriorRunner || task.sdkTaskId !== sdkTaskId) continue;
-    if (task.runnerEpoch !== undefined && incomingEpoch !== undefined) {
-      if (incomingEpoch === task.runnerEpoch) return true;
-      continue;
-    }
-    if (task.ownerQueryRunId) {
-      if (Boolean(queryRunId) && task.ownerQueryRunId === queryRunId) {
-        return true;
-      }
-      continue;
-    }
-    return true;
+    if (task.status === 'running' && task.toolUseId === id) return task;
   }
-  return false;
+  return direct;
 }
 
 export function getSessionBackgroundTaskInternal(
@@ -721,15 +613,11 @@ export function readBackgroundTaskSubagentOutput(
 }
 
 function recordSubagentStreamEvent(
-  map: Map<string, InternalBackgroundTask>,
+  task: InternalBackgroundTask,
   event: StreamEvent,
   now: number,
 ): boolean {
-  const parentId = event.parentToolUseId;
-  if (!parentId) return false;
-  const task = map.get(parentId);
   if (
-    !task ||
     (task.taskType !== 'unknown' && !isSubagentTaskType(task.taskType)) ||
     task.status !== 'running'
   )
@@ -865,26 +753,6 @@ export function recordBackgroundTaskEvent(
   now = Date.now(),
   options: { executionMode?: 'host' | 'container' } = {},
 ): { changed: boolean; tasks: PublicBackgroundTask[] } {
-  // Provisional privacy on an unclassified task_progress / task_updated /
-  // tool_use_end (before task_started confirms foreground vs background)
-  // protects that frame itself without permanently poisoning the ID as private
-  // if task_started later confirms foreground visibility.
-  const isProvisionalPrivateFrame =
-    (event.eventType === 'task_progress' ||
-      event.eventType === 'task_updated' ||
-      event.eventType === 'tool_use_end' ||
-      (event.eventType === 'task_notification' &&
-        event.isSynthetic === true)) &&
-    event.isPrivateBackground === true &&
-    event.isBackground !== true &&
-    event.isNested !== true &&
-    event.taskPatch?.is_backgrounded !== true;
-  if (
-    !isProvisionalPrivateFrame &&
-    isPrivateBackgroundStreamEvent(runtimeJid, event)
-  ) {
-    rememberPrivateIds(runtimeJid, event);
-  }
   // Capture live subagent text/thinking/tool deltas into the tracked task's
   // bounded trace. Broadcast `background_tasks_updated` only when a task first
   // gains visible trace content (`hasSubagentTrace: false -> true`), never per token.
@@ -898,18 +766,17 @@ export function recordBackgroundTaskEvent(
   ) {
     const map = sessionTasks.get(runtimeJid);
     if (map) {
-      const task = map.get(event.parentToolUseId);
-      const hadTrace = task ? traceHasContent(task.subagentTrace) : false;
-      const hadProactiveAct = task
-        ? traceHasContent(task.subagentTrace, { proactive: true })
-        : false;
-      const hadProactiveFull = task
-        ? traceHasContent(task.subagentTrace, {
-            proactive: true,
-            includeThinking: true,
-          })
-        : false;
-      if (recordSubagentStreamEvent(map, event, now) && task) {
+      const task = findTask(map, event.parentToolUseId);
+      if (!task) return { changed: false, tasks: [] };
+      const hadTrace = traceHasContent(task.subagentTrace);
+      const hadProactiveAct = traceHasContent(task.subagentTrace, {
+        proactive: true,
+      });
+      const hadProactiveFull = traceHasContent(task.subagentTrace, {
+        proactive: true,
+        includeThinking: true,
+      });
+      if (recordSubagentStreamEvent(task, event, now)) {
         const gainedTrace =
           (!hadTrace && traceHasContent(task.subagentTrace)) ||
           (!hadProactiveAct &&
@@ -932,7 +799,12 @@ export function recordBackgroundTaskEvent(
   }
 
   const taskId = event.taskId || event.toolUseId;
+  if (!taskId) return { changed: false, tasks: [] };
   const existingMap = sessionTasks.get(runtimeJid);
+  const incomingSdkTaskId =
+    event.sdkTaskId && SAFE_SDK_TASK_ID_RE.test(event.sdkTaskId)
+      ? event.sdkTaskId
+      : undefined;
   let detachedReusedLiveBinding = false;
   // Invalidate prior live-output sdkTaskId bindings whenever an authoritative
   // SDK task_start or update-first background launch reuses an SDK task ID
@@ -946,39 +818,40 @@ export function recordBackgroundTaskEvent(
         event.taskPatch?.status &&
         TERMINAL_TASK_STATUSES.has(event.taskPatch.status)
       ));
-  if (
-    isSdkIdRebindEvent &&
-    typeof event.sdkTaskId === 'string' &&
-    SAFE_SDK_TASK_ID_RE.test(event.sdkTaskId.trim()) &&
-    existingMap
-  ) {
-    const reusedSdkId = event.sdkTaskId.trim();
+  if (isSdkIdRebindEvent && incomingSdkTaskId && existingMap) {
     for (const [otherId, other] of existingMap) {
-      const sameRowPriorRunner =
-        otherId === taskId &&
-        other.fromPriorRunner &&
-        event.eventType === 'task_start';
-      if (
-        (otherId !== taskId || sameRowPriorRunner) &&
-        other.sdkTaskId === reusedSdkId
-      ) {
-        const { sdkTaskId: _detached, ...rest } = other;
-        existingMap.set(otherId, { ...rest, sdkBindingRetired: true });
-        if (supportsLiveSdkTaskOutput(other.taskType)) {
-          detachedReusedLiveBinding = true;
-        }
+      if (otherId !== taskId && other.sdkTaskId === incomingSdkTaskId) {
+        const { sdkTaskId: _detached, outputFile: _oldPath, ...rest } = other;
+        existingMap.set(otherId, {
+          ...rest,
+          sdkBindingRetired: true,
+          outputFileRetired: true,
+          hasOutputFile: false,
+          ...(other.status === 'running'
+            ? { status: 'stopped', endedAt: now, updatedAt: now }
+            : {}),
+        });
+        detachedReusedLiveBinding = true;
       }
     }
   }
-  const existingForOutputCheck = taskId ? existingMap?.get(taskId) : undefined;
-  const isContainerOrigin =
-    options.executionMode === 'container' ||
-    existingForOutputCheck?.originExecutionMode === 'container';
+  const existingForOutputCheck = existingMap?.get(taskId);
+  // The SDK session, task ID and file slot must agree, even when a Host
+  // Runner sends an unexpected path. Container paths never reach the FS.
   const incomingOutputFile =
-    !isContainerOrigin &&
-    typeof event.outputFile === 'string' &&
-    event.outputFile.trim()
-      ? event.outputFile.trim()
+    options.executionMode !== 'container' &&
+    existingForOutputCheck?.originExecutionMode !== 'container' &&
+    incomingSdkTaskId &&
+    event.sessionId &&
+    SAFE_SDK_TASK_ID_RE.test(event.sessionId) &&
+    event.taskType === 'local_bash' &&
+    event.outputFile &&
+    path.isAbsolute(event.outputFile) &&
+    path.normalize(event.outputFile) === event.outputFile &&
+    event.outputFile.endsWith(
+      `/${event.sessionId}/tasks/${incomingSdkTaskId}.output`,
+    )
+      ? event.outputFile
       : undefined;
   const incomingOutputFileKey = incomingOutputFile
     ? canonicalOutputFileKey(incomingOutputFile)
@@ -1018,9 +891,6 @@ export function recordBackgroundTaskEvent(
     if (
       taskId &&
       existingMap &&
-      (event.eventType === 'task_start' ||
-        event.eventType === 'task_updated' ||
-        event.eventType === 'task_notification') &&
       Boolean(event.sdkTaskId) &&
       existingMap.get(taskId)?.status === 'running'
     ) {
@@ -1031,12 +901,6 @@ export function recordBackgroundTaskEvent(
       ? { changed: true, tasks: sortTasks(existingMap) }
       : { changed: false, tasks: [] };
   }
-  if (!taskId) {
-    return {
-      changed: detachedReusedLiveBinding,
-      tasks: listSessionBackgroundTasks(runtimeJid),
-    };
-  }
   let existing = existingMap?.get(taskId);
 
   // If a resumed task in a new runner instance reuses a tool_use_id retained
@@ -1044,20 +908,7 @@ export function recordBackgroundTaskEvent(
   // authoritative background-launch task_updated), archive the prior runner's
   // row (without sdkTaskId) so subsequent foreground or background events
   // cannot mutate or collide with the retained history row.
-  const isAuthoritativeLaunch =
-    event.eventType === 'task_start' ||
-    (event.eventType === 'task_updated' &&
-      event.taskPatch?.is_backgrounded === true &&
-      !(
-        event.taskPatch?.status &&
-        TERMINAL_TASK_STATUSES.has(event.taskPatch.status)
-      ));
-  if (
-    existing &&
-    existing.fromPriorRunner &&
-    isAuthoritativeLaunch &&
-    existingMap
-  ) {
+  if (existing?.fromPriorRunner && isSdkIdRebindEvent && existingMap) {
     const {
       sdkTaskId: _detached,
       outputFile: existingOutputFile,
@@ -1081,54 +932,19 @@ export function recordBackgroundTaskEvent(
     detachedReusedLiveBinding = true;
   }
 
-  if (!existing) {
-    const type = event.taskType;
-    const inherentlyBackground =
-      type === 'local_workflow' ||
-      type === 'monitor' ||
-      type?.startsWith('monitor_');
-    const supported = type
-      ? inherentlyBackground ||
-        type === 'local_bash' ||
-        isSubagentTaskType(type) ||
-        type.startsWith('mcp_')
-      : event.isBackground === true;
-    const terminal =
-      event.taskPatch?.status &&
-      TERMINAL_TASK_STATUSES.has(event.taskPatch.status);
-    if (
-      !supported ||
-      (event.eventType === 'task_start' &&
-        !inherentlyBackground &&
-        event.isBackground !== true) ||
-      event.isBackground === false ||
-      event.eventType === 'task_progress' ||
-      (event.eventType === 'task_updated' &&
-        (terminal || event.taskPatch?.is_backgrounded !== true)) ||
-      (event.eventType === 'task_notification' && event.isBackground !== true)
-    ) {
-      return {
-        changed: detachedReusedLiveBinding,
-        tasks: listSessionBackgroundTasks(runtimeJid),
-      };
-    }
-  } else if (
-    existing.status === 'running' &&
-    (event.eventType === 'task_start' || event.eventType === 'task_updated') &&
-    event.isBackground === false &&
-    event.isPrivateBackground === true &&
-    Boolean(event.sdkTaskId) &&
-    existingMap
-  ) {
-    existingMap.delete(taskId);
-    return { changed: true, tasks: sortTasks(existingMap) };
-  } else if (
-    event.eventType === 'task_start' &&
-    (existing.status !== 'running' || event.isBackground === false)
+  // Only the Runner observer decides whether a task was launched in the
+  // background. A delayed notification or progress sample cannot create a row.
+  if (
+    (!existing && (!isSdkIdRebindEvent || event.isBackground !== true)) ||
+    (existing &&
+      event.eventType === 'task_start' &&
+      (existing.status !== 'running' || event.isBackground === false))
   ) {
     return {
       changed: detachedReusedLiveBinding,
-      tasks: listSessionBackgroundTasks(runtimeJid),
+      tasks: detachedReusedLiveBinding
+        ? listSessionBackgroundTasks(runtimeJid)
+        : [],
     };
   }
 
@@ -1157,11 +973,6 @@ export function recordBackgroundTaskEvent(
   const outputFile =
     (canBindIncomingOutputFile ? incomingOutputFile : undefined) ??
     existing?.outputFile;
-  const incomingSdkTaskId =
-    typeof event.sdkTaskId === 'string' &&
-    SAFE_SDK_TASK_ID_RE.test(event.sdkTaskId.trim())
-      ? event.sdkTaskId.trim()
-      : undefined;
   const incomingClaimedByOther =
     Boolean(incomingSdkTaskId && existing && existing.status !== 'running') &&
     [...map.values()].some(
@@ -1224,6 +1035,7 @@ export function recordBackgroundTaskEvent(
       delete task.subagentTextTruncated;
     }
   }
+  if (event.toolUseId) task.toolUseId = event.toolUseId;
   if (event.subagentType && !task.subagentType) {
     task.subagentType = event.subagentType;
   }
@@ -1310,7 +1122,16 @@ export function recordBackgroundTaskEvent(
     }
   } else if (event.eventType === 'task_updated') {
     const patch = event.taskPatch;
-    if (patch?.status && TERMINAL_TASK_STATUSES.has(patch.status)) {
+    if (event.backgroundListed === false && task.status === 'running') {
+      task.status = 'stopped';
+      task.leftLevel = true;
+      task.endedAt = now;
+    } else if (event.backgroundListed === true && task.leftLevel) {
+      task.status = 'running';
+      delete task.leftLevel;
+      delete task.endedAt;
+    } else if (patch?.status && TERMINAL_TASK_STATUSES.has(patch.status)) {
+      delete task.leftLevel;
       task.status = mapTerminalStatus(patch.status);
       task.endedAt = patch.end_time ?? task.endedAt ?? now;
       if (task.subagentTrace) task.subagentTrace.activeTools = [];
@@ -1328,24 +1149,35 @@ export function recordBackgroundTaskEvent(
     if (summary) task.summary = summary;
   } else if (event.eventType === 'task_notification') {
     task.status = mapTerminalStatus(event.taskStatus);
-    task.endedAt = task.endedAt ?? now;
+    task.endedAt = task.leftLevel ? now : (task.endedAt ?? now);
+    delete task.leftLevel;
     const summary = clip(event.taskSummary || event.summary, MAX_SUMMARY_CHARS);
     if (summary) task.summary = summary;
     if (task.subagentTrace) task.subagentTrace.activeTools = [];
     applyCapturedFinalResult();
   }
 
-  rememberPrivateIds(runtimeJid, event);
-  if (task.sdkTaskId && task.status === 'running') {
-    // Reassigning an SDK task ID to a new running row invalidates any prior
-    // run's live-output binding so the retired row cannot read the new run.
-    for (const [otherId, other] of map) {
-      if (otherId !== taskId && other.sdkTaskId === task.sdkTaskId) {
-        const { sdkTaskId: _detached, ...rest } = other;
-        map.set(otherId, { ...rest, sdkBindingRetired: true });
-      }
-    }
+  // Keep GET current even during bursts. Avoid sorting, projecting and sending
+  // the full list on every progress/metadata sample; lifecycle edges bypass it.
+  const sample =
+    existing &&
+    !detachedReusedLiveBinding &&
+    task.status === existing.status &&
+    task.outputFile === existing.outputFile &&
+    task.sdkTaskId === existing.sdkTaskId &&
+    task.taskType === existing.taskType &&
+    task.command === existing.command &&
+    (event.eventType === 'task_progress' ||
+      (event.eventType === 'task_updated' && !event.taskPatch?.status));
+  if (
+    sample &&
+    now - (task.lastPublishedAt ?? task.startedAt) <
+      PROGRESS_BROADCAST_INTERVAL_MS
+  ) {
+    map.set(taskId, task);
+    return { changed: false, tasks: [] };
   }
+  task.lastPublishedAt = now;
   map.set(taskId, task);
   pruneSessionMap(map);
   pruneTrackedSessions();
@@ -1361,7 +1193,6 @@ export function markSessionBackgroundTasksEndedOnRunnerExit(
   runtimeJid: string,
   now = Date.now(),
 ): { changed: boolean; tasks: PublicBackgroundTask[] } {
-  sessionPrivateBackgroundTaskIds.delete(runtimeJid);
   const map = sessionTasks.get(runtimeJid);
   if (!map || map.size === 0) {
     sessionRunnerEpoch.delete(runtimeJid);
@@ -1400,7 +1231,6 @@ export function markSessionBackgroundTasksEndedOnRunnerExit(
 }
 
 export function clearSessionBackgroundTasks(runtimeJid: string): boolean {
-  sessionPrivateBackgroundTaskIds.delete(runtimeJid);
   sessionRunnerEpoch.delete(runtimeJid);
   sessionQueryRunEpochs.delete(runtimeJid);
   return sessionTasks.delete(runtimeJid);
@@ -1412,11 +1242,6 @@ export function clearWorkspaceBackgroundTasks(workspaceJid: string): void {
   for (const key of [...sessionTasks.keys()]) {
     if (key === workspaceJid || key.startsWith(prefix)) {
       sessionTasks.delete(key);
-    }
-  }
-  for (const key of [...sessionPrivateBackgroundTaskIds.keys()]) {
-    if (key === workspaceJid || key.startsWith(prefix)) {
-      sessionPrivateBackgroundTaskIds.delete(key);
     }
   }
   for (const key of [...sessionRunnerEpoch.keys()]) {
@@ -1479,19 +1304,6 @@ function parseLiveResponse(raw: string): TaskOutputHostResult {
       liveSource: 'sdk_control',
     },
   };
-}
-
-export async function requestBackgroundTaskLiveOutput(
-  ipcRootDir: string,
-  sdkTaskId: string,
-  timeoutMs = 3500,
-): Promise<BackgroundTaskOutputTail | null> {
-  const result = await requestBackgroundTaskLiveOutputWithStatus(
-    ipcRootDir,
-    sdkTaskId,
-    timeoutMs,
-  );
-  return result.ok ? result.output : null;
 }
 
 /**
@@ -1714,7 +1526,6 @@ export function readBackgroundTaskOutputTail(
 
 /** Test-only helper to reset the in-memory registry between unit tests. */
 export function _resetBackgroundTasksForTests(): void {
-  sessionPrivateBackgroundTaskIds.clear();
   sessionTasks.clear();
   sessionRunnerEpoch.clear();
   sessionQueryRunEpochs.clear();

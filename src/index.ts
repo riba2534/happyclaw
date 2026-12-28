@@ -577,12 +577,6 @@ import {
 } from './billing.js';
 import { recordUsageEvent } from './usage-service.js';
 import { InputUsageProjection } from './input-usage-projection.js';
-import {
-  isSessionPrivateBackgroundTask,
-  isSubagentTaskType,
-  streamEventForSharedTrace,
-  TERMINAL_TASK_STATUSES,
-} from './background-tasks.js';
 import { ProactiveProgressCarry, TurnTraceTracker } from './turn-trace.js';
 import {
   AgentProfile,
@@ -652,6 +646,7 @@ import {
   broadcastTyping,
   broadcastStreamEvent,
   observeSessionBackgroundTaskStreamEvent,
+  finalizeSessionBackgroundTasksOnRunnerExit,
   broadcastAgentStatus,
   broadcastTitleGenerating,
   broadcastBillingUpdate,
@@ -661,7 +656,6 @@ import {
   shutdownWebServer,
   getActiveStreamingTexts,
   clearStreamingSnapshot,
-  finalizeSessionBackgroundTasksOnRunnerExit,
   broadcastAutomationEvent,
   broadcastWorkItemEvent,
   broadcastFollowUpUpdate,
@@ -7836,27 +7830,12 @@ function trackSubagentTaskEvent(input: {
     runningSubagentTasksByLane.get(laneJid)?.delete(se.toolUseId);
     return;
   }
-  const terminalPatchStatus =
-    se.eventType === 'task_updated' &&
-    se.taskPatch?.status &&
-    TERMINAL_TASK_STATUSES.has(se.taskPatch.status)
-      ? se.taskPatch.status
-      : undefined;
-  const isTrackedSubagent =
-    Boolean(
-      se.taskId && runningSubagentTasksByLane.get(laneJid)?.has(se.taskId),
-    ) || isSubagentTaskType(se.taskType ?? '');
   if (
-    (se.eventType === 'task_notification' ||
-      (terminalPatchStatus && isTrackedSubagent)) &&
+    se.eventType === 'task_notification' &&
     se.taskId &&
     !nonSubagentTaskIds.has(se.taskId) &&
     (!se.toolUseId || !nonSubagentTaskIds.has(se.toolUseId))
   ) {
-    const terminalStatus =
-      se.eventType === 'task_notification'
-        ? se.taskStatus
-        : terminalPatchStatus;
     runningSubagentTasksByLane.get(laneJid)?.delete(se.taskId);
     upsertSubagentCheckpoint({
       taskId: se.taskId,
@@ -7864,12 +7843,12 @@ function trackSubagentTaskEvent(input: {
       chatJid: laneJid,
       inputMessageId: input.inputMessageId(),
       status:
-        terminalStatus === 'completed'
+        se.taskStatus === 'completed'
           ? 'completed'
-          : terminalStatus === 'stopped' || terminalStatus === 'killed'
+          : se.taskStatus === 'stopped' || se.taskStatus === 'killed'
             ? 'stopped'
             : 'failed',
-      summary: (se.taskSummary || se.summary)?.slice(0, 2000) ?? null,
+      summary: se.taskSummary?.slice(0, 2000) ?? null,
       resultText: se.taskResult?.slice(0, 16_000) ?? null,
     });
   }
@@ -13595,6 +13574,18 @@ async function processAgentConversation(
       finalizeSessionBackgroundTasksOnRunnerExit(virtualChatJid);
       return;
     }
+    if (
+      output.backgroundTaskEvent &&
+      !output.streamEvent &&
+      output.status === 'stream'
+    ) {
+      observeSessionBackgroundTaskStreamEvent(
+        virtualChatJid,
+        output.backgroundTaskEvent,
+        effectiveGroup.executionMode,
+      );
+      return;
+    }
     // #547: warm-lifecycle bookkeeping — mark activity, and flag query-idle on
     // a substantive result / interruption so the runner can be kept warm.
     queue.markRunnerActivity(virtualJid);
@@ -13920,26 +13911,13 @@ async function processAgentConversation(
       )) {
         broadcastStreamEvent(chatJid, note, agentId);
       }
-      observeSessionBackgroundTaskStreamEvent(
-        chatJid,
-        inputStreamEvent,
-        agentId,
-      );
-      const traceEvent = streamEventForSharedTrace(
-        virtualChatJid,
-        output.streamEvent,
-      );
-      if (traceEvent) {
-        turnTraces.observe(outputInputTurnId, traceEvent);
-      } else {
-        const privateIds = [
-          output.streamEvent.toolUseId,
-          output.streamEvent.taskId,
-        ].filter(
-          (id): id is string =>
-            !!id && isSessionPrivateBackgroundTask(virtualChatJid, id),
+      turnTraces.observe(outputInputTurnId, output.streamEvent);
+      if (output.backgroundTaskEvent || output.streamEvent.parentToolUseId) {
+        observeSessionBackgroundTaskStreamEvent(
+          virtualChatJid,
+          output.backgroundTaskEvent ?? output.streamEvent,
+          effectiveGroup.executionMode,
         );
-        if (privateIds.length > 0) turnTraces.prunePrivateIds(privateIds);
       }
       const webStreamEvent = projectSdkStreamEventForWeb(
         interactionMode,
@@ -13952,7 +13930,6 @@ async function processAgentConversation(
             chatJid,
             usageProjectionEvent ?? webStreamEvent,
             agentId,
-            { backgroundObserved: true },
           );
         }
       }

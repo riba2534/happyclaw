@@ -70,6 +70,8 @@ export interface ContainerOutput {
   /** Emitted when a query attempt closes its SDK query and task-output IPC
    * watcher so the host immediately retires that query's live task bindings. */
   backgroundTasksClosed?: true;
+  /** Observation only. Never an SDK stream event, result or checkpoint. */
+  backgroundTaskEvent?: StreamEvent;
   inputTurnCompleted?: boolean;
   queryIdle?: boolean;
   ipcReceipts?: RuntimeIpcReceipt[];
