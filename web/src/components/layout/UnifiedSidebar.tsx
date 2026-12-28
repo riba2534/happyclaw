@@ -12,6 +12,7 @@ import {
   PanelLeft,
   Plus,
   Search,
+  SlidersHorizontal,
   SquarePen,
 } from 'lucide-react';
 import { useChatStore } from '../../stores/chat';
@@ -26,6 +27,8 @@ import { useWorkspaceTree } from '../../hooks/useWorkspaceTree';
 import { useStableCallback } from '../../hooks/useStableCallback';
 import { ConfirmDialog } from '@/components/common';
 import { EmojiAvatar } from '../common/EmojiAvatar';
+import { SearchInput } from '../common/SearchInput';
+import { useWorkspaceFilter } from '../../lib/sidebar-workspace-fold';
 import { IconButton } from '../common/IconButton';
 import {
   DropdownMenu,
@@ -111,6 +114,16 @@ export function UnifiedSidebar() {
   const loading = useChatStore((s) => s.loading);
   const togglePin = useChatStore((s) => s.togglePin);
   const { allGroups, agentSections, agentPartitions } = useWorkspaceTree();
+  const {
+    filterButtonRef,
+    onFilterKeyDown,
+    filterQuery,
+    setFilterQuery,
+    filterManuallyOpen,
+    setFilterManuallyOpen,
+    showSearchBar,
+    resetSearch,
+  } = useWorkspaceFilter(user?.id, allGroups.length);
   const {
     clearState,
     clearMessage,
@@ -340,18 +353,44 @@ export function UnifiedSidebar() {
             <span className="text-caption font-medium text-muted-foreground">
               工作区
             </span>
-            {isGuest ? (
-              <GuestBadge />
-            ) : (
-              <IconButton
-                label="新建工作区"
-                icon={<Plus />}
-                size="icon-xs"
-                onClick={() => setCreateOpen(true)}
-                className="text-muted-foreground"
-              />
-            )}
+            <div className="flex items-center gap-0.5">
+              {!showSearchBar && allGroups.length > 1 && (
+                <IconButton
+                  ref={filterButtonRef}
+                  label="筛选工作区"
+                  icon={<SlidersHorizontal />}
+                  size="icon-xs"
+                  onClick={() => setFilterManuallyOpen(true)}
+                  className="text-muted-foreground"
+                />
+              )}
+              {isGuest ? (
+                <GuestBadge />
+              ) : (
+                <IconButton
+                  label="新建工作区"
+                  icon={<Plus />}
+                  size="icon-xs"
+                  onClick={() => setCreateOpen(true)}
+                  className="text-muted-foreground"
+                />
+              )}
+            </div>
           </div>
+          {showSearchBar && allGroups.length > 0 && (
+            <div className="shrink-0 px-3 py-1" onKeyDown={onFilterKeyDown}>
+              <SearchInput
+                key={user?.id}
+                value={filterQuery}
+                onChange={setFilterQuery}
+                placeholder="筛选工作区…"
+                ariaLabel="筛选工作区"
+                debounce={0}
+                autoFocus={filterManuallyOpen}
+                className="[&_input]:h-8 [&_input]:text-caption"
+              />
+            </div>
+          )}
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pt-1 pb-3">
             {loading && allGroups.length === 0 ? (
               <SkeletonCardList count={6} compact />
@@ -362,6 +401,8 @@ export function UnifiedSidebar() {
             ) : (
               <WorkspaceTree
                 variant="sidebar"
+                searchQuery={filterQuery}
+                onResetSearch={resetSearch}
                 primary={agentPartitions.primary}
                 custom={agentPartitions.custom}
                 currentGroupJid={currentGroupJid}

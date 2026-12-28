@@ -11,7 +11,23 @@ import {
 } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, m } from 'motion/react';
-import { ChevronRight, Folder, Link2, Pin, Timer } from 'lucide-react';
+import {
+  ChevronRight,
+  Folder,
+  Link2,
+  Pin,
+  SlidersHorizontal,
+  Timer,
+} from 'lucide-react';
+import { IconButton } from '../../common/IconButton';
+import { SearchInput } from '../../common/SearchInput';
+import {
+  WORKSPACE_FOLD_LIMIT,
+  setAgentGroupExpandedAll,
+  sliceFoldableWorkspaces,
+  useExpandedAgentGroups,
+  useWorkspaceFilter,
+} from '../../../lib/sidebar-workspace-fold';
 import { useNewConversation } from '../../../hooks/useNewConversation';
 import type { NewSessionOptions } from '../../../hooks/useSessionActions';
 import { Spinner } from '@/components/ui/spinner';
@@ -46,7 +62,7 @@ import {
 } from '../../automations/AutomationSessionBits';
 import {
   type AgentWorkspaceSection,
-  getPrimaryAgentWorkspaceRows,
+  getAgentNavigationTargets,
 } from '../../../utils/agent-product';
 import type { AgentDisplayIdentity } from '../../../utils/agent-identity';
 import type { AgentInfo, SessionWorktreeInfo } from '../../../types';
@@ -57,6 +73,9 @@ import type { MenuAction } from '../../common/ResponsiveMenu';
 import type { GroupEntry } from '../../../utils/group-utils';
 import {
   AgentAvatar,
+  AgentFoldToggle,
+  WorkspaceFilterEmpty,
+  useFilteredWorkspaces,
   RowMenu,
   WorkspaceRowMenu,
   profileIdOf,
@@ -87,6 +106,10 @@ interface WorkspaceEntry {
   agentId?: string;
   isHome: boolean;
 }
+
+type ListEntry =
+  | WorkspaceEntry
+  | { section: AgentWorkspaceSection; hiddenCount: number };
 
 /** The list creates sessions itself; the page supplies the rest. */
 export type PhoneWorkspaceActions = Omit<
@@ -127,17 +150,39 @@ export function PhoneWorkspaceList({
   const revealWorkspace = useShellStore((s) => s.revealWorkspace);
   const { startNewConversation } = useNewConversation();
 
-  const sections = useMemo(() => {
-    const pinned: WorkspaceEntry[] = [];
-    const primaryRows: WorkspaceEntry[] = [];
-    const customRows: WorkspaceEntry[] = [];
-    const add = (rows: WorkspaceEntry[], entry: WorkspaceEntry) =>
-      (entry.group.pinned_at && !entry.isHome ? pinned : rows).push(entry);
+  const userId = useAuthStore((s) => s.user?.id);
+  const totalWorkspaces = custom.reduce(
+    (count, section) => count + section.items.length,
+    primary?.items.length ?? 0,
+  );
+  const {
+    filterButtonRef,
+    onFilterKeyDown,
+    filterQuery,
+    setFilterQuery,
+    filterManuallyOpen,
+    setFilterManuallyOpen,
+    showSearchBar,
+    resetSearch,
+  } = useWorkspaceFilter(userId, totalWorkspaces);
+  const { primaryRows, customRows, isSearching } = useFilteredWorkspaces(
+    primary,
+    custom,
+    filterQuery,
+  );
+  const expandedAgentGroups = useExpandedAgentGroups(userId);
+  const currentGroupJid = useChatStore((s) => s.currentGroup);
+  const runnerStates = useGroupsStore((s) => s.runnerStates);
+  const unreadReplies = useChatStore((s) => s.unreadReplies);
+
+  // Keep row props stable when only activity or fold preferences change.
+  const entries = useMemo(() => {
+    const byJid = new Map<string, WorkspaceEntry>();
     if (primary) {
       const identity = sectionIdentity(primary, appearance, true);
-      for (const group of getPrimaryAgentWorkspaceRows(primary)) {
+      for (const group of primaryRows) {
         const isHome = !!group.is_my_home;
-        add(primaryRows, {
+        byJid.set(group.jid, {
           group,
           label: workspaceDisplayName(group, isHome, username),
           identity: isHome ? identity : null,
@@ -145,11 +190,11 @@ export function PhoneWorkspaceList({
         });
       }
     }
-    for (const section of custom) {
+    for (const { section, matchedItems } of customRows) {
       const identity = sectionIdentity(section, appearance, false);
       const single = section.items.length === 1;
-      for (const group of section.items) {
-        add(customRows, {
+      for (const group of matchedItems) {
+        byJid.set(group.jid, {
           group,
           label: single ? section.name : group.name,
           agentName: single ? undefined : section.name,
@@ -159,12 +204,51 @@ export function PhoneWorkspaceList({
         });
       }
     }
+    return byJid;
+  }, [primary, primaryRows, customRows, appearance, username]);
+
+  const sections = useMemo(() => {
+    const pinned: ListEntry[] = [];
+    const primaryEntries: ListEntry[] = [];
+    const customEntries: ListEntry[] = [];
+    const add = (rows: ListEntry[], group: GroupEntry) =>
+      (group.pinned_at && !group.is_my_home ? pinned : rows).push(
+        entries.get(group.jid)!,
+      );
+    for (const group of primaryRows) add(primaryEntries, group);
+    for (const { section, matchedItems } of customRows) {
+      const { directGroup, workspaces } = getAgentNavigationTargets({
+        ...section,
+        items: matchedItems,
+      });
+      if (directGroup?.is_my_home) add(customEntries, directGroup);
+      const slice = sliceFoldableWorkspaces(workspaces, {
+        currentGroupJid,
+        isRunning: (jid) => isWorkspaceRunning(runnerStates, jid),
+        getUnread: (jid) => unreadReplies[jid] ?? 0,
+        expandedAll: expandedAgentGroups.has(section.id),
+        isSearching,
+      });
+      for (const group of slice.visible) add(customEntries, group);
+      if (slice.collapsibleCount > 0) {
+        customEntries.push({ section, hiddenCount: slice.hiddenCount });
+      }
+    }
     return [
       { title: '已固定', entries: pinned },
-      { title: '主智能体', entries: primaryRows },
-      { title: '自定义智能体', entries: customRows },
+      { title: '主智能体', entries: primaryEntries },
+      { title: '自定义智能体', entries: customEntries },
     ].filter((section) => section.entries.length > 0);
-  }, [primary, custom, appearance, username]);
+  }, [
+    primaryRows,
+    customRows,
+    entries,
+    currentGroupJid,
+    runnerStates,
+    unreadReplies,
+    expandedAgentGroups,
+    isSearching,
+  ]);
 
   // `?sessions=1` or a new workspace: open it and bring it into view, once
   // per request. Going back to the list asks for nothing, so the list stays
@@ -174,20 +258,43 @@ export function PhoneWorkspaceList({
   const clearReveal = useShellStore((s) => s.clearPhoneHomeReveal);
   useEffect(() => {
     if (!reveal) return;
-    const entry = sections
-      .flatMap((section) => section.entries)
-      .find((item) => item.group.folder === reveal.folder);
+    const owner =
+      custom.find((section) =>
+        section.items.some((group) => group.folder === reveal.folder),
+      ) ?? primary;
+    const group = owner?.items.find((item) => item.folder === reveal.folder);
     // A new workspace may not be listed yet: wait for it.
-    if (!entry) return;
+    if (!owner || !group) return;
+    const visible = sections.some((section) =>
+      section.entries.some(
+        (entry) => 'group' in entry && entry.group.jid === group.jid,
+      ),
+    );
+    // Retry after the target has mounted, then consume the request and scroll.
+    if (!visible) {
+      if (isSearching) resetSearch();
+      else if (userId) setAgentGroupExpandedAll(userId, owner.id, true);
+      return;
+    }
     clearReveal();
-    revealWorkspace(entry.group.jid);
+    revealWorkspace(group.jid);
     // Not cancelled with the effect: clearing the request re-runs it.
     requestAnimationFrame(() =>
       listRef.current
         ?.querySelector(`[data-phone-workspace="${CSS.escape(reveal.folder)}"]`)
         ?.scrollIntoView({ block: 'start' }),
     );
-  }, [reveal, sections, clearReveal, revealWorkspace]);
+  }, [
+    reveal,
+    primary,
+    custom,
+    sections,
+    isSearching,
+    resetSearch,
+    userId,
+    clearReveal,
+    revealWorkspace,
+  ]);
 
   const navigateTo = useStableCallback((to: string) => navigate(to));
   const toggleExpanded = useStableCallback((jid: string, expanded: boolean) =>
@@ -205,22 +312,77 @@ export function PhoneWorkspaceList({
   return (
     <ListPausedContext.Provider value={paused}>
       <div ref={listRef} data-hc-phone-workspace-list>
-        {sections.map((section) => (
+        {showSearchBar && totalWorkspaces > 0 && (
+          <div
+            data-hc-phone-workspace-search
+            className="flex items-center gap-2 px-4 pt-3 pb-1"
+            onKeyDown={onFilterKeyDown}
+          >
+            <SearchInput
+              key={userId}
+              value={filterQuery}
+              onChange={setFilterQuery}
+              placeholder="筛选工作区…"
+              ariaLabel="筛选工作区"
+              debounce={0}
+              autoFocus={filterManuallyOpen}
+              className="min-w-0 flex-1"
+            />
+            {filterManuallyOpen && totalWorkspaces <= WORKSPACE_FOLD_LIMIT && (
+              <button
+                type="button"
+                onClick={resetSearch}
+                className="flex h-11 shrink-0 cursor-pointer items-center px-1 text-body text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+              >
+                取消
+              </button>
+            )}
+          </div>
+        )}
+        {isSearching && sections.length === 0 && (
+          <WorkspaceFilterEmpty onReset={resetSearch} />
+        )}
+        {sections.map((section, index) => (
           <section key={section.title} aria-label={section.title}>
-            <h2 className="px-4 pt-4 pb-1 text-label font-medium text-faint-foreground">
-              {section.title}
-            </h2>
-            <ul>
-              {section.entries.map((entry) => (
-                <WorkspaceBlock
-                  key={entry.group.jid}
-                  entry={entry}
-                  expanded={expandedWorkspaces[entry.group.jid] !== false}
-                  onExpandedChange={toggleExpanded}
-                  menuActions={menuActions}
-                  navigate={navigateTo}
+            <div className="flex items-center justify-between px-4 pt-4 pb-1">
+              <h2 className="text-label font-medium text-faint-foreground">
+                {section.title}
+              </h2>
+              {index === 0 && !showSearchBar && totalWorkspaces > 1 && (
+                <IconButton
+                  ref={filterButtonRef}
+                  label="筛选工作区"
+                  icon={<SlidersHorizontal />}
+                  size="icon-xs"
+                  onClick={() => setFilterManuallyOpen(true)}
+                  className="-my-0.5 text-muted-foreground"
                 />
-              ))}
+              )}
+            </div>
+            <ul>
+              {section.entries.map((entry) =>
+                'section' in entry ? (
+                  <AgentFoldToggle
+                    key={`fold:${entry.section.id}`}
+                    userId={userId}
+                    agentId={entry.section.id}
+                    agentName={
+                      custom.length > 1 ? entry.section.name : undefined
+                    }
+                    hiddenCount={entry.hiddenCount}
+                    touch
+                  />
+                ) : (
+                  <WorkspaceBlock
+                    key={entry.group.jid}
+                    entry={entry}
+                    expanded={expandedWorkspaces[entry.group.jid] !== false}
+                    onExpandedChange={toggleExpanded}
+                    menuActions={menuActions}
+                    navigate={navigateTo}
+                  />
+                ),
+              )}
             </ul>
           </section>
         ))}
