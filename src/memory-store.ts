@@ -16,6 +16,7 @@ interface SqliteStatement {
   run(...params: unknown[]): SqliteRunResult;
   get(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
+  iterate(...params: unknown[]): Iterable<unknown>;
 }
 
 interface SqliteDatabase {
@@ -1909,6 +1910,258 @@ export function forgetWorkspaceMemoryItem(input: {
   })();
 }
 
+/**
+ * A consolidation is one owner mutation, even when it changes several items.
+ * Keep its ordered revision references with the other mutation receipts, never
+ * a second copy of the contents. Ordinary (client-keyed) requests always have
+ * a hex request hash; neither their key nor user-supplied provenance can mint
+ * this internal receipt. Workspace deletion/rebuild clears these records too.
+ */
+const CONSOLIDATION_RECEIPT = 'memory_consolidate:v1';
+interface ConsolidationReceipt {
+  actorId: string;
+  sources: Array<{ itemId: string; expectedRevision: number }>;
+}
+
+/** An undo can only be offered or performed against an exact history snapshot. */
+export function consolidationHistory(item: WorkspaceMemoryItem, limit: 1 | 2) {
+  const { versions } = listWorkspaceMemoryVersions({
+    workspaceJid: item.workspaceJid,
+    itemId: item.id,
+    limit,
+  });
+  const latest = versions[0];
+  const fields = [
+    'revision',
+    'workspaceJid',
+    'kind',
+    'title',
+    'content',
+    'canonicalKey',
+    'status',
+    'importance',
+    'confidence',
+    'validFrom',
+    'validUntil',
+    'expiresAt',
+  ] as const;
+  return latest && fields.every((field) => latest[field] === item[field])
+    ? versions
+    : [];
+}
+
+/** Called in the same immediate transaction as all the component writes. */
+export function recordMemoryConsolidation(
+  workspaceJid: string,
+  receipt: ConsolidationReceipt,
+  operation: 'update' | 'forget',
+): string {
+  const store = requireStore(workspaceJid);
+  const undoId = crypto.randomUUID();
+  requireDatabase()
+    .prepare(
+      `INSERT INTO workspace_memory_mutation_requests (
+       store_id, idempotency_key, operation, item_id, request_hash, response_json, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      store.id,
+      undoId,
+      operation,
+      receipt.sources[0].itemId,
+      CONSOLIDATION_RECEIPT,
+      JSON.stringify(receipt),
+      nowIso(),
+    );
+  return undoId;
+}
+
+interface ConsolidationRow {
+  item_id: string;
+  operation: 'update' | 'forget';
+  response_json: string;
+}
+
+function undoConflict(): never {
+  throw new WorkspaceMemoryStoreError(
+    'revision_conflict',
+    'Workspace memory consolidation revision conflict',
+  );
+}
+
+/** Check the entire operation both when listing and when restoring it. */
+function consolidationUndoSources(
+  store: WorkspaceMemoryStore,
+  actorId: string,
+  row: ConsolidationRow,
+) {
+  const receipt = JSON.parse(row.response_json) as ConsolidationReceipt;
+  if (receipt.actorId !== actorId || receipt.sources[0]?.itemId !== row.item_id)
+    return null;
+  const { workspaceJid } = store;
+  const restoredKeys = new Set<string>();
+  return receipt.sources.map(({ itemId, expectedRevision }, index) => {
+    const action = index === 0 ? row.operation : 'forget';
+    const current = requireItem(store, itemId);
+    rejectReservedMemoryItem(current);
+    rejectReservedCanonicalKey(current.canonicalKey);
+    const [applied, previous] = consolidationHistory(current, 2);
+    if (
+      current.revision !== expectedRevision + 1 ||
+      current.workspaceJid !== workspaceJid ||
+      current.status !== (action === 'forget' ? 'deleted' : 'active') ||
+      applied?.changeType !== action ||
+      applied.actor.type !== 'web_user' ||
+      applied.actor.id !== actorId ||
+      applied.provenance.sourceType !== 'web_user' ||
+      applied.provenance.sourceId !== 'memory_consolidate' ||
+      previous?.revision !== expectedRevision ||
+      previous.workspaceJid !== workspaceJid ||
+      previous.status !== 'active'
+    )
+      undoConflict();
+    rejectReservedCanonicalKey(previous.canonicalKey);
+    const key = normalizeCanonicalKey(previous.canonicalKey);
+    if (key && restoredKeys.has(key)) undoConflict();
+    if (key) restoredKeys.add(key);
+    // A merge may have transferred this key to the primary, which is restored first.
+    rejectDuplicateCanonicalKey(
+      store,
+      previous.canonicalKey,
+      'owner',
+      row.item_id,
+    );
+    if (
+      action === 'forget' &&
+      !requireDatabase()
+        .prepare(
+          `SELECT 1 FROM workspace_memory_tombstones
+       WHERE workspace_jid = ? AND item_id = ? AND deleted_revision = ?
+         AND actor_type = 'web_user' AND actor_id = ? AND deleted_at = ?`,
+        )
+        .get(workspaceJid, itemId, current.revision, actorId, current.deletedAt)
+    )
+      undoConflict();
+    return { current, previous };
+  });
+}
+
+export function recentMemoryConsolidations(
+  workspaceJid: string,
+  actorId: string,
+) {
+  const db = requireDatabase();
+  return db.transaction(() => {
+    const store = requireStore(workspaceJid);
+    // Skip superseded primaries in SQL; stop after 12 *eligible* operations.
+    const rows = db
+      .prepare(
+        `SELECT r.idempotency_key AS undoId, r.operation, r.item_id, r.response_json, r.created_at AS createdAt
+       FROM workspace_memory_mutation_requests r
+       JOIN workspace_memory_items i ON i.id = r.item_id AND i.store_id = r.store_id
+       WHERE r.store_id = ? AND r.request_hash = ?
+         AND json_extract(r.response_json, '$.actorId') = ?
+         AND i.revision = json_extract(r.response_json, '$.sources[0].expectedRevision') + 1
+       ORDER BY r.rowid DESC`,
+      )
+      .iterate(store.id, CONSOLIDATION_RECEIPT, actorId) as Iterable<
+      ConsolidationRow & { undoId: string; createdAt: string }
+    >;
+    const recent = [];
+    for (const row of rows) {
+      try {
+        const sources = consolidationUndoSources(store, actorId, row);
+        if (!sources) continue;
+        const { title, content } = sources[0].previous;
+        recent.push({
+          undoId: row.undoId,
+          createdAt: row.createdAt,
+          action: sources.length > 1 ? 'merge' : row.operation,
+          label: directoryTitle(title, content),
+        });
+        if (recent.length === 12) break;
+      } catch (err) {
+        if (!(err instanceof WorkspaceMemoryStoreError)) throw err;
+      }
+    }
+    return { storeRevision: store.revision, recent };
+  })();
+}
+
+/** Only the exact owner-confirmed group can restore a deleted item. */
+export function undoMemoryConsolidation(
+  workspaceJid: string,
+  actorId: string,
+  undoId: string,
+) {
+  const db = requireDatabase();
+  return db.transaction(() => {
+    let store = requireStore(workspaceJid);
+    const row = db
+      .prepare(
+        `SELECT item_id, operation, response_json FROM workspace_memory_mutation_requests
+       WHERE store_id = ? AND idempotency_key = ? AND request_hash = ?`,
+      )
+      .get(store.id, undoId, CONSOLIDATION_RECEIPT) as
+      | ConsolidationRow
+      | undefined;
+    const sources = row && consolidationUndoSources(store, actorId, row);
+    if (!sources) return null;
+    const at = nowIso();
+    const context = {
+      actorId,
+      sourceType: 'web_user' as const,
+      sourceId: 'memory_consolidate_undo',
+      observedAt: at,
+    };
+    for (const { current, previous } of sources) {
+      const itemId = current.id;
+      if (current.status === 'deleted') {
+        const deleted = db
+          .prepare(
+            `DELETE FROM workspace_memory_tombstones WHERE item_id = ? AND deleted_revision = ?`,
+          )
+          .run(itemId, current.revision);
+        if (deleted.changes !== 1) undoConflict();
+      }
+      const changed = db
+        .prepare(
+          `UPDATE workspace_memory_items SET
+           kind = ?, title = ?, content = ?, canonical_key = ?, status = 'active',
+           importance = ?, confidence = ?, valid_from = ?, valid_until = ?, expires_at = ?,
+           revision = revision + 1, updated_at = ?, deleted_at = NULL
+         WHERE store_id = ? AND id = ? AND revision = ? AND status = ?`,
+        )
+        .run(
+          previous.kind,
+          previous.title,
+          previous.content,
+          previous.canonicalKey,
+          previous.importance,
+          previous.confidence,
+          previous.validFrom,
+          previous.validUntil,
+          previous.expiresAt,
+          at,
+          store.id,
+          itemId,
+          current.revision,
+          current.status,
+        );
+      if (changed.changes !== 1) undoConflict();
+      store = bumpStore(store.id, at);
+      const restored = requireItem(store, itemId);
+      appendVersion(restored, 'update', context, at);
+      replaceFts(restored);
+      appendAuditAndOutbox(store, restored, 'update', context, at);
+    }
+    return {
+      storeRevision: store.revision,
+      restoredItemIds: sources.map(({ current }) => current.id),
+    };
+  })();
+}
+
 export function listWorkspaceMemoryItems(input: {
   workspaceJid: string;
   status?: WorkspaceMemoryStatus;
@@ -2350,4 +2603,47 @@ export function listWorkspaceMemoryVersions(input: {
     itemId: input.itemId,
     versions: rows.map(mapVersion),
   };
+}
+
+export type WorkspaceMemoryTimestamps = Map<
+  string | null,
+  { julianDay: number; iso: string }
+>;
+
+/** Resolve each page in one query using the same SQLite semantics as recall. */
+export function resolveWorkspaceMemoryTimestamps(
+  items: WorkspaceMemoryItem[],
+  timestamps: WorkspaceMemoryTimestamps = new Map(),
+) {
+  const values = new Set<string>();
+  for (const item of items) {
+    for (const value of [
+      item.updatedAt,
+      item.validFrom,
+      item.validUntil,
+      item.expiresAt,
+    ]) {
+      // These SQLite keywords resolve against the clock, not a fixed instant.
+      if (
+        value &&
+        !timestamps.has(value) &&
+        !/^(?:now|subsec(?:ond)?)$/i.test(value.trim())
+      )
+        values.add(value);
+    }
+  }
+  if (!values.size) return timestamps;
+  const rows = requireDatabase()
+    .prepare('SELECT value, julianday(value) AS jd FROM json_each(?)')
+    .all(JSON.stringify([...values])) as Array<{
+    value: string;
+    jd: number | null;
+  }>;
+  for (const { value, jd } of rows) {
+    if (jd === null || !Number.isFinite(jd)) continue;
+    const date = new Date(Math.round((jd - 2440587.5) * 86_400_000));
+    if (Number.isFinite(date.getTime()))
+      timestamps.set(value, { julianDay: jd, iso: date.toISOString() });
+  }
+  return timestamps;
 }

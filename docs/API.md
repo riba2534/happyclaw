@@ -946,6 +946,8 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 
 - `GET|POST /api/groups/:jid/agents`
 - `PATCH|DELETE /api/groups/:jid/agents/:agentId`
+- `GET /api/groups/:jid/agents/:agentId/background-tasks` 返回 `{tasks}`，仅限 Web 工作区主人，Host 另需 admin。访客返回 403，其余无权或会话不匹配返回 404。每会话在内存中保留最近 30 项，运行中的优先，按任务的 `id` 查询输出。`background_tasks_updated` 只发给主人；进度合并推送。任务从 SDK 后台列表消失时暂记 `stopped`（可能只是暂停），不会据此结算回合或写入完成断点。重启服务、删除会话或清空上下文后不再保留。
+- `GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output` 权限同上。子代理返回活动轨迹和最终结果。Host 优先读取同一 SDK 会话的 Bash 任务文件末尾 64 KiB；Bash 和 Monitor 可经会话 IPC 调用 `get_task_output` 获取末尾 8 KiB。Container 不读宿主文件。`text` 是纯文本，二进制内容返回空文本及 `binary`。等待中、文件缺失或不支持时返回 200 和 `waiting`、`missing` 或 `unavailable`，IPC 失败附 `unavailableReason`（例如 `not_found`、`unsupported`）。任务不存在或无可用输出来源时返回 404。主动模式不返回原始输出，`hidden` 下列表为空、输出返回 404。
 - `PUT /api/groups/:jid/agents/:agentId/im-binding`
 - `DELETE /api/groups/:jid/agents/:agentId/im-binding/:imJid`
 
@@ -1753,6 +1755,42 @@ Plugins：
 Workspace Memory 是 Workspace 范围内、跨 Session 复用的结构化知识。客户端必须先从
 `GET /api/workspaces` 的 `workspaces[].jid` 取得 Workspace JID，再把它作为
 `:workspaceJid`；不能使用 `folder` 代替。路径参数需要 URL 编码。
+
+### 手动整理记忆
+
+- `GET /api/memory/workspaces/:workspaceJid/consolidate/recent`
+  返回 `{ storeRevision, recent: [{ undoId, action, label, createdAt }] }`。按应用顺序从新到旧列出
+  当前工作区主人在本记忆库中仍可撤销的最近 12 项操作。`label` 取整理前第一条记忆的标题或正文首个
+  非空行，最长 80 个字符。已撤销、来源已变更、删除记录缺失或原键已被占用的操作不列出。
+  调用不触发模型。打开「整理记忆」先读取列表，仅在首次读取成功且列表为空时自动分析；
+  有记录时点「开始分析」才调用模型。读取失败可重试，重试和切回标签页只同步列表，不自动分析。
+  Web 不在浏览器中持久化回执或短标签；提交响应丢失后重新打开仍能从服务端恢复撤销入口。
+- `POST /api/memory/workspaces/:workspaceJid/consolidate/preview`
+  仅工作区所有者可手动调用，无需请求体。按最近更新顺序扫描最多 500 条 `active` 记忆，
+  过滤后用工作区模型连接分析最多 200 条（序列化数组最多 80,000 字符），记录模型用量，不改记忆。
+  宿主调用不传工作区自由填写的环境变量或请求头。容器工作区自定义的模型地址不用于宿主分析。
+  计费检查未通过返回 HTTP 402 `billing_access_denied`。同一进程内同一工作区有预览在途时
+  返回 409 `preview_in_progress`，不再次调用模型。模型超时（180 秒）返回 504 `preview_timeout`。
+  返回 `workspaceJid`、`storeRevision`、`scannedCount`（扫描数）、`analyzedCount`（送模型条数）、
+  `truncated`（因扫描、条数或字符上限未覆盖全部）、`filteredSecretCount`（过滤的敏感记忆和建议合计）、
+  `summary`、`model` 和 `suggestions`（最多 12 条，每条的单独应用请求不超过 48 KiB）。
+  建议包含 `id`、`category`（duplicate/conflict/outdated）、`action`、`reason`、
+  带 `expectedRevision` 的 `sourceItems` 和 `proposedItem`。
+- `POST /api/memory/workspaces/:workspaceJid/consolidate/apply`
+  仅所有者提交已确认的 `{ operations: [...] }`（1–50 条，总请求上限 64 KiB）。
+  每条包含 `category`、`action`、`sources: [{ itemId, expectedRevision }]`、
+  `proposedItem`，可附 `id` 和 `reason`。update 更新一条，merge 将至少两条合入第一条，
+  两者提供 `{ kind, title, content }`。forget 遗忘一条，建议值为 null。
+  返回 `storeRevision`、`applied`、`conflicts` 和 `rejected`。逐操作原子校验全部来源，
+  任一版本冲突则跳过整个操作。merge 要求来源的 `validFrom`、`validUntil`、`expiresAt`
+  分别相同，否则以 `incompatible_validity_window` 拒绝。有唯一的 `canonicalKey` 时保留在第一条上，
+  不同键的合并以 `incompatible_canonical_key` 拒绝。每项 `applied` 返回 `undoId`，与客户端建议 `id` 无关。
+- `POST /api/memory/workspaces/:workspaceJid/consolidate/undo`
+  仅接受 `{ undoId }`，按一项已应用的操作撤销，不调用模型。服务端在同一事务里核对操作人和全部来源的
+  版本、状态及删除记录，再从原修订恢复原条目，保留原 ID、有效期和 `canonicalKey`，刷新搜索与召回索引。
+  合并的主条目和被遗忘的所有次条目一并恢复。撤销追加新修订和审计，不回退版本号，返回
+  `{ storeRevision, restoredItemIds }`。操作不存在或不属于当前工作区和主人返回 404；已撤销、
+  条目已变更或键已被占用返回 409，整项不写入。普通 `PATCH` 仍不能恢复已删除条目。
 
 ### 读取与搜索
 

@@ -23,7 +23,17 @@ import {
 } from '../session-worktree-store.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { canAccessGroup, canModifyGroup } from '../group-acl.js';
-import { canViewGroup, previewForGuest } from '../guest-access.js';
+import {
+  canViewGroup,
+  previewForGuest,
+  GUEST_READ_ONLY_ERROR,
+} from '../guest-access.js';
+import {
+  listSessionBackgroundTasks,
+  readSessionBackgroundTaskOutput,
+} from '../background-tasks.js';
+import { resolveBackgroundTaskExposure } from '../turn-trace.js';
+import { sessionIpcDir } from '../utils.js';
 import {
   getRegisteredGroup,
   getAllRegisteredGroups,
@@ -2026,5 +2036,73 @@ router.delete('/:jid/im-binding/:imJid', authMiddleware, async (c) => {
   );
   return c.json({ success: true, target_main_jid: restored.workspaceJid });
 });
+
+function backgroundTaskSession(
+  user: Variables['user'],
+  jid: string,
+  agentId: string,
+) {
+  if (user.role === 'guest')
+    return { error: GUEST_READ_ONLY_ERROR, status: 403 } as const;
+  const group = jid.startsWith('web:') && getRegisteredGroup(jid);
+  if (
+    !group ||
+    !canAccessGroup(user, { ...group, jid }) ||
+    (group.executionMode === 'host' && user.role !== 'admin')
+  ) {
+    return { error: 'Group not found', status: 404 } as const;
+  }
+  const agent = getAgent(agentId);
+  if (!agent || agent.chat_jid !== jid)
+    return { error: 'Session not found', status: 404 } as const;
+  return {
+    group,
+    agent,
+    runtimeJid: `${jid}#agent:${agentId}`,
+    exposure: resolveBackgroundTaskExposure(group.folder, agent.kind),
+  };
+}
+
+// GET /api/groups/:jid/agents/:agentId/background-tasks — list live & recent SDK background tasks
+router.get(
+  '/:jid/agents/:agentId/background-tasks',
+  authMiddleware,
+  async (c) => {
+    const jid = c.req.param('jid');
+    const agentId = c.req.param('agentId');
+    const user = c.get('user');
+
+    const session = backgroundTaskSession(user, jid, agentId);
+    if (session.error !== undefined)
+      return c.json({ error: session.error }, session.status);
+    const { runtimeJid, exposure } = session;
+    return c.json({ tasks: listSessionBackgroundTasks(runtimeJid, exposure) });
+  },
+);
+
+// GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output — bounded tail output
+router.get(
+  '/:jid/agents/:agentId/background-tasks/:taskId/output',
+  authMiddleware,
+  async (c) => {
+    const jid = c.req.param('jid');
+    const agentId = c.req.param('agentId');
+    const taskId = c.req.param('taskId');
+    const user = c.get('user');
+
+    const session = backgroundTaskSession(user, jid, agentId);
+    if (session.error !== undefined)
+      return c.json({ error: session.error }, session.status);
+    const { runtimeJid, group, exposure } = session;
+    const output = await readSessionBackgroundTaskOutput(runtimeJid, taskId, {
+      exposure,
+      canReadHostFile: group.executionMode === 'host' && user.role === 'admin',
+      ipcRootDir: sessionIpcDir(group.folder, agentId),
+    });
+    return output
+      ? c.json(output)
+      : c.json({ error: 'Background task output not available' }, 404);
+  },
+);
 
 export default router;

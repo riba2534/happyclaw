@@ -90,6 +90,9 @@ export class WorkspaceMemoryServiceError extends Error {
   constructor(
     public readonly code:
       | 'not_found'
+      | 'billing_access_denied'
+      | 'preview_in_progress'
+      | 'preview_timeout'
       | 'invalid_request'
       | 'revision_conflict'
       | 'idempotency_conflict'
@@ -202,10 +205,10 @@ function validateMutationContext(input: WorkspaceMemoryMutationRequest): void {
   validateIso(input.provenance?.observedAt, 'provenance.observedAt');
 }
 
-function authorizeWorkspace(
+export function authorizeWorkspace(
   input: WorkspaceMemoryBaseRequest,
   operation: 'read' | 'write',
-): void {
+) {
   const workspace = getWorkspaceRecord(input.workspaceJid);
   const group = getRegisteredGroup(input.workspaceJid);
   if (!workspace || workspace.status !== 'active' || !group) {
@@ -227,6 +230,7 @@ function authorizeWorkspace(
       'Workspace memory not found',
     );
   }
+  return group;
 }
 
 function describeExisting(existing: WorkspaceMemoryItemSummary): string {

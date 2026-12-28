@@ -57,6 +57,7 @@ const STREAM_EVENT_STRING_FIELD_MAP: Record<StreamEventStringKey, true> = {
   statusText: true,
   taskDescription: true,
   taskId: true,
+  sdkTaskId: true,
   taskStatus: true,
   taskSummary: true,
   taskResult: true,
@@ -114,10 +115,11 @@ function tryParseContainerOutput(jsonStr: string): ContainerOutput | null {
   if (result !== undefined && result !== null && typeof result !== 'string') {
     output.result = null;
   }
-  if ('streamEvent' in output) {
-    const streamEvent = normalizeStreamEvent(output.streamEvent);
-    if (streamEvent) output.streamEvent = streamEvent;
-    else delete output.streamEvent;
+  for (const key of ['streamEvent', 'backgroundTaskEvent'] as const) {
+    if (!(key in output)) continue;
+    const event = normalizeStreamEvent(output[key]);
+    if (event) output[key] = event;
+    else delete output[key];
   }
   return output;
 }

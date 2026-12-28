@@ -169,6 +169,10 @@ import {
   SdkFirstResponseWatchdog,
 } from './sdk-control.js';
 import {
+  startTaskOutputIpcWatcher,
+  type QueryWithTaskOutput,
+} from './task-output-ipc.js';
+import {
   MAX_PENDING_IDLE_RESULTS,
   ResultUsageReconciler,
   runningPendingWindowMs,
@@ -2068,6 +2072,28 @@ async function runQueryAttempt(
   const logCorrelation = (): string =>
     `turnId=${containerInput.turnId ?? '-'} inputTurnId=${outputCorrelation.currentInputTurnId} queryRunId=${containerInput.queryRunId ?? '-'}`;
   const emit = (output: ContainerOutput): void => {
+    const task = output.backgroundTaskEvent;
+    if (task) {
+      task.queryRunId = containerInput.queryRunId;
+      // 只有后台 shell 和 Monitor 能提供实时输出。在发布第一条这样的事件前
+      // 开始监听，避免普通会话也每 750 ms 扫描一次空目录。
+      if (
+        emitOutput &&
+        !taskOutputIpcWatcher &&
+        queryRef &&
+        !queryFinished &&
+        task.isBackground &&
+        (task.taskType === 'local_bash' ||
+          task.taskType === 'monitor' ||
+          task.taskType?.startsWith('monitor_'))
+      ) {
+        taskOutputIpcWatcher = startTaskOutputIpcWatcher(
+          WORKSPACE_IPC,
+          queryRef as unknown as QueryWithTaskOutput,
+          log,
+        );
+      }
+    }
     if (output.streamEvent) {
       output = outputCorrelation.correlate({
         ...output,
@@ -2464,6 +2490,7 @@ async function runQueryAttempt(
   // IPC polling stops once a steer interrupts the query, so a stop the user
   // sends while it winds down is watched for on its own.
   let stopAfterSteerWatcher: { close: () => void } | undefined;
+  let taskOutputIpcWatcher: { close: () => void } | undefined;
   const watchForStopAfterSteer = (
     activeQuery: Pick<Query, 'interrupt' | 'close'>,
   ): void => {
@@ -4696,6 +4723,11 @@ async function runQueryAttempt(
     queryFinished = true;
     activeTurnStopper.dispose();
     stopAfterSteerWatcher?.close();
+    taskOutputIpcWatcher?.close();
+    // 子代理等没有实时输出通道的任务也需要在查询结束时注销。
+    if (queryRef) {
+      emit({ status: 'stream', result: null, backgroundTasksClosed: true });
+    }
     const timingLine = queryTiming?.finish();
     if (timingLine) logInfo(timingLine);
     const cacheLine = queryCache?.finish();

@@ -49,7 +49,12 @@ import { enterWorkspace } from '../../lib/chat-navigation';
 import { filterNavItems } from './nav-items';
 import { withBasePath } from '../../utils/url';
 import { SidebarItem } from './sidebar/SidebarItem';
-import { WorkspaceTree } from './sidebar/WorkspaceTree';
+import {
+  WorkspaceTree,
+  WorkspaceFilterBar,
+  WorkspaceFilterButton,
+  useWorkspaceSearch,
+} from './sidebar/WorkspaceTree';
 import { SessionTreeList } from './sidebar/SessionTreeList';
 import { SidebarResizeHandle } from './sidebar/SidebarResizeHandle';
 import type { GroupEntry } from '../../utils/group-utils';
@@ -138,6 +143,7 @@ export function UnifiedSidebar() {
   const isChatRoute = location.pathname.startsWith('/chat');
   const activeSessionId = isChatRoute ? searchParams.get('agent') : null;
   const currentGroupJid = isChatRoute ? currentGroup : null;
+  const filter = useWorkspaceSearch(agentPartitions, currentGroupJid);
 
   // The tree and its rows are memoized; hand them stable callbacks. Opening
   // a workspace expands it because it becomes current, without persisting.
@@ -340,18 +346,22 @@ export function UnifiedSidebar() {
             <span className="text-caption font-medium text-muted-foreground">
               工作区
             </span>
-            {isGuest ? (
-              <GuestBadge />
-            ) : (
-              <IconButton
-                label="新建工作区"
-                icon={<Plus />}
-                size="icon-xs"
-                onClick={() => setCreateOpen(true)}
-                className="text-muted-foreground"
-              />
-            )}
+            <div className="flex items-center gap-0.5">
+              <WorkspaceFilterButton filter={filter} />
+              {isGuest ? (
+                <GuestBadge />
+              ) : (
+                <IconButton
+                  label="新建工作区"
+                  icon={<Plus />}
+                  size="icon-xs"
+                  onClick={() => setCreateOpen(true)}
+                  className="text-muted-foreground"
+                />
+              )}
+            </div>
           </div>
+          <WorkspaceFilterBar filter={filter} variant="desktop" />
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pt-1 pb-3">
             {loading && allGroups.length === 0 ? (
               <SkeletonCardList count={6} compact />
@@ -362,6 +372,8 @@ export function UnifiedSidebar() {
             ) : (
               <WorkspaceTree
                 variant="sidebar"
+                matches={filter.matches}
+                onResetSearch={filter.resetSearch}
                 primary={agentPartitions.primary}
                 custom={agentPartitions.custom}
                 currentGroupJid={currentGroupJid}

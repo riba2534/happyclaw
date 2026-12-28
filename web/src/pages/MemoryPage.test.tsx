@@ -6,6 +6,9 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  guest: vi.fn(() => false),
+  confirm: vi.fn(async () => true),
+  mediaQuery: vi.fn((_query: string) => false),
   get: vi.fn(),
   post: vi.fn(),
   patch: vi.fn(),
@@ -14,6 +17,11 @@ const mocks = vi.hoisted(() => ({
   toastError: vi.fn(),
 }));
 
+vi.mock('../stores/auth', () => ({
+  useIsGuest: mocks.guest,
+  useAuthStore: () => 'admin-user',
+}));
+vi.mock('@/stores/confirm', () => ({ confirmDialog: mocks.confirm }));
 vi.mock('../api/client', () => ({
   api: {
     get: mocks.get,
@@ -24,7 +32,7 @@ vi.mock('../api/client', () => ({
 }));
 
 vi.mock('@/hooks/useMediaQuery', () => ({
-  useMediaQuery: () => false,
+  useMediaQuery: (query: string) => mocks.mediaQuery(query),
 }));
 
 vi.mock('sonner', () => ({
@@ -76,7 +84,10 @@ beforeEach(() => {
   });
 });
 
-function configureGetMock() {
+function configureGetMock(
+  proposalHistory = false,
+  historyContent = '原始内容',
+) {
   mocks.get.mockImplementation(async (path: string) => {
     if (path === '/api/workspaces') {
       return {
@@ -123,7 +134,7 @@ function configureGetMock() {
           {
             workspaceJid: item.workspaceJid,
             revision: 2,
-            changeType: 'update',
+            changeType: proposalHistory ? 'confirm' : 'update',
             status: 'active',
             kind: item.kind,
             title: item.title,
@@ -154,10 +165,10 @@ function configureGetMock() {
             workspaceJid: item.workspaceJid,
             revision: 1,
             changeType: 'create',
-            status: 'active',
-            kind: item.kind,
-            title: item.title,
-            content: item.content,
+            status: proposalHistory ? 'proposed' : 'active',
+            kind: 'fact',
+            title: null,
+            content: historyContent,
             canonicalKey: item.canonicalKey,
             importance: item.importance,
             confidence: item.confidence,
@@ -285,9 +296,231 @@ afterEach(() => {
 });
 
 describe('Workspace Memory v2 page', () => {
+  test('returns to the list after applying consolidation from a tablet detail route', async () => {
+    mocks.mediaQuery.mockImplementation(
+      (query: string) => query === '(max-width: 1023px)',
+    );
+    const otherItem = {
+      ...item,
+      id: 'memory-2',
+      title: '另一条待整理记忆',
+      content: '旧描述',
+      revision: 1,
+    };
+    let applied = false;
+    mocks.get.mockImplementation(async (path: string) => {
+      if (path.endsWith('/consolidate/recent'))
+        return {
+          storeRevision: applied ? 9 : 8,
+          recent: applied
+            ? [
+                {
+                  undoId: 'undo-1',
+                  action: 'forget',
+                  label: otherItem.title,
+                  createdAt: '2026-10-01T00:00:00Z',
+                },
+              ]
+            : [],
+        };
+      if (path === '/api/workspaces') {
+        return {
+          workspaces: [
+            {
+              jid: 'workspace:alpha',
+              folder: 'alpha-folder',
+              name: 'Alpha Workspace',
+              status: 'active',
+              is_home: true,
+              interaction_mode: 'assistant',
+              can_modify: true,
+              updated_at: '2026-07-28T09:00:00.000Z',
+              agent_profile: { id: 'profile-1', name: 'HappyClaw' },
+            },
+          ],
+        };
+      }
+      if (path.includes('/items?status=active&limit=100')) {
+        return {
+          storeRevision: 8,
+          items: [item, otherItem],
+          nextCursor: null,
+        };
+      }
+      if (path.endsWith('/items/memory-1')) {
+        return { storeRevision: 8, item };
+      }
+      if (path.endsWith('/items/memory-1/versions?limit=20')) {
+        return {
+          storeRevision: 8,
+          itemId: item.id,
+          versions: [],
+          nextCursor: null,
+        };
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    });
+    mocks.post.mockImplementation(async (path: string) => {
+      if (path.endsWith('/consolidate/preview')) {
+        return {
+          workspaceJid: 'workspace:alpha',
+          storeRevision: 8,
+          scannedCount: 2,
+          truncated: false,
+          analyzedCount: 2,
+          filteredSecretCount: 0,
+          summary: '发现 1 条整理建议',
+          model: 'fast',
+          suggestions: [
+            {
+              id: 'sug-1',
+              category: 'outdated',
+              action: 'forget',
+              reason: '已过时',
+              sourceItems: [
+                {
+                  id: otherItem.id,
+                  kind: otherItem.kind,
+                  title: otherItem.title,
+                  content: otherItem.content,
+                  revision: otherItem.revision,
+                  expectedRevision: otherItem.revision,
+                  updatedAt: otherItem.updatedAt,
+                },
+              ],
+              proposedItem: null,
+            },
+          ],
+        };
+      }
+      if (path.endsWith('/consolidate/apply')) {
+        applied = true;
+        return {
+          storeRevision: 9,
+          applied: [
+            {
+              id: 'sug-1',
+              undoId: 'undo-1',
+              action: 'forget',
+              forgottenItemIds: [otherItem.id],
+            },
+          ],
+          conflicts: [],
+          rejected: [],
+        };
+      }
+      throw new Error(`Unexpected POST ${path}`);
+    });
+
+    try {
+      const router = await renderPage({
+        configure: false,
+        initialEntry: '/memory?workspace=workspace%3Aalpha&item=memory-1',
+        waitForText: item.title,
+      });
+      await vi.waitFor(() =>
+        expect(
+          container!.querySelector<HTMLTextAreaElement>('#memory-content')
+            ?.value,
+        ).toBe(item.content),
+      );
+      expect(
+        container!.querySelector('button[aria-label="返回记忆列表"]'),
+      ).not.toBeNull();
+      expect(container!.textContent).not.toContain(otherItem.title);
+      await act(async () => buttonWithText('整理记忆').click());
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain('已过时'),
+      );
+      await act(async () => {
+        const applyBtn = Array.from(
+          document.querySelectorAll<HTMLButtonElement>('button'),
+        ).find((b) => b.textContent?.trim() === '确认应用');
+        expect(applyBtn).toBeDefined();
+        applyBtn!.click();
+      });
+      await vi.waitFor(() =>
+        expect(
+          new URLSearchParams(router.state.location.search).get('item'),
+        ).toBeNull(),
+      );
+      // The in-dialog undo remains available even without browser storage.
+      expect(document.body.textContent).toContain('撤销');
+      // Returns to the list rather than leaving an empty detail screen.
+      expect(container!.textContent).toContain(item.title);
+      expect(
+        container!.querySelector('button[aria-label="返回记忆列表"]'),
+      ).toBeNull();
+      // Re-selecting the same item from the list opens its detail again.
+      await act(async () => buttonWithText(item.title).click());
+      await vi.waitFor(() =>
+        expect(
+          container!.querySelector<HTMLTextAreaElement>('#memory-content')
+            ?.value,
+        ).toBe(item.content),
+      );
+      expect(
+        container!.querySelector('button[aria-label="返回记忆列表"]'),
+      ).not.toBeNull();
+    } finally {
+      mocks.mediaQuery.mockReset();
+      mocks.mediaQuery.mockReturnValue(false);
+    }
+  });
+  test('hides consolidation from guests even when can_modify is true', async () => {
+    mocks.guest.mockReturnValue(true);
+    try {
+      await renderPage();
+      expect(container!.textContent).not.toContain('整理记忆');
+    } finally {
+      mocks.guest.mockReturnValue(false);
+    }
+  });
+  test('cannot restore a proposed r1 over confirmed r2', async () => {
+    configureGetMock(true);
+    await renderPage({ configure: false });
+    await act(async () => buttonWithText(item.title).click());
+    await act(async () => buttonWithText('加载更多修订').click());
+    expect(container!.textContent).toContain('r1');
+    expect(container!.textContent).not.toContain('恢复此版本');
+    expect(mocks.patch).not.toHaveBeenCalled();
+  });
+  test('disables restore when the serialized UTF-8 PATCH exceeds 60 KiB', async () => {
+    configureGetMock(false, '文'.repeat(20480));
+    await renderPage({ configure: false });
+    await act(async () => buttonWithText(item.title).click());
+    await act(async () => buttonWithText('加载更多修订').click());
+    const restore = buttonWithText('恢复此版本');
+    expect(restore.disabled).toBe(true);
+    expect(restore.title).toContain('60 KiB');
+    await act(async () => restore.click());
+    expect(mocks.confirm).not.toHaveBeenCalled();
+    expect(mocks.patch).not.toHaveBeenCalled();
+  });
+  test('restores an earlier version with the current revision', async () => {
+    await renderPage();
+    await act(async () => buttonWithText(item.title).click());
+    await act(async () => buttonWithText('加载更多修订').click());
+    mocks.patch.mockResolvedValueOnce({
+      storeRevision: 9,
+      item: { ...item, revision: 3 },
+    });
+    await act(async () => buttonWithText('恢复此版本').click());
+    expect(mocks.confirm).toHaveBeenCalled();
+    expect(mocks.patch).toHaveBeenCalledWith(
+      expect.stringContaining('/items/memory-1'),
+      expect.objectContaining({
+        expectedRevision: 2,
+        title: null,
+        kind: 'fact',
+        content: '原始内容',
+      }),
+    );
+  });
   test('is workspace-first and loads memory by workspace JID', async () => {
     await renderPage();
 
+    expect(container!.textContent).toContain('整理记忆');
     expect(container!.textContent).toContain('Workspace Memory');
     expect(container!.textContent).toContain(
       'Workspace Memory 与 Session 历史彼此独立',

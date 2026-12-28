@@ -14,6 +14,7 @@ import { cn } from '@/lib/utils';
 import { TeamSessionTag } from '../../team/TeamSessionTag';
 import { isTeamSession } from '../../../lib/team-mode';
 import { useShellStore } from '../../../stores/shell';
+import { useHoldWorkspaceRows } from '../../../lib/sidebar-workspace-fold';
 import { useAutomationsStore } from '../../../stores/automations';
 import { useIsGuest } from '../../../stores/auth';
 import {
@@ -91,12 +92,15 @@ export const SessionTreeList = memo(function SessionTreeList({
   const deleteSession = useSessionDelete(group);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
   const [query, setQuery] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
   const [renameTarget, setRenameTarget] = useState<AgentInfo | null>(null);
 
   const normalizedQuery = query.trim().toLocaleLowerCase();
   // Lowercased name and preview per session, built once per list while
   // searching instead of for every session on every keystroke.
   const searching = normalizedQuery.length > 0;
+  const keepSearch = searchFocused || searching;
+  useHoldWorkspaceRows(!!renameTarget || keepSearch);
   const searchText = useMemo(
     () =>
       searching
@@ -187,12 +191,14 @@ export const SessionTreeList = memo(function SessionTreeList({
           depth > 0 ? 'left-[1.625rem]' : 'left-3.5',
         )}
       />
-      {sessions.length >= SEARCH_THRESHOLD && (
+      {(sessions.length >= SEARCH_THRESHOLD || keepSearch) && (
         <label className="mb-0.5 ml-2 flex h-7 items-center gap-1.5 rounded-md px-2 text-caption text-muted-foreground focus-within:bg-surface-hover">
           <Search className="size-3.5 shrink-0" />
           <span className="sr-only">搜索会话</span>
           <input
             value={query}
+            onFocus={() => setSearchFocused(true)}
+            onBlur={() => setSearchFocused(false)}
             onChange={(event) => setQuery(event.target.value)}
             placeholder={`搜索 ${sessions.length} 个会话…`}
             enterKeyHint="search"

@@ -5,6 +5,8 @@ import type { Variables } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
 import {
   WorkspaceMemoryCreateSchema,
+  WorkspaceMemoryConsolidateApplySchema,
+  WorkspaceMemoryConsolidateUndoSchema,
   WorkspaceMemoryForgetSchema,
   WorkspaceMemoryProposalAnswerSchema,
   WorkspaceMemoryListQuerySchema,
@@ -23,6 +25,12 @@ import {
   updateWorkspaceMemory,
   WorkspaceMemoryServiceError,
 } from '../memory-service.js';
+import {
+  applyWorkspaceMemoryConsolidation,
+  previewWorkspaceMemoryConsolidation,
+  recentWorkspaceMemoryConsolidations,
+  undoWorkspaceMemoryConsolidation,
+} from '../memory-consolidate.js';
 import { logger } from '../logger.js';
 import type { AuthUser } from '../types.js';
 
@@ -38,10 +46,17 @@ function validationError(c: Context, details: unknown) {
 
 function serviceError(c: Context, error: unknown): Response {
   if (error instanceof WorkspaceMemoryServiceError) {
+    if (error.code === 'billing_access_denied') {
+      return c.json({ error: error.code, message: error.message }, 402);
+    }
     if (error.code === 'not_found') {
       return c.json({ error: 'Workspace memory not found' }, 404);
     }
+    if (error.code === 'preview_timeout') {
+      return c.json({ error: error.code, message: error.message }, 504);
+    }
     if (
+      error.code === 'preview_in_progress' ||
       error.code === 'revision_conflict' ||
       error.code === 'idempotency_conflict' ||
       error.code === 'not_proposed' ||
@@ -72,6 +87,72 @@ memoryRoutes.use(
       ),
   }),
 );
+
+memoryRoutes.get('/workspaces/:workspaceJid/consolidate/recent', (c) => {
+  c.header('Cache-Control', 'private, no-store');
+  try {
+    return c.json(
+      recentWorkspaceMemoryConsolidations({
+        actor: actor(c.get('user') as AuthUser),
+        workspaceJid: c.req.param('workspaceJid'),
+      }),
+    );
+  } catch (error) {
+    return serviceError(c, error);
+  }
+});
+
+memoryRoutes.post(
+  '/workspaces/:workspaceJid/consolidate/preview',
+  async (c) => {
+    try {
+      return c.json(
+        await previewWorkspaceMemoryConsolidation({
+          actor: actor(c.get('user') as AuthUser),
+          workspaceJid: c.req.param('workspaceJid'),
+        }),
+      );
+    } catch (error) {
+      return serviceError(c, error);
+    }
+  },
+);
+
+memoryRoutes.post('/workspaces/:workspaceJid/consolidate/apply', async (c) => {
+  const parsed = WorkspaceMemoryConsolidateApplySchema.safeParse(
+    await c.req.json().catch(() => null),
+  );
+  if (!parsed.success) return validationError(c, parsed.error.format());
+  try {
+    return c.json(
+      applyWorkspaceMemoryConsolidation({
+        actor: actor(c.get('user') as AuthUser),
+        workspaceJid: c.req.param('workspaceJid'),
+        operations: parsed.data.operations,
+      }),
+    );
+  } catch (error) {
+    return serviceError(c, error);
+  }
+});
+
+memoryRoutes.post('/workspaces/:workspaceJid/consolidate/undo', async (c) => {
+  const parsed = WorkspaceMemoryConsolidateUndoSchema.safeParse(
+    await c.req.json().catch(() => null),
+  );
+  if (!parsed.success) return validationError(c, parsed.error.format());
+  try {
+    return c.json(
+      undoWorkspaceMemoryConsolidation({
+        actor: actor(c.get('user') as AuthUser),
+        workspaceJid: c.req.param('workspaceJid'),
+        undoId: parsed.data.undoId,
+      }),
+    );
+  } catch (error) {
+    return serviceError(c, error);
+  }
+});
 
 memoryRoutes.get('/workspaces/:workspaceJid/items/search', (c) => {
   const parsed = WorkspaceMemorySearchQuerySchema.safeParse(c.req.query());

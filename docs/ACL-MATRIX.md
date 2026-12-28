@@ -229,6 +229,14 @@ Memory 随 Workspace 保留，不跨 Workspace 复制。
 列表相同：只有能读取该聊天历史的用户可读；admin 没有跨 owner bypass，无权限与不存在
 都返回 404。
 
+### 4.3.2 后台任务观测
+
+`GET /api/groups/:jid/agents/:agentId/background-tasks` 和
+`GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output` 仅限 Web 工作区主人，
+Host 另需 admin。访客返回 403，非主人（含其他 admin）、无 Host 权限或会话不匹配均返回 404。
+`background_tasks_updated` 只推送给主人，断线续传同样。主动模式沿用当前过程可见性，不返回原始输出。
+访客仍能看到原有的工具、工作流和子代理活动；任务输出文件路径、控制请求标识和断点答复不进共享快照。
+
 ### 4.4 环境变量
 
 `GET|PUT /api/groups/:jid/env`：
@@ -240,14 +248,22 @@ Memory 随 Workspace 保留，不跨 Workspace 复制。
 
 ### 4.5 Workspace Memory v2
 
-`/api/memory/workspaces/:workspaceJid/items*` 先要求 Login，再按 URL 中的
-Workspace JID 执行资源级授权：
+`/api/memory/workspaces/:workspaceJid/items*` 和 `/api/memory/workspaces/:workspaceJid/consolidate/*`
+先要求 Login，再按 URL 中的 Workspace JID 执行资源级授权：
 
-| 操作                             | 权限                                               |
-| -------------------------------- | -------------------------------------------------- |
-| GET 列表、搜索、详情、versions   | `canAccessGroup()`，当前用户必须是 Workspace owner |
-| POST、PATCH、DELETE              | `canModifyGroup()`，当前用户必须是 Workspace owner |
-| POST `.../confirm`、`.../reject` | `canModifyGroup()`，当前用户必须是 Workspace owner |
+| 操作                                                                | 权限                                               |
+| ------------------------------------------------------------------- | -------------------------------------------------- |
+| GET 列表、搜索、详情、versions                                      | `canAccessGroup()`，当前用户必须是 Workspace owner |
+| POST、PATCH、DELETE                                                 | `canModifyGroup()`，当前用户必须是 Workspace owner |
+| POST `.../confirm`、`.../reject`                                    | `canModifyGroup()`，当前用户必须是 Workspace owner |
+| GET `consolidate/recent`                                            | `canModifyGroup()`，仅有效工作区的主人，访客拒绝   |
+| POST `consolidate/preview`、`consolidate/apply`、`consolidate/undo` | `canModifyGroup()`，仅有效工作区的主人，访客拒绝   |
+
+整理仅限 `web:*` 工作区，Host 工作区的主人还须是 admin。仅处理 `active` 的普通记忆，不处理提议和系统保留项。预览另查计费权限；应用和撤销不调用模型。
+最近操作列表和撤销仅认本工作区主人在本记忆库中应用整理时生成的服务端回执，不提供任意历史查询。
+列表和撤销逐项核对全部来源版本及操作人，列表只返回仍可撤销的最近 12 项操作及原条目短标签，
+不调用模型。撤销时在事务内重新核对，
+不接受客户端提供的旧值、来源列表或自填 `provenance` 作为恢复依据。普通 `PATCH` 不可复活 `deleted`。
 
 admin 没有跨 owner bypass。目标 Workspace/item 不存在或授权失败均返回 404，不能据此
 枚举其他用户的 Workspace 或 Memory。客户端必须使用 `/api/workspaces` 返回的 JID，

@@ -145,6 +145,8 @@ function automationDefaults(): Record<string, unknown> {
     // the OOM counter.
     runningSubagentTasksByLane: new Map(),
     trackSubagentTaskEvent: () => {},
+    observeSessionBackgroundTaskStreamEvent: () => {},
+    finalizeSessionBackgroundTasksOnRunnerExit: () => {},
     nonSubagentTaskIds: new Set(),
     subagentTaskInputMessageId: () => '',
     activeIpcReplyTurnTrackers: new Map(),

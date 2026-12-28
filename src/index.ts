@@ -645,6 +645,8 @@ import {
   broadcastContextUsage,
   broadcastTyping,
   broadcastStreamEvent,
+  observeSessionBackgroundTaskStreamEvent,
+  finalizeSessionBackgroundTasksOnRunnerExit,
   broadcastAgentStatus,
   broadcastTitleGenerating,
   broadcastBillingUpdate,
@@ -13568,6 +13570,23 @@ async function processAgentConversation(
       resetIdleTimer();
       return;
     }
+    if (output.backgroundTasksClosed) {
+      finalizeSessionBackgroundTasksOnRunnerExit(virtualChatJid);
+      return;
+    }
+    if (
+      output.backgroundTaskEvent &&
+      !output.streamEvent &&
+      output.status === 'stream'
+    ) {
+      observeSessionBackgroundTaskStreamEvent(
+        virtualChatJid,
+        output.backgroundTaskEvent,
+        effectiveGroup.executionMode,
+        interactionMode,
+      );
+      return;
+    }
     // #547: warm-lifecycle bookkeeping — mark activity, and flag query-idle on
     // a substantive result / interruption so the runner can be kept warm.
     queue.markRunnerActivity(virtualJid);
@@ -13894,6 +13913,14 @@ async function processAgentConversation(
         broadcastStreamEvent(chatJid, note, agentId);
       }
       turnTraces.observe(outputInputTurnId, output.streamEvent);
+      if (output.backgroundTaskEvent || output.streamEvent.parentToolUseId) {
+        observeSessionBackgroundTaskStreamEvent(
+          virtualChatJid,
+          output.backgroundTaskEvent ?? output.streamEvent,
+          effectiveGroup.executionMode,
+          interactionMode,
+        );
+      }
       const webStreamEvent = projectSdkStreamEventForWeb(
         interactionMode,
         processVisibility,
@@ -15616,6 +15643,7 @@ async function processAgentConversation(
       unregisterStreamingSession(entry.jid, entry.session);
     }
     agentStreamingSessionsByInput.clear();
+    finalizeSessionBackgroundTasksOnRunnerExit(virtualChatJid);
 
     // ── 无卡片场景（纯 Web agent 会话）的挂起序列 DB 收口 ──
     // 上方卡片分支已处理的场景 parts 已清空，此处天然跳过。
