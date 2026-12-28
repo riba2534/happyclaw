@@ -2536,22 +2536,45 @@ export function listWorkspaceMemoryVersions(input: {
   };
 }
 
-/**
- * Evaluate a stored validity timestamp using the exact SQLite `julianday()`
- * semantics that memory recall predicates use. Returns null when SQLite
- * cannot parse the value (or for dynamic keywords like `now`).
- */
-export function resolveWorkspaceMemoryValidityTimestamp(
-  value: string,
-): { julianDay: number; iso: string } | null {
-  if (value.trim().toLowerCase() === 'now') return null;
-  const row = requireDatabase()
-    .prepare('SELECT julianday(?) AS jd')
-    .get(value) as { jd: number | null } | undefined;
-  if (typeof row?.jd !== 'number' || !Number.isFinite(row.jd)) return null;
-  const ms = Math.round((row.jd - 2440587.5) * 86_400_000);
-  if (!Number.isFinite(ms)) return null;
-  const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return null;
-  return { julianDay: row.jd, iso: date.toISOString() };
+export type WorkspaceMemoryTimestamps = Map<
+  string | null,
+  { julianDay: number; iso: string }
+>;
+
+/** Resolve each page in one query using the same SQLite semantics as recall. */
+export function resolveWorkspaceMemoryTimestamps(
+  items: WorkspaceMemoryItem[],
+  timestamps: WorkspaceMemoryTimestamps = new Map(),
+) {
+  const values = new Set<string>();
+  for (const item of items) {
+    for (const value of [
+      item.updatedAt,
+      item.validFrom,
+      item.validUntil,
+      item.expiresAt,
+    ]) {
+      // These SQLite keywords resolve against the clock, not a fixed instant.
+      if (
+        value &&
+        !timestamps.has(value) &&
+        !/^(?:now|subsec(?:ond)?)$/i.test(value.trim())
+      )
+        values.add(value);
+    }
+  }
+  if (!values.size) return timestamps;
+  const rows = requireDatabase()
+    .prepare('SELECT value, julianday(value) AS jd FROM json_each(?)')
+    .all(JSON.stringify([...values])) as Array<{
+    value: string;
+    jd: number | null;
+  }>;
+  for (const { value, jd } of rows) {
+    if (jd === null || !Number.isFinite(jd)) continue;
+    const date = new Date(Math.round((jd - 2440587.5) * 86_400_000));
+    if (Number.isFinite(date.getTime()))
+      timestamps.set(value, { julianDay: jd, iso: date.toISOString() });
+  }
+  return timestamps;
 }
