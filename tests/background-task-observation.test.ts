@@ -137,6 +137,22 @@ describe('read-only task observation', () => {
     );
     processor.cleanup();
   });
+  it('signals changes without projecting the list or using an internal prompt for the title', () => {
+    expect(
+      recordBackgroundTaskEvent(jid, {
+        eventType: 'task_start',
+        taskId: 'a',
+        taskType: 'local_agent',
+        isBackground: true,
+        detail: 'internal prompt',
+      }),
+    ).toBe(true);
+    expect(listSessionBackgroundTasks(jid)).toMatchObject([
+      { title: '后台子代理', hasOutputFile: false },
+    ]);
+    expect(markSessionBackgroundTasksEndedOnRunnerExit(jid)).toBe(true);
+    expect(markSessionBackgroundTasksEndedOnRunnerExit(jid)).toBe(false);
+  });
   it('coalesces progress list updates while retaining the latest details', () => {
     const task = { taskId: 'a', taskType: 'local_agent', isBackground: true };
     recordBackgroundTaskEvent(jid, { ...task, eventType: 'task_start' }, 100);
@@ -146,7 +162,7 @@ describe('read-only task observation', () => {
           jid,
           { ...task, eventType: 'task_progress', summary: `progress ${i}` },
           101 + i,
-        ).changed,
+        ),
       ).toBe(false);
     }
     expect(listSessionBackgroundTasks(jid)).toMatchObject([
@@ -157,14 +173,14 @@ describe('read-only task observation', () => {
         jid,
         { ...task, eventType: 'task_progress', summary: 'updated' },
         3_000,
-      ).changed,
+      ),
     ).toBe(true);
     expect(
       recordBackgroundTaskEvent(
         jid,
         { ...task, eventType: 'task_notification', taskStatus: 'completed' },
         3_001,
-      ).changed,
+      ),
     ).toBe(true);
   });
 });

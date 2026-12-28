@@ -260,6 +260,29 @@ it('reports unsupported, missing and waiting without exposing raw SDK errors', a
   });
 });
 
+it.each([false, true])(
+  'uses a late Host file only for the same task row after IPC (replaced=%s)',
+  async (replaced) => {
+    const jid = runtime('host');
+    bg.recordBackgroundTaskEvent(jid, task, 100);
+    serve('host', {
+      request: async () => {
+        bg.markSessionBackgroundTasksEndedOnRunnerExit(jid);
+        if (replaced) bg.recordBackgroundTaskEvent(jid, task, 101);
+        fs.writeFileSync(file, 'late file');
+        return { output: 'stale control result' };
+      },
+    });
+    const response = await get('owner', url('host') + output);
+    if (replaced) expect(response.status).toBe(404);
+    else
+      expect(response).toMatchObject({
+        status: 200,
+        body: { text: 'late file', liveSource: 'file' },
+      });
+  },
+);
+
 it('rejects a delayed control response after a binding changes', async () => {
   const jid = runtime('container');
   bg.recordBackgroundTaskEvent(jid, task);

@@ -131,7 +131,6 @@ import {
   isTaskLifecycleEvent,
   recordBackgroundTaskEvent,
   registerSessionBackgroundTaskRun,
-  type PublicBackgroundTask,
 } from './background-tasks.js';
 import { resolveTurnTraceExposure } from './turn-trace.js';
 import {
@@ -4108,7 +4107,6 @@ export async function broadcastContextUsage(
 export function broadcastBackgroundTasksUpdate(
   chatJid: string,
   agentId: string,
-  tasks: PublicBackgroundTask[],
 ): void {
   try {
     const group = getRegisteredGroup(chatJid);
@@ -4124,9 +4122,10 @@ export function broadcastBackgroundTasksUpdate(
         type: 'background_tasks_updated',
         chatJid,
         agentId,
-        tasks: exposure.proactive
-          ? listSessionBackgroundTasks(`${chatJid}#agent:${agentId}`, exposure)
-          : tasks,
+        tasks: listSessionBackgroundTasks(
+          `${chatJid}#agent:${agentId}`,
+          exposure,
+        ),
       },
       isHostGroupJid(chatJid),
       null,
@@ -4156,15 +4155,9 @@ export function observeSessionBackgroundTaskStreamEvent(
     !matchesSessionBackgroundTaskRun(jid, id, event.queryRunId)
   )
     return;
-  const update = recordBackgroundTaskEvent(jid, event, Date.now(), {
-    executionMode,
-  });
-  if (update.changed)
-    broadcastBackgroundTasksUpdate(
-      stripVirtualJidSuffix(jid),
-      agentId,
-      update.tasks,
-    );
+  if (recordBackgroundTaskEvent(jid, event, Date.now(), { executionMode })) {
+    broadcastBackgroundTasksUpdate(stripVirtualJidSuffix(jid), agentId);
+  }
 }
 
 export function finalizeSessionBackgroundTasksOnRunnerExit(
@@ -4173,13 +4166,9 @@ export function finalizeSessionBackgroundTasksOnRunnerExit(
   const jid = normalizeRuntimeJid(runtimeJid);
   const agentId = agentIdOfJid(jid);
   if (!agentId) return;
-  const update = markSessionBackgroundTasksEndedOnRunnerExit(jid);
-  if (update.changed)
-    broadcastBackgroundTasksUpdate(
-      stripVirtualJidSuffix(jid),
-      agentId,
-      update.tasks,
-    );
+  if (markSessionBackgroundTasksEndedOnRunnerExit(jid)) {
+    broadcastBackgroundTasksUpdate(stripVirtualJidSuffix(jid), agentId);
+  }
 }
 
 // A cleared conversation shows an empty ring until its next turn.
@@ -4190,7 +4179,7 @@ onConversationContextCleared((groupFolder, agentId) => {
       jid.startsWith('web:') &&
       clearSessionBackgroundTasks(`${jid}#agent:${agentId}`)
     ) {
-      broadcastBackgroundTasksUpdate(jid, agentId, []);
+      broadcastBackgroundTasksUpdate(jid, agentId);
     }
   }
 });
