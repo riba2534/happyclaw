@@ -1278,7 +1278,9 @@ function authorize({ workspaceJid, actor }: ConsolidationRequest) {
   const group = getRegisteredGroup(workspaceJid);
   if (
     actor.role === 'guest' ||
+    !workspaceJid.startsWith('web:') ||
     !group ||
+    (group.executionMode === 'host' && actor.role !== 'admin') ||
     group.created_by !== actor.id ||
     getWorkspaceRecord(workspaceJid)?.status !== 'active' ||
     !canModifyGroup(actor, { ...group, jid: workspaceJid })

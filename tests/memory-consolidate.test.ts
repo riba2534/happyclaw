@@ -168,6 +168,24 @@ test('only the owner can analyze and apply, including behind the guest guard', a
       );
   }
 });
+test('a former admin cannot consolidate a Host workspace they still own', async () => {
+  const item = create('private fact');
+  const { applied } = apply({ ...context(), operations: [op('update', item)] });
+  db.setRegisteredGroup(workspaceJid, {
+    ...db.getRegisteredGroup(workspaceJid)!,
+    executionMode: 'host',
+  });
+  const runModel = vi.fn(async () => response());
+  await expect(preview({ ...context(), runModel })).rejects.toMatchObject({
+    code: 'not_found',
+  });
+  expect(runModel).not.toHaveBeenCalled();
+  expect(
+    (await post('apply', { operations: [op('forget', item)] })).status,
+  ).toBe(404);
+  expect((await post('undo', { undoId: applied[0].undoId })).status).toBe(404);
+});
+
 test('isolates proposals and platform items in both directions', async () => {
   const active = create('active fact');
   const proposed = create('private proposal', true);

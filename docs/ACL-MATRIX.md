@@ -250,7 +250,7 @@ Memory 随 Workspace 保留，不跨 Workspace 复制。
 | POST `.../confirm`、`.../reject`                                    | `canModifyGroup()`，当前用户必须是 Workspace owner |
 | POST `consolidate/preview`、`consolidate/apply`、`consolidate/undo` | `canModifyGroup()`，仅有效工作区的主人，访客拒绝   |
 
-整理仅处理 `active` 的普通记忆，不处理提议和系统保留项。预览另查计费权限；应用和撤销不调用模型。
+整理仅限 `web:*` 工作区，Host 工作区的主人还须是 admin。仅处理 `active` 的普通记忆，不处理提议和系统保留项。预览另查计费权限；应用和撤销不调用模型。
 撤销仅认本工作区主人在本记忆库中应用整理时生成的服务端回执，逐项核对来源版本和操作人，
 不接受客户端提供的旧值、来源列表或自填 `provenance` 作为恢复依据。普通 `PATCH` 不可复活 `deleted`。
 
