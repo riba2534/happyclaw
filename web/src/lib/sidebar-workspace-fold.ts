@@ -100,8 +100,8 @@ export function sliceFoldableWorkspaces(
       };
 }
 
-// A menu or dialog is mounted inside its workspace, even when its content
-// renders in a portal. Keep the rows in place until the interaction ends.
+// A search, menu or dialog is mounted inside its workspace, even when its
+// content renders in a portal. Keep rows in place until the interaction ends.
 export const HoldWorkspaceRows = createContext<(() => () => void) | null>(null);
 
 export function useHoldWorkspaceRows(open: boolean) {
@@ -124,7 +124,10 @@ export function useWorkspaceFolds(
   const unread = useChatStore((s) => (enabled ? s.unreadReplies : undefined));
   const runners = useGroupsStore((s) => s.runnerStates);
   const expanded = useExpandedAgentGroups();
-  const [retained, setRetained] = useState<ReadonlySet<string> | null>(null);
+  // Each snapshot includes rows already held. Closing a menu must restore
+  // an ongoing session search's snapshot rather than release its rows.
+  const [holds, setHolds] = useState<ReadonlySet<string>[]>([]);
+  const retained = holds.at(-1);
   // Activity updates need not scan the runner map again.
   const targets = useMemo(
     () =>
@@ -175,9 +178,9 @@ export function useWorkspaceFolds(
     const snapshot = new Set(
       groups.flatMap(({ visible }) => visible.map(({ jid }) => jid)),
     );
-    setRetained(snapshot);
+    setHolds((current) => [...current, snapshot]);
     return () =>
-      setRetained((current) => (current === snapshot ? null : current));
+      setHolds((current) => current.filter((held) => held !== snapshot));
   });
   return { groups, holdRows: enabled ? holdRows : null };
 }
