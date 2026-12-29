@@ -1027,8 +1027,9 @@ export const MessageBubble = memo(
           )}
         </div>
 
-        {/* Claude-style: no card container, direct content */}
-        <div className="min-w-0 font-serif">
+        {/* Claude-style: no card container, direct content. flow-root keeps
+            a trailing card's margin inside without clipping its edges. */}
+        <div className="flow-root min-w-0 font-serif">
           {settledCard}
           {!settledSteps && hasReasoning && (
             <ThinkingBlock

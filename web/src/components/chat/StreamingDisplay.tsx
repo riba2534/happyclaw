@@ -667,7 +667,7 @@ export function StreamingDisplay({
         </div>
 
         {/* Content — flat, no card wrapper */}
-        <div className="min-w-0">{content}</div>
+        <div className="flow-root min-w-0">{content}</div>
       </div>
     );
   }
@@ -678,7 +678,8 @@ export function StreamingDisplay({
   return (
     <div className="w-full pb-6">
       {identityRow}
-      <div className="min-w-0 font-serif">{content}</div>
+      {/* flow-root: margins stay inside, as in MessageBubble's body */}
+      <div className="flow-root min-w-0 font-serif">{content}</div>
       {/* Holds the place of the final reply's action row (MessageBubble), so
           the card and the reply that replaces it are the same height. */}
       <div

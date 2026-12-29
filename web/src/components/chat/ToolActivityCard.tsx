@@ -213,7 +213,7 @@ export const ToolRow = memo(function ToolRow({
         <ToolStateIcon state={status} />
         <span
           className={cn(
-            'shrink-0 font-medium',
+            'max-w-[60%] shrink-0 truncate font-medium',
             running || failed ? 'text-foreground' : 'text-muted-foreground',
           )}
           title={hint}
