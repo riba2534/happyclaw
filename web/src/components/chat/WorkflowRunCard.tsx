@@ -244,7 +244,7 @@ export const WorkflowRunCard = memo(function WorkflowRunCard({
 
   return (
     <section
-      className="mb-3 overflow-hidden rounded-xl bg-surface-raised font-sans ring-1 ring-surface-border"
+      className="mb-3 overflow-hidden rounded-xl border border-surface-border bg-surface-raised font-sans"
       aria-label={`动态工作流：${run.summary}`}
     >
       <button

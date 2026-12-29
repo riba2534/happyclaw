@@ -158,6 +158,66 @@ test.describe('the step timeline', () => {
     await expectNoSidewaysOverflow(page);
   });
 
+  test('keeps full-width card borders unclipped inside the streaming block', async ({
+    page,
+  }) => {
+    await open(page, 'scenario=streaming');
+    const checks = await block(page).evaluate((root) => {
+      const planHeading = [...root.querySelectorAll('span')].find(
+        (el) => el.textContent?.trim() === '计划',
+      );
+      const permHeading = [...root.querySelectorAll('div')].find(
+        (el) =>
+          el.children.length === 1 &&
+          el.firstElementChild?.tagName.toLowerCase() === 'svg' &&
+          el.textContent?.trim().startsWith('权限被拒绝'),
+      );
+      const cards = [
+        { name: 'plan', el: planHeading?.parentElement?.parentElement ?? null },
+        { name: 'permission', el: permHeading?.parentElement ?? null },
+      ];
+      return cards.map(({ name, el }) => {
+        if (!el) return { name, found: false };
+        const style = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        let clippedSideways = false;
+        for (let p = el.parentElement; p && p !== root; p = p.parentElement) {
+          const pStyle = getComputedStyle(p);
+          if (pStyle.overflowX !== 'visible') {
+            const pRect = p.getBoundingClientRect();
+            if (
+              pRect.left > rect.left - 0.5 ||
+              pRect.right < rect.right + 0.5
+            ) {
+              clippedSideways = true;
+            }
+          }
+        }
+        return {
+          name,
+          found: true,
+          borders: [
+            style.borderTopWidth,
+            style.borderRightWidth,
+            style.borderBottomWidth,
+            style.borderLeftWidth,
+          ],
+          clippedSideways,
+        };
+      });
+    });
+    for (const card of checks) {
+      expect(card.found, `${card.name} card missing`).toBe(true);
+      expect(card.borders, `${card.name} border widths`).toEqual([
+        '1px',
+        '1px',
+        '1px',
+        '1px',
+      ]);
+      expect(card.clippedSideways, `${card.name} clipped sideways`).toBe(false);
+    }
+  });
+
   test('is the classic stack of cards when the reader chose that layout', async ({
     page,
   }) => {

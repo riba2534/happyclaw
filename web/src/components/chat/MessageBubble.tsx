@@ -1028,7 +1028,7 @@ export const MessageBubble = memo(
         </div>
 
         {/* Claude-style: no card container, direct content */}
-        <div className="overflow-hidden font-serif">
+        <div className="min-w-0 font-serif">
           {settledCard}
           {!settledSteps && hasReasoning && (
             <ThinkingBlock

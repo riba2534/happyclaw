@@ -206,7 +206,7 @@ export const PermissionAlert = memo(function PermissionAlert({
   const denied = traceEvents.filter((e) => e.kind === 'permission');
   if (denied.length === 0) return null;
   return (
-    <div className="mb-2 rounded-lg bg-error/5 p-2.5 font-sans ring-1 ring-error/20">
+    <div className="mb-2 rounded-lg border border-error/20 bg-error/5 p-2.5 font-sans">
       <div className="mb-1 flex items-center gap-1.5 text-caption font-medium text-error">
         <ShieldAlert className="size-3.5" />
         权限被拒绝 ({denied.length})
