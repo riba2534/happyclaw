@@ -13,6 +13,7 @@ import type { AddressInfo } from 'node:net';
 
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -98,6 +99,7 @@ let wss: ReturnType<typeof web.attachWebSocketForTest>;
 let port = 0;
 let heartbeat: () => void;
 const cookies: Record<string, string> = {};
+const sockets = new Set<WebSocket>();
 
 beforeAll(async () => {
   fs.mkdirSync(path.join(tmp, 'db'), { recursive: true });
@@ -141,8 +143,28 @@ beforeEach(() => {
   workspace(OTHER_WS, OWNER);
   workspace(HOST_WS, ADMIN, 'host');
   db.replaceGuestWorkspaceGrants(GUEST, OWNER, [WS, OTHER_WS]);
-  // Every test starts without streams: nobody has been connected for an hour.
-  web.sweepWsResumeBuffer(Date.now() + 60 * 60_000);
+});
+
+// The client's close can precede the server's close handler. Sweeping while
+// the server still sees a connected user extends the stream into the next test.
+async function disconnected() {
+  await vi.waitFor(
+    () => {
+      expect(sockets.size).toBe(0);
+      expect(wss.clients.size).toBe(0);
+      expect(wsClients.size).toBe(0);
+    },
+    { interval: 1 },
+  );
+}
+
+afterEach(async () => {
+  // Also cover failed assertions, pending upgrades and partially opened pairs.
+  for (const ws of sockets) ws.terminate();
+  for (const ws of wss.clients) ws.terminate();
+  await disconnected();
+  // Some tests advance the sweep clock by hours.
+  web.sweepWsResumeBuffer(Infinity);
 });
 
 afterAll(async () => {
@@ -165,15 +187,23 @@ function connect(userId: string, query = ''): Promise<Client> {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws${query}`, {
       headers: { cookie: cookies[userId] },
     });
+    sockets.add(ws);
+    const closed = new Promise<void>((done) => {
+      ws.once('close', () => {
+        sockets.delete(ws);
+        done();
+      });
+    });
     const frames: any[] = [];
     let extensions = '';
     ws.once('upgrade', (res) => {
       extensions = String(res.headers['sec-websocket-extensions'] ?? '');
     });
     ws.on('message', (data) => frames.push(JSON.parse(data.toString())));
-    ws.once('unexpected-response', (_req, res) =>
-      reject(new Error(`upgrade rejected ${res.statusCode}`)),
-    );
+    ws.once('unexpected-response', (_req, res) => {
+      reject(new Error(`upgrade rejected ${res.statusCode}`));
+      ws.terminate();
+    });
     ws.once('error', reject);
     ws.once('open', () =>
       resolve({
@@ -181,17 +211,23 @@ function connect(userId: string, query = ''): Promise<Client> {
         extensions,
         settled: async () => {
           // Frames arrive in order, so a protocol pong follows them all.
-          await new Promise<void>((done) => {
-            ws.once('pong', () => done());
+          await new Promise<void>((done, fail) => {
+            const onClose = () => fail(new Error('socket closed before pong'));
+            if (ws.readyState !== WebSocket.OPEN) return onClose();
+            ws.once('close', onClose);
+            ws.once('pong', () => {
+              ws.off('close', onClose);
+              done();
+            });
             ws.ping();
           });
           return frames;
         },
-        close: () =>
-          new Promise<void>((done) => {
-            ws.once('close', () => done());
-            ws.close();
-          }),
+        close: async () => {
+          ws.close();
+          await closed;
+          if (sockets.size === 0) await disconnected();
+        },
       }),
     );
   });
@@ -214,15 +250,20 @@ async function resume(
         : {}),
     })}`,
   );
-  const frames = await client.settled();
-  const acks = frames.filter((f) => f.type === 'ws_resume_ack');
-  expect(acks).toHaveLength(1);
-  expect(frames.at(-1)).toBe(acks[0]);
-  return {
-    replayed: frames.slice(0, -1),
-    ack: acks[0],
-    client,
-  };
+  try {
+    const frames = await client.settled();
+    const acks = frames.filter((f) => f.type === 'ws_resume_ack');
+    expect(acks).toHaveLength(1);
+    expect(frames.at(-1)).toBe(acks[0]);
+    return {
+      replayed: frames.slice(0, -1),
+      ack: acks[0],
+      client,
+    };
+  } catch (error) {
+    await client.close();
+    throw error;
+  }
 }
 
 /** Start `userId`'s stream and leave, as a phone that lost its socket. */
@@ -385,6 +426,248 @@ describe('ws_resume_ack', () => {
     await late.client.close();
     expect(late.ack.gap).toBe(true);
     expect(late.ack.streamId).not.toBe(streamId);
+  });
+});
+
+describe('stream snapshots on connection', () => {
+  const lane = `${WS}#agent:s1`;
+  const start = () => web.broadcastRunStarted(lane, 'active', Date.now());
+  const delta = (text: string) =>
+    web.broadcastStreamEvent(
+      WS,
+      { eventType: 'text_delta', queryRunId: 'active', text },
+      's1',
+    );
+  const snapshot = (partialText: string) => ({
+    type: 'stream_snapshot',
+    chatJid: lane,
+    runId: 'active',
+    snapshot: { partialText },
+  });
+
+  // Keep the full wire order, including unnumbered snapshots.
+  async function handshake(userId: string, query: string) {
+    const client = await connect(userId, query);
+    try {
+      return await client.settled();
+    } finally {
+      await client.close();
+    }
+  }
+
+  afterEach(() => {
+    web.broadcastRunFinished(lane, 'active', 'completed', Date.now());
+  });
+
+  test('plain and cursorless connections restore the run', async () => {
+    await startStream(OWNER);
+    start();
+    delta('before');
+    const plain = await handshake(OWNER, '');
+    expect(plain).toMatchObject([snapshot('before')]);
+    expect(plain[0]).not.toHaveProperty('seq');
+    expect(await handshake(OWNER, '?resume=1')).toMatchObject([
+      snapshot('before'),
+      { type: 'ws_resume_ack', gap: false, replayed: 0, latestSeq: 2 },
+    ]);
+  });
+
+  test('a second device gets its snapshot before the ack', async () => {
+    const streamId = await startStream(OWNER);
+    start();
+    delta('before');
+
+    // Device B drops after reading just the first application frame. It
+    // cannot have learned a cursor yet, so its retry is still cursorless.
+    const first = await new Promise<unknown>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?resume=1`, {
+        headers: { cookie: cookies[OWNER] },
+      });
+      sockets.add(ws);
+      ws.once('close', () => sockets.delete(ws));
+      ws.once('error', reject);
+      ws.once('message', (data) => {
+        ws.terminate();
+        resolve(JSON.parse(data.toString()));
+      });
+    });
+    await disconnected();
+    expect(first).toMatchObject(snapshot('before'));
+    const retry = await handshake(OWNER, '?resume=1');
+    expect(retry).toMatchObject([
+      snapshot('before'),
+      {
+        type: 'ws_resume_ack',
+        streamId,
+        latestSeq: 2,
+        replayed: 0,
+        gap: false,
+      },
+    ]);
+
+    // After receiving the ack, B already has the baseline and needs only
+    // the next delta on reconnect.
+    const ack = retry.at(-1);
+    delta('after');
+    const query = `?afterSeq=${ack.latestSeq}&streamId=${ack.streamId}`;
+    expect(await handshake(OWNER, query)).toMatchObject([
+      { type: 'stream_event', seq: 3, event: { text: 'after' } },
+      { type: 'ws_resume_ack', latestSeq: 3, replayed: 1, gap: false },
+    ]);
+  });
+
+  test('replays only the missing delta of an ongoing run', async () => {
+    const { ack, client } = await resume(OWNER);
+    start();
+    delta('before');
+    const last = (await client.settled()).at(-1);
+    await client.close();
+    expect(last).toMatchObject({ type: 'stream_event', seq: 2 });
+    delta('after');
+    expect(web.buildStreamSnapshot(lane)?.snapshot.partialText).toBe(
+      'beforeafter',
+    );
+    const query = `?resume=1&streamId=${ack.streamId}`;
+    const frames = await handshake(OWNER, `${query}&afterSeq=${last.seq}`);
+    expect(frames).toMatchObject([
+      { type: 'stream_event', seq: 3, event: { text: 'after' } },
+      { type: 'ws_resume_ack', gap: false, replayed: 1 },
+    ]);
+    expect(await handshake(OWNER, `${query}&afterSeq=3`)).toMatchObject([
+      { type: 'ws_resume_ack', gap: false, replayed: 0 },
+    ]);
+  });
+
+  test('replays a run started offline from seq zero', async () => {
+    const streamId = await startStream(OWNER);
+    start();
+    delta('one');
+    web.broadcastStreamEvent(
+      WS,
+      {
+        eventType: 'commentary',
+        queryRunId: 'active',
+        progress: true,
+        text: 'p',
+      },
+      's1',
+    );
+    delta('two');
+    expect(web.buildStreamSnapshot(lane)?.snapshot.partialText).toBe('onetwo');
+    const frames = await handshake(OWNER, `?afterSeq=0&streamId=${streamId}`);
+    expect(frames).toMatchObject([
+      { type: 'run_started', seq: 1, chatJid: lane, runId: 'active' },
+      { type: 'stream_event', seq: 2, agentId: 's1', event: { text: 'one' } },
+      {
+        type: 'stream_event',
+        seq: 3,
+        event: { eventType: 'commentary', progress: true, text: 'p' },
+      },
+      { type: 'stream_event', seq: 4, agentId: 's1', event: { text: 'two' } },
+      { type: 'ws_resume_ack', gap: false, replayed: 4 },
+    ]);
+  });
+
+  test.each(['wrong stream', 'oversized frame', 'forgotten frame'])(
+    'restores the snapshot after a gap from a %s',
+    async (cause) => {
+      const streamId = await startStream(OWNER);
+      start();
+      const text = cause === 'oversized frame' ? 'x'.repeat(128 * 1024) : 'one';
+      delta(text);
+      if (cause === 'forgotten frame') wsResumeBuffer.forget(WS);
+      delta('two');
+      const id = cause === 'wrong stream' ? 'other' : streamId;
+      const frames = await handshake(OWNER, `?afterSeq=0&streamId=${id}`);
+      expect(frames.slice(-2)).toMatchObject([
+        snapshot(text + 'two'),
+        { type: 'ws_resume_ack', gap: true },
+      ]);
+    },
+  );
+
+  test('keeps the snapshot when the user stream began mid-run', async () => {
+    start();
+    delta('early');
+    const initial = await handshake(OWNER, '?resume=1');
+    expect(initial).toMatchObject([
+      snapshot('early'),
+      { type: 'ws_resume_ack', gap: false, latestSeq: 0, replayed: 0 },
+    ]);
+    const ack = initial.at(-1);
+    delta('late');
+    const query = `?afterSeq=0&streamId=${ack.streamId}`;
+    const frames = await handshake(OWNER, query);
+    expect(frames).toMatchObject([
+      { type: 'stream_event', seq: 1, event: { text: 'late' } },
+      snapshot('earlylate'),
+      { type: 'ws_resume_ack', gap: false, latestSeq: 1, replayed: 1 },
+    ]);
+  });
+
+  test('a new stream cannot inherit expired coverage', async () => {
+    const old = await startStream(OWNER);
+    start();
+    delta('early');
+    web.sweepWsResumeBuffer(Date.now() + 60 * 60_000);
+    const expired = await handshake(OWNER, `?afterSeq=0&streamId=${old}`);
+    const ack = expired.at(-1);
+    expect(ack.gap).toBe(true);
+    expect(ack.streamId).not.toBe(old);
+    const query = `?afterSeq=0&streamId=${ack.streamId}`;
+    expect(await handshake(OWNER, query)).toMatchObject([
+      snapshot('early'),
+      { type: 'ws_resume_ack', gap: false, replayed: 0 },
+    ]);
+  });
+
+  test('restores a run after replay was denied to a guest', async () => {
+    const streamId = await startStream(GUEST);
+    start();
+    delta('before');
+    db.replaceGuestWorkspaceGrants(GUEST, OWNER, [OTHER_WS]);
+    const denied = await handshake(GUEST, `?afterSeq=0&streamId=${streamId}`);
+    expect(denied).toMatchObject([
+      { type: 'ws_resume_ack', streamId, gap: true, latestSeq: 2, replayed: 0 },
+    ]);
+
+    // No event occurs while access is absent or after it returns.
+    db.replaceGuestWorkspaceGrants(GUEST, OWNER, [WS, OTHER_WS]);
+    const query = `?afterSeq=${denied[0].latestSeq}&streamId=${streamId}`;
+    expect(await handshake(GUEST, query)).toMatchObject([
+      snapshot('before'),
+      {
+        type: 'ws_resume_ack',
+        streamId,
+        latestSeq: 2,
+        replayed: 0,
+        gap: false,
+      },
+    ]);
+  });
+
+  test('a temporary grant loss affects only the guest', async () => {
+    const guest = await startStream(GUEST);
+    const owner = await startStream(OWNER);
+    start();
+    db.replaceGuestWorkspaceGrants(GUEST, OWNER, [OTHER_WS]);
+    delta('missed');
+    db.replaceGuestWorkspaceGrants(GUEST, OWNER, [WS, OTHER_WS]);
+    delta('back');
+    const guestFrames = await handshake(GUEST, `?afterSeq=0&streamId=${guest}`);
+    expect(guestFrames).toMatchObject([
+      { type: 'run_started', seq: 1 },
+      { type: 'stream_event', seq: 2, event: { text: 'back' } },
+      snapshot('missedback'),
+      { type: 'ws_resume_ack', gap: false, replayed: 2 },
+    ]);
+    const frames = await handshake(OWNER, `?afterSeq=0&streamId=${owner}`);
+    expect(frames).toMatchObject([
+      { type: 'run_started', seq: 1 },
+      { type: 'stream_event', seq: 2, event: { text: 'missed' } },
+      { type: 'stream_event', seq: 3, event: { text: 'back' } },
+      { type: 'ws_resume_ack', gap: false, replayed: 3 },
+    ]);
   });
 });
 
