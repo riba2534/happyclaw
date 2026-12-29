@@ -473,6 +473,142 @@ function deferGet() {
   return (value: unknown) => answer(value);
 }
 
+describe('session message catch-up', () => {
+  const row = (sequence: number) => ({
+    ...reply(`m${sequence}`, 's1'),
+    timestamp: new Date(sequence * 1000).toISOString(),
+    ingest_sequence: sequence,
+  });
+  const rows = (start: number, count: number) =>
+    Array.from({ length: count }, (_, index) => row(start + index));
+  const refresh = () => useChatStore.getState().refreshAgentMessages(JID, 's1');
+  const cursors = () =>
+    apiGetMock.mock.calls.map(([url]) =>
+      new URL(url!, 'https://example.org').searchParams.get('afterSequence'),
+    );
+
+  beforeEach(() => {
+    useChatStore.setState({ agentMessages: { s1: [row(1)] } });
+  });
+
+  it.each([false, undefined])(
+    'stops after a full page with hasMoreAfter=%s',
+    async (flag) => {
+      apiGetMock.mockResolvedValueOnce({
+        messages: rows(2, 50),
+        ...(flag === undefined ? {} : { hasMoreAfter: flag }),
+      });
+      await refresh();
+      expect(cursors()).toEqual(['1']);
+      expect(useChatStore.getState().agentMessages.s1).toEqual(rows(1, 51));
+    },
+  );
+
+  it('fills three pages without jumping to a concurrent live row', async () => {
+    const answer = deferGet();
+    apiGetMock
+      .mockResolvedValueOnce({ messages: rows(52, 50), hasMoreAfter: true })
+      .mockResolvedValueOnce({ messages: [row(102)], hasMoreAfter: false });
+    const pending = refresh();
+    useChatStore.setState({ agentMessages: { s1: [row(1), row(102)] } });
+    answer({ messages: rows(2, 50), hasMoreAfter: true });
+    await pending;
+    expect(cursors()).toEqual(['1', '51', '101']);
+    expect(useChatStore.getState().agentMessages.s1).toEqual(rows(1, 102));
+  });
+
+  it('upgrades a timestamp cursor to the returned sequence', async () => {
+    const old = reply('old', 's1');
+    useChatStore.setState({ agentMessages: { s1: [old] } });
+    apiGetMock
+      .mockResolvedValueOnce({ messages: [row(61)], hasMoreAfter: true })
+      .mockResolvedValueOnce({ messages: [row(62)], hasMoreAfter: false });
+    await refresh();
+    expect(apiGetMock.mock.calls[0][0]).toContain(
+      `after=${encodeURIComponent(old.timestamp)}`,
+    );
+    expect(cursors()).toEqual([null, '61']);
+  });
+
+  it('reloads the newest page once when four pages are insufficient', async () => {
+    for (let start = 2; start <= 152; start += 50) {
+      apiGetMock.mockResolvedValueOnce({
+        messages: rows(start, 50),
+        hasMoreAfter: true,
+      });
+    }
+    apiGetMock.mockResolvedValueOnce({
+      messages: rows(301, 50).reverse(),
+      hasMore: true,
+    });
+    await refresh();
+    expect(cursors()).toEqual(['1', '51', '101', '151', null]);
+    expect(apiGetMock.mock.calls[4][0]).not.toMatch(/after|before/);
+    expect(useChatStore.getState().agentMessages.s1).toEqual(rows(301, 50));
+    expect(useChatStore.getState().agentHasMore.s1).toBe(true);
+  });
+
+  it.each([
+    { reason: 'empty', messages: [] },
+    { reason: 'repeated sequence', messages: [row(1)] },
+    { reason: 'missing sequence', messages: [reply('missing', 's1')] },
+  ])(
+    'reloads immediately for a stalled page ($reason)',
+    async ({ messages }) => {
+      apiGetMock
+        .mockResolvedValueOnce({ messages, hasMoreAfter: true })
+        .mockResolvedValueOnce({ messages: [row(9)], hasMore: false });
+      await refresh();
+      expect(cursors()).toEqual(['1', null]);
+      expect(useChatStore.getState().agentMessages.s1).toEqual([row(9)]);
+    },
+  );
+
+  it('discards an in-flight page and blocks new reads during clearing', async () => {
+    const answer = deferGet();
+    const pending = refresh();
+    useChatStore.setState({ clearing: { [JID]: true } });
+    answer({ messages: [row(2)], hasMoreAfter: true });
+    await pending;
+    await refresh();
+    expect(cursors()).toEqual(['1']);
+    expect(useChatStore.getState().agentMessages.s1).toEqual([row(1)]);
+    expect(snapshots.saveAgentMessageSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('replays deletions during the second page read', async () => {
+    apiGetMock
+      .mockResolvedValueOnce({ messages: [row(2)], hasMoreAfter: true })
+      .mockImplementationOnce(async () => {
+        // Let readHistory register this request before the withdrawal arrives.
+        await Promise.resolve();
+        await useChatStore
+          .getState()
+          .handleMessageDeleted(row(3).chat_jid, 'm3');
+        return { messages: [row(3), row(4)], hasMoreAfter: false };
+      })
+      .mockResolvedValueOnce({ agents: [session('s1')] });
+    await refresh();
+    expect(useChatStore.getState().agentMessages.s1).toEqual([
+      row(1),
+      row(2),
+      row(4),
+    ]);
+  });
+
+  it('does not restore a list evicted during fallback', async () => {
+    apiGetMock.mockResolvedValueOnce({ messages: [], hasMoreAfter: true });
+    apiGetMock.mockImplementationOnce(async () => {
+      useChatStore.setState({ agentMessages: {} });
+      return { messages: [row(9)], hasMore: true };
+    });
+    await refresh();
+    expect(cursors()).toEqual(['1', null]);
+    expect(useChatStore.getState().agentMessages.s1).toBeUndefined();
+    expect(snapshots.saveAgentMessageSnapshot).not.toHaveBeenCalled();
+  });
+});
+
 describe('account changes', () => {
   it('detaches both workspace lists, including pending requests and their cleanup', async () => {
     const group = useChatStore.getState().groups[JID];

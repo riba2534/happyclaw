@@ -240,7 +240,12 @@ active 的 admin 可以为自己创建只读访客（`role=guest`），并授权
   标记时按真实位置检查）。不通过时返回 409 `{ error, code: "WORKSPACE_DIR_UNSAFE", reason }`，
   不删除任何文件
 - `POST /api/groups/:jid/reset-owner`，admin break-glass
-- `GET /api/groups/:jid/messages`
+- `GET /api/groups/:jid/messages`，必传 `agentId`，`limit` 默认 50，最大 200。
+  - 首次加载或用 `beforeSequence` / `before` 向前翻页时返回 `{ messages, hasMore }`。
+  - 用 `afterSequence`（入库序号，优先）或 `after`（时间戳）增量查询时，按对应游标升序
+    返回 `{ messages, hasMoreAfter }`。`hasMoreAfter` 为 `true` 表示还有更新的消息，
+    建议用本页最大的 `ingest_sequence` 作为下一页的 `afterSequence`。
+    增量响应必须省略 `hasMore`，旧版 iOS 据此识别增量接口。
 - `GET /api/groups/:jid/turn-traces/:turnId`，已结算回合的思考摘要、执行轨迹与有序步骤
 - `DELETE /api/groups/:jid/messages/:messageId`
 - `GET /api/groups/:jid/messages/:messageId/attachments/:index/original`

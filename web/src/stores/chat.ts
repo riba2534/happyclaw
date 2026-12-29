@@ -667,6 +667,8 @@ export function mergeMessagesChronologically(
   return result;
 }
 
+const MAX_REFRESH_PAGES = 4;
+
 function messageSequenceBoundary(
   messages: Message[],
   direction: 'min' | 'max',
@@ -5129,7 +5131,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   loadAgentMessages: async (jid, agentId, loadMore = false) => {
     const currentScope = captureUserScope();
-    const existing = get().agentMessages[agentId] || [];
+    if (get().clearing[jid]) return false;
+    const existing = get().agentMessages[agentId];
     const announced = loadMore
       ? null
       : (announcedDuringLoad.get(agentId) ?? { loads: 0, messages: [] });
@@ -5137,11 +5140,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       announced.loads += 1;
       announcedDuringLoad.set(agentId, announced);
     }
-    const beforeSequence = loadMore
-      ? messageSequenceBoundary(existing, 'min')
-      : undefined;
+    const beforeSequence =
+      loadMore && existing
+        ? messageSequenceBoundary(existing, 'min')
+        : undefined;
     const before =
-      loadMore && beforeSequence === undefined && existing.length > 0
+      loadMore && beforeSequence === undefined && existing?.length
         ? existing[0].timestamp
         : undefined;
 
@@ -5163,7 +5167,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
         ),
       );
-      if (!currentScope()) return false;
+      if (!currentScope() || get().clearing[jid]) return false;
+      // A refresh may be recalibrating a list evicted during this request.
+      if (existing && !get().agentMessages[agentId]) return false;
       forgetSendsSeenIn(sessionJidOf(jid, agentId), data.messages);
       const sorted = [...data.messages].reverse();
       let snapshotMessages = sorted;
@@ -5390,6 +5396,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   refreshAgentMessages: async (jid, agentId) => {
     const currentScope = captureUserScope();
+    if (get().clearing[jid]) return;
     const existing = get().agentMessages[agentId];
     // Newer messages extend a loaded history; without one, load it (unless
     // a load is under way).
@@ -5399,28 +5406,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
       return;
     }
-    const lastSequence = messageSequenceBoundary(existing, 'max');
-    const lastTs =
-      lastSequence === undefined && existing.length > 0
-        ? existing[existing.length - 1].timestamp
-        : undefined;
-
-    try {
-      const params = new URLSearchParams({ limit: '50', agentId });
-      if (lastSequence !== undefined) {
-        params.set('afterSequence', String(lastSequence));
-      } else if (lastTs) {
-        params.set('after', lastTs);
-      }
-
-      const data = await readHistory(
-        sessionJidOf(jid, agentId),
-        api.get<{ messages: Message[] }>(
-          `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
-        ),
-      );
-      if (!currentScope()) return;
-      forgetSendsSeenIn(sessionJidOf(jid, agentId), data.messages);
+    const runtimeJid = sessionJidOf(jid, agentId);
+    const applyPage = (data: { messages: Message[] }) => {
+      forgetSendsSeenIn(runtimeJid, data.messages);
 
       if (data.messages.length > 0) {
         let snapshotMessages: Message[] | null = null;
@@ -5441,7 +5429,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
           const lastAiMsg = [...data.messages].reverse().find(isReplyMessage);
           const agentState = s.agentStreaming[agentId];
-          const runtimeJid = sessionJidOf(jid, agentId);
           const exactRunActive = !!s.activeRuns[runtimeJid];
           // The same rule as a live final message (`settlementOf`), and as a
           // proactive reply.
@@ -5500,6 +5487,41 @@ export const useChatStore = create<ChatState>((set, get) => ({
           );
         }
       }
+    };
+
+    let sequence = messageSequenceBoundary(existing, 'max');
+    const canRefresh = () =>
+      currentScope() && !get().clearing[jid] && !!get().agentMessages[agentId];
+    try {
+      for (let page = 0; page < MAX_REFRESH_PAGES; page++) {
+        const params = new URLSearchParams({ limit: '50', agentId });
+        if (sequence !== undefined) {
+          params.set('afterSequence', String(sequence));
+        } else if (existing.length) {
+          params.set('after', existing[existing.length - 1].timestamp);
+        }
+        const data = await readHistory(
+          runtimeJid,
+          api.get<{ messages: Message[]; hasMoreAfter?: boolean }>(
+            `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
+          ),
+        );
+        if (!canRefresh()) return;
+        applyPage(data);
+        if (data.hasMoreAfter !== true || !canRefresh()) return;
+
+        // A concurrent WS announcement may be ahead of unread pages.
+        const next = messageSequenceBoundary(data.messages, 'max');
+        if (
+          next === undefined ||
+          (sequence !== undefined && next <= sequence)
+        ) {
+          break;
+        }
+        sequence = next;
+      }
+      // Stalled cursor or too far behind. Re-anchor on the newest page.
+      await get().loadAgentMessages(jid, agentId);
     } catch (err) {
       if (currentScope()) set({ error: extractErrorMessage(err) });
     }

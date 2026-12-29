@@ -288,6 +288,7 @@ describe('GET /api/groups/:jid/messages — stable sequence cursor', () => {
     };
     expect(first.messages).toHaveLength(20);
     expect(first.hasMore).toBe(true);
+    expect(first).not.toHaveProperty('hasMoreAfter');
 
     const boundary = first.messages.at(-1)!.ingest_sequence;
     const secondResponse = await app.request(
@@ -300,6 +301,21 @@ describe('GET /api/groups/:jid/messages — stable sequence cursor', () => {
         [...first.messages, ...second.messages].map((message) => message.id),
       ).size,
     ).toBe(40);
+
+    // Exactly 20 rows follow the newest row of the older page.
+    const cursor = second.messages[0].ingest_sequence;
+    for (const limit of [19, 20]) {
+      const response = await app.request(
+        `/api/groups/${encodeURIComponent(GROUP_JID)}/messages?agentId=${SESSION_ID}&limit=${limit}&afterSequence=${cursor}`,
+      );
+      expect(response.status).toBe(200);
+      const delta = await response.json();
+      expect(delta).not.toHaveProperty('hasMore');
+      expect(delta).toEqual({
+        messages: [...first.messages].reverse().slice(0, limit),
+        hasMoreAfter: limit < 20,
+      });
+    }
 
     const newestSequence = first.messages[0].ingest_sequence;
     db.storeMessageDirect(
@@ -314,10 +330,45 @@ describe('GET /api/groups/:jid/messages — stable sequence cursor', () => {
     const pollResponse = await app.request(
       `/api/groups/${encodeURIComponent(GROUP_JID)}/messages?agentId=${SESSION_ID}&limit=20&afterSequence=${newestSequence}`,
     );
-    const poll = (await pollResponse.json()) as typeof first;
+    const poll = (await pollResponse.json()) as {
+      messages: Array<{ id: string }>;
+      hasMoreAfter: boolean;
+    };
+    expect(poll.hasMoreAfter).toBe(false);
+    expect(poll).not.toHaveProperty('hasMore');
     expect(poll.messages.map((message) => message.id)).toEqual([
       'late-old-provider-clock',
     ]);
+  });
+
+  test('timestamp deltas expose only the forward pagination flag', async () => {
+    seedTestGroup();
+    asUser(OWNER_ID);
+    db.ensureChatExists(SESSION_JID);
+    const at = (second: number) => `2099-01-01T00:00:0${second}.000Z`;
+    for (const second of [1, 2, 3]) {
+      db.storeMessageDirect(
+        `delta-${second}`,
+        SESSION_JID,
+        OWNER_ID,
+        'Alice',
+        'message',
+        at(second),
+        false,
+      );
+    }
+    for (const second of [1, 2]) {
+      const response = await app.request(
+        `/api/groups/${encodeURIComponent(GROUP_JID)}/messages?agentId=${SESSION_ID}&limit=1&after=${encodeURIComponent(at(second))}`,
+      );
+      expect(response.status).toBe(200);
+      const delta = await response.json();
+      expect(delta).not.toHaveProperty('hasMore');
+      expect(delta).toEqual({
+        messages: [expect.objectContaining({ id: `delta-${second + 1}` })],
+        hasMoreAfter: second === 1,
+      });
+    }
   });
 
   test('a reply replaced in place is read again by a poll past it, by its owner only', async () => {
