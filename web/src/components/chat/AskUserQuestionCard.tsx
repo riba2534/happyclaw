@@ -137,7 +137,7 @@ export function AskUserQuestionCard({
       ref={cardRef}
       tabIndex={-1}
       onKeyDown={onKeyDown}
-      className="mt-2 mb-2 rounded-lg outline-none bg-surface-raised p-3 font-sans ring-1 ring-surface-border"
+      className="mt-2 mb-2 rounded-lg border border-surface-border bg-surface-raised p-3 font-sans outline-none"
     >
       {total > 1 && (
         <div className="mb-2 flex items-center gap-2 text-caption text-muted-foreground">

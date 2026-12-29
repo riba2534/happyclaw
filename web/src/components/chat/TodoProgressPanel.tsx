@@ -21,7 +21,7 @@ export const TodoProgressPanel = memo(function TodoProgressPanel({
   const progress = total > 0 ? (completed / total) * 100 : 0;
 
   return (
-    <div className="mb-2 rounded-lg bg-surface-raised px-3 py-2.5 font-sans ring-1 ring-surface-border">
+    <div className="mb-2 rounded-lg border border-surface-border bg-surface-raised px-3 py-2.5 font-sans">
       <div className="mb-2 flex items-center gap-2 text-caption text-muted-foreground">
         <ListChecks className="size-3.5" />
         <span className="font-medium text-foreground">计划</span>

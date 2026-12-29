@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 // What the streaming card shows, through chat-render-harness: the step
 // timeline and its classic fallback, reasoning as Markdown, the silent wait,
@@ -158,6 +158,66 @@ test.describe('the step timeline', () => {
     await expectNoSidewaysOverflow(page);
   });
 
+  test('keeps full-width card borders unclipped inside the streaming block', async ({
+    page,
+  }) => {
+    await open(page, 'scenario=streaming');
+    const checks = await block(page).evaluate((root) => {
+      const planHeading = [...root.querySelectorAll('span')].find(
+        (el) => el.textContent?.trim() === '计划',
+      );
+      const permHeading = [...root.querySelectorAll('div')].find(
+        (el) =>
+          el.children.length === 1 &&
+          el.firstElementChild?.tagName.toLowerCase() === 'svg' &&
+          el.textContent?.trim().startsWith('权限被拒绝'),
+      );
+      const cards = [
+        { name: 'plan', el: planHeading?.parentElement?.parentElement ?? null },
+        { name: 'permission', el: permHeading?.parentElement ?? null },
+      ];
+      return cards.map(({ name, el }) => {
+        if (!el) return { name, found: false };
+        const style = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        let clippedSideways = false;
+        for (let p = el.parentElement; p && p !== root; p = p.parentElement) {
+          const pStyle = getComputedStyle(p);
+          if (pStyle.overflowX !== 'visible') {
+            const pRect = p.getBoundingClientRect();
+            if (
+              pRect.left > rect.left - 0.5 ||
+              pRect.right < rect.right + 0.5
+            ) {
+              clippedSideways = true;
+            }
+          }
+        }
+        return {
+          name,
+          found: true,
+          borders: [
+            style.borderTopWidth,
+            style.borderRightWidth,
+            style.borderBottomWidth,
+            style.borderLeftWidth,
+          ],
+          clippedSideways,
+        };
+      });
+    });
+    for (const card of checks) {
+      expect(card.found, `${card.name} card missing`).toBe(true);
+      expect(card.borders, `${card.name} border widths`).toEqual([
+        '1px',
+        '1px',
+        '1px',
+        '1px',
+      ]);
+      expect(card.clippedSideways, `${card.name} clipped sideways`).toBe(false);
+    }
+  });
+
   test('is the classic stack of cards when the reader chose that layout', async ({
     page,
   }) => {
@@ -169,6 +229,86 @@ test.describe('the step timeline', () => {
     ).toBeVisible();
     await expect(block(page).getByText('检查移动端滚动性能')).toBeVisible();
     await expectNoSidewaysOverflow(page);
+  });
+
+  test('cuts a long tool name short instead of widening the chat', async ({
+    page,
+  }) => {
+    await open(page, 'scenario=live&layout=classic');
+    await page.evaluate(() => {
+      window.renderHarness.start();
+      window.renderHarness.emit({
+        eventType: 'tool_use_start',
+        toolName: `mcp__browser__${'list_network_requests_'.repeat(8)}`,
+        toolUseId: 'long-name',
+        toolInputSummary: 'status=500',
+      });
+    });
+    const name = block(page).getByText(/^browser\.list_network_requests/);
+    await expect(name).toBeVisible();
+    const layout = await name.evaluate((el) => {
+      const column = el.closest('[data-hc-streaming-block]')!;
+      const edge = column.getBoundingClientRect().right;
+      let scroller = column.parentElement!;
+      while (getComputedStyle(scroller).overflowY !== 'auto') {
+        scroller = scroller.parentElement!;
+      }
+      // A hidden overflow still scrolls by code, by focus or by selection.
+      scroller.scrollLeft = 50;
+      return {
+        past: [...el.parentElement!.children]
+          .filter((part) => !part.classList.contains('sr-only'))
+          .map((part) => part.getBoundingClientRect().right - edge)
+          .filter((distance) => distance > 0.5),
+        sideways: scroller.scrollLeft,
+      };
+    });
+    expect(layout).toEqual({ past: [], sideways: 0 });
+    // What the call was given still has its room beside the name.
+    await expect(block(page).getByText('status=500')).toBeVisible();
+    await expectNoSidewaysOverflow(page);
+  });
+
+  test('keeps the margin of a card that ends a reply, streaming and finished', async ({
+    page,
+  }) => {
+    // The space under the last thing of a reply is its own margin and the
+    // action row's (or its placeholder's) together, not the larger of the two.
+    const spaceUnder = (last: Locator) =>
+      last.evaluate((el) => {
+        const row = el.parentElement!.nextElementSibling!;
+        const margins =
+          parseFloat(getComputedStyle(el).marginBottom) +
+          parseFloat(getComputedStyle(row).marginTop);
+        const space =
+          row.getBoundingClientRect().top - el.getBoundingClientRect().bottom;
+        return { margins, off: Math.abs(space - margins) };
+      });
+
+    await open(page, 'scenario=live');
+    await page.evaluate(() => {
+      window.renderHarness.start();
+      window.renderHarness.emit({
+        eventType: 'tool_use_start',
+        toolName: 'Read',
+        toolUseId: 'only-tool',
+        toolInputSummary: 'README.md',
+      });
+    });
+    const process = block(page).locator('[data-hc-process-card]');
+    await expect(process).toBeVisible();
+    const streaming = await spaceUnder(process);
+    expect(streaming.margins).toBeGreaterThan(0);
+    expect(streaming.off).toBeLessThan(0.5);
+
+    await open(page, 'scenario=files');
+    const files = page
+      .locator('[data-message-id="fl-a1"] [data-hc-file-attachment]')
+      .locator('..');
+    await expect(files).toBeVisible();
+    const finished = await spaceUnder(files);
+    expect(finished.margins).toBeGreaterThan(0);
+    expect(finished.off).toBeLessThan(0.5);
   });
 
   test('is shaped like the finished message once the run is over', async ({

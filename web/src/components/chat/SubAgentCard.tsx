@@ -155,7 +155,7 @@ export const SubAgentCard = memo(function SubAgentCard({
     'flex min-h-9 w-full flex-wrap items-center gap-x-2 gap-y-0.5 px-3 py-1.5 text-left pointer-coarse:min-h-11';
 
   return (
-    <div className="overflow-hidden rounded-lg bg-surface-raised font-sans ring-1 ring-surface-border [--md-table-bg:var(--surface-raised)]">
+    <div className="overflow-hidden rounded-lg border border-surface-border bg-surface-raised font-sans [--md-table-bg:var(--surface-raised)]">
       {hasBody ? (
         <button
           type="button"

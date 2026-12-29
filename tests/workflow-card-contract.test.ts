@@ -59,7 +59,8 @@ describe('dynamic Workflow product contract', () => {
     );
 
     expect(list).toContain('isHeldBackgroundAcknowledgement');
-    expect(streaming).toContain('hasWorkflowCards');
+    // A running Workflow has its card; the background status row steps aside.
+    expect(streaming).toContain('hasWorkflowTasks &&');
     expect(streaming).not.toContain('调用轨迹');
     expect(projection).toContain("label.includes('${')");
     expect(projection).toContain('workflowRunFromTaskProgress');
