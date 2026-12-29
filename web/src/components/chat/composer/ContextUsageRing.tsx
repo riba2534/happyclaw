@@ -121,7 +121,7 @@ export function ContextUsageRing({
 
 /**
  * The ring for one conversation. It loads the usage when shown and after a
- * reconnect; pushes after each turn reach the store through ChatView.
+ * gap; pushes after each turn reach the store through ChatView.
  */
 export function ConversationContextUsage({
   jid,
@@ -163,7 +163,7 @@ export function ConversationContextUsageLine({
   );
 }
 
-/** One conversation's usage, loaded when shown and after a reconnect. */
+/** One conversation's usage, loaded when shown and after a gap. */
 function useConversationContextUsage(
   jid: string,
   agentId: string,
@@ -179,8 +179,8 @@ function useConversationContextUsage(
     ) {
       void load(jid, agentId);
     }
-    const off = wsManager.on('connected', (data: { reconnect?: boolean }) => {
-      if (data?.reconnect) void load(jid, agentId);
+    const off = wsManager.on('resync', () => {
+      void load(jid, agentId);
     });
     return () => {
       off();

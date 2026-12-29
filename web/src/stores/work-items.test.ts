@@ -92,6 +92,29 @@ describe('account changes', () => {
   });
 });
 
+test('a complete replay only needs decisions for the loaded page', async () => {
+  const { reloadDecisions } = useWorkItemsStore.getState();
+  reloadDecisions();
+  expect(api.get).not.toHaveBeenCalled();
+
+  const items = { a: served.open[0] };
+  useWorkItemsStore.setState({ loaded: true, pageWorkspaces: [WS], items });
+  api.get.mockResolvedValueOnce({ decisions: [{ id: 'd1' }] });
+  reloadDecisions();
+  await flush();
+  expect(paths()).toEqual([
+    '/api/workspaces/web%3Aalpha/work-decisions?kind=would_accept&limit=20',
+  ]);
+  expect(useWorkItemsStore.getState().decisions[WS]).toEqual([{ id: 'd1' }]);
+  expect(useWorkItemsStore.getState().items).toBe(items);
+
+  api.get.mockResolvedValueOnce({ decisions: [{ id: 'd2' }] });
+  reloadDecisions();
+  resetUserScopedStores();
+  await flush();
+  expect(useWorkItemsStore.getState().decisions).toEqual({});
+});
+
 describe('fetching a workspace outside the page', () => {
   test('open items once; recent ones add the ended, once', async () => {
     const { ensureWorkspace } = useWorkItemsStore.getState();

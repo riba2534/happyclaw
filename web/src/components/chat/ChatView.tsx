@@ -22,6 +22,7 @@ import { GUEST_READ_ONLY_NOTICE } from '../../lib/guest';
 import { useMediaQuery } from '../../hooks/useMediaQuery';
 import { useIsPhone } from '../layout/phone';
 import { isMessageVisibleInTimeline } from '../../lib/message-timeline';
+import { subscribeChatRefresh } from './chat-refresh';
 import { MessageList, type MessageListHandle } from './MessageList';
 import {
   ConversationStarters,
@@ -200,10 +201,6 @@ import { normalizeProcessVisibility } from '../../lib/process-visibility';
 /** The binding dialog opened for the workspace's topic groups (vs. a session). */
 const WORKSPACE_BINDING = '__workspace__' as const;
 
-// New messages arrive over WebSocket; polling is only a safety net. Poll
-// fast while the socket is down, slowly while it is up.
-const POLL_INTERVAL_MS = 2000;
-const POLL_INTERVAL_CONNECTED_MS = 30_000;
 const TERMINAL_MIN_HEIGHT = 150;
 const TERMINAL_DEFAULT_HEIGHT = 300;
 const TERMINAL_MAX_RATIO = 0.7;
@@ -385,7 +382,6 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
   const renameConversation = useChatStore((s) => s.renameConversation);
   const loadAgentMessages = useChatStore((s) => s.loadAgentMessages);
   const hydrateAgentMessages = useChatStore((s) => s.hydrateAgentMessages);
-  const refreshAgentMessages = useChatStore((s) => s.refreshAgentMessages);
   const sendAgentMessage = useChatStore((s) => s.sendAgentMessage);
 
   // The session shown: the URL's, once it is known to be one of this
@@ -427,7 +423,6 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
   // Each session has its own terminal (Docker workspaces only).
   const canUseTerminal =
     group?.execution_mode !== 'host' && !readOnly && !!sessionId;
-  const pollRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const isHome = !!group?.is_home;
   // Workspace config (skills + MCP) write permission. Backend `canModifyGroup`
@@ -502,110 +497,20 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
     return () => window.removeEventListener('focus', onFocus);
   }, [sessionId, groupJid, markChatRead]);
 
-  // Poll the open session for new messages — use setTimeout recursion to
-  // avoid request piling up. Pauses when the page is not visible to save
-  // resources.
-  useEffect(() => {
-    if (!sessionId) return;
-    let active = true;
+  useEffect(
+    () => subscribeChatRefresh(groupJid, sessionId),
+    [groupJid, sessionId],
+  );
 
-    const schedulePoll = () => {
-      if (!active || document.hidden) return;
-      pollRef.current = setTimeout(
-        poll,
-        wsManager.isConnected() ? POLL_INTERVAL_CONNECTED_MS : POLL_INTERVAL_MS,
-      );
-    };
-
-    // One poll chain only: visibility and reconnect triggers can fire while a
-    // request is still in flight.
-    let polling = false;
-    const poll = async () => {
-      if (!active || polling) return;
-      polling = true;
-      try {
-        await refreshAgentMessages(groupJid, sessionId);
-      } catch {
-        /* handled in store */
-      } finally {
-        polling = false;
-      }
-      schedulePoll();
-    };
-
-    const handleVisibility = () => {
-      if (!document.hidden && active) {
-        // Resume polling immediately when page becomes visible
-        if (pollRef.current) clearTimeout(pollRef.current);
-        poll();
-      }
-    };
-
-    // Switch cadence as soon as the socket drops or comes back. A reconnect
-    // also refreshes once: rows saved while the socket was down (e.g. partial
-    // replies stored during a server restart) are never broadcast.
-    const reschedule = () => {
-      if (pollRef.current) clearTimeout(pollRef.current);
-      schedulePoll();
-    };
-    const offConnected = wsManager.on(
-      'connected',
-      (data: { reconnect?: boolean }) => {
-        // The page's first open only switches cadence: the initial message
-        // load is already in flight or done.
-        if (!data?.reconnect) {
-          reschedule();
-          return;
-        }
-        if (pollRef.current) clearTimeout(pollRef.current);
-        void poll();
-      },
-    );
-    const offDisconnected = wsManager.on('disconnected', reschedule);
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    // Returning to a session whose messages are cached: catch up at once.
-    // Its WS events were ignored while another workspace was open, and the
-    // connected cadence would otherwise wait 30s for the first refresh.
-    if (useChatStore.getState().agentMessages[sessionId]) void poll();
-    else schedulePoll();
-
-    return () => {
-      active = false;
-      offConnected();
-      offDisconnected();
-      document.removeEventListener('visibilitychange', handleVisibility);
-      if (pollRef.current) clearTimeout(pollRef.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [groupJid, sessionId]);
-
-  // WS 重连时恢复正在运行的 agent 状态（独立于 groupJid，避免切换会话时重复调用）
-  // wsManager.connect() 已提升到 AppLayout 级别
+  // Run events are replayed and active_run_snapshot arrives on every open.
   const restoreActiveState = useChatStore((s) => s.restoreActiveState);
-  // Run state is global; restore it once per mount, not on every workspace
-  // switch. Reconnects restore it again below.
   useEffect(() => {
     restoreActiveState();
-  }, [restoreActiveState]);
-  useEffect(() => {
-    const unsub = wsManager.on('connected', (data: { reconnect?: boolean }) => {
-      // The first open of a page follows the mount-time loads above; only a
-      // reconnect can have missed events. A forced agent reload on the first
-      // open fetched the whole session list a second time on every page load.
-      if (!data?.reconnect) return;
-      restoreActiveState();
-      // Reconcile agent list with backend truth — picks up any agent_status
-      // events that were missed during WS disconnection.  Force-refresh
-      // bypasses the per-group memoize so reconnect always hits the API.
-      loadAgents(groupJid, { force: true });
-      // The open session's messages are caught up by its poll on reconnect.
-    });
+    const off = wsManager.on('resync', restoreActiveState);
     return () => {
-      unsub();
+      off();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [groupJid]);
+  }, [restoreActiveState]);
 
   // A session with its own worktree works there: files, the @ picker and
   // uploads follow it.
@@ -851,8 +756,8 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
   useEffect(() => {
     if (!sessionJid) return;
     void loadFollowUps(sessionJid);
-    const unsub = wsManager.on('connected', (data: { reconnect?: boolean }) => {
-      if (data?.reconnect) void loadFollowUps(sessionJid);
+    const unsub = wsManager.on('resync', () => {
+      void loadFollowUps(sessionJid);
     });
     return () => {
       unsub();
