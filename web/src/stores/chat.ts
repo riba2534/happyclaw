@@ -5354,9 +5354,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
         sender: user?.id || 'web-user',
         sender_name: user?.display_name || user?.username || 'Web',
         content,
-        // The server's timestamp keeps the polling cursor monotonic.
+        // The server's timestamp keeps the polling cursor monotonic. No
+        // ingest_sequence, as for an announced row: messages stored before
+        // this one may still be unread, and the catch-up reads on from the
+        // highest sequence listed.
         timestamp: data.timestamp,
-        ingest_sequence: data.ingestSequence,
         is_from_me: false,
         attachments: normalizedAttachments
           ? JSON.stringify(normalizedAttachments)

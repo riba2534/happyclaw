@@ -383,9 +383,10 @@ describe('every conversation is a session', () => {
       chat_jid: `${JID}#agent:s1`,
       sender: 'u1',
       content: '你好',
-      ingest_sequence: 7,
       delivery_status: 'queued',
     });
+    // Only rows read over REST move the catch-up cursor.
+    expect(sent.ingest_sequence).toBeUndefined();
     expect(useChatStore.getState().agentWaiting.s1).toBe(true);
   });
 });
@@ -634,6 +635,29 @@ describe('session message catch-up', () => {
     await slower;
     expect(cursors()).toEqual(['1', '1', null]);
     expect(useChatStore.getState().agentMessages.s1).toEqual([row(300)]);
+  });
+
+  it('reads what was missed before a message sent ahead of the catch-up', async () => {
+    apiPostMock.mockResolvedValueOnce({
+      success: true,
+      messageId: 'm4',
+      timestamp: row(4).timestamp,
+      ingestSequence: 4,
+      disposition: 'queued',
+    });
+    await useChatStore.getState().sendAgentMessage(JID, 's1', '在吗');
+    apiGetMock.mockResolvedValueOnce({
+      messages: rows(2, 3),
+      hasMoreAfter: false,
+    });
+    await refresh();
+    expect(cursors()).toEqual(['1']);
+    expect(useChatStore.getState().agentMessages.s1?.map((m) => m.id)).toEqual([
+      'm1',
+      'm2',
+      'm3',
+      'm4',
+    ]);
   });
 
   it('loads a session opened while its workspace is being cleared', async () => {
