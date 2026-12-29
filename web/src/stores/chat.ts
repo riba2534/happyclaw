@@ -688,6 +688,19 @@ function messageSequenceBoundary(
 }
 
 /**
+ * Whether a list was replaced by the newest page since `cursor` was read from
+ * it. A page next to that cursor would then leave a gap that neither paging up
+ * nor the next refresh reads.
+ */
+function listMovedPast(
+  messages: Message[],
+  cursor: number | undefined,
+): boolean {
+  const oldest = messageSequenceBoundary(messages, 'min');
+  return cursor !== undefined && oldest !== undefined && oldest > cursor;
+}
+
+/**
  * Traces announced for a message this tab has not received yet, by chat and
  * message id. The server sends `message_trace` for a message it already
  * announced, but a message with attachments reaches the Web after its
@@ -5131,8 +5144,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   loadAgentMessages: async (jid, agentId, loadMore = false) => {
     const currentScope = captureUserScope();
-    if (get().clearing[jid]) return false;
     const existing = get().agentMessages[agentId];
+    // A first load goes on during a clear: the clear can fail, and the session
+    // opened meanwhile has nothing else to load it.
+    if (existing && get().clearing[jid]) return false;
     const announced = loadMore
       ? null
       : (announcedDuringLoad.get(agentId) ?? { loads: 0, messages: [] });
@@ -5167,9 +5182,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
           `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
         ),
       );
-      if (!currentScope() || get().clearing[jid]) return false;
-      // A refresh may be recalibrating a list evicted during this request.
-      if (existing && !get().agentMessages[agentId]) return false;
+      if (!currentScope()) return false;
+      if (existing) {
+        const current = get().agentMessages[agentId];
+        // The list may have been evicted or replaced during this request.
+        if (
+          get().clearing[jid] ||
+          !current ||
+          listMovedPast(current, beforeSequence)
+        ) {
+          return false;
+        }
+      }
       forgetSendsSeenIn(sessionJidOf(jid, agentId), data.messages);
       const sorted = [...data.messages].reverse();
       let snapshotMessages = sorted;
@@ -5507,6 +5531,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ),
         );
         if (!canRefresh()) return;
+        // Another refresh fell back to the newest page; the next one goes on
+        // from there.
+        if (listMovedPast(get().agentMessages[agentId] ?? [], sequence)) return;
         applyPage(data);
         if (data.hasMoreAfter !== true || !canRefresh()) return;
 

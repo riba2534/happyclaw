@@ -607,6 +607,44 @@ describe('session message catch-up', () => {
     expect(useChatStore.getState().agentMessages.s1).toBeUndefined();
     expect(snapshots.saveAgentMessageSnapshot).not.toHaveBeenCalled();
   });
+
+  it('drops an older page read before the list moved to the newest page', async () => {
+    useChatStore.setState({ agentMessages: { s1: [row(100)] } });
+    const answerOlder = deferGet();
+    const older = useChatStore.getState().loadAgentMessages(JID, 's1', true);
+    apiGetMock
+      .mockResolvedValueOnce({ messages: [], hasMoreAfter: true })
+      .mockResolvedValueOnce({ messages: [row(300)], hasMore: true });
+    await refresh();
+    answerOlder({ messages: [row(99)], hasMore: false });
+    // Joined, it would hide the rows in between from paging for good.
+    expect(await older).toBe(false);
+    expect(useChatStore.getState().agentMessages.s1).toEqual([row(300)]);
+    expect(useChatStore.getState().agentHasMore.s1).toBe(true);
+  });
+
+  it('ends a catch-up the list has moved past', async () => {
+    const answer = deferGet();
+    const slower = refresh();
+    apiGetMock
+      .mockResolvedValueOnce({ messages: [], hasMoreAfter: true })
+      .mockResolvedValueOnce({ messages: [row(300)], hasMore: true });
+    await refresh();
+    answer({ messages: [row(2)], hasMoreAfter: true });
+    await slower;
+    expect(cursors()).toEqual(['1', '1', null]);
+    expect(useChatStore.getState().agentMessages.s1).toEqual([row(300)]);
+  });
+
+  it('loads a session opened while its workspace is being cleared', async () => {
+    // The clear can still fail, and the session stays open then.
+    useChatStore.setState({ agentMessages: {}, clearing: { [JID]: true } });
+    apiGetMock.mockResolvedValueOnce({ messages: [row(1)], hasMore: false });
+    expect(await useChatStore.getState().loadAgentMessages(JID, 's1')).toBe(
+      true,
+    );
+    expect(useChatStore.getState().agentMessages.s1).toEqual([row(1)]);
+  });
 });
 
 describe('account changes', () => {
