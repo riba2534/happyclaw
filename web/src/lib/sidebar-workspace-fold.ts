@@ -17,6 +17,7 @@ import { isWorkspaceRunning, useGroupsStore } from '../stores/groups';
 import type { AgentInfo } from '../types';
 import {
   getAgentNavigationTargets,
+  getPrimaryAgentWorkspaceRows,
   type AgentWorkspaceSection,
 } from '../utils/agent-product';
 import type { GroupEntry } from '../utils/group-utils';
@@ -315,74 +316,143 @@ export function useWorkspaceFilter(
   };
 }
 
-const PREFIX = 'happyclaw:sidebar-workspace-fold:v1:';
+const FOLD_PREFIX = 'happyclaw:sidebar-workspace-fold:v1:';
+const HIDDEN_PREFIX = 'happyclaw:sidebar-workspace-hidden:v1:';
 const empty: ReadonlySet<string> = new Set();
-const snapshotCache = new Map<string, ReadonlySet<string>>();
-const listeners = new Set<() => void>();
 
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
+function createUserScopedSetStore(prefix: string) {
+  const snapshotCache = new Map<string, ReadonlySet<string>>();
+  const listeners = new Set<() => void>();
+
+  function subscribe(listener: () => void) {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  }
+
+  function emitChange() {
+    for (const listener of listeners) listener();
+  }
+
+  function storageKey(userId?: string | null): string | null {
+    const owner = userId?.trim();
+    return owner ? prefix + encodeURIComponent(owner) : null;
+  }
+
+  function snapshot(key: string | null): ReadonlySet<string> {
+    if (!key) return empty;
+    const cached = snapshotCache.get(key);
+    if (cached) return cached;
+    let ids = empty;
+    try {
+      const value: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
+      if (Array.isArray(value)) {
+        ids = new Set(
+          value.filter((id): id is string => typeof id === 'string' && !!id),
+        );
+      }
+    } catch {
+      // Invalid JSON or storage disabled.
+    }
+    snapshotCache.set(key, ids);
+    return ids;
+  }
+
+  function write(key: string, ids: ReadonlySet<string>) {
+    try {
+      if (ids.size) localStorage.setItem(key, JSON.stringify([...ids]));
+      else localStorage.removeItem(key);
+    } catch {
+      // Keep toggles usable in memory when storage is unavailable.
+    }
+    snapshotCache.set(key, ids);
+    emitChange();
+  }
+
+  function read(userId?: string | null): string[] {
+    return [...snapshot(storageKey(userId))];
+  }
+
+  function setMember(
+    userId: string | null | undefined,
+    id: string,
+    present: boolean,
+  ): void {
+    const key = storageKey(userId);
+    if (!key || !id) return;
+    const ids = new Set(snapshot(key));
+    if (ids.has(id) === present) return;
+    if (present) ids.add(id);
+    else ids.delete(id);
+    write(key, ids);
+  }
+
+  function toggleMember(
+    userId: string | null | undefined,
+    id: string,
+  ): boolean {
+    const key = storageKey(userId);
+    if (!key || !id) return false;
+    const next = !snapshot(key).has(id);
+    setMember(userId, id, next);
+    return next;
+  }
+
+  function clear(userId?: string | null): void {
+    const key = storageKey(userId);
+    if (key) write(key, empty);
+  }
+
+  function resetCache(): void {
+    snapshotCache.clear();
+    emitChange();
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', ({ key }) => {
+      if (key === null) snapshotCache.clear();
+      else if (key.startsWith(prefix)) snapshotCache.delete(key);
+      else return;
+      emitChange();
+    });
+  }
+
+  function useSnapshot(): ReadonlySet<string> {
+    const key = useAuthStore((s) => storageKey(s.user?.id));
+    return useSyncExternalStore(
+      subscribe,
+      () => snapshot(key),
+      () => empty,
+    );
+  }
+
+  return {
+    storageKey,
+    read,
+    setMember,
+    toggleMember,
+    clear,
+    resetCache,
+    useSnapshot,
   };
 }
 
-function emitChange() {
-  for (const listener of listeners) listener();
-}
+const foldStore = createUserScopedSetStore(FOLD_PREFIX);
+const hiddenStore = createUserScopedSetStore(HIDDEN_PREFIX);
 
 registerUserScopedReset(() => {
   clearEscapeRepeatGuard?.();
-  snapshotCache.clear();
-  emitChange();
+  foldStore.resetCache();
+  hiddenStore.resetCache();
 });
 
-if (typeof window !== 'undefined') {
-  window.addEventListener('storage', ({ key }) => {
-    if (key === null) snapshotCache.clear();
-    else if (key.startsWith(PREFIX)) snapshotCache.delete(key);
-    else return;
-    emitChange();
-  });
-}
-
 export function workspaceFoldStorageKey(userId?: string | null): string | null {
-  const owner = userId?.trim();
-  return owner ? PREFIX + encodeURIComponent(owner) : null;
-}
-
-function snapshot(key: string | null): ReadonlySet<string> {
-  if (!key) return empty;
-  const cached = snapshotCache.get(key);
-  if (cached) return cached;
-  let ids = empty;
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
-    if (Array.isArray(value)) {
-      ids = new Set(
-        value.filter((id): id is string => typeof id === 'string' && !!id),
-      );
-    }
-  } catch {
-    // Invalid JSON or storage disabled.
-  }
-  snapshotCache.set(key, ids);
-  return ids;
+  return foldStore.storageKey(userId);
 }
 
 export function readExpandedAgentGroups(userId?: string | null): string[] {
-  return [...snapshot(workspaceFoldStorageKey(userId))];
-}
-
-function write(key: string, ids: ReadonlySet<string>) {
-  try {
-    if (ids.size) localStorage.setItem(key, JSON.stringify([...ids]));
-    else localStorage.removeItem(key);
-  } catch {
-    // Keep toggles usable in memory when storage is unavailable.
-  }
-  snapshotCache.set(key, ids);
-  emitChange();
+  return foldStore.read(userId);
 }
 
 export function setAgentGroupExpandedAll(
@@ -390,36 +460,164 @@ export function setAgentGroupExpandedAll(
   agentId: string,
   expandedAll: boolean,
 ): void {
-  const key = workspaceFoldStorageKey(userId);
-  if (!key || !agentId) return;
-  const ids = new Set(snapshot(key));
-  if (ids.has(agentId) === expandedAll) return;
-  if (expandedAll) ids.add(agentId);
-  else ids.delete(agentId);
-  write(key, ids);
+  foldStore.setMember(userId, agentId, expandedAll);
 }
 
 export function toggleAgentGroupExpandedAll(
   userId: string | null | undefined,
   agentId: string,
 ): boolean {
-  const key = workspaceFoldStorageKey(userId);
-  if (!key || !agentId) return false;
-  const expanded = !snapshot(key).has(agentId);
-  setAgentGroupExpandedAll(userId, agentId, expanded);
-  return expanded;
+  return foldStore.toggleMember(userId, agentId);
 }
 
 export function clearExpandedAgentGroups(userId?: string | null): void {
-  const key = workspaceFoldStorageKey(userId);
-  if (key) write(key, empty);
+  foldStore.clear(userId);
 }
 
 function useExpandedAgentGroups(): ReadonlySet<string> {
-  const key = useAuthStore((s) => workspaceFoldStorageKey(s.user?.id));
-  return useSyncExternalStore(
-    subscribe,
-    () => snapshot(key),
-    () => empty,
-  );
+  return foldStore.useSnapshot();
+}
+
+export function workspaceHiddenStorageKey(
+  userId?: string | null,
+): string | null {
+  return hiddenStore.storageKey(userId);
+}
+
+export function readHiddenWorkspaces(userId?: string | null): string[] {
+  return hiddenStore.read(userId);
+}
+
+export function setWorkspaceHidden(
+  userId: string | null | undefined,
+  jid: string,
+  hidden: boolean,
+): void {
+  hiddenStore.setMember(userId, jid, hidden);
+}
+
+export function toggleWorkspaceHidden(
+  userId: string | null | undefined,
+  jid: string,
+): boolean {
+  return hiddenStore.toggleMember(userId, jid);
+}
+
+export function clearHiddenWorkspaces(userId?: string | null): void {
+  hiddenStore.clear(userId);
+}
+
+export function useHiddenWorkspaces(): ReadonlySet<string> {
+  return hiddenStore.useSnapshot();
+}
+
+export function isWorkspaceLocallyHidden(
+  group: Pick<GroupEntry, 'jid' | 'is_my_home'>,
+  hiddenJids: ReadonlySet<string>,
+): boolean {
+  return !group.is_my_home && hiddenJids.has(group.jid);
+}
+
+export interface HiddenWorkspaceItem {
+  group: GroupEntry;
+  /** Display name override when the row represents a single-workspace agent. */
+  label?: string;
+  /** Owning custom agent name when the agent has multiple workspaces. */
+  agentName?: string;
+  /** Owning custom agent profile id when the row stands for the whole agent. */
+  agentId?: string;
+  section: AgentWorkspaceSection;
+  isPrimary: boolean;
+}
+
+export function filterWorkspacePartitions({
+  primary,
+  custom,
+  query,
+  hiddenJids,
+  getPrimaryDisplayName,
+}: {
+  primary: AgentWorkspaceSection | null;
+  custom: AgentWorkspaceSection[];
+  query: string;
+  hiddenJids: ReadonlySet<string>;
+  getPrimaryDisplayName: (group: GroupEntry, isHome: boolean) => string;
+}) {
+  const isSearching = isWorkspaceSearchActive(query);
+  const primaryAll = primary ? getPrimaryAgentWorkspaceRows(primary) : [];
+  const primaryDirect = primary
+    ? getAgentNavigationTargets(primary).directGroup
+    : null;
+  const hiddenItems: HiddenWorkspaceItem[] = [];
+
+  const primaryRows: GroupEntry[] = [];
+  if (primary) {
+    for (let index = 0; index < primaryAll.length; index++) {
+      const row = primaryAll[index];
+      const original = index === 0 ? (primaryDirect ?? row) : row;
+      const hidden = isWorkspaceLocallyHidden(row, hiddenJids);
+      if (hidden) {
+        hiddenItems.push({
+          group: row,
+          section: primary,
+          isPrimary: true,
+        });
+      }
+      if (isSearching) {
+        if (
+          matchesWorkspaceSearch(original, {
+            displayName: getPrimaryDisplayName(row, !!row.is_my_home),
+            agentName: primary.name,
+            query,
+          })
+        ) {
+          primaryRows.push(row);
+        }
+      } else if (!hidden) {
+        primaryRows.push(row);
+      }
+    }
+  }
+
+  const customRows: {
+    section: AgentWorkspaceSection;
+    matchedItems: GroupEntry[];
+  }[] = [];
+  for (const section of custom) {
+    const single = section.items.length === 1;
+    const agentId =
+      single && section.id !== '__default__' ? section.id : undefined;
+    const matchedItems: GroupEntry[] = [];
+    for (const group of section.items) {
+      const hidden = isWorkspaceLocallyHidden(group, hiddenJids);
+      if (hidden) {
+        hiddenItems.push({
+          group,
+          label: single ? section.name : undefined,
+          agentName: single ? undefined : section.name,
+          agentId,
+          section,
+          isPrimary: false,
+        });
+      }
+      if (isSearching) {
+        if (
+          matchesWorkspaceSearch(group, {
+            displayName: single ? section.name : group.name,
+            agentName: section.name,
+            query,
+          })
+        ) {
+          matchedItems.push(group);
+        }
+      } else if (!hidden) {
+        matchedItems.push(group);
+      }
+    }
+    if (matchedItems.length > 0) {
+      customRows.push({ section, matchedItems });
+    }
+  }
+
+  return { primaryRows, customRows, hiddenItems, hiddenJids, isSearching };
 }

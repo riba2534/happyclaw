@@ -7,14 +7,21 @@ import type { GroupEntry } from '../utils/group-utils';
 import {
   WORKSPACE_FOLD_LIMIT,
   clearExpandedAgentGroups,
+  clearHiddenWorkspaces,
+  filterWorkspacePartitions,
+  isWorkspaceLocallyHidden,
   isWorkspaceSearchActive,
   matchesWorkspaceSearch,
   readExpandedAgentGroups,
+  readHiddenWorkspaces,
   setAgentGroupExpandedAll,
+  setWorkspaceHidden,
   shouldShowWorkspaceSearchBar,
   sliceFoldableWorkspaces,
   toggleAgentGroupExpandedAll,
+  toggleWorkspaceHidden,
   workspaceFoldStorageKey,
+  workspaceHiddenStorageKey,
 } from './sidebar-workspace-fold';
 
 function groups(count: number): GroupEntry[] {
@@ -233,5 +240,214 @@ describe('per-account expansion', () => {
     expect(readExpandedAgentGroups('user-a')).toEqual(['dev']);
     resetUserScopedStores();
     expect(readExpandedAgentGroups('user-a')).toEqual([]);
+  });
+});
+
+describe('per-account local hidden workspaces', () => {
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', new Storage());
+  });
+
+  afterEach(() => {
+    resetUserScopedStores();
+    vi.unstubAllGlobals();
+  });
+
+  test('normalizes owners, deduplicates jids, stays isolated from fold keys and removes empty keys', () => {
+    expect(workspaceHiddenStorageKey(' a/b ')).toBe(
+      'happyclaw:sidebar-workspace-hidden:v1:a%2Fb',
+    );
+    const key = workspaceHiddenStorageKey('user-a')!;
+    localStorage.setItem(key, '["web:w1",null,42,"web:w1"]');
+    setAgentGroupExpandedAll('user-a', 'design', true);
+    setWorkspaceHidden('user-a', 'web:w1', true);
+    setWorkspaceHidden(' user-a ', 'web:w2', true);
+    expect(localStorage.getItem(key)).toBe('["web:w1","web:w2"]');
+    expect(readHiddenWorkspaces('user-b')).toEqual([]);
+    expect(toggleWorkspaceHidden('user-b', 'web:w2')).toBe(true);
+    clearHiddenWorkspaces('user-a');
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(readExpandedAgentGroups('user-a')).toEqual(['design']);
+    expect(readHiddenWorkspaces('user-b')).toEqual(['web:w2']);
+    expect(toggleWorkspaceHidden('user-b', 'web:w2')).toBe(false);
+    expect(
+      localStorage.getItem(workspaceHiddenStorageKey('user-b')!),
+    ).toBeNull();
+  });
+
+  test.each([null, undefined, '', '  '])(
+    'no anonymous bucket for %j',
+    (owner) => {
+      const before = localStorage.length;
+      expect(workspaceHiddenStorageKey(owner)).toBeNull();
+      setWorkspaceHidden(owner, 'web:w1', true);
+      expect(toggleWorkspaceHidden(owner, 'web:w2')).toBe(false);
+      expect(readHiddenWorkspaces(owner)).toEqual([]);
+      expect(localStorage.length).toBe(before);
+    },
+  );
+
+  test('resets snapshots without deleting persisted hidden preferences', () => {
+    const key = workspaceHiddenStorageKey('user-a')!;
+    localStorage.setItem(key, '{');
+    expect(readHiddenWorkspaces('user-a')).toEqual([]);
+    localStorage.setItem(key, '["web:w1"]');
+    resetUserScopedStores();
+    expect(readHiddenWorkspaces('user-a')).toEqual(['web:w1']);
+  });
+});
+
+describe('filterWorkspacePartitions with local hide', () => {
+  const home: GroupEntry = {
+    jid: 'web:home',
+    name: 'Main',
+    folder: 'main',
+    is_my_home: true,
+    added_at: '2026-01-01',
+    interaction_mode: 'assistant',
+  };
+  const primaryExtra: GroupEntry = {
+    jid: 'web:p1',
+    name: 'Primary Notes',
+    folder: 'flow-abc123-def4',
+    added_at: '2026-01-02',
+    interaction_mode: 'assistant',
+  };
+  const soloWs: GroupEntry = {
+    jid: 'web:solo',
+    name: 'Solo WS',
+    folder: 'solo',
+    added_at: '2026-01-03',
+    interaction_mode: 'assistant',
+    agent_profile_id: 'solo-agent',
+    agent_profile_name: 'Solo Agent',
+  };
+  const multi1: GroupEntry = {
+    jid: 'web:m1',
+    name: 'Alpha',
+    folder: 'flow-999-xyz',
+    added_at: '2026-01-04',
+    interaction_mode: 'assistant',
+    agent_profile_id: 'design',
+    agent_profile_name: 'Design',
+  };
+  const multi2: GroupEntry = {
+    jid: 'web:m2',
+    name: 'Beta',
+    folder: 'beta',
+    added_at: '2026-01-05',
+    interaction_mode: 'assistant',
+    agent_profile_id: 'design',
+    agent_profile_name: 'Design',
+  };
+
+  const primary = {
+    id: '__default__',
+    name: 'HappyClaw',
+    isDefault: true,
+    items: [home, primaryExtra],
+  };
+  const custom = [
+    {
+      id: 'solo-agent',
+      name: 'Solo Agent',
+      isDefault: false,
+      items: [soloWs],
+    },
+    {
+      id: 'design',
+      name: 'Design',
+      isDefault: false,
+      items: [multi1, multi2],
+    },
+  ];
+
+  test('never hides home even if its jid is stored, ignores stale jids, and preserves metadata', () => {
+    const hiddenJids = new Set([
+      'web:home',
+      'web:p1',
+      'web:solo',
+      'web:m1',
+      'web:deleted',
+    ]);
+    expect(isWorkspaceLocallyHidden(home, hiddenJids)).toBe(false);
+    expect(isWorkspaceLocallyHidden(primaryExtra, hiddenJids)).toBe(true);
+
+    const res = filterWorkspacePartitions({
+      primary,
+      custom,
+      query: '',
+      hiddenJids,
+      getPrimaryDisplayName: (row, isHome) =>
+        isHome ? '我的工作区' : row.name,
+    });
+
+    expect(res.primaryRows.map((g) => g.jid)).toEqual(['web:home']);
+    expect(res.customRows.map((r) => r.section.id)).toEqual(['design']);
+    expect(res.customRows[0].matchedItems.map((g) => g.jid)).toEqual([
+      'web:m2',
+    ]);
+    expect(
+      res.hiddenItems.map((item) => ({
+        jid: item.group.jid,
+        label: item.label,
+        agentName: item.agentName,
+        agentId: item.agentId,
+        isPrimary: item.isPrimary,
+      })),
+    ).toEqual([
+      {
+        jid: 'web:p1',
+        label: undefined,
+        agentName: undefined,
+        agentId: undefined,
+        isPrimary: true,
+      },
+      {
+        jid: 'web:solo',
+        label: 'Solo Agent',
+        agentName: undefined,
+        agentId: 'solo-agent',
+        isPrimary: false,
+      },
+      {
+        jid: 'web:m1',
+        label: undefined,
+        agentName: 'Design',
+        agentId: undefined,
+        isPrimary: false,
+      },
+    ]);
+  });
+
+  test('search includes hidden workspaces by user-facing names while ignoring internal flow-* folders', () => {
+    const hiddenJids = new Set(['web:p1', 'web:m1']);
+    const search = (query: string) =>
+      filterWorkspacePartitions({
+        primary,
+        custom,
+        query,
+        hiddenJids,
+        getPrimaryDisplayName: (row, isHome) =>
+          isHome ? '我的工作区' : row.name,
+      });
+
+    const byName = search('alpha');
+    expect(byName.isSearching).toBe(true);
+    expect(byName.customRows).toHaveLength(1);
+    expect(byName.customRows[0].matchedItems.map((g) => g.jid)).toEqual([
+      'web:m1',
+    ]);
+
+    const byPrimaryName = search('Primary Notes');
+    expect(byPrimaryName.primaryRows.map((g) => g.jid)).toEqual(['web:p1']);
+
+    const byGeneratedFolder = search('abc123');
+    expect(byGeneratedFolder.primaryRows).toEqual([]);
+    expect(byGeneratedFolder.customRows).toEqual([]);
+
+    const byFlowPrefix = search('flow-999');
+    expect(byFlowPrefix.primaryRows).toEqual([]);
+    expect(byFlowPrefix.customRows).toEqual([]);
   });
 });
