@@ -4,16 +4,6 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-// The cards themselves are DelegatedTaskCards.test.tsx's; here only where
-// they appear: in a multi-task workspace, never in a single-task one.
-const cards = vi.hoisted(() => vi.fn());
-vi.mock('./DelegatedTaskCards', () => ({
-  DelegatedTaskCards: (props: { groupJid: string; sessionId: string }) => {
-    cards(props);
-    return <section data-testid="delegated-tasks" />;
-  },
-}));
-
 const storage = new Map<string, string>();
 vi.stubGlobal('localStorage', {
   get length() {
@@ -27,7 +17,6 @@ vi.stubGlobal('localStorage', {
 } satisfies Storage);
 
 const { MessageList } = await import('./MessageList');
-const { useAuthStore } = await import('../../stores/auth');
 import type { WorkMode } from '../../work-items';
 
 (
@@ -41,7 +30,6 @@ afterEach(async () => {
   root = null;
   document.body.innerHTML = '';
   vi.clearAllMocks();
-  useAuthStore.setState({ user: null });
 });
 
 async function render(workMode?: WorkMode) {
@@ -73,35 +61,15 @@ async function render(workMode?: WorkMode) {
   });
 }
 
-describe('the transcript and the work mode', () => {
-  test('a multi-task session lists the tasks it delegated', async () => {
-    await render('multi');
-    expect(
-      document.querySelectorAll('[data-testid="delegated-tasks"]'),
-    ).toHaveLength(1);
-    expect(cards).toHaveBeenCalledWith(
-      expect.objectContaining({ groupJid: 'web:alpha', sessionId: 'main' }),
-    );
-  });
-
-  test('a single-task session shows nothing new', async () => {
-    await render('single');
-    await render(undefined);
-    expect(
-      document.querySelector('[data-testid="delegated-tasks"]'),
-    ).toBeNull();
-    expect(cards).not.toHaveBeenCalled();
-  });
-
-  test('a guest is shown none: work items are the owner’s', async () => {
-    useAuthStore.setState({
-      user: { id: 'g', role: 'guest', permissions: [] },
-    } as never);
+describe('MessageList transcript isolation and bottom clip guard', () => {
+  test('background tasks are docked above the composer, never inside the scrollable transcript', async () => {
     await render('multi');
     expect(
       document.querySelector('[data-testid="delegated-tasks"]'),
     ).toBeNull();
-    expect(cards).not.toHaveBeenCalled();
+    expect(
+      document.querySelector('[data-testid="background-work-dock"]'),
+    ).toBeNull();
   });
 
   test('end-room padding lives inside overflow-y-clip so trailing card rings are not clipped', async () => {

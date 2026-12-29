@@ -1,5 +1,7 @@
 import { useEffect } from 'react';
 import { wsManager } from '../api/ws';
+import { useAuthStore } from '../stores/auth';
+import { useBackgroundTasksStore } from '../stores/background-tasks';
 import { useChatStore } from '../stores/chat';
 import { sessionIdOf, workspaceJidOf } from '../lib/session-jid';
 
@@ -32,9 +34,26 @@ export function useGlobalStreamSubscriptions(): void {
           data.runId,
         );
     });
+    const unsubBgTasks = wsManager.on(
+      'background_tasks_updated',
+      (data: any) => {
+        if (useAuthStore.getState().user?.role === 'guest') return;
+        if (typeof data?.agentId !== 'string' || !Array.isArray(data?.tasks)) {
+          return;
+        }
+        useBackgroundTasksStore
+          .getState()
+          .setTasks(
+            data.agentId,
+            data.tasks,
+            typeof data?.chatJid === 'string' ? data.chatJid : undefined,
+          );
+      },
+    );
     return () => {
       unsubEvent();
       unsubSnapshot();
+      unsubBgTasks();
     };
   }, []);
 }

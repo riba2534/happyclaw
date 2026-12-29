@@ -61,6 +61,7 @@ import {
   withoutSpeechTool,
 } from '../lib/process-visibility';
 import { useGroupsStore } from './groups';
+import { useBackgroundTasksStore } from './background-tasks';
 import {
   applyRunFinished,
   applyRunStarted,
@@ -6006,7 +6007,18 @@ useChatStore.subscribe((state, previous) => {
   }
   if (changed.length === 0) return;
   useChatStore.setState((current) => withoutProcessCaches(current, changed));
+  const bgStore = useBackgroundTasksStore.getState();
   for (const jid of changed) {
+    const sessionIds = new Set<string>(
+      (state.agents[jid] ?? []).map((agent) => agent.id),
+    );
+    for (const runtimeJid of Object.keys(state.activeRuns)) {
+      if (workspaceJidOf(runtimeJid) === jid) {
+        const agentId = sessionIdOf(runtimeJid);
+        if (agentId) sessionIds.add(agentId);
+      }
+    }
+    bgStore.clearWorkspace(jid, [...sessionIds]);
     if (processView(state.groups[jid]) === 'proactive:hidden') {
       void resyncTraceFlags(jid);
     }

@@ -103,23 +103,35 @@ interface Calls {
   patches: { path: string; body: Record<string, unknown> }[];
   creates: Record<string, unknown>[];
   workItemReads: string[];
+  backgroundTaskReads: string[];
 }
 
-async function open(page: Page, route: string, query = ''): Promise<Calls> {
+async function open(
+  page: Page,
+  route: string,
+  query = '',
+  servedItems = items,
+  bgTasks: Record<string, unknown>[] = [],
+): Promise<Calls> {
   const calls: Calls = {
     posts: [],
     patches: [],
     creates: [],
     workItemReads: [],
+    backgroundTaskReads: [],
   };
   // The server's items for this page; a stop ends one for later reads.
-  const served = items.map((entry) => ({ ...entry }));
+  const served = servedItems.map((entry) => ({ ...entry }));
   await page.route(
     (url) => url.pathname.startsWith('/api/'),
     (route) => {
       const request = route.request();
       const url = new URL(request.url());
       const path = decodeURIComponent(url.pathname);
+      if (path.endsWith('/background-tasks')) {
+        calls.backgroundTaskReads.push(path);
+        return route.fulfill({ json: { tasks: bgTasks } });
+      }
       const workspaceItems = path.match(
         /^\/api\/workspaces\/([^/]+)\/work-items$/,
       );
@@ -202,7 +214,16 @@ async function open(page: Page, route: string, query = ''): Promise<Calls> {
   return calls;
 }
 
-const tasks = (page: Page) => page.getByRole('region', { name: '后台任务' });
+const tasks = (page: Page) => page.getByTestId('background-work-dock');
+
+async function ensureDockExpanded(page: Page) {
+  const dock = tasks(page);
+  await expect(dock).toBeVisible();
+  if ((await dock.getAttribute('data-expanded')) !== 'true') {
+    await page.getByTestId('background-work-dock-toggle').click();
+    await expect(dock).toHaveAttribute('data-expanded', 'true');
+  }
+}
 
 async function expectNoSidewaysOverflow(page: Page) {
   const { scrollWidth, innerWidth } = await page.evaluate(() => ({
@@ -260,28 +281,25 @@ async function openRowAction(
   }
 }
 
-test('a multi-task session lists its delegated tasks after the transcript', async ({
+test('a multi-task session docks >=3 tasks collapsed by default above the composer and expands on click', async ({
   page,
 }) => {
   await open(page, '/chat/alpha?agent=main');
   await expect(tasks(page)).toBeVisible();
-  await expect(tasks(page)).toContainText('后台任务· 1 个进行中· 1 个等待中');
+  await expect(tasks(page)).toHaveAttribute('data-expanded', 'false');
+  await expect(tasks(page)).toHaveAttribute('data-item-count', '3');
+  await expect(tasks(page)).toContainText('后台任务');
+  await expect(tasks(page)).toContainText('1 个等你处理');
+  await expect(tasks(page)).toContainText('1 个进行中');
+
+  await ensureDockExpanded(page);
   await expect(tasks(page).getByRole('listitem')).toHaveText([
-    /#2 升级依赖已完成依赖已升级/,
-    /#3 整理接口文档进行中已读完 12 个接口定义/,
     /#4 对比两套方案等你回答要不要把 Redis 集群方案也算进来？/,
+    /#3 整理接口文档进行中已读完 12 个接口定义/,
+    /#2 升级依赖已完成依赖已升级/,
   ]);
-  // The latest summary is cut to two lines; hovering shows all of it.
   const summary = tasks(page).getByTitle(LONG_SUMMARY);
-  const lines = await summary.evaluate((node) => {
-    const clamp = node.parentElement!;
-    return (
-      clamp.getBoundingClientRect().height /
-      parseFloat(getComputedStyle(clamp).lineHeight)
-    );
-  });
-  expect(lines).toBeLessThanOrEqual(2.05);
-  // Below the last reply, above the composer.
+  await expect(summary).toBeVisible();
   const reply = page.getByText('已派出 #3 整理接口文档');
   expect((await tasks(page).boundingBox())!.y).toBeGreaterThan(
     (await reply.boundingBox())!.y,
@@ -297,6 +315,7 @@ test('stopping a task asks first; 查看 opens its worker', async ({
   isMobile,
 }) => {
   const calls = await open(page, '/chat/alpha?agent=main');
+  await ensureDockExpanded(page);
   await openRowAction(page, '#3 整理接口文档', '停止', isMobile);
   const dialog = page.getByRole('alertdialog', {
     name: '停止 #3 整理接口文档？',
@@ -336,6 +355,7 @@ test('a guest sees no delegated tasks and asks for none', async ({ page }) => {
   ).toBeVisible();
   await expect(tasks(page)).toHaveCount(0);
   expect(calls.workItemReads).toEqual([]);
+  expect(calls.backgroundTaskReads).toEqual([]);
 });
 
 test('leaving multi-task with tasks out warns, then the cards go', async ({

@@ -63,6 +63,14 @@ export interface WorkspaceSettingsRequest {
   nonce: number;
 }
 
+/** A request from the background dock to open the Background Tasks panel. */
+export interface BackgroundPanelRequest {
+  groupJid: string;
+  sessionId: string;
+  taskId?: string;
+  nonce: number;
+}
+
 interface ShellState {
   sidebarWidth: number;
   sidebarCollapsed: boolean;
@@ -81,6 +89,7 @@ interface ShellState {
   createWorkspaceAgentId: string | null;
   bindingRequest: BindingRequest | null;
   workspaceSettingsRequest: WorkspaceSettingsRequest | null;
+  backgroundPanelRequest: BackgroundPanelRequest | null;
   /** Incremented to ask the active composer to take focus. */
   composerFocusNonce: number;
   /** Text the active composer should insert (starter prompts), not send. */
@@ -115,6 +124,12 @@ interface ShellState {
   clearBindingRequest: () => void;
   requestWorkspaceSettings: (groupJid: string) => void;
   clearWorkspaceSettingsRequest: () => void;
+  requestBackgroundPanel: (
+    groupJid: string,
+    sessionId: string,
+    taskId?: string,
+  ) => void;
+  clearBackgroundPanelRequest: () => void;
   requestComposerFocus: () => void;
   /**
    * Insert `text` into the composer. With a `source`, it replaces what that
@@ -149,6 +164,7 @@ export const useShellStore = create<ShellState>((set, get) => ({
   createWorkspaceAgentId: null,
   bindingRequest: null,
   workspaceSettingsRequest: null,
+  backgroundPanelRequest: null,
   composerFocusNonce: 0,
   composerDraftRequest: null,
   composerFills: {},
@@ -197,6 +213,16 @@ export const useShellStore = create<ShellState>((set, get) => ({
   requestWorkspaceSettings: (groupJid) =>
     set({ workspaceSettingsRequest: { groupJid, nonce: Date.now() } }),
   clearWorkspaceSettingsRequest: () => set({ workspaceSettingsRequest: null }),
+  requestBackgroundPanel: (groupJid, sessionId, taskId) =>
+    set({
+      backgroundPanelRequest: {
+        groupJid,
+        sessionId,
+        taskId,
+        nonce: Date.now(),
+      },
+    }),
+  clearBackgroundPanelRequest: () => set({ backgroundPanelRequest: null }),
   requestComposerFocus: () =>
     set((state) => ({ composerFocusNonce: state.composerFocusNonce + 1 })),
   requestComposerDraft: (text, source) =>
