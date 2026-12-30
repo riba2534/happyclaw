@@ -429,6 +429,8 @@ export interface WorkspaceAgentProfileBinding {
   process_visibility: ProcessVisibility;
   /** Multi-task mode: sessions may delegate work to worker sessions. */
   work_mode: import('./work-items.js').WorkMode;
+  /** Group-origin Owner memory writes require Web approval when enabled. */
+  require_group_memory_approval: boolean;
   created_at: string;
   updated_at: string;
 }

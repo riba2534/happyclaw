@@ -1416,6 +1416,10 @@ interface ChatState {
   ) => Promise<boolean>;
   /** Single- or multi-task; the next turn runs under it (no interruption). */
   updateWorkMode: (jid: string, workMode: WorkMode) => Promise<boolean>;
+  updateGroupMemoryApproval: (
+    jid: string,
+    required: boolean,
+  ) => Promise<boolean>;
   /** Change how much of a proactive turn's process the Web shows (no restart). */
   updateProcessVisibility: (
     jid: string,
@@ -4006,6 +4010,39 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return true;
     } catch (err) {
       set({ error: extractErrorMessage(err) });
+      return false;
+    }
+  },
+
+  updateGroupMemoryApproval: async (jid, required) => {
+    const current = captureUserScope();
+    try {
+      const saved = await api.patch<{
+        success?: unknown;
+        requireGroupMemoryApproval?: unknown;
+      } | null>(`/api/groups/${encodeURIComponent(jid)}`, {
+        requireGroupMemoryApproval: required,
+      });
+      if (!current()) return false;
+      if (
+        saved?.success !== true ||
+        typeof saved.requireGroupMemoryApproval !== 'boolean'
+      ) {
+        throw new Error('群聊记忆审批设置保存失败，服务端未确认，请重试');
+      }
+      const fields = {
+        requireGroupMemoryApproval: saved.requireGroupMemoryApproval,
+      };
+      set((state) => ({
+        groups: withGroupFields(state.groups, jid, fields),
+        error: null,
+      }));
+      useGroupsStore.setState((state) => ({
+        groups: withGroupFields(state.groups, jid, fields),
+      }));
+      return true;
+    } catch (err) {
+      if (current()) set({ error: extractErrorMessage(err) });
       return false;
     }
   },

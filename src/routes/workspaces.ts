@@ -136,7 +136,8 @@ function serializeWorkspaceSummary(
     ? listAgentChannelMountsByWorkspace(workspace.jid)
     : [];
   const isAdmin = hasHostExecutionPermission(user);
-  const { interaction_mode, work_mode } = getWorkspaceModes(workspace.folder);
+  const { interaction_mode, work_mode, requireGroupMemoryApproval } =
+    getWorkspaceModes(workspace.folder);
   return {
     jid: workspace.jid,
     folder: workspace.folder,
@@ -149,6 +150,7 @@ function serializeWorkspaceSummary(
       : undefined,
     interaction_mode,
     work_mode,
+    requireGroupMemoryApproval,
     custom_cwd: isAdmin ? (group.customCwd ?? null) : undefined,
     agent_profile: getAgentProfileSnapshot(workspace, inspectGovernance),
     runtime_session_count: inspectGovernance

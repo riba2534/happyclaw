@@ -18,6 +18,8 @@ export interface GroupInfo {
   process_visibility?: ProcessVisibility;
   /** Web workspaces: single-task (default) or multi-task (多任务). */
   work_mode?: WorkMode;
+  /** Require approval for the owner's group-chat memory writes. Defaults to false. */
+  requireGroupMemoryApproval?: boolean;
   kind?: 'home' | 'feishu' | 'web';
   is_home?: boolean;
   is_my_home?: boolean;

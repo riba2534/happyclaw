@@ -370,6 +370,50 @@ test('leaving multi-task with tasks out warns, then the cards go', async ({
   await expect(tasks(page)).toHaveCount(0);
 });
 
+test('workspace group memory approval saves and remains reachable on a phone', async ({
+  page,
+  isMobile,
+}) => {
+  if (isMobile) await page.setViewportSize({ width: 390, height: 640 });
+  const calls = await open(page, '/chat/alpha?agent=main');
+  const openSettings = async () => {
+    if (isMobile) await page.getByRole('button', { name: '更多选项' }).click();
+    await page.getByRole('button', { name: '工作区设置' }).click();
+  };
+  await openSettings();
+  const dialog = page.getByRole('dialog', { name: '工作区设置' });
+  const approval = dialog.getByRole('switch', { name: '群聊记忆写入需审批' });
+  await expect(approval).not.toBeChecked();
+  await approval.scrollIntoViewIfNeeded();
+  await expect(approval).toBeInViewport();
+  await approval.click();
+  await expect(approval).toBeChecked();
+  await expectNoSidewaysOverflow(page);
+  const save = dialog.getByRole('button', { name: '保存更改' });
+  await expect(save).toBeInViewport();
+  if (isMobile) {
+    expect(await dialog.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+  }
+  await page.screenshot({
+    path: `${SHOTS}/group-memory-approval-${test.info().project.name}.png`,
+  });
+  await save.click();
+  await expect(dialog).toBeHidden();
+  expect(calls.patches).toEqual([
+    { path: `/api/groups/${WS}`, body: { requireGroupMemoryApproval: true } },
+  ]);
+
+  await openSettings();
+  await expect(approval).toBeChecked();
+  await approval.click();
+  await save.click();
+  await expect(dialog).toBeHidden();
+  expect(calls.patches.at(-1)).toEqual({
+    path: `/api/groups/${WS}`,
+    body: { requireGroupMemoryApproval: false },
+  });
+});
+
 test('工作项: delegated tasks list apart from the team items', async ({
   page,
   isMobile,

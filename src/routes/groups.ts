@@ -109,6 +109,7 @@ import {
   getWorkspaceModes,
   getWorkspaceWorkMode,
   setWorkspaceWorkMode,
+  setWorkspaceRequireGroupMemoryApproval,
   getUserById,
   listActiveGuestGrantJids,
 } from '../db.js';
@@ -188,7 +189,7 @@ class WorkspaceAgentProfileMissingError extends Error {}
  */
 function agentProfileMissing(
   c: Context,
-  setting: '回复模式' | '过程可见性' | '工作方式',
+  setting: '回复模式' | '过程可见性' | '工作方式' | '群聊记忆审批',
 ) {
   return c.json(
     {
@@ -395,6 +396,7 @@ interface GroupPayloadItem {
   interaction_mode?: InteractionMode;
   process_visibility?: ProcessVisibility;
   work_mode?: WorkMode;
+  requireGroupMemoryApproval?: boolean;
   custom_cwd?: string;
   is_home?: boolean;
   is_my_home?: boolean;
@@ -1521,6 +1523,7 @@ groupRoutes.post('/', authMiddleware, async (c) => {
     interaction_mode: interactionMode,
     process_visibility: processVisibility,
     work_mode: workMode,
+    requireGroupMemoryApproval: false,
     custom_cwd: isAdmin ? group.customCwd : undefined,
     is_my_home: undefined,
     can_modify: canModifyGroup(authUser, groupWithJid),
@@ -1728,6 +1731,7 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
     interaction_mode,
     process_visibility,
     work_mode,
+    requireGroupMemoryApproval,
   } = validation.data;
   const name = rawName ? normalizeGroupName(rawName) : undefined;
 
@@ -1739,7 +1743,8 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
     execution_mode === undefined &&
     interaction_mode === undefined &&
     process_visibility === undefined &&
-    work_mode === undefined
+    work_mode === undefined &&
+    requireGroupMemoryApproval === undefined
   ) {
     return c.json({ error: 'No fields to update' }, 400);
   }
@@ -1782,7 +1787,8 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
     execution_mode === undefined &&
     interaction_mode === undefined &&
     process_visibility === undefined &&
-    work_mode === undefined;
+    work_mode === undefined &&
+    requireGroupMemoryApproval === undefined;
   if (isPinOnly) {
     if (
       !canAccessGroup(
@@ -1829,6 +1835,12 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
     if (work_mode !== undefined && !jid.startsWith('web:')) {
       return c.json({ error: 'Only web workspaces can change work mode' }, 403);
     }
+    if (requireGroupMemoryApproval !== undefined && !jid.startsWith('web:')) {
+      return c.json(
+        { error: 'Only web workspaces can change group memory approval' },
+        403,
+      );
+    }
     // Session worktrees are host checkouts; a container run would put those
     // sessions back in the shared workspace directory.
     if (
@@ -1847,14 +1859,6 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
     }
   }
 
-  // Handle pin/unpin (per-user, separate table)
-  let pinned_at: string | undefined;
-  if (is_pinned === true) {
-    pinned_at = pinGroup(authUser.id, jid);
-  } else if (is_pinned === false) {
-    unpinGroup(authUser.id, jid);
-  }
-
   // interaction_mode lives on the Workspace↔AgentProfile binding row, so a
   // workspace without one cannot store it. The startup backfill only maps
   // web workspaces whose created_by is set, leaving legacy ownerless rows
@@ -1863,7 +1867,8 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   if (
     (interaction_mode !== undefined ||
       process_visibility !== undefined ||
-      work_mode !== undefined) &&
+      work_mode !== undefined ||
+      requireGroupMemoryApproval !== undefined) &&
     !getWorkspaceAgentProfileId(existing.folder)
   ) {
     return agentProfileMissing(
@@ -1872,8 +1877,18 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
         ? '回复模式'
         : process_visibility !== undefined
           ? '过程可见性'
-          : '工作方式',
+          : work_mode !== undefined
+            ? '工作方式'
+            : '群聊记忆审批',
     );
+  }
+
+  // Handle pin/unpin (per-user, separate table)
+  let pinned_at: string | undefined;
+  if (is_pinned === true) {
+    pinned_at = pinGroup(authUser.id, jid);
+  } else if (is_pinned === false) {
+    unpinGroup(authUser.id, jid);
   }
 
   // Interaction mode is stored on the Workspace↔AgentProfile binding rather
@@ -2031,6 +2046,17 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
         return agentProfileMissing(c, '回复模式');
       }
     }
+  }
+
+  // The host reads this policy for each memory mutation, including warm turns.
+  if (
+    requireGroupMemoryApproval !== undefined &&
+    !setWorkspaceRequireGroupMemoryApproval(
+      existing.folder,
+      requireGroupMemoryApproval,
+    )
+  ) {
+    return agentProfileMissing(c, '群聊记忆审批');
   }
 
   // Process visibility is presentation only: unlike the interaction mode it

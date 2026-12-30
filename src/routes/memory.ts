@@ -285,7 +285,7 @@ memoryRoutes.delete('/workspaces/:workspaceJid/items/:itemId', async (c) => {
   }
 });
 
-// A proposal (written by a non-owner or scheduled turn) waits for the owner:
+// A proposal waits for the owner:
 // confirming makes it active memory, rejecting forgets it.
 for (const answer of ['confirm', 'reject'] as const) {
   memoryRoutes.post(

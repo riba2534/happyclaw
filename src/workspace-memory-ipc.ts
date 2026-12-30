@@ -60,18 +60,32 @@ export function isWorkspaceMemoryMutation(
  * bound to. Only such a turn writes memory directly; any other turn (a group
  * member's, a batch with anyone but the owner in it, an automation run) only
  * proposes, and the owner confirms or rejects the proposal on the Memory page.
+ * With group approval enabled, every input must additionally come from Web
+ * or a host-confirmed direct chat. Unknown IM conversation kinds propose too.
  */
 export function isWorkspaceMemoryOwnerTurn(
   input: WorkspaceOwnerIdentityLookup & {
+    requireGroupMemoryApproval?: boolean;
+    /** With approval enabled, an absent classifier makes IM inputs propose. */
+    isDirectChat?: (sourceJid: string) => boolean;
     requireActiveOwnerTurn: (
       isOwnerInput: (persisted: AgentBuilderPersistedInput) => boolean,
     ) => unknown;
   },
 ): boolean {
   try {
-    input.requireActiveOwnerTurn((persisted) =>
-      isWorkspaceOwnerInput(persisted, input),
-    );
+    input.requireActiveOwnerTurn((persisted) => {
+      if (!isWorkspaceOwnerInput(persisted, input)) return false;
+      // A missing source_jid is a legacy Web input whose sender was already
+      // checked against the owner's Web user ID by isWorkspaceOwnerInput.
+      const sourceJid = persisted.source_jid;
+      return (
+        !input.requireGroupMemoryApproval ||
+        !sourceJid ||
+        sourceJid.startsWith('web:') ||
+        input.isDirectChat?.(sourceJid) === true
+      );
+    });
     return true;
   } catch {
     return false;

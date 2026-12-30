@@ -441,6 +441,12 @@ Workspace↔AgentProfile 绑定行上，因此：仅 `web:` 前缀工作区可�
 它与 `execution_mode` 共享同一道 quiesce 边界，暖 Runner 只能观察到旧契约或新
 契约；停机失败返回 503 并带 `persisted` 标记。
 
+`requireGroupMemoryApproval`（布尔值，默认 `false`）决定群聊中 owner 的记忆写入是否也进入
+[待确认列表](#待确认的记忆)。`GET /api/groups` 的 `web:` 工作区和 `GET /api/workspaces/:jid`
+返回当前值。仅 owner 能通过 `PATCH /api/groups/:jid` 修改，响应回显保存值。没有绑定行时
+读取为 `false`，修改返回 409 `WORKSPACE_AGENT_PROFILE_MISSING`。宿主在每次记忆写入时
+读取该设置，切换无需重启 Runner。
+
 `work_mode`（`single` 或 `multi`）是工作区的工作方式，存放在同一条绑定行上。
 `GET /api/groups` 的每个 `web:` 工作区和 `GET /api/workspaces/:jid` 都带它（没有绑定行
 时为 `single`）；`POST /api/groups` 可在创建时指定，缺省 `single`；`PATCH /api/groups/:jid`
@@ -1908,8 +1914,10 @@ POST、PATCH 和 DELETE 均返回
 
 ### 待确认的记忆
 
-群聊成员的轮次和自动化运行写入的记忆以 `status: "proposed"` 保存，不参与召回、目录和
-搜索；`GET .../items?status=proposed` 列出它们。owner 的回答：
+含非 owner 输入的轮次和自动化运行创建的记忆以 `status: "proposed"` 保存，不参与召回、
+目录和搜索。开启 `requireGroupMemoryApproval` 后，含群聊、群话题或类型未知的 IM
+输入的轮次也遵循此规则，即使所有输入都来自 owner。这些轮次只能修改或忘记待确认条目。
+`GET .../items?status=proposed` 列出提议。owner 可通过以下两个接口处理提议。
 
 - `POST /api/memory/workspaces/:workspaceJid/items/:itemId/confirm`
 - `POST /api/memory/workspaces/:workspaceJid/items/:itemId/reject`
