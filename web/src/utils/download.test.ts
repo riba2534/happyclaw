@@ -281,4 +281,37 @@ describe('downloadFromUrl', () => {
     expect(fetchMock.mock.calls[0][1]?.method).toBeUndefined();
     expect(downloads).toEqual(['doc.pdf']);
   });
+
+  test('cancels the underlying stream if onProgress throws mid-download', async () => {
+    const onCancel = vi.fn();
+    let reads = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        reads += 1;
+        controller.enqueue(new Uint8Array([reads, reads + 1]));
+      },
+      cancel: onCancel,
+    });
+    fetchMock.mockResolvedValueOnce(
+      new Response(body, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': '100',
+        },
+      }),
+    );
+
+    const boom = new Error('progress callback failed');
+    await expect(
+      downloadFromUrl('/api/groups/w/files/download/cancel-check', 'a.bin', {
+        onProgress: () => {
+          throw boom;
+        },
+      }),
+    ).rejects.toThrow('progress callback failed');
+
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(downloads).toEqual([]);
+  });
 });

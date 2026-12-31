@@ -279,6 +279,8 @@ function RichTextFilePreview({
     kind === 'json' && deferredViewMode === 'rich' && jsonResult?.valid
       ? jsonResult.formatted
       : (deferredContent ?? '');
+  const isDeferredStale =
+    deferredContent !== content || deferredViewMode !== viewMode;
   const showsSource =
     deferredViewMode === 'raw' || (kind !== 'markdown' && kind !== 'csv');
   const source = useMemo(
@@ -287,13 +289,9 @@ function RichTextFilePreview({
   );
 
   const handleCopy = async () => {
-    if (content === null) return;
+    if (deferredContent === null || isDeferredStale) return;
     try {
-      const textToCopy =
-        kind === 'json' && viewMode === 'rich' && jsonResult?.valid
-          ? jsonResult.formatted
-          : content;
-      await copyToClipboard(textToCopy);
+      await copyToClipboard(displayedText);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
@@ -360,6 +358,7 @@ function RichTextFilePreview({
                   variant="outline"
                   size="sm"
                   onClick={handleCopy}
+                  disabled={isDeferredStale}
                   aria-label="复制内容"
                   className="pointer-coarse:min-h-10"
                 >

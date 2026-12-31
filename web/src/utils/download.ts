@@ -141,45 +141,64 @@ async function readResponseBlobWithProgress(
     Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : null;
 
   const reader = res.body.getReader();
-  const chunks: Uint8Array<ArrayBuffer>[] = [];
   let loaded = 0;
   let lastEmitAt = 0;
+  let released = false;
 
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      // Copy into a fresh ArrayBuffer-backed Uint8Array to satisfy BlobPart typing.
-      const chunk = new Uint8Array(value.byteLength);
-      chunk.set(value);
-      chunks.push(chunk);
-      loaded += chunk.byteLength;
-      const now = Date.now();
-      if (now - lastEmitAt >= 80) {
-        lastEmitAt = now;
-        onProgress({
-          loaded,
-          total,
-          percent: total
-            ? Math.min(99, Math.round((loaded / total) * 100))
-            : null,
-        });
-      }
-    }
-  } finally {
+  const releaseReader = () => {
+    if (released) return;
+    released = true;
     reader.releaseLock();
-  }
+  };
 
-  onProgress({
-    loaded,
-    total: total ?? loaded,
-    percent: 100,
+  // Stream through a pass-through ReadableStream straight into Response.blob()
+  // so chunks are never duplicated into a JS array in heap memory.
+  const trackedStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          releaseReader();
+          onProgress({
+            loaded,
+            total: total ?? loaded,
+            percent: 100,
+          });
+          controller.close();
+          return;
+        }
+        if (!value || value.byteLength === 0) return;
+        loaded += value.byteLength;
+        const now = Date.now();
+        if (now - lastEmitAt >= 80) {
+          lastEmitAt = now;
+          onProgress({
+            loaded,
+            total,
+            percent: total
+              ? Math.min(99, Math.round((loaded / total) * 100))
+              : null,
+          });
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        await reader.cancel(err).catch(() => {});
+        releaseReader();
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => {});
+      releaseReader();
+    },
   });
 
-  return new Blob(chunks, {
-    type: res.headers?.get('content-type') || 'application/octet-stream',
-  });
+  return new Response(trackedStream, {
+    headers: {
+      'Content-Type':
+        res.headers?.get('content-type') || 'application/octet-stream',
+    },
+  }).blob();
 }
 
 /**

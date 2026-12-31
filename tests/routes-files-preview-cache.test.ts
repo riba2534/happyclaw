@@ -244,6 +244,24 @@ describe('files the Web previews', () => {
       content: '# v2 updated',
       size: 12,
     });
+
+    // Same-length atomic replacement preserving original mtime still invalidates ETag via inode/ctime.
+    const etag2 = updated.headers.get('ETag')!;
+    const origMtime = fs.statSync(file).mtime;
+    const tmp = path.join(workspaceDir, 'report.md.tmp');
+    fs.writeFileSync(tmp, '# v3 updated');
+    fs.utimesSync(tmp, origMtime, origMtime);
+    fs.renameSync(tmp, file);
+
+    const replaced = await routes.request(url, {
+      headers: { 'If-None-Match': etag2 },
+    });
+    expect(replaced.status).toBe(200);
+    expect(replaced.headers.get('ETag')).not.toBe(etag2);
+    expect(await replaced.json()).toEqual({
+      content: '# v3 updated',
+      size: 12,
+    });
   });
 
   test('HEAD on download returns attachment headers and Content-Length without body', async () => {
