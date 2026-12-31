@@ -66,10 +66,15 @@ export function FileAttachmentCard({
   const parentDir = parentDirOf(file.path);
   const metaParts = [ext, sizeText, parentDir].filter(Boolean);
 
-  const { downloading, download } = useWorkspaceDownload(
+  const { downloading, progress, download } = useWorkspaceDownload(
     downloadUrl,
     file.name,
   );
+  const downloadLabel = downloading
+    ? progress?.percent != null
+      ? `下载中 ${progress.percent}%`
+      : '下载中'
+    : '下载';
 
   const handleDownloadLinkClick = (
     event: React.MouseEvent<HTMLAnchorElement>,
@@ -122,7 +127,7 @@ export function FileAttachmentCard({
           ) : (
             <Download className="size-3.5" aria-hidden="true" />
           )}
-          <span>{downloading ? '下载中' : '下载'}</span>
+          <span>{downloadLabel}</span>
         </span>
       </a>
     );
@@ -175,7 +180,7 @@ export function FileAttachmentCard({
           ) : (
             <Download className="size-3.5" aria-hidden="true" />
           )}
-          <span>{downloading ? '下载中' : '下载'}</span>
+          <span>{downloadLabel}</span>
         </a>
       </div>
       {previewOpen && (
@@ -184,6 +189,7 @@ export function FileAttachmentCard({
           filePath={file.path}
           fileName={file.name}
           agentId={effectiveAgentId}
+          downloading={downloading}
           onClose={() => setPreviewOpen(false)}
           onDownload={download}
         />

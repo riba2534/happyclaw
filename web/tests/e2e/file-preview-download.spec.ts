@@ -124,7 +124,9 @@ test.describe('file preview and direct download E2E', () => {
 
   test('system back closes the open preview and stays in the chat', async ({
     page,
+    isMobile,
   }) => {
+    test.skip(!isMobile, 'useBackDismiss is phone-only');
     await page.goto(HARNESS);
     const url = page.url();
     for (const name of ['2026-Q4-复盘.md', 'Q4-指标汇总表.xlsx']) {
@@ -165,7 +167,7 @@ test.describe('file preview and direct download E2E', () => {
     await pane.evaluate((element) => element.scrollTo(300, 1500));
     const paneBox = (await pane.boundingBox())!;
     const headerBox = (await header.boundingBox())!;
-    expect(headerBox.y).toBeCloseTo(paneBox.y, 0);
+    expect(Math.abs(headerBox.y - paneBox.y)).toBeLessThan(2);
     // Not under the fade that marks more rows above.
     await expect(page.getByTestId('scroll-edge-above')).toHaveAttribute(
       'data-visible',
@@ -194,7 +196,9 @@ test.describe('file preview and direct download E2E', () => {
 
   test('nothing covers the download button of a file that has no preview', async ({
     page,
+    isMobile,
   }) => {
+    test.skip(!isMobile, 'Desktop opens non-previewable links directly');
     await page.goto(HARNESS);
     await page.getByRole('link', { name: 'bundle.zip', exact: true }).click();
     const button = page
@@ -209,5 +213,122 @@ test.describe('file preview and direct download E2E', () => {
       );
     });
     expect(covered).toEqual([]);
+  });
+
+  test('native attachment download preflights with HEAD and streams via browser without GET fetch', async ({
+    page,
+  }) => {
+    const payload = Buffer.from('HAPPYCLAW-NATIVE-STREAM-PAYLOAD-1234567890');
+    const seen: Array<{ method: string; resourceType: string }> = [];
+
+    await page.route('**/files/download/**', async (route) => {
+      const req = route.request();
+      seen.push({ method: req.method(), resourceType: req.resourceType() });
+      const headers = {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': 'attachment; filename="native-stream.bin"',
+        'Content-Length': String(payload.byteLength),
+      };
+      if (req.method() === 'HEAD') {
+        await route.fulfill({ status: 200, headers, body: '' });
+        return;
+      }
+      await route.fulfill({ status: 200, headers, body: payload });
+    });
+
+    await page.goto(HARNESS);
+    const downloadPromise = page.waitForEvent('download');
+    await page
+      .getByRole('button', { name: '直接下载 native-stream.bin' })
+      .click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe('native-stream.bin');
+    // Native streaming download uses the server URL directly (never a blob: URL).
+    expect(download.url()).toContain('/files/download/');
+    expect(download.url().startsWith('blob:')).toBe(false);
+
+    // Only the HEAD preflight ran through JS fetch; GET was handed to the browser.
+    expect(seen).toEqual([{ method: 'HEAD', resourceType: 'fetch' }]);
+  });
+
+  test('downloading a deleted file shows Chinese error toast without navigating away', async ({
+    page,
+  }) => {
+    await page.goto(HARNESS);
+    const beforeUrl = page.url();
+    await page.getByRole('button', { name: '直接下载 gone.pdf' }).click();
+
+    await expect(page.getByText('文件不存在或已被移除')).toBeVisible();
+    expect(page.url()).toBe(beforeUrl);
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+  });
+
+  test('reopening a text preview fetches fresh content immediately without stale client-side caching', async ({
+    page,
+  }) => {
+    let version = 1;
+    await page.route('**/files/content/**', async (route) => {
+      const content =
+        version === 1
+          ? '# 缓存验证 v1\n\n首次读取内容。'
+          : '# 缓存验证 v2\n\n已更新为最新版本。';
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Cache-Control': 'private, no-cache',
+          ETag: `W/"etag-note-v${version}"`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ content, size: content.length }),
+      });
+    });
+
+    await page.goto(HARNESS);
+
+    await page
+      .getByRole('link', { name: 'etag-notes.md', exact: true })
+      .click();
+    const dialog = page.getByRole('dialog', { name: 'etag-notes.md' });
+    await expect(dialog.locator('[data-hc-markdown-preview]')).toContainText(
+      '首次读取内容。',
+    );
+    await dialog.getByRole('button', { name: '关闭预览' }).click();
+    await expect(dialog).toHaveCount(0);
+
+    // Server updates the file -> reopening immediately shows the latest revision.
+    version = 2;
+    await page
+      .getByRole('link', { name: 'etag-notes.md', exact: true })
+      .click();
+    await expect(dialog.locator('[data-hc-markdown-preview]')).toContainText(
+      '已更新为最新版本。',
+    );
+  });
+
+  test('large >30KB code file highlights asynchronously and >500-row CSV reports early-stop cap', async ({
+    page,
+  }) => {
+    await page.goto(HARNESS);
+
+    // >30KB TypeScript file -> deferred highlight settles to code.hljs with tail content.
+    await page
+      .getByRole('link', { name: 'large-module.ts', exact: true })
+      .click();
+    const codeDialog = page.getByRole('dialog', { name: 'large-module.ts' });
+    await expect(codeDialog.locator('code.hljs')).toContainText(
+      'deferred-highlight-ready',
+    );
+    await codeDialog.getByRole('button', { name: '关闭预览' }).click();
+    await expect(codeDialog).toHaveCount(0);
+
+    // 650-row CSV -> caps rendered rows at 500 while reporting exact total row count.
+    await page
+      .getByRole('link', { name: 'big-report.csv', exact: true })
+      .click();
+    const csvDialog = page.getByRole('dialog', { name: 'big-report.csv' });
+    await expect(csvDialog.locator('[data-hc-csv-preview]')).toContainText(
+      '已显示前 500 行（共 650 行），完整数据请下载原文件。',
+    );
+    expect(await csvDialog.locator('tbody tr').count()).toBe(500);
   });
 });

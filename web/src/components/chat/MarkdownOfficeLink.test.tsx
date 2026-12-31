@@ -112,6 +112,7 @@ describe('MarkdownLink Office file handling', () => {
     expect(downloadFromUrlMock).toHaveBeenCalledWith(
       new URL(DOWNLOAD_URL, window.location.href).href,
       '测试表格.xlsx',
+      expect.objectContaining({ nativeAttachment: true }),
     );
   });
 
@@ -147,6 +148,7 @@ describe('MarkdownLink Office file handling', () => {
     expect(downloadFromUrlMock).toHaveBeenCalledWith(
       new URL(scopedDownload, window.location.href).href,
       '测试表格.xlsx',
+      expect.objectContaining({ nativeAttachment: true }),
     );
   });
 
@@ -208,6 +210,7 @@ describe('MarkdownLink Office file handling', () => {
     expect(downloadFromUrlMock).toHaveBeenCalledWith(
       new URL(DOWNLOAD_URL, window.location.href).href,
       '测试表格.xlsx',
+      expect.objectContaining({ nativeAttachment: true }),
     );
   });
 

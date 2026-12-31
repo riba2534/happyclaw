@@ -1,4 +1,12 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Check,
   Code,
@@ -82,6 +90,7 @@ export interface WorkspaceFilePreviewProps {
   filePath: string;
   fileName: string;
   agentId?: string;
+  downloading?: boolean;
   onClose: () => void;
   onDownload: () => void;
 }
@@ -95,6 +104,9 @@ const TEXT_PREVIEW_ERRORS: Record<number, string> = {
 /**
  * A file's text from `/files/content/`, which caps the size. There is no
  * falling back to `/files/preview/`: it streams a file of any size.
+ * The server returns `Cache-Control: private, no-cache` + weak `ETag`, so the
+ * browser's native HTTP cache handles `If-None-Match` / `304` revalidation
+ * without showing stale content.
  */
 async function fetchTextForPreview(
   baseJid: string,
@@ -194,6 +206,7 @@ function RichTextFilePreview({
   fileName,
   kind,
   agentId,
+  downloading = false,
   onClose,
   onDownload,
 }: {
@@ -202,6 +215,7 @@ function RichTextFilePreview({
   fileName: string;
   kind: Extract<FilePreviewKind, 'markdown' | 'csv' | 'json' | 'code' | 'text'>;
   agentId?: string;
+  downloading?: boolean;
   onClose: () => void;
   onDownload: () => void;
 }) {
@@ -238,10 +252,15 @@ function RichTextFilePreview({
     return () => controller.abort();
   }, [baseJid, filePath, agentId]);
 
+  const deferredContent = useDeferredValue(content);
+  const deferredViewMode = useDeferredValue(viewMode);
+
   const jsonResult = useMemo(
     () =>
-      kind === 'json' && content !== null ? formatJsonPretty(content) : null,
-    [kind, content],
+      kind === 'json' && deferredContent !== null
+        ? formatJsonPretty(deferredContent)
+        : null,
+    [kind, deferredContent],
   );
 
   const badge = fileFormatBadge(fileName);
@@ -257,17 +276,24 @@ function RichTextFilePreview({
           : null;
 
   const displayedText =
-    kind === 'json' && viewMode === 'rich' && jsonResult?.valid
+    kind === 'json' && deferredViewMode === 'rich' && jsonResult?.valid
       ? jsonResult.formatted
-      : (content ?? '');
+      : (deferredContent ?? '');
   const showsSource =
-    viewMode === 'raw' || (kind !== 'markdown' && kind !== 'csv');
-  const source = useMemo(() => clipSource(displayedText), [displayedText]);
+    deferredViewMode === 'raw' || (kind !== 'markdown' && kind !== 'csv');
+  const source = useMemo(
+    () => (showsSource ? clipSource(displayedText) : { text: '' }),
+    [showsSource, displayedText],
+  );
 
   const handleCopy = async () => {
     if (content === null) return;
     try {
-      await copyToClipboard(displayedText);
+      const textToCopy =
+        kind === 'json' && viewMode === 'rich' && jsonResult?.valid
+          ? jsonResult.formatted
+          : content;
+      await copyToClipboard(textToCopy);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
@@ -352,11 +378,19 @@ function RichTextFilePreview({
                 type="button"
                 size="sm"
                 onClick={onDownload}
+                disabled={downloading}
                 aria-label="下载原文件"
                 className="pointer-coarse:min-h-10"
               >
-                <Download className="size-3.5" aria-hidden="true" />
-                <span>下载</span>
+                {downloading ? (
+                  <Loader2
+                    className="size-3.5 animate-spin"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Download className="size-3.5" aria-hidden="true" />
+                )}
+                <span>{downloading ? '下载中' : '下载'}</span>
               </Button>
             </div>
           </div>
@@ -383,24 +417,27 @@ function RichTextFilePreview({
               <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
                 <PreviewNotice message={error} onDownload={onDownload} />
               </div>
-            ) : kind === 'markdown' && viewMode === 'rich' ? (
+            ) : kind === 'markdown' && deferredViewMode === 'rich' ? (
               <div data-preview-select-root data-hc-markdown-preview="">
                 <Suspense
                   fallback={
                     <pre className="font-mono text-body whitespace-pre-wrap text-foreground">
-                      {content}
+                      {deferredContent}
                     </pre>
                   }
                 >
                   <LazyMarkdownRenderer
-                    content={content ?? ''}
+                    content={deferredContent ?? ''}
                     groupJid={baseJid}
                     variant="docs"
                   />
                 </Suspense>
               </div>
-            ) : kind === 'csv' && viewMode === 'rich' ? (
-              <CsvTablePreview raw={content ?? ''} tsv={isTsvFile(fileName)} />
+            ) : kind === 'csv' && deferredViewMode === 'rich' ? (
+              <CsvTablePreview
+                raw={deferredContent ?? ''}
+                tsv={isTsvFile(fileName)}
+              />
             ) : kind !== 'text' ? (
               <Suspense
                 fallback={
@@ -511,6 +548,7 @@ export function WorkspaceFilePreview({
   filePath,
   fileName,
   agentId,
+  downloading = false,
   onClose,
   onDownload,
 }: WorkspaceFilePreviewProps) {
@@ -609,11 +647,16 @@ export function WorkspaceFilePreview({
             type="button"
             size="sm"
             onClick={onDownload}
+            disabled={downloading}
             aria-label="下载原文件"
             className="pointer-coarse:min-h-11"
           >
-            <Download className="size-4" aria-hidden="true" />
-            下载
+            {downloading ? (
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="size-4" aria-hidden="true" />
+            )}
+            {downloading ? '下载中' : '下载'}
           </Button>
         }
       >
@@ -679,10 +722,15 @@ export function WorkspaceFilePreview({
             variant="outline"
             size="sm"
             onClick={onDownload}
+            disabled={downloading}
             className="w-full pointer-coarse:min-h-11"
           >
-            <Download className="size-4" aria-hidden="true" />
-            下载原文件
+            {downloading ? (
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="size-4" aria-hidden="true" />
+            )}
+            {downloading ? '下载中' : '下载原文件'}
           </Button>
         </div>
       </PreviewDialog>
@@ -703,6 +751,7 @@ export function WorkspaceFilePreview({
         fileName={fileName}
         kind={kind}
         agentId={effectiveAgentId}
+        downloading={downloading}
         onClose={onClose}
         onDownload={onDownload}
       />

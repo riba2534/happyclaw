@@ -1,16 +1,35 @@
 /**
- * Reliable file download utilities using fetch + blob.
+ * Reliable file download utilities.
  *
- * The old pattern `<a href="url" download="name">.click()` breaks on:
- *   - iOS Safari / PWA standalone mode (download attr ignored for server URLs)
- *   - Large data URLs (browser size limits)
- *   - Some mobile browsers (programmatic click not honoured)
- *
- * This module always goes through fetch → Blob → ObjectURL which works
- * consistently across all modern browsers and PWA modes.
+ * - By default, fetches via `fetch` + `Blob` so dynamic endpoints (such as CSV
+ *   exports) are never queried twice and errors surface as structured
+ *   `DownloadError` instances.
+ * - Callers targeting static file endpoints with a cheap `HEAD` handler (such
+ *   as workspace file downloads) can opt into `nativeAttachment: true`: desktop
+ *   same-origin browsers preflight with `HEAD` and hand `Content-Disposition:
+ *   attachment` URLs straight to the browser's native streaming downloader
+ *   (instant start, native progress/speed/resume, zero RAM buffering).
+ * - iOS Safari / standalone PWA and fallback paths stream via `ReadableStream`
+ *   with optional progress callbacks before saving the Blob.
  */
 
-import { isIOSDevice, withBasePath } from './url';
+import { isIOSDevice, isStandaloneMode, withBasePath } from './url';
+
+export interface DownloadProgress {
+  loaded: number;
+  total: number | null;
+  percent: number | null;
+}
+
+export interface DownloadFromUrlOptions {
+  /**
+   * Opt into `HEAD` preflight + browser native attachment download on desktop.
+   * Only enable for endpoints with a cheap `HEAD` handler (never dynamic SQL
+   * exports).
+   */
+  nativeAttachment?: boolean;
+  onProgress?: (progress: DownloadProgress) => void;
+}
 
 export class DownloadError extends Error {
   constructor(
@@ -67,6 +86,38 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 3000);
 }
 
+/**
+ * Trigger a native streaming browser download for a same-origin URL that the
+ * server serves with `Content-Disposition: attachment`.
+ */
+function triggerNativeDownload(url: string, filename: string): void {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+function canUseNativeAttachmentDownload(fullUrl: string): boolean {
+  if (typeof window === 'undefined' || isIOSDevice() || isStandaloneMode()) {
+    return false;
+  }
+  try {
+    return (
+      new URL(fullUrl, window.location.href).origin === window.location.origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isAttachmentResponse(response: Response): boolean {
+  const disposition = response.headers?.get('content-disposition') ?? '';
+  return /^attachment\b/i.test(disposition.trim());
+}
+
 /** Download UTF-8 text generated in the browser (for example a CSV export). */
 export function downloadTextFile(
   content: string,
@@ -76,20 +127,99 @@ export function downloadTextFile(
   triggerBlobDownload(new Blob([content], { type: mimeType }), filename);
 }
 
+async function readResponseBlobWithProgress(
+  res: Response,
+  onProgress?: (progress: DownloadProgress) => void,
+): Promise<Blob> {
+  if (!onProgress || !res.body || typeof res.body.getReader !== 'function') {
+    return res.blob();
+  }
+
+  const rawLength = res.headers?.get('content-length');
+  const parsedLength = rawLength ? Number(rawLength) : Number.NaN;
+  const total =
+    Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : null;
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let loaded = 0;
+  let lastEmitAt = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      // Copy into a fresh ArrayBuffer-backed Uint8Array to satisfy BlobPart typing.
+      const chunk = new Uint8Array(value.byteLength);
+      chunk.set(value);
+      chunks.push(chunk);
+      loaded += chunk.byteLength;
+      const now = Date.now();
+      if (now - lastEmitAt >= 80) {
+        lastEmitAt = now;
+        onProgress({
+          loaded,
+          total,
+          percent: total
+            ? Math.min(99, Math.round((loaded / total) * 100))
+            : null,
+        });
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  onProgress({
+    loaded,
+    total: total ?? loaded,
+    percent: 100,
+  });
+
+  return new Blob(chunks, {
+    type: res.headers?.get('content-type') || 'application/octet-stream',
+  });
+}
+
 /**
  * Download a file from an API endpoint (or any same-origin URL).
- * Uses fetch with credentials so auth cookies are always included.
+ * Uses credentials so auth cookies are always included. When
+ * `options.nativeAttachment` is enabled on desktop browsers, preflights with
+ * `HEAD` and hands attachment URLs directly to the browser's native streaming
+ * downloader; falls back to streaming fetch + Blob on iOS, standalone PWA, or
+ * endpoints without an attachment Content-Disposition.
  */
 export async function downloadFromUrl(
   url: string,
   filename: string,
+  options?: DownloadFromUrlOptions,
 ): Promise<void> {
   const fullUrl = url.startsWith('http') ? url : withBasePath(url);
+
+  if (options?.nativeAttachment && canUseNativeAttachmentDownload(fullUrl)) {
+    const head = await fetch(fullUrl, {
+      method: 'HEAD',
+      credentials: 'include',
+    });
+    if (!head.ok) {
+      if (head.status !== 405 && head.status !== 501) {
+        throw new DownloadError(
+          head.status,
+          await readDownloadErrorMessage(head),
+        );
+      }
+    } else if (isAttachmentResponse(head)) {
+      triggerNativeDownload(fullUrl, filename);
+      return;
+    }
+  }
+
   const res = await fetch(fullUrl, { credentials: 'include' });
   if (!res.ok) {
     throw new DownloadError(res.status, await readDownloadErrorMessage(res));
   }
-  const blob = await res.blob();
+  const blob = await readResponseBlobWithProgress(res, options?.onProgress);
   triggerBlobDownload(blob, filename);
 }
 

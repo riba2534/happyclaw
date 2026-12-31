@@ -788,6 +788,9 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
 
   // Preview / Editor state — only one overlay can be open at a time
   const [preview, setPreview] = useState<PreviewState>(null);
+  const [downloadingPaths, setDownloadingPaths] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
 
   // Any of the workspace's sessions at work may be writing files. Few
   // sessions stream at once: look those up, not every session's row.
@@ -877,12 +880,23 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
   );
 
   const handleDownload = (item: FileEntry) => {
+    if (downloadingPaths.has(item.path)) return;
     const encoded = toBase64Url(item.path);
     const url = workspaceFilesUrl(groupJid, `files/download/${encoded}`);
-    downloadFromUrl(url, item.name).catch((err) => {
-      console.error('Download failed:', err);
-      showToast('下载失败', downloadErrorMessage(err));
-    });
+    setDownloadingPaths((prev) => new Set(prev).add(item.path));
+    downloadFromUrl(url, item.name, { nativeAttachment: true })
+      .catch((err) => {
+        console.error('Download failed:', err);
+        showToast('下载失败', downloadErrorMessage(err));
+      })
+      .finally(() => {
+        setDownloadingPaths((prev) => {
+          if (!prev.has(item.path)) return prev;
+          const next = new Set(prev);
+          next.delete(item.path);
+          return next;
+        });
+      });
   };
 
   const handleCopyPath = (item: FileEntry) => {
@@ -1197,8 +1211,19 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
                         )}
                       {item.type === 'file' && (
                         <IconButton
-                          label="下载文件"
-                          icon={<Download />}
+                          label={
+                            downloadingPaths.has(item.path)
+                              ? '下载中'
+                              : '下载文件'
+                          }
+                          icon={
+                            downloadingPaths.has(item.path) ? (
+                              <Loader2 className="animate-spin" />
+                            ) : (
+                              <Download />
+                            )
+                          }
+                          disabled={downloadingPaths.has(item.path)}
                           onClick={() => handleDownload(item)}
                           className={FILE_ACTION_CLASS}
                         />
@@ -1357,6 +1382,7 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
           groupJid={groupJid}
           filePath={preview.file.path}
           fileName={preview.file.name}
+          downloading={downloadingPaths.has(preview.file.path)}
           onClose={() => setPreview(null)}
           onDownload={() => handleDownload(preview.file)}
         />

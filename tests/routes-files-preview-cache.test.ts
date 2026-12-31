@@ -213,6 +213,48 @@ describe('files the Web previews', () => {
     expect(res.headers.get('Content-Type')).toBe('image/avif');
   });
 
+  test('content returns ETag validators and answers 304 on matching If-None-Match', async () => {
+    const file = path.join(workspaceDir, 'report.md');
+    fs.writeFileSync(file, '# v1');
+    const url = `http://localhost/web%3Apreview/files/content/${Buffer.from('report.md').toString('base64url')}`;
+
+    const first = await routes.request(url);
+    expect(first.status).toBe(200);
+    expect(first.headers.get('Cache-Control')).toBe('private, no-cache');
+    const etag = first.headers.get('ETag');
+    expect(etag).toMatch(/^W\/"/);
+    expect(first.headers.get('Last-Modified')).toBeTruthy();
+    expect(await first.json()).toEqual({ content: '# v1', size: 4 });
+
+    const hit = await routes.request(url, {
+      headers: { 'If-None-Match': etag! },
+    });
+    expect(hit.status).toBe(304);
+    expect(await hit.text()).toBe('');
+    expect(hit.headers.get('ETag')).toBe(etag);
+
+    fs.writeFileSync(file, '# v2 updated');
+    fs.utimesSync(file, new Date(), new Date(Date.now() + 5000));
+    const updated = await routes.request(url, {
+      headers: { 'If-None-Match': etag! },
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.headers.get('ETag')).not.toBe(etag);
+    expect(await updated.json()).toEqual({
+      content: '# v2 updated',
+      size: 12,
+    });
+  });
+
+  test('HEAD on download returns attachment headers and Content-Length without body', async () => {
+    const url = `http://localhost/web%3Apreview/files/download/${encoded}`;
+    const res = await routes.request(url, { method: 'HEAD' });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Disposition')).toMatch(/^attachment;/);
+    expect(res.headers.get('Content-Length')).toBe('2048');
+    expect(await res.text()).toBe('');
+  });
+
   test('content tells a file that is too large from an unsupported type', async () => {
     // Sparse, so nothing is actually written.
     fs.writeFileSync(path.join(workspaceDir, 'export.csv'), '');

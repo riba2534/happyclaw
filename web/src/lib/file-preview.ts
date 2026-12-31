@@ -150,58 +150,79 @@ export interface ParsedDelimitedTable {
 }
 
 /**
- * RFC 4180 delimited text parser (CSV / TSV) with row cap so huge exports stay
- * responsive when previewed in the browser.
+ * RFC 4180 delimited text parser (CSV / TSV) with row cap and early-stop
+ * counting so multi-megabyte exports preview in milliseconds without building
+ * millions of discarded cell strings.
  */
 export function parseDelimitedTable(
   raw: string,
   delimiter: ',' | '\t' = ',',
   maxRows = 500,
 ): ParsedDelimitedTable {
-  const input = raw.startsWith('﻿') ? raw.slice(1) : raw;
+  const input = raw.startsWith('\uFEFF') ? raw.slice(1) : raw;
+  const len = input.length;
+  const limit = maxRows + 1; // header + maxRows body rows
   const parsed: string[][] = [];
   let row: string[] = [];
   let field = '';
+  let plainStart = 0;
+  let hasField = false;
   let inQuotes = false;
+  let i = 0;
 
-  for (let i = 0; i < input.length; i += 1) {
+  const flushField = (end: number) => {
+    if (plainStart < end) {
+      field += input.slice(plainStart, end);
+    }
+    row.push(field);
+    field = '';
+    hasField = false;
+  };
+
+  for (; i < len && parsed.length < limit; i += 1) {
     const ch = input[i];
     if (inQuotes) {
       if (ch === '"') {
+        if (plainStart < i) field += input.slice(plainStart, i);
         if (input[i + 1] === '"') {
           field += '"';
           i += 1;
+          plainStart = i + 1;
         } else {
           inQuotes = false;
+          plainStart = i + 1;
         }
-      } else {
-        field += ch;
       }
       continue;
     }
 
-    if (ch === '"' && field.length === 0) {
+    if (ch === '"' && !hasField && field.length === 0 && plainStart === i) {
       inQuotes = true;
+      hasField = true;
+      plainStart = i + 1;
     } else if (ch === delimiter) {
-      row.push(field);
-      field = '';
+      flushField(i);
+      plainStart = i + 1;
     } else if (ch === '\r' || ch === '\n') {
+      flushField(i);
       if (ch === '\r' && input[i + 1] === '\n') i += 1;
-      row.push(field);
-      field = '';
+      plainStart = i + 1;
       if (row.length > 1 || row[0] !== '') {
         parsed.push(row);
       }
       row = [];
     } else {
-      field += ch;
+      hasField = true;
     }
   }
 
-  if (field.length > 0 || row.length > 0) {
-    row.push(field);
-    if (row.length > 1 || row[0] !== '') {
-      parsed.push(row);
+  if (parsed.length < limit) {
+    if (plainStart < len) field += input.slice(plainStart, len);
+    if (field.length > 0 || row.length > 0) {
+      row.push(field);
+      if (row.length > 1 || row[0] !== '') {
+        parsed.push(row);
+      }
     }
   }
 
@@ -209,10 +230,53 @@ export function parseDelimitedTable(
     return { headers: [], rows: [], truncated: false, totalRows: 0 };
   }
 
-  const [headers, ...allBody] = parsed;
+  // Count remaining non-empty rows without allocating strings or arrays.
+  let extraRows = 0;
+  if (i < len) {
+    let q = false;
+    let atFieldStart = true;
+    let hasDelimiter = false;
+    let fieldHasChar = false;
+    for (; i < len; i += 1) {
+      const ch = input[i];
+      if (q) {
+        if (ch === '"') {
+          if (input[i + 1] === '"') {
+            fieldHasChar = true;
+            i += 1;
+          } else {
+            q = false;
+          }
+        } else {
+          fieldHasChar = true;
+        }
+        continue;
+      }
+      if (ch === '"' && atFieldStart) {
+        q = true;
+        atFieldStart = false;
+      } else if (ch === delimiter) {
+        hasDelimiter = true;
+        atFieldStart = true;
+      } else if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && input[i + 1] === '\n') i += 1;
+        if (hasDelimiter || fieldHasChar) extraRows += 1;
+        hasDelimiter = false;
+        fieldHasChar = false;
+        atFieldStart = true;
+      } else {
+        fieldHasChar = true;
+        atFieldStart = false;
+      }
+    }
+    if (hasDelimiter || fieldHasChar) extraRows += 1;
+  }
+
+  const [headers, ...bodyRows] = parsed;
   const colCount = headers.length;
-  const truncated = allBody.length > maxRows;
-  const rows = allBody.slice(0, maxRows).map((r) => {
+  const totalRows = bodyRows.length + extraRows;
+  const truncated = totalRows > maxRows;
+  const rows = bodyRows.slice(0, maxRows).map((r) => {
     if (r.length === colCount) return r;
     if (r.length > colCount) return r.slice(0, colCount);
     return [...r, ...Array<string>(colCount - r.length).fill('')];
@@ -222,7 +286,7 @@ export function parseDelimitedTable(
     headers,
     rows,
     truncated,
-    totalRows: allBody.length,
+    totalRows,
   };
 }
 

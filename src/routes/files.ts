@@ -878,18 +878,30 @@ fileRoutes.get('/:jid/files/download/:path', authMiddleware, (c) => {
         }
 
         const { start, end } = parsedRange;
+        const rangeHeaders = {
+          ...commonHeaders,
+          'Content-Length': String(end - start + 1),
+          'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        };
+        if (c.req.method === 'HEAD') {
+          return new Response(null, { status: 206, headers: rangeHeaders });
+        }
         const stream = Readable.toWeb(
           fs.createReadStream(absolutePath, { start, end }),
         ) as ReadableStream<Uint8Array>;
         return new Response(stream, {
           status: 206,
-          headers: {
-            ...commonHeaders,
-            'Content-Length': String(end - start + 1),
-            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-          },
+          headers: rangeHeaders,
         });
       }
+    }
+
+    const fullHeaders = {
+      ...commonHeaders,
+      'Content-Length': String(fileSize),
+    };
+    if (c.req.method === 'HEAD') {
+      return new Response(null, { status: 200, headers: fullHeaders });
     }
 
     const stream = Readable.toWeb(
@@ -897,10 +909,7 @@ fileRoutes.get('/:jid/files/download/:path', authMiddleware, (c) => {
     ) as ReadableStream<Uint8Array>;
     return new Response(stream, {
       status: 200,
-      headers: {
-        ...commonHeaders,
-        'Content-Length': String(fileSize),
-      },
+      headers: fullHeaders,
     });
   } catch (error) {
     logger.error({ err: error }, `Failed to download file for ${jid}`);
@@ -985,45 +994,57 @@ fileRoutes.get('/:jid/files/preview/:path', authMiddleware, (c) => {
           }
 
           const { start, end } = parsedRange;
+          const rangeHeaders = {
+            ...commonHeaders,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(end - start + 1),
+            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+          };
+          if (c.req.method === 'HEAD') {
+            return new Response(null, { status: 206, headers: rangeHeaders });
+          }
           const stream = Readable.toWeb(
             fs.createReadStream(absolutePath, { start, end }),
           ) as ReadableStream<Uint8Array>;
           return new Response(stream, {
             status: 206,
-            headers: {
-              ...commonHeaders,
-              'Accept-Ranges': 'bytes',
-              'Content-Length': String(end - start + 1),
-              'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-            },
+            headers: rangeHeaders,
           });
         }
       }
 
       // 无 Range 或多区间回退：流式返回完整文件
+      const streamableHeaders = {
+        ...commonHeaders,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(fileSize),
+      };
+      if (c.req.method === 'HEAD') {
+        return new Response(null, { status: 200, headers: streamableHeaders });
+      }
       const stream = Readable.toWeb(
         fs.createReadStream(absolutePath),
       ) as ReadableStream<Uint8Array>;
       return new Response(stream, {
         status: 200,
-        headers: {
-          ...commonHeaders,
-          'Accept-Ranges': 'bytes',
-          'Content-Length': String(fileSize),
-        },
+        headers: streamableHeaders,
       });
     }
 
     // 非流媒体类型：也使用流式响应避免大文件占满内存
+    const previewHeaders = {
+      ...commonHeaders,
+      'Content-Length': String(fileSize),
+    };
+    if (c.req.method === 'HEAD') {
+      return new Response(null, { status: 200, headers: previewHeaders });
+    }
     const stream = Readable.toWeb(
       fs.createReadStream(absolutePath),
     ) as ReadableStream<Uint8Array>;
     return new Response(stream, {
       status: 200,
-      headers: {
-        ...commonHeaders,
-        'Content-Length': String(fileSize),
-      },
+      headers: previewHeaders,
     });
   } catch (error) {
     logger.error({ err: error }, `Failed to preview file for ${jid}`);
@@ -1103,7 +1124,7 @@ fileRoutes.get(
 );
 
 // GET /api/groups/:jid/files/content/:path - 读取文本文件内容
-fileRoutes.get('/:jid/files/content/:path', authMiddleware, (c) => {
+fileRoutes.get('/:jid/files/content/:path', authMiddleware, async (c) => {
   const jid = c.req.param('jid');
 
   try {
@@ -1136,8 +1157,27 @@ fileRoutes.get('/:jid/files/content/:path', authMiddleware, (c) => {
       );
     }
 
-    const content = fs.readFileSync(absolutePath, 'utf-8');
-    return c.json({ content, size: stats.size });
+    const etag = `W/"${stats.size.toString(16)}-${Math.floor(stats.mtimeMs).toString(16)}"`;
+    const cacheHeaders = {
+      'Cache-Control': 'private, no-cache',
+      ETag: etag,
+      'Last-Modified': stats.mtime.toUTCString(),
+    };
+    if (matchesIfNoneMatch(c.req.header('if-none-match'), etag)) {
+      return new Response(null, { status: 304, headers: cacheHeaders });
+    }
+    if (c.req.method === 'HEAD') {
+      return new Response(null, {
+        status: 200,
+        headers: {
+          ...cacheHeaders,
+          'Content-Type': 'application/json; charset=utf-8',
+        },
+      });
+    }
+
+    const content = await fs.promises.readFile(absolutePath, 'utf-8');
+    return c.json({ content, size: stats.size }, 200, cacheHeaders);
   } catch (error) {
     logger.error({ err: error }, `Failed to read file content for ${jid}`);
     return c.json({ error: 'Failed to read file content' }, 500);
