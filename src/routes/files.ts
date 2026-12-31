@@ -1124,6 +1124,7 @@ fileRoutes.get(
 );
 
 const MAX_TEXT_CONTENT_BYTES = 10 * 1024 * 1024;
+const MAX_CONTENT_READ_ATTEMPTS = 3;
 
 function buildContentEtag(st: fs.BigIntStats): string {
   return `W/"${st.dev.toString(16)}-${st.ino.toString(16)}-${st.size.toString(16)}-${st.mtimeNs.toString(16)}-${st.ctimeNs.toString(16)}"`;
@@ -1139,7 +1140,7 @@ async function readBoundedHandle(
   for (;;) {
     const toRead = Math.min(chunkSize, maxBytes - total + 1);
     const buf = Buffer.allocUnsafe(toRead);
-    const { bytesRead } = await handle.read(buf, 0, toRead, null);
+    const { bytesRead } = await handle.read(buf, 0, toRead, total);
     if (bytesRead === 0) break;
     total += bytesRead;
     if (total > maxBytes) return null;
@@ -1177,61 +1178,72 @@ fileRoutes.get('/:jid/files/content/:path', authMiddleware, async (c) => {
       return c.json({ error: 'File not found' }, 404);
     }
 
-    const before = await handle.stat({ bigint: true });
-    // 限制文件大小（10MB）
-    if (before.size > BigInt(MAX_TEXT_CONTENT_BYTES)) {
-      return c.json(
-        {
-          error: 'File too large to read (max 10MB)',
-          code: 'FILE_TOO_LARGE',
-        },
-        413,
-      );
-    }
+    for (let attempt = 0; attempt < MAX_CONTENT_READ_ATTEMPTS; attempt += 1) {
+      const before = await handle.stat({ bigint: true });
+      // 限制文件大小（10MB）
+      if (before.size > BigInt(MAX_TEXT_CONTENT_BYTES)) {
+        return c.json(
+          {
+            error: 'File too large to read (max 10MB)',
+            code: 'FILE_TOO_LARGE',
+          },
+          413,
+        );
+      }
 
-    const etag = buildContentEtag(before);
-    const cacheHeaders = {
-      'Cache-Control': 'private, no-cache',
-      ETag: etag,
-      'Last-Modified': new Date(Number(before.mtimeMs)).toUTCString(),
-    };
-    if (matchesIfNoneMatch(c.req.header('if-none-match'), etag)) {
-      return new Response(null, { status: 304, headers: cacheHeaders });
-    }
-    if (c.req.method === 'HEAD') {
-      return new Response(null, {
-        status: 200,
-        headers: {
-          ...cacheHeaders,
-          'Content-Type': 'application/json; charset=utf-8',
-        },
-      });
-    }
+      const etag = buildContentEtag(before);
+      const cacheHeaders = {
+        'Cache-Control': 'private, no-cache',
+        ETag: etag,
+        'Last-Modified': new Date(Number(before.mtimeMs)).toUTCString(),
+      };
+      if (attempt === 0) {
+        if (matchesIfNoneMatch(c.req.header('if-none-match'), etag)) {
+          return new Response(null, { status: 304, headers: cacheHeaders });
+        }
+        if (c.req.method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: {
+              ...cacheHeaders,
+              'Content-Type': 'application/json; charset=utf-8',
+            },
+          });
+        }
+      }
 
-    const bytes = await readBoundedHandle(handle, MAX_TEXT_CONTENT_BYTES);
-    if (!bytes) {
-      return c.json(
-        {
-          error: 'File too large to read (max 10MB)',
-          code: 'FILE_TOO_LARGE',
-        },
-        413,
-      );
-    }
+      const bytes = await readBoundedHandle(handle, MAX_TEXT_CONTENT_BYTES);
+      if (!bytes) {
+        return c.json(
+          {
+            error: 'File too large to read (max 10MB)',
+            code: 'FILE_TOO_LARGE',
+          },
+          413,
+        );
+      }
 
-    const after = await handle.stat({ bigint: true });
-    const unchanged =
-      after.size === before.size &&
-      after.mtimeNs === before.mtimeNs &&
-      after.ctimeNs === before.ctimeNs;
-    const responseHeaders = unchanged
-      ? cacheHeaders
-      : { 'Cache-Control': 'no-store' };
+      const after = await handle.stat({ bigint: true });
+      const stable =
+        after.size === before.size &&
+        after.mtimeNs === before.mtimeNs &&
+        after.ctimeNs === before.ctimeNs &&
+        bytes.byteLength === Number(before.size);
+      if (stable) {
+        return c.json(
+          { content: bytes.toString('utf-8'), size: bytes.byteLength },
+          200,
+          cacheHeaders,
+        );
+      }
+    }
 
     return c.json(
-      { content: bytes.toString('utf-8'), size: bytes.byteLength },
-      200,
-      responseHeaders,
+      {
+        error: 'File was modified while reading, please retry',
+        code: 'FILE_MODIFIED_DURING_READ',
+      },
+      409,
     );
   } catch (error) {
     logger.error({ err: error }, `Failed to read file content for ${jid}`);
