@@ -95,7 +95,6 @@ export async function deliverFeishuCapabilityMutation(
     ordinal,
     kind: 'mutation',
     payload,
-    chatProjection: projectsCard ? input.chatProjection : undefined,
     idempotencyKey,
     owner: input.owner,
     leaseMs: input.leaseMs,
@@ -131,7 +130,9 @@ export async function deliverFeishuCapabilityMutation(
           throw error;
         }
         if (projectsCard) {
-          const data = providerResult.data;
+          const { data, cardWatermarkMs } = providerResult;
+          // Only the public result is returned to the runner.
+          providerResult = { operation: providerResult.operation, data };
           const messageId =
             data && typeof data === 'object' && 'messageId' in data
               ? data.messageId
@@ -141,6 +142,10 @@ export async function deliverFeishuCapabilityMutation(
           // uncertain and never creates a local delivered projection.
           return {
             providerMessageId: typeof messageId === 'string' ? messageId : '',
+            chatProjection: input.chatProjection && {
+              ...input.chatProjection,
+              providerWatermarkMs: cardWatermarkMs,
+            },
           };
         }
         return {

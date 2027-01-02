@@ -21,7 +21,8 @@ export type FeishuCardBlock =
 export interface FeishuCardAttachment {
   type: 'feishu_card';
   messageId?: string;
-  snapshotAt?: number;
+  providerWatermarkMs?: number;
+  awaitingPatchVersion?: boolean;
   revision: number;
   historical?: boolean;
   title?: string;
@@ -268,8 +269,11 @@ function chartBlock(element: RecordValue, budget: Budget): FeishuCardBlock[] {
       ...(table ? [table] : []),
     ];
   };
+  // Stacked and percentage series require transforms absent from this DTO.
   if (
     (kind !== 'line' && kind !== 'bar') ||
+    spec.stack === true ||
+    spec.percent === true ||
     !labelField ||
     valueFields.length === 0 ||
     rows.length === 0

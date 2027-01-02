@@ -3503,12 +3503,14 @@ export function getStoredAssistantCard(id: string):
       chat_jid: string;
       source_jid: string;
       revision: number;
-      snapshotAt: number;
+      providerWatermarkMs: number;
+      awaitingPatchVersion: number | null;
     }
   | undefined {
   return prepareCached(
     `SELECT chat_jid, source_jid, json_extract(attachments, '$[0].revision') AS revision,
-            json_extract(attachments, '$[0].snapshotAt') AS snapshotAt
+            COALESCE(json_extract(attachments, '$[0].providerWatermarkMs'), 0) AS providerWatermarkMs,
+            json_extract(attachments, '$[0].awaitingPatchVersion') AS awaitingPatchVersion
      FROM messages WHERE id = ? AND is_from_me = 1 AND sender = 'happyclaw-agent'
        AND json_extract(attachments, '$[0].type') = 'feishu_card'`,
   ).get(id);

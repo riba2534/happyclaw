@@ -77,7 +77,8 @@ export function feishuCardProjectionTarget(
 function projectReceipt(itemId: string) {
   const pending = takePendingChatProjection(itemId);
   if (!pending) return;
-  const { chatJid, turnId }: ChannelChatProjection = JSON.parse(pending);
+  const { chatJid, turnId, providerWatermarkMs }: ChannelChatProjection =
+    JSON.parse(pending);
   const item = getChannelOutboxItem(itemId);
   if (!item?.providerMessageId || !item.deliveredAt) return;
   const run = getChannelTurnRun(item.turnRunId);
@@ -118,7 +119,12 @@ function projectReceipt(itemId: string) {
     {
       ...attachment,
       messageId,
-      snapshotAt: Date.parse(item.deliveredAt),
+      // Delivery time orders Chat messages, never Feishu versions.
+      providerWatermarkMs: Math.max(
+        original?.providerWatermarkMs ?? 0,
+        providerWatermarkMs ?? 0,
+      ),
+      ...(edit ? { awaitingPatchVersion: true } : {}),
       revision: (original?.revision ?? 0) + 1,
     },
   ]);
@@ -185,13 +191,18 @@ export function applyObservedFeishuCardUpdate(
   accountId: string,
   update: FeishuCardUpdate,
   broadcast: Broadcast,
-): void {
+): { verifyRevision: number } | void {
   try {
     const { messageId, updatedAt, content, attachment } = update;
     const id = cardId(accountId, messageId);
     const message = runImmediateTransaction(() => {
       const original = getStoredAssistantCard(id);
-      if (!original || !(updatedAt > original.snapshotAt)) return;
+      if (!original || !(updatedAt > original.providerWatermarkMs)) return;
+      if (
+        update.verifiedForRevision !== undefined &&
+        update.verifiedForRevision !== original.revision
+      )
+        return;
       const source = parseChannelAddress(original.source_jid);
       if (
         !source ||
@@ -201,18 +212,25 @@ export function applyObservedFeishuCardUpdate(
         pendingFeishuCardProjections({ accountId, messageId }).length
       )
         return;
+      if (
+        original.awaitingPatchVersion &&
+        update.verifiedForRevision === undefined
+      ) {
+        return { verifyRevision: original.revision };
+      }
       const { chat_jid: jid } = original;
       const attachments = JSON.stringify([
         {
           ...attachment,
           messageId,
           revision: original.revision + 1,
-          snapshotAt: updatedAt,
+          providerWatermarkMs: updatedAt,
         },
       ]);
       updateAssistantMessageBody(jid, id, content, attachments);
       return getMessagesByIds(jid, [id])[0];
     });
+    if (message && 'verifyRevision' in message) return message;
     if (message) broadcast(message.chat_jid, message);
   } catch (err) {
     logger.warn({ err }, 'Could not refresh observed Feishu card');

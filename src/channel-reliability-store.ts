@@ -85,6 +85,7 @@ export interface ChannelRouteSnapshot {
 export interface ChannelChatProjection {
   chatJid: string;
   turnId: string;
+  providerWatermarkMs?: number;
 }
 
 export interface ChannelInboxItem extends ChannelRouteSnapshot {

@@ -108,7 +108,7 @@ import {
   definitiveFeishuHttpRejection,
   executeFeishuCapability,
   observeFeishuCardUpdate,
-  type FeishuCardUpdate,
+  type FeishuCardObserver,
   withFeishuPreAcceptanceRetry,
   type FeishuCapabilityRequest,
   type FeishuCapabilityResult,
@@ -199,7 +199,7 @@ interface FeishuFileInfo {
 }
 
 export interface ConnectOptions {
-  onFeishuCardUpdate?: (update: FeishuCardUpdate) => void;
+  onFeishuCardUpdate?: FeishuCardObserver;
   /** Explicit binding guard, checked before commands, reactions or downloads. */
   isChatBound?: (chatJid: string) => boolean;
   onReady: () => void;
@@ -5153,10 +5153,14 @@ export function createFeishuConnection(
           continue;
         }
         if (connectOptions?.onFeishuCardUpdate) {
-          observeFeishuCardUpdate(
+          await observeFeishuCardUpdate(
             item,
             { appId: config.appId, openId: botOpenId },
             connectOptions.onFeishuCardUpdate,
+            activeClient,
+            () =>
+              input.generation === wsConnectionGeneration &&
+              spendBackfillCall(input.budget),
           );
         }
         const normalized = normalizeListApiMessage(item, {

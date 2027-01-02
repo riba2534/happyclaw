@@ -207,6 +207,96 @@ describe('Feishu public card view', () => {
     ]);
   });
 
+  it.each([
+    ['line', { stack: true }],
+    ['line', { percent: true }],
+    ['line', { stack: true, percent: true }],
+    ['bar', { stack: true }],
+    ['bar', { percent: true }],
+    ['bar', { stack: true, percent: true }],
+  ] as const)(
+    'preserves original data instead of misrepresenting %s with %j',
+    (type, options) => {
+      const view = feishuCardView({
+        elements: [
+          {
+            tag: 'chart',
+            chart_spec: {
+              type,
+              ...options,
+              title: { text: '区域收入' },
+              xField: 'day',
+              yField: 'value',
+              seriesField: 'region',
+              data: {
+                values: [
+                  { day: '周一', value: 30, region: '华东' },
+                  { day: '周一', value: 70, region: '华南' },
+                ],
+              },
+            },
+          },
+        ],
+      });
+      expect(view.attachment.blocks).toEqual([
+        {
+          type: 'text',
+          text: '区域收入\n此图表暂不支持绘制，以下为原始数据。',
+        },
+        {
+          type: 'table',
+          columns: ['day', 'value', 'region'],
+          rows: [
+            ['周一', '30', '华东'],
+            ['周一', '70', '华南'],
+          ],
+        },
+      ]);
+      expect(view.content).toContain('周一 | 30 | 华东');
+      expect(view.content).toContain('周一 | 70 | 华南');
+      expect(view.truncated).toBe(true);
+    },
+  );
+
+  it.each(['line', 'bar'] as const)(
+    'still renders %s when stacking and percentages are explicitly disabled',
+    (kind) => {
+      const view = feishuCardView({
+        elements: [
+          {
+            tag: 'chart',
+            chart_spec: {
+              type: kind,
+              stack: false,
+              percent: false,
+              xField: 'day',
+              yField: 'value',
+              seriesField: 'region',
+              data: {
+                values: [
+                  { day: '周一', value: 30, region: '华东' },
+                  { day: '周一', value: 70, region: '华南' },
+                ],
+              },
+            },
+          },
+        ],
+      });
+      expect(view.attachment.blocks).toEqual([
+        {
+          type: 'chart',
+          kind,
+          labels: ['周一'],
+          series: [
+            { name: '华东', values: [30] },
+            { name: '华南', values: [70] },
+          ],
+        },
+      ]);
+      expect(view.truncated).toBe(false);
+    },
+  );
+
   it('falls back to readable data for unsupported charts and ambiguous duplicate values', () => {
     for (const type of ['pie', 'line']) {
       const view = feishuCardView({

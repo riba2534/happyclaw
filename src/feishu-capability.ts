@@ -55,6 +55,8 @@ const SEND_CARD_MAX_RETRY_AFTER_MS = 10_000;
 export interface FeishuCapabilityResult {
   operation: FeishuCapabilityOperation;
   data: unknown;
+  /** Host-only lower bound for rejecting stale provider history. */
+  cardWatermarkMs?: number;
 }
 
 /**
@@ -547,15 +549,17 @@ export interface FeishuCardUpdate {
   updatedAt: number;
   content: string;
   attachment: FeishuCardAttachment;
+  verifiedForRevision?: number;
 }
 
-/** A list response can carry a newer complete card. It is never an inbound turn. */
-export function observeFeishuCardUpdate(
+export type FeishuCardObserver = (
+  update: FeishuCardUpdate,
+) => { verifyRevision: number } | void;
+
+function readFeishuCardUpdate(
   item: unknown,
   bot: ChannelTurnContext['bot'],
-  onUpdate?: (update: FeishuCardUpdate) => void,
-): void {
-  if (!onUpdate) return;
+): FeishuCardUpdate | undefined {
   const message = record(item);
   if (
     message.msg_type !== 'interactive' ||
@@ -597,7 +601,7 @@ export function observeFeishuCardUpdate(
     return;
   const { content, attachment, truncated } = feishuCardView(card);
   if (truncated) return;
-  onUpdate({
+  return {
     messageId,
     chatId,
     updatedAt,
@@ -605,7 +609,39 @@ export function observeFeishuCardUpdate(
     threadId: optionalString(message.thread_id),
     content,
     attachment,
-  });
+  };
+}
+
+/** A list response can carry a newer complete card. It is never an inbound turn. */
+export async function observeFeishuCardUpdate(
+  item: unknown,
+  bot: ChannelTurnContext['bot'],
+  onUpdate: FeishuCardObserver,
+  client: lark.Client,
+  spendRead?: () => boolean,
+): Promise<void> {
+  const update = readFeishuCardUpdate(item, bot);
+  if (!update) return;
+  const check = onUpdate(update);
+  if (!check || (spendRead && !spendRead())) return;
+  // A list page can predate our PATCH. Only when its version is still
+  // unknown, confirm with a current, complete snapshot outside delivery.
+  try {
+    const result = await client.im.v1.message.get({
+      path: { message_id: update.messageId },
+      params: { card_msg_content_type: 'user_card_content' },
+    });
+    if (result.code !== 0) return;
+    const current = readFeishuCardUpdate(
+      result.data?.items?.find((row) => row.message_id === update.messageId),
+      bot,
+    );
+    if (current && current.updatedAt >= update.updatedAt) {
+      onUpdate({ ...current, verifiedForRevision: check.verifyRevision });
+    }
+  } catch {
+    // Keep the acknowledged local content. Another history read can retry.
+  }
 }
 
 async function assertMessageOwnedByCurrentBot(
@@ -781,7 +817,7 @@ export async function executeFeishuCapability(
   client: lark.Client,
   context: ChannelTurnContext,
   request: FeishuCapabilityRequest,
-  onCardUpdate?: (update: FeishuCardUpdate) => void,
+  onCardUpdate?: FeishuCardObserver,
 ): Promise<FeishuCapabilityResult> {
   if (context.provider !== 'feishu') {
     throw new DefinitiveFeishuCapabilityError(
@@ -919,8 +955,15 @@ export async function executeFeishuCapability(
             message.message_id === rootId || message.root_id === rootId,
         );
       }
-      for (const item of items)
-        observeFeishuCardUpdate(item, context.bot, onCardUpdate);
+      if (onCardUpdate) {
+        for (const item of items)
+          await observeFeishuCardUpdate(
+            item,
+            context.bot,
+            onCardUpdate,
+            client,
+          );
+      }
       return {
         operation: request.operation,
         data: {
@@ -985,6 +1028,10 @@ export async function executeFeishuCapability(
       }
       return {
         operation: request.operation,
+        cardWatermarkMs:
+          feishuEpochMs(response.data?.update_time) ||
+          feishuEpochMs(response.data?.create_time) ||
+          undefined,
         data: {
           messageId: response.data?.message_id,
           rootId: response.data?.root_id,
@@ -1105,7 +1152,16 @@ export async function executeFeishuCapability(
         if (response?.code !== 0) {
           throw new Error('Card edit returned no provider acknowledgement');
         }
-        return { operation: request.operation, data: { messageId } };
+        // PATCH acknowledges success without a version. The ownership GET
+        // already supplies a safe lower bound, even if an edit raced the ACK.
+        return {
+          operation: request.operation,
+          data: { messageId },
+          cardWatermarkMs:
+            feishuEpochMs(message.updateTime) ||
+            feishuEpochMs(message.createTime) ||
+            undefined,
+        };
       }
       if (text === undefined) {
         throw new DefinitiveFeishuCapabilityError('text must be a string');

@@ -52,7 +52,7 @@ vi.mock('../web/src/utils/messageSnapshotCache', () => ({
   saveAgentMessageSnapshot: vi.fn(async () => undefined),
 }));
 
-const { useChatStore, MAX_STEPS_CACHE_CHARS } =
+const { useChatStore, MAX_STEPS_CACHE_CHARS, proactiveTurnQuiet } =
   await import('../web/src/stores/chat');
 const { hasVisibleWork } = await import('../web/src/lib/process-visibility');
 const { memoryReceipts } =
@@ -1445,6 +1445,143 @@ describe("a proactive turn's reply", () => {
 
   const visibleWork = () =>
     hasVisibleWork(useChatStore.getState().agentStreaming[SESSION]);
+
+  const cardReply = (revision = 1): Message =>
+    finalMessage('feishu-card:reply', '处理完成', {
+      source_kind: 'sdk_send_message',
+      turn_id: 'input-1',
+      attachments: JSON.stringify([
+        {
+          type: 'feishu_card',
+          messageId: 'om_reply',
+          revision,
+          title: '处理完成',
+          blocks: [{ type: 'text', text: '结果已准备好' }],
+        },
+      ]),
+    });
+
+  it.each(['hidden', 'activity', 'full'] as const)(
+    'a card-only reply clears its live panel and run indicator at %s visibility',
+    (level) => {
+      proactive(level);
+      useChatStore.getState().handleRunStarted(SESSION_JID, 'run-a');
+      reason();
+      tool('card-work');
+      emit(
+        {
+          eventType: 'tool_use_start',
+          toolName: 'mcp__happyclaw__feishu_send_card',
+          toolUseId: 'send-card',
+          ...turn1,
+        },
+        'run-a',
+      );
+      useChatStore.getState().handleWsNewMessage(JID, cardReply(), SESSION);
+
+      let state = useChatStore.getState();
+      expect(
+        state.agentMessages[SESSION]?.map((message) => message.id),
+      ).toEqual(['feishu-card:reply']);
+      expect(state.agentStreaming[SESSION]).toBeUndefined();
+      expect(state.activeRuns[SESSION_JID]?.answered).toBe('input-1');
+      expect(proactiveTurnQuiet(state, SESSION_JID)).toBe(true);
+      expect(state.agentWaiting[SESSION]).toBe(true);
+
+      emit(
+        { eventType: 'tool_result', toolUseId: 'send-card', ...turn1 },
+        'run-a',
+      );
+      emit(
+        { eventType: 'tool_use_end', toolUseId: 'send-card', ...turn1 },
+        'run-a',
+      );
+      expect(proactiveTurnQuiet(useChatStore.getState(), SESSION_JID)).toBe(
+        true,
+      );
+
+      // The provider may make a closing reasoning request after sending a
+      // card. That alone must not bring its process or run indicator back.
+      reason();
+      state = useChatStore.getState();
+      expect(visibleWork()).toBe(false);
+      expect(proactiveTurnQuiet(state, SESSION_JID)).toBe(true);
+      state.handleRunFinished(SESSION_JID, 'run-a');
+      expect(useChatStore.getState().agentWaiting[SESSION]).toBe(false);
+    },
+  );
+
+  it('a card-only reply also quiets the turn when it arrives through history', async () => {
+    proactive('activity');
+    useChatStore.getState().handleRunStarted(SESSION_JID, 'run-a');
+    reason();
+    tool('card-work');
+    apiGetMock.mockResolvedValueOnce({ messages: [cardReply()] });
+    await useChatStore.getState().refreshAgentMessages(JID, SESSION);
+    const state = useChatStore.getState();
+    expect(state.agentStreaming[SESSION]).toBeUndefined();
+    expect(state.activeRuns[SESSION_JID]?.answered).toBe('input-1');
+    expect(proactiveTurnQuiet(state, SESSION_JID)).toBe(true);
+  });
+
+  it.each(['websocket', 'refresh'] as const)(
+    'an older card updated by %s leaves the next input and run indicator alone',
+    async (transport) => {
+      proactive('activity');
+      useChatStore.getState().handleRunStarted(SESSION_JID, 'run-a');
+      reason();
+      useChatStore.getState().handleWsNewMessage(JID, cardReply(), SESSION);
+      const nextTurn = { turnId: 'p-2', inputTurnId: 'input-2' };
+      reason(nextTurn);
+      tool('new-work', nextTurn);
+      const live = useChatStore.getState().agentStreaming[SESSION];
+      const active = useChatStore.getState().activeRuns[SESSION_JID];
+      if (transport === 'websocket') {
+        useChatStore.getState().handleWsNewMessage(JID, cardReply(2), SESSION);
+      } else {
+        apiGetMock.mockResolvedValueOnce({ messages: [cardReply(2)] });
+        apiGetMock.mockResolvedValueOnce({ messages: [] });
+        await useChatStore.getState().refreshAgentMessages(JID, SESSION);
+      }
+      const state = useChatStore.getState();
+      expect(state.agentStreaming[SESSION]).toBe(live);
+      expect(state.activeRuns[SESSION_JID]).toBe(active);
+      expect(proactiveTurnQuiet(state, SESSION_JID)).toBe(false);
+      expect(visibleWork()).toBe(true);
+      expect(state.agentMessages[SESSION]).toHaveLength(1);
+      expect(state.agentMessages[SESSION][0].attachments).toBe(
+        cardReply(2).attachments,
+      );
+    },
+  );
+
+  it.each([
+    [
+      'image',
+      { attachments: JSON.stringify([{ type: 'image', data: 'aW1hZ2U=' }]) },
+    ],
+    [
+      'invalid card',
+      {
+        attachments: JSON.stringify([
+          { type: 'feishu_card', revision: 'invalid', blocks: [] },
+        ]),
+      },
+    ],
+    ['uncertain card', { finalization_reason: 'delivery_uncertain' as const }],
+  ])('keeps the live process for an %s attachment', (_name, overrides) => {
+    proactive('activity');
+    useChatStore.getState().handleRunStarted(SESSION_JID, 'run-a');
+    reason();
+    tool('still-working');
+    useChatStore
+      .getState()
+      .handleWsNewMessage(JID, { ...cardReply(), ...overrides }, SESSION);
+    expect(visibleWork()).toBe(true);
+    expect(
+      useChatStore.getState().activeRuns[SESSION_JID]?.answered,
+    ).toBeUndefined();
+  });
 
   it('gives the panel way to the reply, quiet while the turn decides it is done', () => {
     proactive('activity');

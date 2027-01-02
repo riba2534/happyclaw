@@ -1809,8 +1809,8 @@ export function proactiveTurnQuiet(
 }
 
 /**
- * A proactive workspace answers through send_message: an utterance (checked by
- * the caller) of the turn the live panel streams is that turn's reply. The
+ * A proactive workspace answers through send_message or a Feishu card. An
+ * utterance (checked by the caller) of the live turn is that turn's reply. The
  * panel gives way to it, and stays away while the turn only reasons (it asks
  * the model once more to decide it is done); new work brings it back
  * (`hasVisibleWork`). Nothing of the process moves onto the reply here: the
@@ -1825,7 +1825,8 @@ function proactiveReplyLanded(
   utterance: Message,
 ): boolean {
   if (
-    utterance.attachments ||
+    (utterance.attachments &&
+      feishuCards(utterance.attachments).length === 0) ||
     (utterance.finalization_reason &&
       utterance.finalization_reason !== 'completed')
   ) {

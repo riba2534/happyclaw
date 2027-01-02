@@ -406,6 +406,112 @@ test('SQLite failure after ACK is recovered on restart without another provider 
   expect(s.broadcast).toHaveBeenCalledTimes(2);
 });
 
+test.each(['send', 'patch', 'missing-time'])(
+  'history uses the Feishu clock even when an external edit precedes the local %s ACK',
+  async (mode) => {
+    const s = session('clock-' + mode);
+    // The host clock is ahead of all provider versions. The edit must survive
+    // restart without making a stale pre-PATCH snapshot eligible.
+    const created = 1_700_000_000_000;
+    const current = created + 1000;
+    const receipt = {
+      code: 0,
+      data: {
+        message_id: s.msgId,
+        create_time:
+          mode === 'missing-time' ? undefined : String(created / 1000),
+        update_time: mode === 'send' ? String(current) : undefined,
+      },
+    };
+    s.reply.mockResolvedValueOnce(receipt);
+    expect(await s.send('初始')).not.toHaveProperty('cardWatermarkMs');
+    expect(JSON.parse(s.rows()[0].attachments!)[0].providerWatermarkMs).toBe(
+      mode === 'send' ? current : mode === 'patch' ? created : 0,
+    );
+    const item = {
+      message_id: s.msgId,
+      chat_id: s.route.chatId,
+      thread_id: s.route.threadId,
+      root_id: s.route.rootId,
+      msg_type: 'interactive',
+      sender: { sender_type: 'app', id: 'cli_bot' },
+      updated: true,
+      update_time: String(current),
+      body: { content: JSON.stringify(card('旧状态')) },
+    };
+    if (mode === 'patch') {
+      s.get.mockResolvedValueOnce({ code: 0, data: { items: [item] } });
+      await s.send('本地已更新', s.msgId);
+    }
+    const before = s.rows()[0];
+    db.closeDatabase();
+    db.initDatabase();
+    const observe = async (update: typeof item) => {
+      s.list.mockResolvedValueOnce({ code: 0, data: { items: [update] } });
+      expect(await s.send(null)).toMatchObject({ success: true });
+    };
+    if (mode !== 'missing-time') {
+      await observe(item);
+      expect(s.rows()[0]).toEqual(before);
+    }
+    const latest = {
+      ...item,
+      update_time: String(current + 3),
+      body: { content: JSON.stringify(card('外部已更新')) },
+    };
+    if (mode === 'patch') {
+      // A page in flight can show an edit between the ownership GET and
+      // our PATCH. Without a version on the ACK, verify the current card.
+      const stalePage = { ...item, update_time: String(current + 1) };
+      s.get.mockRejectedValueOnce(new Error('read unavailable'));
+      await observe(stalePage);
+      expect(s.rows()).toEqual([before]);
+      s.get.mockResolvedValueOnce({ code: 0, data: { items: [latest] } });
+      await observe(stalePage);
+    } else {
+      await observe(latest);
+    }
+    const [updated] = s.rows();
+    expect(updated).toMatchObject({
+      id: before.id,
+      timestamp: before.timestamp,
+      content: expect.stringContaining('外部已更新'),
+    });
+    await observe(item);
+    expect(s.rows()).toEqual([updated]);
+    expect(s.reply).toHaveBeenCalledOnce();
+    expect(s.get).toHaveBeenCalledTimes(mode === 'patch' ? 3 : 0);
+    expect(s.patch).toHaveBeenCalledTimes(mode === 'patch' ? 1 : 0);
+    expect(s.broadcast).toHaveBeenCalledTimes(mode === 'patch' ? 3 : 2);
+  },
+);
+
+test('a slow version check cannot overwrite another local PATCH', async () => {
+  const s = session('version-race');
+  await s.send('初始');
+  await s.send('第一次更新', s.msgId);
+  const candidate = {
+    message_id: s.msgId,
+    chat_id: s.route.chatId,
+    thread_id: s.route.threadId,
+    root_id: s.route.rootId,
+    msg_type: 'interactive',
+    updated: true,
+    update_time: '1700000000123',
+    sender: { sender_type: 'app', id: 'cli_bot' },
+    body: { content: JSON.stringify(card('过时的读取')) },
+  };
+  s.list.mockResolvedValueOnce({ code: 0, data: { items: [candidate] } });
+  s.get.mockImplementationOnce(async () => {
+    await s.send('第二次更新', s.msgId);
+    return { code: 0, data: { items: [candidate] } };
+  });
+  await s.send(null);
+  expect(s.patch).toHaveBeenCalledTimes(2);
+  expect(s.broadcast).toHaveBeenCalledTimes(3);
+  expect(s.rows()[0].content).toContain('第二次更新');
+});
+
 test('a newer full Bot card observed in history refreshes its original row without replaying a tool or action', async () => {
   const s = session('observe');
   await s.send('处理中');

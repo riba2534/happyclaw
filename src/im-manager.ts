@@ -687,7 +687,7 @@ export class IMConnectionManager {
       ...(opts.onFeishuCardUpdate
         ? {
             onFeishuCardUpdate: (update) => {
-              if (inboundAllowed()) opts.onFeishuCardUpdate!(update);
+              if (inboundAllowed()) return opts.onFeishuCardUpdate!(update);
             },
           }
         : {}),
