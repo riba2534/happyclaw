@@ -17713,6 +17713,15 @@ function buildOnAgentMessage(): (baseChatJid: string, agentId: string) => void {
       : 'no_active';
     if (sendResult === 'sent' && deliveryTarget) {
       advanceNextPullCursorOnly(virtualChatJid, deliveryTarget.cursor);
+      // Admission tracks the owners for cleanup. Direct warm delivery skips
+      // cold startup and queued promotion, so acknowledge after publication.
+      void beginBatchAckReactions(
+        virtualChatJid,
+        selectBatchProcessingIndicatorOwners(
+          deliveryTarget.coveredCursors,
+          lastAgentSourceJid,
+        ),
+      );
       if (missedMessages.length < allPendingMessages.length) {
         queue.enqueueTask(virtualChatJid, `agent-channel-next:${agentId}`, () =>
           processAgentConversation(homeChatJid, agentId),
