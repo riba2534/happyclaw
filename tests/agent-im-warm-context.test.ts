@@ -247,8 +247,7 @@ async function fixture(
     agentProcessingIndicatorInputsByCompletion: new Map(),
     agentProcessingTypingLeaseIdsByCompletion: new Map(),
     agentProcessingIndicatorJidsByInput: new Map(),
-    trackProcessingIndicator: vi.fn(),
-    untrackProcessingIndicator: vi.fn(),
+    trackedProcessingIndicators: new Map(),
     clearTrackedTypingIndicator: vi.fn(async () => undefined),
     activeRouteAdmissions: new Map(),
     // The runner of input A started without an IM reply route.
@@ -292,6 +291,10 @@ async function fixture(
   harness.install('runAckIndicatorOp');
   harness.install('isQuietTeamInput');
   harness.install('beginBatchAckReactions');
+  harness.install('trackProcessingIndicator');
+  harness.install('untrackProcessingIndicator');
+  harness.install('releaseSupersededAckReactions');
+  harness.install('activateBatchProcessingIndicators');
   harness.install(
     'clearAgentProcessingIndicatorForInput',
     'processAgentConversation',
@@ -548,6 +551,44 @@ test('a warm batch acknowledges only its latest real Feishu message', async () =
     f.warm.sourceJid,
     'om_warm_second',
   );
+});
+
+test('a replay joined by a newer message removes the older acknowledgement', async () => {
+  const f = await fixture({ messageIds: ['om_interrupted'] });
+  f.queue.markRunnerQueryIdle(f.jid);
+  f.trigger();
+  await tick();
+  const { beginAckReaction, clearAckReaction } = f.globals.imManager;
+  const tracked = () => [
+    ...f.globals.trackedProcessingIndicators.get(f.jid).keys(),
+  ];
+  // The runner exits without completing the input: a cold start replays it.
+  const replay = async (...ids: string[]) => {
+    await f.globals.activateBatchProcessingIndicators(
+      f.jid,
+      ids.map((id) => ({ id, sourceJid: f.warm.sourceJid })),
+      null,
+    );
+    await vi.waitFor(() => expect(f.globals.ackIndicatorChains.size).toBe(0));
+  };
+  await replay('om_interrupted');
+  expect(clearAckReaction).not.toHaveBeenCalled();
+
+  // A removal Feishu refuses stays tracked for the next cleanup.
+  clearAckReaction.mockRejectedValueOnce(new Error('Feishu is unavailable'));
+  await replay('om_interrupted', 'om_newer');
+  expect(tracked()).toEqual(['om_interrupted', 'om_newer']);
+
+  await replay('om_interrupted', 'om_newer');
+  expect(clearAckReaction.mock.calls).toEqual([
+    [f.warm.sourceJid, 'om_interrupted'],
+    [f.warm.sourceJid, 'om_interrupted'],
+  ]);
+  expect(beginAckReaction).toHaveBeenLastCalledWith(
+    f.warm.sourceJid,
+    'om_newer',
+  );
+  expect(tracked()).toEqual(['om_newer']);
 });
 
 test.each([
