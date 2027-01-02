@@ -49,12 +49,10 @@ import {
   startOfLocalDay,
   type ChatDateLabel,
 } from '../../lib/chat-date-label';
-import { useAuthStore, useIsGuest } from '../../stores/auth';
+import { useAuthStore } from '../../stores/auth';
 import type { InteractionMode } from '../../types';
 import type { WorkMode } from '../../work-items';
 import { sessionJidOf } from '../../lib/session-jid';
-import { DelegatedTaskCards } from './DelegatedTaskCards';
-import { lastPersonMessageAt } from '../../lib/multitask';
 import { preloadedComponent } from '../../lib/preloaded-component';
 
 const { Component: MessageSearchDialog } = preloadedComponent(
@@ -180,7 +178,6 @@ export const MessageList = memo(function MessageList({
   agentAvatarEmoji,
   agentAvatarColor,
   interactionMode = 'assistant',
-  workMode = 'single',
 }: MessageListProps) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
@@ -231,7 +228,6 @@ export const MessageList = memo(function MessageList({
     [allAgentsForSpawn, runtimeJid],
   );
   const appearance = useAuthStore((state) => state.appearance);
-  const isGuest = useIsGuest();
   const agentIdentity = resolveAgentDisplayIdentity({
     agentName,
     avatarUrl: agentAvatarUrl,
@@ -242,12 +238,6 @@ export const MessageList = memo(function MessageList({
   const timelineMessages = useMemo(
     () => orderMessagesForTimeline(messages),
     [messages],
-  );
-  // Multi-task: an ended task stays below the transcript until the person
-  // writes again.
-  const personWroteAt = useMemo(
-    () => (workMode === 'multi' ? lastPersonMessageAt(timelineMessages) : 0),
-    [workMode, timelineMessages],
   );
   const today = useLocalToday();
   const parentRef = useRef<HTMLDivElement>(null);
@@ -1613,15 +1603,6 @@ export const MessageList = memo(function MessageList({
                 />
               ))}
             </div>
-
-            {/* Work items are the owner's: a guest is refused them. */}
-            {workMode === 'multi' && !isGuest && (
-              <DelegatedTaskCards
-                groupJid={groupJid}
-                sessionId={agentId}
-                personWroteAt={personWroteAt}
-              />
-            )}
           </div>
         </div>
       </div>
