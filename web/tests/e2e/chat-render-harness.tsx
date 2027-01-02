@@ -10,6 +10,7 @@
 //              &mode=proactive&visibility=hidden|activity|full for a proactive one)
 //            | markdown | markdown-streaming (&cut=fence|list|table)
 //            | files (send_file attachment cards & inline workspace download links)
+//            | feishu-cards (REST history and live card updates supplied by tests)
 //   &display=compact   &theme=dark   &scheme=default|neutral
 //   &layout=classic|timeline (the streaming layout; timeline by default)
 //   &steps=1 (history: the reply m4 also has the ordered steps it streamed)
@@ -719,15 +720,17 @@ if (scenario === 'files') {
 }
 
 const history: Message[] =
-  scenario === 'markdown'
-    ? markdownHistory
-    : scenario === 'markdown-streaming'
-      ? markdownHistory.slice(0, 1)
-      : scenario === 'lazy-trace'
-        ? lazyTraceHistory
-        : scenario === 'files'
-          ? filesHistory
-          : chatHistory;
+  scenario === 'feishu-cards'
+    ? []
+    : scenario === 'markdown'
+      ? markdownHistory
+      : scenario === 'markdown-streaming'
+        ? markdownHistory.slice(0, 1)
+        : scenario === 'lazy-trace'
+          ? lazyTraceHistory
+          : scenario === 'files'
+            ? filesHistory
+            : chatHistory;
 
 // Reasoning the way the models write it: a bold title, then short paragraphs.
 const thinkingA =
@@ -1365,7 +1368,7 @@ const scenarioStreaming: StreamingState | undefined =
 useChatStore.setState({
   groups: {
     [groupJid]: {
-      name: '前端重构',
+      name: scenario === 'feishu-cards' ? '经营分析' : '前端重构',
       folder: 'render-harness',
       added_at: '2026-01-01T00:00:00.000Z',
       interaction_mode:
@@ -1436,7 +1439,7 @@ useChatStore.setState({
     [groupJid]: [
       {
         id: sessionId,
-        name: '前端重构讨论',
+        name: scenario === 'feishu-cards' ? '日报分析与协作' : '前端重构讨论',
         prompt: '',
         status: 'idle',
         kind: 'conversation',
@@ -1448,14 +1451,38 @@ useChatStore.setState({
   agentHasMore: { [sessionId]: false },
   followUps: { [sessionJid]: followUps },
   loading: false,
-  loadAgentMessages: async () => true,
-  hydrateAgentMessages: async () => undefined,
-  refreshAgentMessages: async () => undefined,
+  ...(scenario === 'feishu-cards'
+    ? {}
+    : {
+        loadAgentMessages: async () => true,
+        hydrateAgentMessages: async () => undefined,
+        refreshAgentMessages: async () => undefined,
+      }),
   restoreActiveState: async () => undefined,
   loadAgents: async () => undefined,
   loadFollowUps: async () => undefined,
   markChatRead: () => undefined,
 });
+
+if (scenario === 'feishu-cards') {
+  Object.assign(window, {
+    feishuCardHarness: {
+      deliver(message: Message) {
+        useChatStore
+          .getState()
+          .handleWsNewMessage(groupJid, message, sessionId);
+      },
+      messages() {
+        return useChatStore.getState().agentMessages[sessionId] ?? [];
+      },
+      refresh() {
+        return useChatStore
+          .getState()
+          .refreshAgentMessages(groupJid, sessionId);
+      },
+    },
+  });
+}
 
 useFileStore.setState({
   files: { [groupJid]: [] },

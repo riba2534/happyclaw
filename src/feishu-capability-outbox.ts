@@ -11,6 +11,7 @@ import {
 } from './channel-outbox-runtime-scope.js';
 import {
   channelPayloadHash,
+  type ChannelChatProjection,
   type ChannelOutboxItem,
   type ChannelRouteSnapshot,
 } from './channel-reliability-store.js';
@@ -30,6 +31,7 @@ export interface DeliverFeishuCapabilityMutationInput extends ChannelRouteSnapsh
   turnRunId: string;
   requestId?: string;
   request: FeishuCapabilityRequest;
+  chatProjection?: ChannelChatProjection;
   owner: string;
   execute(): Promise<FeishuCapabilityResult>;
   leaseMs?: number;
@@ -77,6 +79,10 @@ export async function deliverFeishuCapabilityMutation(
   ) {
     input.request.providerUuid = feishuCapabilityUuid(idempotencyKey);
   }
+  const projectsCard =
+    input.request.operation === 'send_card' ||
+    (input.request.operation === 'edit_message' &&
+      input.request.params?.card !== undefined);
   let providerResult: FeishuCapabilityResult | undefined;
   const delivery = await deliverChannelOutboxItem({
     provider: input.provider,
@@ -122,6 +128,25 @@ export async function deliverFeishuCapabilityMutation(
             });
           }
           throw error;
+        }
+        if (projectsCard) {
+          const { data, cardWatermarkMs } = providerResult;
+          // Only the public result is returned to the runner.
+          providerResult = { operation: providerResult.operation, data };
+          const messageId =
+            data && typeof data === 'object' && 'messageId' in data
+              ? data.messageId
+              : undefined;
+          // A successful API response without a message ID cannot establish
+          // an addressable card receipt. The delivery layer fences it as
+          // uncertain and never creates a local delivered projection.
+          return {
+            providerMessageId: typeof messageId === 'string' ? messageId : '',
+            chatProjection: input.chatProjection && {
+              ...input.chatProjection,
+              providerWatermarkMs: cardWatermarkMs,
+            },
+          };
         }
         return {
           // Legacy connector APIs do not expose a uniform mutation receipt.

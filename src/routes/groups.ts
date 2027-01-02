@@ -81,6 +81,7 @@ import {
   storeMessageDirect,
   getMessagesPage,
   getMessagesAfter,
+  getMessagesByIds,
   getLatestMessagePreviewPerChat,
   listConversationAgentsByJids,
   getAgent,
@@ -3115,6 +3116,18 @@ groupRoutes.get('/:jid/messages', authMiddleware, async (c) => {
       ),
       authUser,
     );
+  // Refresh already-loaded messages after reconnect without changing the
+  // history cursor or looking outside this validated session.
+  const messageIds = c.req.queries('messageId');
+  if (messageIds) {
+    if (messageIds.length > 50 || messageIds.some((id) => !id.trim())) {
+      return c.json({ error: 'Provide between 1 and 50 message IDs' }, 400);
+    }
+    const messages = await present(
+      getMessagesByIds(virtualJid, [...new Set(messageIds)]),
+    );
+    return c.json({ messages });
+  }
   if (afterSequence !== undefined || after) {
     const rows = getMessagesAfter(virtualJid, after, limit + 1, afterSequence);
     const hasMoreAfter = rows.length > limit;

@@ -252,6 +252,58 @@ describe('Agent Runner channel turn context', () => {
     });
   });
 
+  test('edits a card through the existing message tool and current turn', async () => {
+    const { root, tools } = setup();
+    const edit = tools.find(
+      (candidate) => candidate.name === 'feishu_edit_message',
+    )!;
+    const card = {
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: 'Completed' }] },
+    };
+    const pending = edit.handler({ message_id: 'om_card', card }, {} as never);
+    const request = await readCapabilityRequest(root);
+    expect(request).toMatchObject({
+      type: 'feishu_capability',
+      operation: 'edit_message',
+      inputTurnId: 'delivery-1',
+      params: { messageId: 'om_card', card },
+    });
+    expect(request.params).not.toHaveProperty('text');
+    fs.writeFileSync(
+      path.join(
+        root,
+        'tasks',
+        `feishu_capability_result_${request.requestId}.json`,
+      ),
+      JSON.stringify({
+        success: true,
+        operation: 'edit_message',
+        data: { messageId: 'om_card' },
+      }),
+    );
+    await expect(pending).resolves.toMatchObject({
+      content: [
+        expect.objectContaining({ text: expect.stringContaining('om_card') }),
+      ],
+    });
+  });
+
+  test.each([
+    { message_id: 'om_card' },
+    { message_id: 'om_card', text: 'hello', card: { schema: '2.0' } },
+  ])('rejects an ambiguous edit before writing IPC (%j)', async (args) => {
+    const { root, tools } = setup();
+    const edit = tools.find(
+      (candidate) => candidate.name === 'feishu_edit_message',
+    )!;
+    await expect(edit.handler(args, {} as never)).rejects.toThrow(
+      'exactly one',
+    );
+    const tasksDir = path.join(root, 'tasks');
+    expect(fs.existsSync(tasksDir) ? fs.readdirSync(tasksDir) : []).toEqual([]);
+  });
+
   test('fences Feishu read results as untrusted data with the same JSON', async () => {
     const { root, tools } = setup();
     const answer = async (name: string, result: Record<string, unknown>) => {

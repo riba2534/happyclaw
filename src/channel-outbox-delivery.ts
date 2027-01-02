@@ -1,5 +1,6 @@
 import { describeChannelDeliveryFailure } from './channel-delivery-failure.js';
 import {
+  type ChannelChatProjection,
   ChannelOutboxItem,
   ChannelOutboxKind,
   ChannelRouteSnapshot,
@@ -28,11 +29,15 @@ export interface ChannelDeliveryOperationContext {
   signal?: AbortSignal;
 }
 
+interface ChannelSendResult {
+  providerMessageId: string;
+  /** Persist the projection and any provider version with the same receipt. */
+  chatProjection?: ChannelChatProjection;
+}
+
 export interface ChannelSingleStageDelivery {
   mode: 'single';
-  send(
-    context: ChannelDeliveryOperationContext,
-  ): Promise<{ providerMessageId: string }>;
+  send(context: ChannelDeliveryOperationContext): Promise<ChannelSendResult>;
 }
 
 export interface ChannelUploadThenSendDelivery {
@@ -42,7 +47,7 @@ export interface ChannelUploadThenSendDelivery {
   ): Promise<{ providerUploadKey: string }>;
   sendUploaded(
     context: ChannelDeliveryOperationContext & { providerUploadKey: string },
-  ): Promise<{ providerMessageId: string }>;
+  ): Promise<ChannelSendResult>;
 }
 
 export type ChannelPhysicalDelivery =
@@ -389,7 +394,7 @@ export async function deliverChannelOutboxItem(
     // The row stays `sending` across one optional replay; the physical
     // identity (row id = delivery id, chunk index) is unchanged, so an
     // idempotent provider collapses both requests into one visible message.
-    const sendOnce = async (): Promise<string> => {
+    const sendOnce = async (): Promise<ChannelSendResult> => {
       const sent =
         input.delivery.mode === 'upload_then_send'
           ? await input.delivery.sendUploaded({
@@ -403,17 +408,20 @@ export async function deliverChannelOutboxItem(
               payload: input.payload,
               signal: input.signal,
             });
-      return requireNonEmptyReceipt(
-        sent.providerMessageId,
-        'providerMessageId',
-        false,
-      );
+      return {
+        providerMessageId: requireNonEmptyReceipt(
+          sent.providerMessageId,
+          'providerMessageId',
+          false,
+        ),
+        chatProjection: sent.chatProjection,
+      };
     };
 
-    let providerMessageId: string;
+    let sent: ChannelSendResult;
     let replayed = false;
     try {
-      providerMessageId = await sendOnce();
+      sent = await sendOnce();
     } catch (firstError) {
       if (firstError instanceof ChannelDeliveryProcessCrash) throw firstError;
       const replayDelayMs = uncertainReplayDelayMs(input.replayUncertainOnce);
@@ -432,7 +440,7 @@ export async function deliverChannelOutboxItem(
         ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
       if (replayDelayMs > 0) await sleep(replayDelayMs);
       try {
-        providerMessageId = await sendOnce();
+        sent = await sendOnce();
       } catch (replayError) {
         if (replayError instanceof ChannelDeliveryProcessCrash) {
           throw replayError;
@@ -458,12 +466,7 @@ export async function deliverChannelOutboxItem(
         );
       }
     }
-    if (
-      !completeChannelOutbox(claim, {
-        providerMessageId,
-        now: nowValue(input),
-      })
-    ) {
+    if (!completeChannelOutbox(claim, { ...sent, now: nowValue(input) })) {
       return leaseLost(claim, nowValue(input));
     }
     await notifyPersisted(input, 'delivered', claim.id);
@@ -472,7 +475,7 @@ export async function deliverChannelOutboxItem(
       itemId: delivered.id,
       status: 'delivered',
       receipt: {
-        providerMessageId,
+        providerMessageId: sent.providerMessageId,
         providerUploadKey: delivered.providerUploadKey,
       },
       reused: false,

@@ -474,6 +474,111 @@ function deferGet() {
   return (value: unknown) => answer(value);
 }
 
+describe('Feishu card updates in a session', () => {
+  const cardRow = (revision: number, id = 'card-1', agentId = 's1') => ({
+    ...reply(id, agentId),
+    content: '分析任务',
+    ingest_sequence: 3,
+    source_kind: 'sdk_send_message' as const,
+    attachments: JSON.stringify([
+      {
+        type: 'feishu_card',
+        messageId: `om_${id}`,
+        revision,
+        title: '分析任务',
+        blocks: [
+          { type: 'button', label: `状态 ${revision}`, disabled: revision > 1 },
+        ],
+      },
+    ]),
+  });
+
+  it('updates one message without duplicate notifications or crossing sessions', () => {
+    const chat = useChatStore.getState();
+    chat.handleWsNewMessage(JID, cardRow(1), 's1');
+    const notificationCount = notifyMock.mock.calls.length;
+    chat.handleWsNewMessage(JID, cardRow(2), 's1');
+    chat.handleWsNewMessage(JID, cardRow(2), 's1');
+    chat.handleWsNewMessage(JID, cardRow(1), 's1');
+    chat.handleWsNewMessage(JID, cardRow(1, 'card-2', 's2'), 's2');
+    expect(useChatStore.getState().agentMessages.s1).toHaveLength(1);
+    expect(useChatStore.getState().agentMessages.s1?.[0]).toMatchObject({
+      attachments: cardRow(2).attachments,
+      timestamp: cardRow(1).timestamp,
+    });
+    expect(
+      useChatStore.getState().agentMessages.s2?.map((row) => row.id),
+    ).toEqual(['card-2']);
+    expect(notifyMock).toHaveBeenCalledTimes(notificationCount + 1);
+  });
+
+  it('retains a newer WebSocket update when an older history read finishes', async () => {
+    const finish = deferGet();
+    const loading = useChatStore.getState().loadAgentMessages(JID, 's1');
+    useChatStore.getState().handleWsNewMessage(JID, cardRow(3), 's1');
+    finish({ messages: [cardRow(1)], hasMore: false });
+    await loading;
+    expect(useChatStore.getState().agentMessages.s1?.[0].attachments).toBe(
+      cardRow(3).attachments,
+    );
+    expect(useChatStore.getState().agentMessages.s1).toHaveLength(1);
+  });
+
+  it('reconciles an old card by id on reconnect and keeps the arrival cursor', async () => {
+    const tail = {
+      ...reply('recent', 's1'),
+      ingest_sequence: 90,
+      timestamp: '2026-01-02T00:00:00.000Z',
+    };
+    useChatStore.setState({ agentMessages: { s1: [cardRow(1), tail] } });
+    apiGetMock.mockImplementation(async (url) => {
+      const params = new URL(url!, 'https://example.org').searchParams;
+      return params.has('messageId')
+        ? { messages: [cardRow(4)] }
+        : { messages: [], hasMoreAfter: false };
+    });
+    await useChatStore.getState().refreshAgentMessages(JID, 's1');
+    const urls = apiGetMock.mock.calls.map(
+      ([url]) => new URL(url!, 'https://example.org').searchParams,
+    );
+    expect(urls[0].getAll('messageId')).toEqual(['card-1']);
+    expect(urls[1].get('afterSequence')).toBe('90');
+    expect(useChatStore.getState().agentMessages.s1).toEqual([
+      cardRow(4),
+      tail,
+    ]);
+  });
+
+  it('batches old cards into requests of at most 50 ids', async () => {
+    useChatStore.setState({
+      agentMessages: {
+        s1: Array.from({ length: 51 }, (_, index) =>
+          cardRow(1, `card-${index}`),
+        ),
+      },
+    });
+    apiGetMock.mockResolvedValue({ messages: [], hasMoreAfter: false });
+    await useChatStore.getState().refreshAgentMessages(JID, 's1');
+    const ids = apiGetMock.mock.calls.map(([url]) =>
+      new URL(url!, 'https://example.org').searchParams.getAll('messageId'),
+    );
+    expect(ids.map((batch) => batch.length)).toEqual([50, 1, 0]);
+  });
+
+  it('still receives new text when card reconciliation fails', async () => {
+    useChatStore.setState({ agentMessages: { s1: [cardRow(1)] } });
+    apiGetMock.mockRejectedValueOnce(new Error('temporary unavailable'));
+    apiGetMock.mockResolvedValueOnce({
+      messages: [reply('new-text', 's1')],
+      hasMoreAfter: false,
+    });
+    await useChatStore.getState().refreshAgentMessages(JID, 's1');
+    expect(
+      useChatStore.getState().agentMessages.s1?.map((row) => row.id),
+    ).toContain('new-text');
+  });
+});
+
 describe('session message catch-up', () => {
   const row = (sequence: number) => ({
     ...reply(`m${sequence}`, 's1'),

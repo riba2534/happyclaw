@@ -38,7 +38,7 @@ function clientWith(
 }
 
 describe('Feishu rich inbound normalization', () => {
-  test('harvests real Schema 2.0 card text, controls, links and images', () => {
+  test('keeps Schema 2.0 visible text, read-only controls and images', () => {
     const card = JSON.stringify({
       schema: '2.0',
       header: {
@@ -60,9 +60,126 @@ describe('Feishu rich inbound normalization', () => {
     const result = normalizeFeishuInteractiveCard(card);
     expect(result.text).toContain('发布审批');
     expect(result.text).toContain('**服务**: HappyClaw');
-    expect(result.text).toContain('[查看详情](https://example.com/runs/42)');
+    expect(result.text).toContain('查看详情');
+    expect(result.text).not.toContain('https://');
     expect(result.text).toContain('[图片]');
     expect(result.imageKeys).toEqual(['img_v3_card_42']);
+  });
+
+  test('never turns button callbacks or credential URLs into quoted text', () => {
+    const result = normalizeFeishuInteractiveCard(
+      JSON.stringify({
+        schema: '2.0',
+        body: {
+          elements: [
+            { tag: 'markdown', content: '处理完成' },
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: '确认' },
+              url: 'https://example.invalid/action?nonce=MOCK_NONCE',
+              value: { text: 'MOCK_SECRET_FROM_ACTION', nonce: 'MOCK_NONCE' },
+              behaviors: [
+                {
+                  type: 'callback',
+                  value: { content: 'MOCK_CALLBACK_SECRET' },
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    expect(result.text).toContain('处理完成');
+    expect(result.text).toContain('确认');
+    expect(JSON.stringify(result)).not.toMatch(/MOCK_|https:\/\//);
+  });
+
+  test.each([
+    '{"value":{"nonce":"MOCK_NONCE"}',
+    '"MOCK_NONCE"',
+    '[{"text":"MOCK_SECRET"}]',
+  ])('does not publish malformed card content %s', (raw) => {
+    expect(normalizeFeishuInteractiveCard(raw)).toEqual({
+      text: '[飞书卡片内容暂不可读]',
+    });
+  });
+
+  test('keeps legacy visible text and images without exploring hidden objects', () => {
+    const result = normalizeFeishuInteractiveCard(
+      JSON.stringify({
+        title: '旧版审批',
+        elements: [
+          [
+            { tag: 'text', text: '状态已更新' },
+            {
+              tag: 'a',
+              text: '查看详情',
+              href: 'https://example.invalid/?nonce=MOCK_NONCE',
+            },
+          ],
+          [
+            { tag: 'img', img_key: 'img_visible', alt: { content: '趋势图' } },
+            {
+              tag: 'button',
+              text: { content: '确认' },
+              value: {
+                tag: 'img',
+                img_key: 'img_hidden',
+                content: 'MOCK_SECRET',
+              },
+            },
+          ],
+        ],
+      }),
+    );
+    expect(result.text).toContain('旧版审批');
+    expect(result.text).toContain('状态已更新');
+    expect(result.text).toContain('查看详情');
+    expect(result.imageKeys).toEqual(['img_visible']);
+    expect(JSON.stringify(result)).not.toMatch(/MOCK_|img_hidden/);
+  });
+
+  test('applies the same card boundary to a fetched reply ancestor', async () => {
+    const client = clientWith(() => ({
+      data: {
+        items: [
+          {
+            message_id: 'om_parent_card',
+            msg_type: 'interactive',
+            body: {
+              content: JSON.stringify({
+                elements: [
+                  {
+                    tag: 'button',
+                    text: { content: '等待确认' },
+                    value: { content: 'MOCK_SECRET', image_key: 'img_hidden' },
+                    behaviors: [
+                      {
+                        type: 'open_url',
+                        default_url:
+                          'https://example.invalid/?nonce=MOCK_NONCE',
+                      },
+                    ],
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      },
+    }));
+    const result = await enrichFeishuInboundContent({
+      client,
+      messageId: 'om_current',
+      messageType: 'text',
+      fallbackText: '请检查结果',
+      parentId: 'om_parent_card',
+      parseContent,
+    });
+    expect(result.text).toBe('请检查结果');
+    expect(result.references?.[0].text).toContain('等待确认');
+    expect(result.referencedImageRefs).toBeUndefined();
+    expect(JSON.stringify(result)).not.toMatch(/MOCK_|img_hidden/);
   });
 
   test('re-fetches merged-forward children from the official message.get shape', async () => {

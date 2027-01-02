@@ -468,6 +468,11 @@ import type {
 import { isFeishuCapabilityMutation } from './feishu-capability.js';
 import { deliverFeishuCapabilityMutation } from './feishu-capability-outbox.js';
 import {
+  applyObservedFeishuCardUpdate,
+  feishuCardProjectionTarget,
+  flushFeishuCardProjections,
+} from './feishu-card-projection.js';
+import {
   discardPreparedAgentDraft,
   getAgentCapabilityCatalogForBuilder,
   getAgentBuilderDraftForBuilder,
@@ -10814,8 +10819,16 @@ async function processTaskIpc(
               'Exact durable scope for this Feishu mutation is unavailable; operation suppressed.',
             );
           }
+          const chatProjection = feishuCardProjectionTarget(
+            request,
+            outboxScope,
+            sourceGroup,
+            ipcAgentId,
+            data.inputTurnId,
+          );
           const mutation = await deliverFeishuCapabilityMutation({
             ...outboxScope,
+            chatProjection,
             requestId: data.requestId,
             request,
             owner: `happyclaw-feishu-capability:${process.pid}:${outboxScope.turnRunId}`,
@@ -10827,12 +10840,20 @@ async function processTaskIpc(
               ),
           });
           if (mutation.delivery.status !== 'delivered') {
+            // Feishu validation errors can echo private callback values.
             throw new Error(
               mutation.delivery.status === 'uncertain'
                 ? 'Feishu mutation delivery is uncertain; do not retry automatically. An operator must confirm the provider result.'
-                : mutation.delivery.error ||
+                : (!chatProjection && mutation.delivery.error) ||
                     `Feishu mutation did not complete (${mutation.delivery.status}).`,
             );
+          }
+          const messageId = mutation.delivery.receipt?.providerMessageId;
+          if (chatProjection && messageId) {
+            flushFeishuCardProjections(broadcastNewMessage, {
+              accountId: outboxScope.accountId,
+              messageId,
+            });
           }
           result =
             mutation.result ??
@@ -19004,6 +19025,12 @@ async function reloadChannelAccountById(accountId: string): Promise<boolean> {
             ),
           onSessionClear: handleFeishuSessionClear,
           onSessionFresh: handleFeishuSessionFresh,
+          onFeishuCardUpdate: (update) =>
+            applyObservedFeishuCardUpdate(
+              account.id,
+              update,
+              broadcastNewMessage,
+            ),
           onMessageRecalled: handleChannelMessageRecalled,
           onCardInterrupt: handleCardInterrupt,
           // The same mutable secret onP2pSender fills on the first DM claim.
@@ -20830,6 +20857,10 @@ async function main(): Promise<void> {
   await discardWithdrawnTurnCardsAfterConnect(withdrawnTurnCardCleanups);
   await reconcileChannelReliabilityOnStartup(imManager);
   const outboxRecovery = reconcileChannelOutboxDeliveries();
+  const recoverCardMessages = () =>
+    flushFeishuCardProjections(broadcastNewMessage);
+  recoverCardMessages();
+  setInterval(recoverCardMessages, 60_000).unref();
   if (outboxRecovery.uncertain > 0) {
     logger.warn(
       outboxRecovery,

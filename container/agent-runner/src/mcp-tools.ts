@@ -929,18 +929,25 @@ export function createMcpTools(ctx: McpContext): SdkMcpToolDefinition<any>[] {
     ),
     tool(
       'feishu_edit_message',
-      'Edit a text message previously sent by the current Feishu Bot.',
+      'Edit a message previously sent by the current Feishu Bot. Provide exactly one of text or card. A card replaces the existing interactive card in the current chat/thread and updates its read-only Web Chat view.',
       {
         message_id: z.string().min(1),
-        text: z.string(),
+        text: z.string().optional(),
+        card: z.record(z.string(), z.unknown()).optional(),
       },
-      async (args) =>
-        feishuResult(
+      async (args) => {
+        if ((args.text !== undefined) === (args.card !== undefined)) {
+          throw new Error('Provide exactly one of text or card');
+        }
+        return feishuResult(
           await callFeishuCapability('edit_message', {
             messageId: args.message_id,
-            text: args.text,
+            ...(args.card === undefined
+              ? { text: args.text }
+              : { card: args.card }),
           }),
-        ),
+        );
+      },
     ),
     tool(
       'feishu_recall_message',

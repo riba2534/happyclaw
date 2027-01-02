@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-mutation-outbox-'));
@@ -41,7 +42,164 @@ afterAll(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+function pendingProjection(itemId: string): unknown {
+  const probe = new Database(path.join(storeDir, 'messages.db'), {
+    readonly: true,
+  });
+  try {
+    const row = probe
+      .prepare(
+        'SELECT pending_chat_projection FROM channel_outbox WHERE id = ?',
+      )
+      .get(itemId) as { pending_chat_projection: string | null };
+    return row.pending_chat_projection === null
+      ? null
+      : JSON.parse(row.pending_chat_projection);
+  } finally {
+    probe.close();
+  }
+}
+
 describe('Feishu capability mutation outbox', () => {
+  test.each(['send_card', 'edit_message'] as const)(
+    '%s persists the real message ID and pending Chat metadata atomically across restart and replay',
+    async (operation) => {
+      const run = store.createChannelTurnRun({
+        ...route,
+        idempotencyKey: `card-projection-${operation}`,
+      }).run;
+      const request = {
+        operation,
+        params: {
+          card: { schema: '2.0', body: { elements: [] } },
+          ...(operation === 'edit_message'
+            ? { messageId: 'om_real_card' }
+            : {}),
+        },
+      };
+      const chatProjection = {
+        chatJid: route.sourceJid,
+        turnId: 'warm-ipc-delivery-id',
+      };
+      let physicalCalls = 0;
+      const execute = async () => {
+        physicalCalls++;
+        return { operation, data: { messageId: 'om_real_card' } };
+      };
+      let deliveredId = '';
+      await expect(
+        deliverFeishuCapabilityMutation({
+          ...route,
+          turnRunId: run.id,
+          requestId: 'request-before-projection-crash',
+          request,
+          chatProjection,
+          owner: 'before-projection-crash',
+          execute,
+          afterPersist: (phase, item) => {
+            if (phase === 'delivered') {
+              deliveredId = item.id;
+              // Simulate termination after durable ACK, before the host can
+              // project a Chat message. Both fields must survive together.
+              expect(item.providerMessageId).toBe('om_real_card');
+              expect(pendingProjection(item.id)).toEqual(chatProjection);
+              throw new delivery.ChannelDeliveryProcessCrash();
+            }
+          },
+        }),
+      ).rejects.toBeInstanceOf(delivery.ChannelDeliveryProcessCrash);
+      db.closeDatabase();
+      db.initDatabase();
+      const replay = await deliverFeishuCapabilityMutation({
+        ...route,
+        turnRunId: run.id,
+        requestId: 'fresh-request-after-projection-crash',
+        request,
+        // Neither routing metadata nor a new request ID may change the
+        // semantic identity or overwrite the original turn on a retry.
+        chatProjection: { chatJid: 'another-jid', turnId: 'another-turn' },
+        owner: 'after-projection-crash',
+        execute,
+      });
+      expect(replay.delivery).toMatchObject({
+        itemId: deliveredId,
+        status: 'delivered',
+        reused: true,
+        receipt: { providerMessageId: 'om_real_card' },
+      });
+      expect(replay.result).toBeUndefined();
+      expect(physicalCalls).toBe(1);
+      expect(pendingProjection(deliveredId)).toEqual(chatProjection);
+      expect(store.getChannelOutboxItem(deliveredId)?.payload).toEqual({
+        operation,
+        params: request.params,
+      });
+    },
+  );
+
+  test.each([undefined, '', '   ', 123])(
+    'a card response with messageId=%s remains uncertain without a pending projection',
+    async (messageId) => {
+      const run = store.createChannelTurnRun({
+        ...route,
+        idempotencyKey: `card-missing-receipt-${JSON.stringify(messageId)}`,
+      }).run;
+      const execute = vi.fn(async () => ({
+        operation: 'send_card' as const,
+        data: { messageId },
+      }));
+      const input = {
+        ...route,
+        turnRunId: run.id,
+        request: {
+          operation: 'send_card' as const,
+          params: { card: { schema: '2.0', body: { elements: [] } } },
+        },
+        chatProjection: {
+          chatJid: route.sourceJid,
+          turnId: 'missing-ack-turn',
+        },
+        owner: 'missing-ack-worker',
+        execute,
+      };
+      const first = await deliverFeishuCapabilityMutation(input);
+      const replay = await deliverFeishuCapabilityMutation(input);
+      expect(first.delivery.status).toBe('uncertain');
+      expect(replay.delivery.status).toBe('uncertain');
+      expect(pendingProjection(first.delivery.itemId)).toBeNull();
+      expect(
+        store.getChannelOutboxItem(first.delivery.itemId)?.providerMessageId,
+      ).toBeNull();
+      expect(execute).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  test('non-card mutations retain their synthetic receipts and omit Chat metadata', async () => {
+    const run = store.createChannelTurnRun({
+      ...route,
+      idempotencyKey: 'text-edit-no-card-projection',
+    }).run;
+    const result = await deliverFeishuCapabilityMutation({
+      ...route,
+      turnRunId: run.id,
+      request: {
+        operation: 'edit_message',
+        params: { messageId: 'om_text', text: 'Updated text' },
+      },
+      chatProjection: { chatJid: route.sourceJid, turnId: 'not-a-card' },
+      owner: 'text-edit-worker',
+      execute: async () => ({
+        operation: 'edit_message',
+        data: { messageId: 'om_text' },
+      }),
+    });
+    expect(result.delivery.status).toBe('delivered');
+    expect(result.delivery.receipt?.providerMessageId).toMatch(
+      /^happyclaw-synthetic:/,
+    );
+    expect(pendingProjection(result.delivery.itemId)).toBeNull();
+  });
+
   test('classifies only read operations and generic GET as direct queries', () => {
     expect(isFeishuCapabilityMutation({ operation: 'get_chat' })).toBe(false);
     expect(isFeishuCapabilityMutation({ operation: 'get_history' })).toBe(

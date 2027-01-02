@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { api, computeUploadTimeoutMs, type ApiError } from '../api/client';
 import { randomUuid } from '../utils/random-uuid';
+import { feishuCards, hasNewerFeishuCard } from '../lib/feishu-card';
 import {
   isSessionOf,
   sessionIdOf,
@@ -619,6 +620,12 @@ export function mergeMessagesChronologically(
         ? { ...m, ingest_sequence: old.ingest_sequence }
         : m;
     if (
+      old?.chat_jid === next.chat_jid &&
+      hasNewerFeishuCard(old.attachments, next.attachments)
+    ) {
+      next = { ...next, content: old.content, attachments: old.attachments };
+    }
+    if (
       old?.token_usage !== undefined &&
       next.token_usage === undefined &&
       old.chat_jid === next.chat_jid &&
@@ -631,6 +638,7 @@ export function mergeMessagesChronologically(
     if (
       !old ||
       old.content !== next.content ||
+      old.attachments !== next.attachments ||
       old.timestamp !== next.timestamp ||
       old.ingest_sequence !== next.ingest_sequence ||
       old.token_usage !== next.token_usage ||
@@ -1801,8 +1809,8 @@ export function proactiveTurnQuiet(
 }
 
 /**
- * A proactive workspace answers through send_message: an utterance (checked by
- * the caller) of the turn the live panel streams is that turn's reply. The
+ * A proactive workspace answers through send_message or a Feishu card. An
+ * utterance (checked by the caller) of the live turn is that turn's reply. The
  * panel gives way to it, and stays away while the turn only reasons (it asks
  * the model once more to decide it is done); new work brings it back
  * (`hasVisibleWork`). Nothing of the process moves onto the reply here: the
@@ -1817,7 +1825,8 @@ function proactiveReplyLanded(
   utterance: Message,
 ): boolean {
   if (
-    utterance.attachments ||
+    (utterance.attachments &&
+      feishuCards(utterance.attachments).length === 0) ||
     (utterance.finalization_reason &&
       utterance.finalization_reason !== 'completed')
   ) {
@@ -5518,7 +5527,38 @@ export const useChatStore = create<ChatState>((set, get) => ({
     let sequence = messageSequenceBoundary(existing, 'max');
     const canRefresh = () =>
       currentScope() && !get().clearing[jid] && !!get().agentMessages[agentId];
+    // Card edits keep the original arrival sequence. Reconcile the loaded
+    // cards explicitly after a reconnect, including cards in older pages.
+    const cardIds = existing
+      .filter((message) => feishuCards(message.attachments).length > 0)
+      .map((message) => message.id);
+    const refreshCards = async () => {
+      for (
+        let offset = 0;
+        offset < cardIds.length && canRefresh();
+        offset += 50
+      ) {
+        const params = new URLSearchParams({ agentId });
+        for (const id of cardIds.slice(offset, offset + 50)) {
+          params.append('messageId', id);
+        }
+        const data = await readHistory(
+          runtimeJid,
+          api.get<{ messages: Message[] }>(
+            `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
+          ),
+        );
+        if (canRefresh()) applyPage(data);
+      }
+    };
     try {
+      if (cardIds.length > 0) {
+        await refreshCards().catch((err) => {
+          // A failed reconciliation must not suppress ordinary new messages.
+          if (currentScope()) set({ error: extractErrorMessage(err) });
+        });
+        if (!canRefresh()) return;
+      }
       for (let page = 0; page < MAX_REFRESH_PAGES; page++) {
         const params = new URLSearchParams({ limit: '50', agentId });
         if (sequence !== undefined) {

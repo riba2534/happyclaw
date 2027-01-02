@@ -531,6 +531,140 @@ describe('guest reads: granted only', () => {
     }
   });
 
+  test('card refresh returns current rows only from the authorized session', async () => {
+    const sessionJid = `${GRANTED}#agent:${sessionOf(GRANTED)}`;
+    const siblingJid = `${GRANTED}#agent:${WORKTREE_SESSION}`;
+    const foreignJid = `${FOREIGN}#agent:${sessionOf(FOREIGN)}`;
+    const timestamp = '2026-12-30T12:00:00.000Z';
+    const card = (messageId: string, title: string, revision: number) =>
+      JSON.stringify([
+        {
+          type: 'feishu_card',
+          messageId,
+          revision,
+          title,
+          blocks: [{ type: 'markdown', text: `${title}正文` }],
+        },
+      ]);
+    const store = (jid: string, id: string, title: string, revision = 1) => {
+      db.ensureChatExists(jid);
+      db.storeMessageDirect(
+        id,
+        jid,
+        'happyclaw-agent',
+        'HappyClaw',
+        title,
+        timestamp,
+        true,
+        {
+          attachments: card(`om_${id}`, title, revision),
+          meta: { sourceKind: 'sdk_send_message', turnId: 'card-turn' },
+        },
+      );
+    };
+    store(sessionJid, 'card-shared', '处理中');
+    store(sessionJid, 'card-second', '第二张卡片');
+    store(siblingJid, 'card-shared', '同工作区另一个话题');
+    store(siblingJid, 'card-sibling', '仅另一个话题可见');
+    store(foreignJid, 'card-shared', '其他用户的卡片');
+    const cursor = db.getMessageCursor(sessionJid, 'card-shared');
+    store(sessionJid, 'card-shared', '确认完成', 3);
+
+    const query =
+      `${messagesOf(GRANTED)}&messageId=card-shared&messageId=card-second` +
+      '&messageId=card-shared&messageId=card-sibling&messageId=missing';
+    for (const cookie of [ownerCookie, guestCookie]) {
+      const response = await call(cookie, 'GET', query);
+      expect(response.status).toBe(200);
+      expect(response.body).not.toHaveProperty('hasMore');
+      expect(response.body.messages.map((message: any) => message.id)).toEqual([
+        'card-shared',
+        'card-second',
+      ]);
+      const message = response.body.messages[0];
+      expect(message).toMatchObject({
+        id: 'card-shared',
+        chat_jid: sessionJid,
+        content: '确认完成',
+        timestamp,
+        is_from_me: true,
+        turn_id: 'card-turn',
+        source_kind: 'sdk_send_message',
+        ingest_sequence: cursor!.sequence,
+      });
+      expect(JSON.parse(message.attachments)).toEqual([
+        expect.objectContaining({
+          type: 'feishu_card',
+          title: '确认完成',
+          revision: 3,
+        }),
+      ]);
+      expect(JSON.stringify(response.body)).not.toContain('另一个话题');
+      expect(JSON.stringify(response.body)).not.toContain('其他用户');
+    }
+
+    const history = await call(ownerCookie, 'GET', messagesOf(GRANTED));
+    expect(
+      history.body.messages.find((m: any) => m.id === 'card-shared'),
+    ).toMatchObject({ content: '确认完成', chat_jid: sessionJid });
+    expect(
+      (
+        await call(
+          ownerCookie,
+          'GET',
+          `${messagesOf(GRANTED)}&messageId=missing`,
+        )
+      ).body.messages,
+    ).toEqual([]);
+  });
+
+  test('card refresh enforces workspace, session and batch boundaries', async () => {
+    for (const [cookie, jid, agentId] of [
+      [otherCookie, GRANTED, sessionOf(GRANTED)],
+      [ownerCookie, FOREIGN, sessionOf(FOREIGN)],
+      [guestCookie, UNGRANTED, sessionOf(UNGRANTED)],
+      [ownerCookie, GRANTED, sessionOf(FOREIGN)],
+      [ownerCookie, GRANTED, 'missing-session'],
+    ]) {
+      const response = await call(
+        cookie,
+        'GET',
+        `/api/groups/${jid}/messages?agentId=${agentId}&messageId=card-shared`,
+      );
+      expect(response.status).toBe(404);
+      expect(response.body).not.toHaveProperty('messages');
+    }
+    expect(
+      (
+        await call(
+          ownerCookie,
+          'GET',
+          `/api/groups/${GRANTED}/messages?messageId=card-shared`,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (await call(ownerCookie, 'GET', `${messagesOf(GRANTED)}&messageId=`))
+        .status,
+    ).toBe(400);
+    const ids = Array.from(
+      { length: 51 },
+      (_, i) => `&messageId=card-${i}`,
+    ).join('');
+    expect(
+      (await call(ownerCookie, 'GET', messagesOf(GRANTED) + ids)).status,
+    ).toBe(400);
+    expect(
+      (
+        await call(
+          ownerCookie,
+          'GET',
+          messagesOf(GRANTED) + ids.replace('&messageId=card-50', ''),
+        )
+      ).status,
+    ).toBe(200);
+  });
+
   test('memory of a granted workspace is readable', async () => {
     const res = await call(
       guestCookie,
@@ -1042,6 +1176,71 @@ describe('receive-only WebSocket', () => {
       .sort();
     expect(ids).toEqual(['m-granted', 'm-home']);
     ws.close();
+  });
+
+  test('card updates keep session identity and never cross workspace audiences', async () => {
+    const owner = await connect(ownerCookie);
+    const guest = await connect(guestCookie);
+    const other = await connect(otherCookie);
+    const sessionJid = `${GRANTED}#agent:${sessionOf(GRANTED)}`;
+    const message = (jid: string, revision: number) => ({
+      id: 'card-ws-update',
+      chat_jid: jid,
+      sender: 'happyclaw-agent',
+      sender_name: 'HappyClaw',
+      is_from_me: true,
+      content: revision === 1 ? '等待确认' : '确认完成',
+      attachments: JSON.stringify([
+        {
+          type: 'feishu_card',
+          revision,
+          blocks: [{ type: 'button', label: '确认', disabled: true }],
+        },
+      ]),
+      timestamp: '2026-12-30T12:00:00.000Z',
+    });
+    web.broadcastNewMessage(sessionJid, message(sessionJid, 1));
+    web.broadcastNewMessage(sessionJid, message(sessionJid, 2));
+    const hiddenJid = `${UNGRANTED}#agent:${sessionOf(UNGRANTED)}`;
+    web.broadcastNewMessage(hiddenJid, {
+      ...message(hiddenJid, 3),
+      id: 'card-ws-ungranted',
+    });
+    const updates = (messages: any[]) =>
+      messages.filter((frame) => frame.message?.id === 'card-ws-update');
+    await until(
+      () =>
+        updates(owner.messages).length === 2 &&
+        updates(guest.messages).length === 2,
+    );
+    for (const client of [owner, guest, other]) {
+      client.ws.send(JSON.stringify({ type: 'ping' }));
+      await until(() => client.messages.some((frame) => frame.type === 'pong'));
+    }
+    for (const frames of [updates(owner.messages), updates(guest.messages)]) {
+      expect(frames).toHaveLength(2);
+      expect(
+        frames.map(
+          (frame) => JSON.parse(frame.message.attachments)[0].revision,
+        ),
+      ).toEqual([1, 2]);
+      expect(
+        frames.every(
+          (frame) =>
+            frame.chatJid === GRANTED && frame.agentId === sessionOf(GRANTED),
+        ),
+      ).toBe(true);
+      expect(frames[1].message).toMatchObject({
+        chat_jid: sessionJid,
+        content: '确认完成',
+        timestamp: '2026-12-30T12:00:00.000Z',
+      });
+    }
+    expect(updates(other.messages)).toEqual([]);
+    expect(
+      guest.messages.some((frame) => frame.message?.id === 'card-ws-ungranted'),
+    ).toBe(false);
+    for (const client of [owner, guest, other]) client.ws.close();
   });
 
   test('a hidden file sent with send_file is not named in the broadcast', async () => {

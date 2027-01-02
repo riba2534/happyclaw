@@ -17,6 +17,7 @@ import {
   TriangleAlert,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import type { FeishuCardAttachment } from '../../../../src/feishu-card-view';
 import {
   Tooltip,
   TooltipContent,
@@ -47,6 +48,8 @@ import { ProcessCard, hasProcess } from './ProcessCard';
 import { LazyTurnTrace } from './LazyTurnTrace';
 import { MessageContextMenu } from './MessageContextMenu';
 import { ImageLightbox } from './ImageLightbox';
+import { FeishuCard } from './FeishuCard';
+import { feishuCards } from '../../lib/feishu-card';
 import {
   FileAttachmentCard,
   type FileAttachmentItem,
@@ -136,7 +139,10 @@ interface ImageMessageAttachment {
   unavailable?: boolean;
 }
 
-type MessageAttachment = ImageMessageAttachment | FileAttachmentItem;
+type MessageAttachment =
+  | ImageMessageAttachment
+  | FileAttachmentItem
+  | FeishuCardAttachment;
 
 function isFilePlaceholderOnly(
   content: string,
@@ -533,6 +539,7 @@ export const MessageBubble = memo(
         typeof att.name === 'string' &&
         att.name.length > 0,
     );
+    const cards = feishuCards(message.attachments);
     // Inline `src` stays the thumbnail; the lightbox is what needs full
     // resolution, so it pulls the original on open instead of inflating the
     // history payload for every image on screen.
@@ -554,7 +561,9 @@ export const MessageBubble = memo(
       (!presentedContent.trim() && allImages.length > 0) ||
       (files.length > 0 && isFilePlaceholderOnly(presentedContent, files));
     const hasBody =
-      !hasOnlyAttachments && (images.length === 0 || !!bodyContent.trim());
+      cards.length === 0 &&
+      !hasOnlyAttachments &&
+      (images.length === 0 || !!bodyContent.trim());
     const executionTrace = processShown &&
       !settledSteps &&
       traceEvents &&
@@ -786,6 +795,15 @@ export const MessageBubble = memo(
         </div>
       );
 
+    const renderCards = () =>
+      cards.length > 0 && (
+        <div className="mb-3 min-w-0 space-y-3">
+          {cards.map((card, index) => (
+            <FeishuCard key={card.messageId || index} card={card} />
+          ))}
+        </div>
+      );
+
     const menuButton = (
       <Button
         variant="ghost"
@@ -894,6 +912,7 @@ export const MessageBubble = memo(
 
           {renderImages()}
           {renderFiles()}
+          {renderCards()}
 
           {/* Content — strip first-child top margin for consistent spacing */}
           {hasBody && (
@@ -1059,6 +1078,7 @@ export const MessageBubble = memo(
 
           {renderImages('mb-3')}
           {renderFiles('mb-3')}
+          {renderCards()}
 
           {hasBody && (
             <div className={REPLY_BODY_CLASS} {...pressToOpenMenu}>
