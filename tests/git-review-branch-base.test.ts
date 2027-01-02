@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterAll, describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
   readGitFileDiff,
@@ -16,9 +16,15 @@ import {
   resolveBranchReviewBase,
 } from '../src/git-review.js';
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'git-review-base-'));
+// Real Git subprocesses can exceed five seconds during a parallel run.
+vi.setConfig({ testTimeout: 30_000 });
 
-afterAll(() => {
+let root: string;
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'git-review-base-'));
+});
+
+afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 

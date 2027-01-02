@@ -11,6 +11,9 @@ import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
+// Real Git subprocesses can exceed five seconds during a parallel run.
+vi.setConfig({ testTimeout: 30_000 });
+
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-removal-'));
 const dataDir = path.join(root, 'data');
 

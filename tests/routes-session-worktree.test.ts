@@ -22,6 +22,9 @@ import {
   vi,
 } from 'vitest';
 
+// Real Git subprocesses can exceed five seconds during a parallel run.
+vi.setConfig({ testTimeout: 30_000 });
+
 const ROOT =
   process.env.HAPPYCLAW_WORKTREE_ROUTE_TEST_DIR ??
   (() => {
