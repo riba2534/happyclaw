@@ -6900,6 +6900,34 @@ function trackProcessingIndicator(
   inputs.set(inputTurnId, transportJid);
 }
 
+/**
+ * Runs of one Session are serialized, so a reaction still tracked when a cold
+ * run starts belongs to a run that ended without a terminal clear: its runner
+ * exited mid-turn and the input is replayed, now together with a newer message
+ * that shows the batch's only OnIt. Nothing else would remove the older one.
+ */
+function releaseSupersededAckReactions(
+  logicalJid: string,
+  owners: ProcessingIndicatorOwner[],
+): void {
+  const current = new Set(owners.map((owner) => owner.inputTurnId));
+  const tracked = [...(trackedProcessingIndicators.get(logicalJid) ?? [])];
+  for (const [inputTurnId, transportJid] of tracked) {
+    if (current.has(inputTurnId)) continue;
+    void runAckIndicatorOp(logicalJid, () =>
+      imManager.clearAckReaction(transportJid, inputTurnId),
+    ).then(
+      () => untrackProcessingIndicator(logicalJid, inputTurnId),
+      (err) => {
+        logger.debug(
+          { err, logicalJid, transportJid, inputTurnId },
+          'Failed to clear a superseded acknowledgement reaction',
+        );
+      },
+    );
+  }
+}
+
 async function activateBatchProcessingIndicators(
   logicalJid: string,
   inputs: ProcessingIndicatorInput[],
@@ -6909,6 +6937,7 @@ async function activateBatchProcessingIndicators(
     inputs,
     fallbackTransportJid,
   );
+  releaseSupersededAckReactions(logicalJid, owners);
   for (const owner of owners) {
     trackProcessingIndicator(logicalJid, owner.inputTurnId, owner.transportJid);
   }
@@ -17713,6 +17742,15 @@ function buildOnAgentMessage(): (baseChatJid: string, agentId: string) => void {
       : 'no_active';
     if (sendResult === 'sent' && deliveryTarget) {
       advanceNextPullCursorOnly(virtualChatJid, deliveryTarget.cursor);
+      // Admission tracks the owners for cleanup. Direct warm delivery skips
+      // cold startup and queued promotion, so acknowledge after publication.
+      void beginBatchAckReactions(
+        virtualChatJid,
+        selectBatchProcessingIndicatorOwners(
+          deliveryTarget.coveredCursors,
+          lastAgentSourceJid,
+        ),
+      );
       if (missedMessages.length < allPendingMessages.length) {
         queue.enqueueTask(virtualChatJid, `agent-channel-next:${agentId}`, () =>
           processAgentConversation(homeChatJid, agentId),

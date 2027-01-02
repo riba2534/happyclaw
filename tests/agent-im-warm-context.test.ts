@@ -13,6 +13,11 @@ import {
   channelConversationJid,
 } from '../src/channel-address.js';
 import { resolveFeishuCliBoundAccountId } from '../src/feishu-cli-runtime.js';
+import { getChannelType } from '../src/im-channel.js';
+import {
+  isProviderAcknowledgeableInputId,
+  selectBatchProcessingIndicatorOwners,
+} from '../src/processing-indicator-batch.js';
 import type { ChannelTurnContext } from '../src/types.js';
 import { writeExclusiveIpcResult } from '../src/ipc-exclusive-result.js';
 import { ActiveChannelOutboxScopeRegistry } from '../src/channel-outbox-runtime-scope.js';
@@ -69,15 +74,19 @@ afterEach(async () => {
   fs.rmSync(paths.root, { recursive: true, force: true });
 });
 
-function context(accountId: string, messageId: string): ChannelTurnContext {
+function context(
+  accountId: string,
+  messageId: string,
+  threadId?: string,
+): ChannelTurnContext {
   return {
     schemaVersion: 1,
     provider: 'feishu',
     channelAccountId: accountId,
-    sourceJid: `feishu:chat-${accountId}#account:${accountId}`,
+    sourceJid: `feishu:chat-${accountId}#account:${accountId}${threadId ? `#thread:${threadId}` : ''}`,
     bot: { appId: `app-${accountId}` },
-    chat: { id: `chat-${accountId}`, type: 'p2p' },
-    message: { id: messageId },
+    chat: { id: `chat-${accountId}`, type: threadId ? 'group' : 'p2p' },
+    message: { id: messageId, ...(threadId ? { threadId } : {}) },
     capabilities: ['send_card'],
   };
 }
@@ -87,6 +96,8 @@ async function fixture(
     accountId?: string;
     host?: boolean;
     mode?: 'assistant' | 'proactive';
+    messageIds?: string[];
+    threadId?: string;
   } = {},
 ) {
   const queue = new GroupQueue();
@@ -98,7 +109,12 @@ async function fixture(
     channel_account_id: 'account-a',
   };
   const cold = context('account-a', 'cold-a');
-  const warm = context(options.accountId ?? 'account-a', 'warm-b');
+  const messageIds = options.messageIds ?? ['warm-b'];
+  const warm = context(
+    options.accountId ?? 'account-a',
+    messageIds.at(-1)!,
+    options.threadId,
+  );
   const capabilityScope = {
     groupFolder: 'review',
     agentId,
@@ -136,12 +152,12 @@ async function fixture(
       interactionMode: 'assistant',
     },
   );
-  const message = {
-    id: 'warm-b',
-    timestamp: '2026-10-07T00:00:00.000Z',
+  const messages = messageIds.map((id, index) => ({
+    id,
+    timestamp: new Date(Date.UTC(2026, 9, 7, 0, 0, index)).toISOString(),
     source_jid: warm.sourceJid,
-    channel_context: warm,
-  };
+    channel_context: { ...warm, message: { ...warm.message, id } },
+  }));
   const registry = new ActiveChannelTurnRegistry();
   const scope = channelTurnScope('review', agentId);
   const outbox = new ActiveChannelOutboxScopeRegistry();
@@ -153,6 +169,8 @@ async function fixture(
   const runtimeStart = vi.fn(() => ({
     executionDisposition: 'execute',
     reserveStreamingCard: () => ({}),
+    rollbackUnpublishedStreamingCardReservation: vi.fn(() => true),
+    retry: vi.fn(),
     dispose: vi.fn(),
   }));
   const globals: Record<string, any> = {
@@ -170,10 +188,10 @@ async function fixture(
     }),
     lastAgentTimestamp: {},
     EMPTY_CURSOR: { id: '', timestamp: '' },
-    getMessagesSince: () => [message],
+    getMessagesSince: () => messages,
     resolveEffectiveGroup: () => ({ effectiveGroup: group }),
     selectRuntimeInteractionBatch: () => ({
-      messages: [message],
+      messages,
       interactionMode: options.mode ?? 'assistant',
     }),
     selectChannelReplyBatch: (messages: unknown) => messages,
@@ -181,11 +199,6 @@ async function fixture(
     collectPersistedReferencedMessageIds: () => new Set(),
     formatMessages: () => '<messages>Warm input</messages>',
     collectMessageImages: () => [],
-    createIpcDeliveryTarget: () => ({
-      chatJid: jid,
-      cursor: { id: 'warm-b', timestamp: message.timestamp },
-      coveredCursors: [{ id: 'warm-b', timestamp: message.timestamp }],
-    }),
     resolveBatchChannelContext: () => ({
       ...warm,
       workspaceJid: 'web:review',
@@ -228,11 +241,14 @@ async function fixture(
     agentChannelOutboxScopesByInput: new Map(),
     agentAnyReplyProjectedByInput: new Map(),
     agentGenuineReplyDeliveredByInput: new Map(),
-    selectBatchProcessingIndicatorOwners: () => [],
+    selectBatchProcessingIndicatorOwners,
+    isProviderAcknowledgeableInputId,
+    ackIndicatorChains: new Map(),
     agentProcessingIndicatorInputsByCompletion: new Map(),
     agentProcessingTypingLeaseIdsByCompletion: new Map(),
     agentProcessingIndicatorJidsByInput: new Map(),
-    trackProcessingIndicator: vi.fn(),
+    trackedProcessingIndicators: new Map(),
+    clearTrackedTypingIndicator: vi.fn(async () => undefined),
     activeRouteAdmissions: new Map(),
     // The runner of input A started without an IM reply route.
     streamingSessionJid: undefined,
@@ -246,14 +262,14 @@ async function fixture(
     admitWarmSessionInputs: () => true,
     virtualChatJid: jid,
     virtualJid: jid,
-    getChannelType: () => 'feishu',
+    getChannelType,
     effectiveGroup: group,
     group,
     chatJid: 'web:review',
     lastProcessed: { id: 'cold-a' },
     currentAgentChannelContext: cold,
     getMessageChannelTurnContext: (_jid: string, id: string) =>
-      id === 'warm-b' ? warm : null,
+      id === warm.message.id ? warm : null,
     agentStreamingSessionsByInput: new Map(),
     activeChannelTurnActivators: new Map(),
     healthyAgentCompletedInputTurns: new Set(),
@@ -263,12 +279,26 @@ async function fixture(
     canAccessGroup: vi.fn(),
     isFeishuCapabilityMutation: () => false,
     imManager: {
+      beginAckReaction: vi.fn(async () => undefined),
+      clearAckReaction: vi.fn(async () => undefined),
       executeFeishuCapability: vi.fn(async () => ({
         chat: { id: 'warm-chat' },
       })),
     },
   };
   const harness = createRuntimeSourceHarness(globals);
+  harness.install('createIpcDeliveryTarget');
+  harness.install('runAckIndicatorOp');
+  harness.install('isQuietTeamInput');
+  harness.install('beginBatchAckReactions');
+  harness.install('trackProcessingIndicator');
+  harness.install('untrackProcessingIndicator');
+  harness.install('releaseSupersededAckReactions');
+  harness.install('activateBatchProcessingIndicators');
+  harness.install(
+    'clearAgentProcessingIndicatorForInput',
+    'processAgentConversation',
+  );
   harness.installCallArgument(
     'realAgentAdmission',
     'processAgentConversation',
@@ -472,6 +502,139 @@ test('idle injection waits for runner activation before changing the input', asy
   expect(() => f.registry.require(f.scope, payload.receipt.deliveryId)).toThrow(
     /active input/,
   );
+});
+
+test('idle warm topic delivery adds and clears its real acknowledgement without blocking IPC', async () => {
+  const f = await fixture({
+    messageIds: ['om_warm_resume'],
+    threadId: 'omt_warm_topic',
+  });
+  f.queue.markRunnerQueryIdle(f.jid);
+  const { beginAckReaction, clearAckReaction } = f.globals.imManager;
+  let finishAck!: () => void;
+  beginAckReaction.mockReturnValueOnce(
+    new Promise<void>((resolve) => {
+      finishAck = resolve;
+    }),
+  );
+  f.trigger();
+  const [{ receipt }] = f.payloads();
+  expect(beginAckReaction).not.toHaveBeenCalled();
+  await tick();
+  expect(receipt.deliveryId).not.toBe('om_warm_resume');
+  expect(beginAckReaction).toHaveBeenCalledExactlyOnceWith(
+    'feishu:chat-account-a#account:account-a#thread:omt_warm_topic',
+    'om_warm_resume',
+  );
+  const clear = f.globals.clearAgentProcessingIndicatorForInput;
+  const cleanup = clear(receipt.deliveryId);
+  await tick();
+  expect(clearAckReaction).not.toHaveBeenCalled();
+  finishAck();
+  await cleanup;
+  await clear(receipt.deliveryId);
+  expect(clearAckReaction).toHaveBeenCalledExactlyOnceWith(
+    f.warm.sourceJid,
+    'om_warm_resume',
+  );
+  expect(f.globals.agentProcessingIndicatorInputsByCompletion.size).toBe(0);
+});
+
+test('a warm batch acknowledges only its latest real Feishu message', async () => {
+  const f = await fixture({
+    messageIds: ['om_warm_first', 'om_warm_second', 'synthetic-followup'],
+  });
+  f.queue.markRunnerQueryIdle(f.jid);
+  f.trigger();
+  await tick();
+  expect(f.globals.imManager.beginAckReaction).toHaveBeenCalledExactlyOnceWith(
+    f.warm.sourceJid,
+    'om_warm_second',
+  );
+});
+
+test('a replay joined by a newer message removes the older acknowledgement', async () => {
+  const f = await fixture({ messageIds: ['om_interrupted'] });
+  f.queue.markRunnerQueryIdle(f.jid);
+  f.trigger();
+  await tick();
+  const { beginAckReaction, clearAckReaction } = f.globals.imManager;
+  const tracked = () => [
+    ...f.globals.trackedProcessingIndicators.get(f.jid).keys(),
+  ];
+  // The runner exits without completing the input: a cold start replays it.
+  const replay = async (...ids: string[]) => {
+    await f.globals.activateBatchProcessingIndicators(
+      f.jid,
+      ids.map((id) => ({ id, sourceJid: f.warm.sourceJid })),
+      null,
+    );
+    await vi.waitFor(() => expect(f.globals.ackIndicatorChains.size).toBe(0));
+  };
+  await replay('om_interrupted');
+  expect(clearAckReaction).not.toHaveBeenCalled();
+
+  // A removal Feishu refuses stays tracked for the next cleanup.
+  clearAckReaction.mockRejectedValueOnce(new Error('Feishu is unavailable'));
+  await replay('om_interrupted', 'om_newer');
+  expect(tracked()).toEqual(['om_interrupted', 'om_newer']);
+
+  await replay('om_interrupted', 'om_newer');
+  expect(clearAckReaction.mock.calls).toEqual([
+    [f.warm.sourceJid, 'om_interrupted'],
+    [f.warm.sourceJid, 'om_interrupted'],
+  ]);
+  expect(beginAckReaction).toHaveBeenLastCalledWith(
+    f.warm.sourceJid,
+    'om_newer',
+  );
+  expect(tracked()).toEqual(['om_newer']);
+});
+
+test.each([
+  'synthetic-followup',
+  'scheduled-task-prompt:task-1',
+  'c34d72ba-76e0-4397-a92f-e54e65e994aa',
+])(
+  'warm input %s cannot acquire a Feishu acknowledgement',
+  async (messageId) => {
+    const f = await fixture({ messageIds: [messageId] });
+    f.queue.markRunnerQueryIdle(f.jid);
+    f.trigger();
+    await tick();
+    expect(f.payloads()).toHaveLength(1);
+    expect(f.globals.imManager.beginAckReaction).not.toHaveBeenCalled();
+  },
+);
+
+test('failed IPC publication rolls back admission without adding an acknowledgement', async () => {
+  const f = await fixture({ messageIds: ['om_publish_failed'] });
+  f.queue.markRunnerQueryIdle(f.jid);
+  const rename = vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => {
+    throw new Error('IPC publication failed');
+  });
+  try {
+    f.trigger();
+    expect(rename).toHaveBeenCalledTimes(1);
+  } finally {
+    rename.mockRestore();
+  }
+  await tick();
+  expect(f.runtimeStart).toHaveBeenCalledTimes(1);
+  expect(f.globals.admittedWarmAgentInputs.size).toBe(0);
+  expect(f.payloads()).toEqual([]);
+  expect(f.globals.advanceNextPullCursorOnly).not.toHaveBeenCalled();
+  expect(f.globals.imManager.beginAckReaction).not.toHaveBeenCalled();
+});
+
+test('rejected warm admission cannot add an acknowledgement', async () => {
+  const f = await fixture({ messageIds: ['om_rejected'] });
+  f.queue.markRunnerQueryIdle(f.jid);
+  f.globals.activeRouteAdmissions.set(f.scope, () => false);
+  f.trigger();
+  await tick();
+  expect(f.payloads()).toEqual([]);
+  expect(f.globals.imManager.beginAckReaction).not.toHaveBeenCalled();
 });
 
 test.each([{ accountId: 'account-b' }, { mode: 'proactive' as const }])(
