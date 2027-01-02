@@ -10,6 +10,9 @@ import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
+// Real Git subprocesses can exceed five seconds during a parallel run.
+vi.setConfig({ testTimeout: 30_000 });
+
 const paths = vi.hoisted(() => ({ root: '' }));
 vi.mock('../src/config.js', async (importOriginal) => {
   const fs = await import('node:fs');

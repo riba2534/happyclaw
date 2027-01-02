@@ -98,6 +98,8 @@ let wss: ReturnType<typeof web.attachWebSocketForTest>;
 let port = 0;
 let heartbeat: () => void;
 const cookies: Record<string, string> = {};
+let nextClientId = 0;
+const peerClosed = new Map<string, Promise<void>>();
 
 beforeAll(async () => {
   fs.mkdirSync(path.join(tmp, 'db'), { recursive: true });
@@ -130,6 +132,18 @@ beforeAll(async () => {
   server = http.createServer();
   const intervals = vi.spyOn(globalThis, 'setInterval');
   wss = web.attachWebSocketForTest(server);
+  // A client can emit close before the server removes its peer from wsClients.
+  // Track each connection separately, including multiple sockets for one user.
+  wss.on('connection', (peer, request) => {
+    const id = String(request.headers['x-test-client']);
+    const closed = new Promise<void>((done) => {
+      peer.once('close', () => {
+        peerClosed.delete(id);
+        done();
+      });
+    });
+    peerClosed.set(id, closed);
+  });
   heartbeat = intervals.mock.calls[0][0] as () => void;
   intervals.mockRestore();
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -162,8 +176,12 @@ interface Client {
 
 function connect(userId: string, query = ''): Promise<Client> {
   return new Promise((resolve, reject) => {
+    const id = String(++nextClientId);
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws${query}`, {
-      headers: { cookie: cookies[userId] },
+      headers: { cookie: cookies[userId], 'x-test-client': id },
+    });
+    const clientClosed = new Promise<void>((done) => {
+      ws.once('close', () => done());
     });
     const frames: any[] = [];
     let extensions = '';
@@ -187,11 +205,10 @@ function connect(userId: string, query = ''): Promise<Client> {
           });
           return frames;
         },
-        close: () =>
-          new Promise<void>((done) => {
-            ws.once('close', () => done());
-            ws.close();
-          }),
+        close: async () => {
+          ws.close();
+          await Promise.all([clientClosed, peerClosed.get(id)]);
+        },
       }),
     );
   });
@@ -359,6 +376,22 @@ describe('ws_resume_ack', () => {
     await Promise.all([a.close(), b.close()]);
     expect(last[0]).toMatchObject({ type: 'whatsapp_status', seq: 1 });
     expect(last[1]).toEqual(last[0]);
+  });
+
+  test('closing one socket releases only its peer', async () => {
+    const [a, b] = await Promise.all([resume(OWNER), resume(OWNER)]);
+    await a.client.close();
+    try {
+      expect(wsClients.size).toBe(1);
+      status(OWNER, 1);
+      expect((await b.client.settled()).at(-1)).toMatchObject({
+        type: 'whatsapp_status',
+        seq: 1,
+      });
+    } finally {
+      await b.client.close();
+    }
+    expect(wsClients.size).toBe(0);
   });
 
   test('negotiates compression without context takeover', async () => {
