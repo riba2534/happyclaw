@@ -160,7 +160,7 @@ describe('ConversationContextUsage', () => {
 });
 
 describe('loading', () => {
-  test('a shown ring loads its conversation, again after a reconnect', () => {
+  test('a shown ring loads its conversation, again only on resync', () => {
     load.mockClear();
     render(<ConversationContextUsage jid="web:g1" agentId="a0" />);
     expect(load.mock.calls).toEqual([['web:g1', 'a0']]);
@@ -170,7 +170,9 @@ describe('loading', () => {
 
     emit('connected', { reconnect: false });
     expect(load).toHaveBeenCalledTimes(2);
-    emit('connected', { reconnect: true });
+    emit('connected', { reconnect: true, resuming: true });
+    expect(load).toHaveBeenCalledTimes(2);
+    emit('resync', { reconnect: true });
     expect(load.mock.calls.at(-1)).toEqual(['web:g1', 'a1']);
     expect(load).toHaveBeenCalledTimes(3);
   });

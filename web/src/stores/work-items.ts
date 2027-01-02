@@ -25,7 +25,7 @@ interface WorkItemsState {
   /** `would_accept` decisions per workspace, newest first. */
   decisions: Record<string, WorkDecision[]>;
   details: Record<string, WorkItemDetail>;
-  /** Workspaces the page loads; a reconnect reloads them. */
+  /** Workspaces the page loads; a resync reloads them. */
   pageWorkspaces: string[];
   /** What ensureWorkspace fetched per workspace. */
   requested: Record<string, FetchScope>;
@@ -44,8 +44,9 @@ interface WorkItemsState {
    * person writes again).
    */
   ensureWorkspace: (workspaceJid: string, recent?: boolean) => void;
-  /** After a reconnect: what ensureWorkspace fetched, unless the page did. */
+  /** On resync: what ensureWorkspace fetched, unless the page did. */
   reloadRequested: () => void;
+  reloadDecisions: () => void;
   loadDetail: (id: string) => Promise<void>;
   stop: (id: string) => Promise<void>;
   approve: (id: string) => Promise<void>;
@@ -73,12 +74,16 @@ async function fetchRecentItems(jid: string) {
   return [...open, ...ended];
 }
 
+function fetchDecisions(jid: string) {
+  return api.get<{ decisions: WorkDecision[] }>(
+    `/api/workspaces/${enc(jid)}/work-decisions?kind=would_accept&limit=${WORK_RECENT_LIMIT}`,
+  );
+}
+
 async function fetchWorkspace(jid: string) {
   const [items, decisions] = await Promise.all([
     fetchRecentItems(jid),
-    api.get<{ decisions: WorkDecision[] }>(
-      `/api/workspaces/${enc(jid)}/work-decisions?kind=would_accept&limit=${WORK_RECENT_LIMIT}`,
-    ),
+    fetchDecisions(jid),
   ]);
   return { items, decisions: decisions.decisions };
 }
@@ -210,6 +215,24 @@ export const useWorkItemsStore = create<WorkItemsState>((set, get) => {
           void fetchScope(jid, scope);
     },
 
+    // Observe mode records would_accept without creating a work item, so
+    // even a complete replay has no work_item_updated for these decisions.
+    reloadDecisions: () => {
+      const { loaded, pageWorkspaces } = get();
+      if (!loaded) return;
+      const current = captureUserScope();
+      for (const jid of pageWorkspaces) {
+        void fetchDecisions(jid)
+          .then(({ decisions }) => {
+            if (!current()) return;
+            set((state) => ({
+              decisions: { ...state.decisions, [jid]: decisions },
+            }));
+          })
+          .catch(() => undefined);
+      }
+    },
+
     loadDetail: async (id) => {
       const current = captureUserScope();
       try {
@@ -268,9 +291,10 @@ export function useWorkItemSubscription(): void {
       wsManager.on('work_item_updated', (data: WorkItemWsEvent) =>
         useWorkItemsStore.getState().handleUpdated(data),
       ),
-      // Events missed while the socket was down.
-      wsManager.on('connected', (data: { reconnect?: boolean }) => {
-        if (!data?.reconnect) return;
+      wsManager.on('resumed', () => {
+        useWorkItemsStore.getState().reloadDecisions();
+      }),
+      wsManager.on('resync', () => {
         const { loaded, pageWorkspaces, load, reloadRequested } =
           useWorkItemsStore.getState();
         if (loaded) void load(pageWorkspaces);

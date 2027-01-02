@@ -2,18 +2,33 @@ import { replaceInApp, withBasePath } from '../utils/url';
 
 type WsHandler = (data: any) => void;
 
+interface PendingResume {
+  timer: ReturnType<typeof setTimeout>;
+  frames: { type: string; seq: number }[];
+  snapshots: { type: string }[];
+}
+
 /** A handshake still pending after this long is abandoned and retried. */
 export const WS_HANDSHAKE_TIMEOUT_MS = 15_000;
 /** An open socket that answers nothing this long after a ping is replaced. */
 export const WS_PROBE_TIMEOUT_MS = 4_000;
 /** Back after this long hidden (or on `online`), an open socket is probed. */
 export const WS_PROBE_AFTER_HIDDEN_MS = 30_000;
+/** Replay ends with an ack; silence cannot establish that nothing was missed. */
+export const WS_RESUME_ACK_TIMEOUT_MS = 3_000;
+
+function isSeq(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
 
 class WsManager {
   private ws: WebSocket | null = null;
   private handlers = new Map<string, Set<WsHandler>>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingResume: PendingResume | null = null;
+  private streamId: string | null = null;
+  private lastSeq: number | null = null;
   private reconnectDelay = 1000;
   private maxReconnectDelay = 30000;
   /** Whether a socket of this page has opened before (later opens are reconnects). */
@@ -35,10 +50,18 @@ class WsManager {
       return;
     }
     this.clearReconnectTimer();
+    this.clearPendingResume();
 
+    const query = new URLSearchParams({ resume: '1' });
+    const { streamId, lastSeq } = this;
+    const resuming = streamId !== null && lastSeq !== null;
+    if (resuming) {
+      query.set('afterSeq', String(lastSeq));
+      query.set('streamId', streamId);
+    }
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(
-      `${protocol}//${window.location.host}${withBasePath('/ws')}`,
+      `${protocol}//${window.location.host}${withBasePath(`/ws?${query}`)}`,
     );
     this.ws = ws;
     this.clearHandshakeTimer();
@@ -59,7 +82,32 @@ class WsManager {
       // restarting during page load) means events may already be missing.
       const reconnect = this.openedBefore || this.failedBeforeOpen;
       this.openedBefore = true;
-      this.emit('connected', { reconnect });
+      if (!reconnect) {
+        this.emit('connected', { reconnect });
+        return;
+      }
+      if (resuming) {
+        this.pendingResume = {
+          frames: [],
+          snapshots: [],
+          timer: setTimeout(() => {
+            if (this.ws !== ws) return;
+            // Until the ack, late replay is indistinguishable from live
+            // traffic. Detach before closing so neither can reach listeners.
+            this.ws = null;
+            this.clearProbeTimer();
+            ws.close();
+            this.streamId = null;
+            this.lastSeq = null;
+            this.finishResume(false);
+            this.emit('disconnected', {});
+            if (this.wanted) this.connect();
+          }, WS_RESUME_ACK_TIMEOUT_MS),
+        };
+      }
+      // Presence, terminals and connection indicators never wait for replay.
+      this.emit('connected', { reconnect, resuming });
+      if (!resuming && this.ws === ws) this.emit('resync', { reconnect });
     };
 
     ws.onmessage = (event) => {
@@ -71,19 +119,56 @@ class WsManager {
       } catch {
         return;
       }
+      if (data?.type === 'ws_resume_ack') {
+        this.handleResumeAck(data);
+        return;
+      }
+
+      if (typeof data?.type !== 'string') return;
+      const { seq } = data;
+      const pending = this.pendingResume;
+      if (pending && 'seq' in data) {
+        // A partial replay would move the message cursor past missing rows
+        // before REST can fetch them. Keep both cursors at their old position.
+        if (
+          !isSeq(seq) ||
+          this.lastSeq === null ||
+          seq !== this.lastSeq + pending.frames.length + 1
+        ) {
+          // Even if the socket closes before the ack, force a resync.
+          this.streamId = null;
+          pending.frames.length = 0;
+        } else if (this.streamId !== null) {
+          pending.frames.push(data);
+        }
+        return;
+      }
+      if (pending && data.type.endsWith('_snapshot')) {
+        pending.snapshots.push(data);
+        return;
+      }
+
+      let missed = false;
+      if (isSeq(seq)) {
+        missed = this.lastSeq !== null && seq > this.lastSeq + 1;
+        this.lastSeq = Math.max(this.lastSeq ?? 0, seq);
+      }
       this.emit(data.type, data);
+      if (missed && this.ws === ws) {
+        this.emit('resync', { reconnect: false });
+      }
     };
 
     ws.onclose = (event: CloseEvent) => {
       if (this.ws !== ws) return;
       this.clearHandshakeTimer();
+      this.clearPendingResume();
       this.clearProbeTimer();
       if (!this.openedBefore) this.failedBeforeOpen = true;
       this.emit('disconnected', {});
       // 1008 = Policy Violation (backend auth failure), 4001 = custom auth error
       if (event.code === 1008 || event.code === 4001) {
-        this.ws = null;
-        this.wanted = false;
+        this.disconnect();
         replaceInApp('/login');
         return;
       }
@@ -98,6 +183,12 @@ class WsManager {
 
   disconnect() {
     this.wanted = false;
+    this.openedBefore = false;
+    this.failedBeforeOpen = false;
+    this.streamId = null;
+    this.lastSeq = null;
+    this.reconnectDelay = 1000;
+    this.clearPendingResume();
     this.clearReconnectTimer();
     this.clearHandshakeTimer();
     this.clearProbeTimer();
@@ -119,6 +210,11 @@ class WsManager {
     return false;
   }
 
+  /**
+   * `connected` fires immediately on open. `resync` asks for REST recovery
+   * after an incomplete reconnect (reconnect: true) or a live sequence gap
+   * (reconnect: false). `resumed` signals a complete replay.
+   */
   on(type: string, handler: WsHandler) {
     if (!this.handlers.has(type)) this.handlers.set(type, new Set());
     this.handlers.get(type)!.add(handler);
@@ -134,6 +230,66 @@ class WsManager {
         console.error(`[ws] "${type}" handler failed`, err);
       }
     });
+  }
+
+  private handleResumeAck(ack: {
+    streamId: unknown;
+    latestSeq: unknown;
+    gap: unknown;
+  }) {
+    const { streamId, latestSeq, gap } = ack;
+    const pending = this.pendingResume;
+    const changed = streamId !== this.streamId;
+    const valid =
+      typeof streamId === 'string' &&
+      streamId.trim() !== '' &&
+      isSeq(latestSeq) &&
+      typeof gap === 'boolean';
+    const complete =
+      valid &&
+      !changed &&
+      !gap &&
+      pending !== null &&
+      this.lastSeq !== null &&
+      latestSeq === this.lastSeq + pending.frames.length;
+    if (valid) {
+      this.streamId = streamId;
+      this.lastSeq = changed
+        ? latestSeq
+        : Math.max(this.lastSeq ?? 0, latestSeq);
+    } else {
+      this.streamId = null;
+      this.lastSeq = null;
+    }
+    // A cursorless reconnect already requested a reload.
+    if (pending) this.finishResume(complete);
+  }
+
+  private finishResume(complete: boolean) {
+    const ws = this.ws;
+    const pending = this.pendingResume;
+    if (!pending) return;
+    this.clearPendingResume();
+    if (complete) {
+      for (const frame of pending.frames) {
+        if (this.ws !== ws) return;
+        this.emit(frame.type, frame);
+      }
+    }
+    // The server sends active_run_snapshot first. Apply it last so older
+    // run_started / run_finished events cannot overwrite the current state.
+    for (const snapshot of pending.snapshots) {
+      if (this.ws !== ws) return;
+      this.emit(snapshot.type, snapshot);
+    }
+    if (this.ws !== ws) return;
+    if (complete) this.emit('resumed', {});
+    else this.emit('resync', { reconnect: true });
+  }
+
+  private clearPendingResume() {
+    if (this.pendingResume) clearTimeout(this.pendingResume.timer);
+    this.pendingResume = null;
   }
 
   private clearReconnectTimer() {
@@ -177,8 +333,7 @@ class WsManager {
    * change can hold a socket that still reads OPEN but reaches nothing, and
    * the server's protocol pings are invisible here. Any message within the
    * deadline keeps it; silence replaces it. A replaced socket's close is
-   * ignored; the new socket's open reports `reconnect: true`, which runs the
-   * usual missed-state sync.
+   * ignored; the new socket's open reports `reconnect: true`.
    */
   private ensureLive(probe = false) {
     if (!this.wanted) return;

@@ -311,10 +311,8 @@ export function useAutomationSubscription(): void {
         (data: AutomationRunUpdatedEvent) =>
           useAutomationsStore.getState().handleRunUpdated(data ?? {}),
       ),
-      // Events missed while the socket was down.
-      wsManager.on('connected', (data: { reconnect?: boolean }) => {
-        if (data?.reconnect)
-          void useAutomationsStore.getState().loadAutomations();
+      wsManager.on('resync', () => {
+        void useAutomationsStore.getState().loadAutomations();
       }),
     ];
     return () => unsubs.forEach((unsub) => unsub());
