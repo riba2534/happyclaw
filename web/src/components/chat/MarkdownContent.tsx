@@ -574,7 +574,15 @@ function MarkdownLink({
       ? resolveMarkdownDownloadHref(href, groupJid, fileScopeAgentId)
       : resolved;
   const inApp = workspaceFile && (previewable || isPhone);
-  const { downloading, download } = useWorkspaceDownload(downloadUrl, name);
+  const { downloading, progress, download } = useWorkspaceDownload(
+    downloadUrl,
+    name,
+  );
+  const downloadLabel = downloading
+    ? progress?.percent != null
+      ? `${progress.percent}%`
+      : '下载中'
+    : '下载';
 
   return (
     <>
@@ -638,7 +646,7 @@ function MarkdownLink({
           ) : (
             <Download className="size-3 shrink-0" aria-hidden="true" />
           )}
-          <span>下载</span>
+          <span>{downloadLabel}</span>
         </button>
       )}
       {preview && baseJid && relativePath && (
@@ -647,6 +655,7 @@ function MarkdownLink({
           filePath={relativePath}
           fileName={name}
           agentId={fileScopeAgentId}
+          downloading={downloading}
           onClose={() => setPreview(false)}
           onDownload={download}
         />

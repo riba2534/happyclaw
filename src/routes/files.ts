@@ -878,18 +878,30 @@ fileRoutes.get('/:jid/files/download/:path', authMiddleware, (c) => {
         }
 
         const { start, end } = parsedRange;
+        const rangeHeaders = {
+          ...commonHeaders,
+          'Content-Length': String(end - start + 1),
+          'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        };
+        if (c.req.method === 'HEAD') {
+          return new Response(null, { status: 206, headers: rangeHeaders });
+        }
         const stream = Readable.toWeb(
           fs.createReadStream(absolutePath, { start, end }),
         ) as ReadableStream<Uint8Array>;
         return new Response(stream, {
           status: 206,
-          headers: {
-            ...commonHeaders,
-            'Content-Length': String(end - start + 1),
-            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-          },
+          headers: rangeHeaders,
         });
       }
+    }
+
+    const fullHeaders = {
+      ...commonHeaders,
+      'Content-Length': String(fileSize),
+    };
+    if (c.req.method === 'HEAD') {
+      return new Response(null, { status: 200, headers: fullHeaders });
     }
 
     const stream = Readable.toWeb(
@@ -897,10 +909,7 @@ fileRoutes.get('/:jid/files/download/:path', authMiddleware, (c) => {
     ) as ReadableStream<Uint8Array>;
     return new Response(stream, {
       status: 200,
-      headers: {
-        ...commonHeaders,
-        'Content-Length': String(fileSize),
-      },
+      headers: fullHeaders,
     });
   } catch (error) {
     logger.error({ err: error }, `Failed to download file for ${jid}`);
@@ -985,45 +994,57 @@ fileRoutes.get('/:jid/files/preview/:path', authMiddleware, (c) => {
           }
 
           const { start, end } = parsedRange;
+          const rangeHeaders = {
+            ...commonHeaders,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(end - start + 1),
+            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+          };
+          if (c.req.method === 'HEAD') {
+            return new Response(null, { status: 206, headers: rangeHeaders });
+          }
           const stream = Readable.toWeb(
             fs.createReadStream(absolutePath, { start, end }),
           ) as ReadableStream<Uint8Array>;
           return new Response(stream, {
             status: 206,
-            headers: {
-              ...commonHeaders,
-              'Accept-Ranges': 'bytes',
-              'Content-Length': String(end - start + 1),
-              'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-            },
+            headers: rangeHeaders,
           });
         }
       }
 
       // 无 Range 或多区间回退：流式返回完整文件
+      const streamableHeaders = {
+        ...commonHeaders,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(fileSize),
+      };
+      if (c.req.method === 'HEAD') {
+        return new Response(null, { status: 200, headers: streamableHeaders });
+      }
       const stream = Readable.toWeb(
         fs.createReadStream(absolutePath),
       ) as ReadableStream<Uint8Array>;
       return new Response(stream, {
         status: 200,
-        headers: {
-          ...commonHeaders,
-          'Accept-Ranges': 'bytes',
-          'Content-Length': String(fileSize),
-        },
+        headers: streamableHeaders,
       });
     }
 
     // 非流媒体类型：也使用流式响应避免大文件占满内存
+    const previewHeaders = {
+      ...commonHeaders,
+      'Content-Length': String(fileSize),
+    };
+    if (c.req.method === 'HEAD') {
+      return new Response(null, { status: 200, headers: previewHeaders });
+    }
     const stream = Readable.toWeb(
       fs.createReadStream(absolutePath),
     ) as ReadableStream<Uint8Array>;
     return new Response(stream, {
       status: 200,
-      headers: {
-        ...commonHeaders,
-        'Content-Length': String(fileSize),
-      },
+      headers: previewHeaders,
     });
   } catch (error) {
     logger.error({ err: error }, `Failed to preview file for ${jid}`);
@@ -1102,9 +1123,36 @@ fileRoutes.get(
   },
 );
 
+const MAX_TEXT_CONTENT_BYTES = 10 * 1024 * 1024;
+const MAX_CONTENT_READ_ATTEMPTS = 3;
+
+function buildContentEtag(st: fs.BigIntStats): string {
+  return `W/"${st.dev.toString(16)}-${st.ino.toString(16)}-${st.size.toString(16)}-${st.mtimeNs.toString(16)}-${st.ctimeNs.toString(16)}"`;
+}
+
+async function readBoundedHandle(
+  handle: FileHandle,
+  maxBytes: number,
+): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const chunkSize = 64 * 1024;
+  for (;;) {
+    const toRead = Math.min(chunkSize, maxBytes - total + 1);
+    const buf = Buffer.allocUnsafe(toRead);
+    const { bytesRead } = await handle.read(buf, 0, toRead, total);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) return null;
+    chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+  }
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+}
+
 // GET /api/groups/:jid/files/content/:path - 读取文本文件内容
-fileRoutes.get('/:jid/files/content/:path', authMiddleware, (c) => {
+fileRoutes.get('/:jid/files/content/:path', authMiddleware, async (c) => {
   const jid = c.req.param('jid');
+  let handle: FileHandle | null = null;
 
   try {
     const file = resolveReadableFile(
@@ -1114,7 +1162,7 @@ fileRoutes.get('/:jid/files/content/:path', authMiddleware, (c) => {
       'Cannot read directory content',
     );
     if (file instanceof Response) return file;
-    const { absolutePath, stats } = file;
+    const { absolutePath, stats, fileRoot } = file;
 
     // 仅允许文本文件
     const ext = path.extname(absolutePath).slice(1).toLowerCase();
@@ -1125,22 +1173,83 @@ fileRoutes.get('/:jid/files/content/:path', authMiddleware, (c) => {
       );
     }
 
-    // 限制文件大小（10MB）
-    if (stats.size > 10 * 1024 * 1024) {
-      return c.json(
-        {
-          error: 'File too large to read (max 10MB)',
-          code: 'FILE_TOO_LARGE',
-        },
-        413,
-      );
+    handle = await openValidatedFile(absolutePath, stats, fileRoot);
+    if (!handle) {
+      return c.json({ error: 'File not found' }, 404);
     }
 
-    const content = fs.readFileSync(absolutePath, 'utf-8');
-    return c.json({ content, size: stats.size });
+    for (let attempt = 0; attempt < MAX_CONTENT_READ_ATTEMPTS; attempt += 1) {
+      const before = await handle.stat({ bigint: true });
+      // 限制文件大小（10MB）
+      if (before.size > BigInt(MAX_TEXT_CONTENT_BYTES)) {
+        return c.json(
+          {
+            error: 'File too large to read (max 10MB)',
+            code: 'FILE_TOO_LARGE',
+          },
+          413,
+        );
+      }
+
+      const etag = buildContentEtag(before);
+      const cacheHeaders = {
+        'Cache-Control': 'private, no-cache',
+        ETag: etag,
+        'Last-Modified': new Date(Number(before.mtimeMs)).toUTCString(),
+      };
+      if (attempt === 0) {
+        if (matchesIfNoneMatch(c.req.header('if-none-match'), etag)) {
+          return new Response(null, { status: 304, headers: cacheHeaders });
+        }
+        if (c.req.method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: {
+              ...cacheHeaders,
+              'Content-Type': 'application/json; charset=utf-8',
+            },
+          });
+        }
+      }
+
+      const bytes = await readBoundedHandle(handle, MAX_TEXT_CONTENT_BYTES);
+      if (!bytes) {
+        return c.json(
+          {
+            error: 'File too large to read (max 10MB)',
+            code: 'FILE_TOO_LARGE',
+          },
+          413,
+        );
+      }
+
+      const after = await handle.stat({ bigint: true });
+      const stable =
+        after.size === before.size &&
+        after.mtimeNs === before.mtimeNs &&
+        after.ctimeNs === before.ctimeNs &&
+        bytes.byteLength === Number(before.size);
+      if (stable) {
+        return c.json(
+          { content: bytes.toString('utf-8'), size: bytes.byteLength },
+          200,
+          cacheHeaders,
+        );
+      }
+    }
+
+    return c.json(
+      {
+        error: 'File was modified while reading, please retry',
+        code: 'FILE_MODIFIED_DURING_READ',
+      },
+      409,
+    );
   } catch (error) {
     logger.error({ err: error }, `Failed to read file content for ${jid}`);
     return c.json({ error: 'Failed to read file content' }, 500);
+  } finally {
+    await handle?.close();
   }
 });
 

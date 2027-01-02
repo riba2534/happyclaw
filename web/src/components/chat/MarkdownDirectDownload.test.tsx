@@ -89,6 +89,7 @@ describe('MarkdownLink direct download button & enhanced preview', () => {
     expect(downloadFromUrlMock).toHaveBeenCalledWith(
       new URL(expectedDownload, window.location.href).href,
       '季度报告.pdf',
+      expect.objectContaining({ nativeAttachment: true }),
     );
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
   });
@@ -111,6 +112,7 @@ describe('MarkdownLink direct download button & enhanced preview', () => {
     expect(downloadFromUrlMock).toHaveBeenCalledWith(
       new URL(expectedDownload, window.location.href).href,
       'data.csv',
+      expect.objectContaining({ nativeAttachment: true }),
     );
   });
 
@@ -374,6 +376,7 @@ describe('FileAttachmentCard', () => {
     expect(downloadFromUrlMock).toHaveBeenCalledWith(
       new URL(expectedDownload, window.location.href).href,
       '100% 报告.pdf',
+      expect.objectContaining({ nativeAttachment: true }),
     );
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
 
@@ -431,6 +434,7 @@ describe('FileAttachmentCard', () => {
     expect(downloadFromUrlMock).toHaveBeenCalledWith(
       new URL(expectedDownload, window.location.href).href,
       'report.zip',
+      expect.objectContaining({ nativeAttachment: true }),
     );
   });
 });

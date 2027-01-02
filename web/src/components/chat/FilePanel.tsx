@@ -788,6 +788,9 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
 
   // Preview / Editor state — only one overlay can be open at a time
   const [preview, setPreview] = useState<PreviewState>(null);
+  const [downloadingUrls, setDownloadingUrls] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
 
   // Any of the workspace's sessions at work may be writing files. Few
   // sessions stream at once: look those up, not every session's row.
@@ -876,13 +879,26 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
     [groupJid, navigateTo, readOnly],
   );
 
+  const downloadUrlFor = (filePath: string) =>
+    workspaceFilesUrl(groupJid, `files/download/${toBase64Url(filePath)}`);
+
   const handleDownload = (item: FileEntry) => {
-    const encoded = toBase64Url(item.path);
-    const url = workspaceFilesUrl(groupJid, `files/download/${encoded}`);
-    downloadFromUrl(url, item.name).catch((err) => {
-      console.error('Download failed:', err);
-      showToast('下载失败', downloadErrorMessage(err));
-    });
+    const url = downloadUrlFor(item.path);
+    if (downloadingUrls.has(url)) return;
+    setDownloadingUrls((prev) => new Set(prev).add(url));
+    downloadFromUrl(url, item.name, { nativeAttachment: true })
+      .catch((err) => {
+        console.error('Download failed:', err);
+        showToast('下载失败', downloadErrorMessage(err));
+      })
+      .finally(() => {
+        setDownloadingUrls((prev) => {
+          if (!prev.has(url)) return prev;
+          const next = new Set(prev);
+          next.delete(url);
+          return next;
+        });
+      });
   };
 
   const handleCopyPath = (item: FileEntry) => {
@@ -1195,14 +1211,27 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
                             className={FILE_ACTION_CLASS}
                           />
                         )}
-                      {item.type === 'file' && (
-                        <IconButton
-                          label="下载文件"
-                          icon={<Download />}
-                          onClick={() => handleDownload(item)}
-                          className={FILE_ACTION_CLASS}
-                        />
-                      )}
+                      {item.type === 'file' &&
+                        (() => {
+                          const isDownloading = downloadingUrls.has(
+                            downloadUrlFor(item.path),
+                          );
+                          return (
+                            <IconButton
+                              label={isDownloading ? '下载中' : '下载文件'}
+                              icon={
+                                isDownloading ? (
+                                  <Loader2 className="animate-spin" />
+                                ) : (
+                                  <Download />
+                                )
+                              }
+                              disabled={isDownloading}
+                              onClick={() => handleDownload(item)}
+                              className={FILE_ACTION_CLASS}
+                            />
+                          );
+                        })()}
                       {!readOnly && !item.isSystem && (
                         <IconButton
                           label="删除文件"
@@ -1357,6 +1386,7 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
           groupJid={groupJid}
           filePath={preview.file.path}
           fileName={preview.file.name}
+          downloading={downloadingUrls.has(downloadUrlFor(preview.file.path))}
           onClose={() => setPreview(null)}
           onDownload={() => handleDownload(preview.file)}
         />

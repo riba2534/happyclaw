@@ -606,8 +606,9 @@ const filesHistory: Message[] = [
     4,
     true,
     [
-      '- 大表格：[wide.csv](exports/wide.csv)',
-      '- 压缩包：[bundle.zip](dist/bundle.zip)',
+      '- 大表格：[wide.csv](exports/wide.csv)、[big-report.csv](exports/big-report.csv)',
+      '- 大代码与缓存：[large-module.ts](src/large-module.ts)、[etag-notes.md](outputs/etag-notes.md)',
+      '- 压缩包与原生下载：[bundle.zip](dist/bundle.zip)、[native-stream.bin](dist/native-stream.bin)',
       '- 已删除：[gone.png](outputs/gone.png)、[gone.pdf](outputs/gone.pdf)、[gone.mp4](outputs/gone.mp4)、[gone.mp3](outputs/gone.mp3)',
     ].join('\n'),
   ),
@@ -653,6 +654,13 @@ if (scenario === 'files') {
         row === 0 ? `column ${column + 1}` : `value ${row}-${column + 1}`,
       ).join(','),
     ).join('\n'),
+    'exports/big-report.csv': [
+      'id,metric,value',
+      ...Array.from(
+        { length: 650 },
+        (_, i) => `${i + 1},metric_${i + 1},${(i + 1) * 10}`,
+      ),
+    ].join('\n'),
     'outputs/metrics.json':
       '{"quarter":"2026-Q4","preview":{"markdown":true,"csvTable":true,"jsonPretty":true,"codeHighlight":true},"downloads":{"direct":true}}',
     'src/preview-sample.ts': [
@@ -665,6 +673,15 @@ if (scenario === 'files') {
       '  return { fileName, previewable: !fileName.endsWith(".zip") };',
       '}',
     ].join('\n'),
+    'src/large-module.ts': [
+      '// >30KB TypeScript fixture to exercise deferred syntax highlighting',
+      ...Array.from(
+        { length: 420 },
+        (_, i) =>
+          `export function computeMetric_${i}(input: number): number { return input * ${i + 1} + ${i % 7}; }`,
+      ),
+      'export const LARGE_MODULE_SENTINEL = "deferred-highlight-ready";',
+    ].join('\n'),
   };
   window.fetch = async (input, init) => {
     const url =
@@ -675,6 +692,10 @@ if (scenario === 'files') {
           : input.url;
     if (url.includes('/files/content/')) {
       const rel = decodePathFromUrl(url, '/files/content/');
+      // Let Playwright page.route() test real browser HTTP ETag/304 caching.
+      if (rel === 'outputs/etag-notes.md') {
+        return realFetch(input, init);
+      }
       const content = mockTextFiles[rel];
       if (content !== undefined) {
         return new Response(JSON.stringify({ content, size: content.length }), {
@@ -688,6 +709,17 @@ if (scenario === 'files') {
       });
     }
     if (url.includes('/files/download/')) {
+      const rel = decodePathFromUrl(url, '/files/download/');
+      // Let Playwright's page.route() intercept real HTTP HEAD+attachment download tests.
+      if (rel === 'dist/native-stream.bin') {
+        return realFetch(input, init);
+      }
+      if (rel.includes('/gone.')) {
+        return new Response(JSON.stringify({ error: 'File not found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       return new Response(new Blob(['HappyClaw mock file payload\n']), {
         status: 200,
         headers: { 'Content-Type': 'application/octet-stream' },

@@ -59,6 +59,23 @@ describe('parseDelimitedTable', () => {
     expect(table.truncated).toBe(true);
     expect(table.totalRows).toBe(3);
   });
+
+  test('early-stops cell allocation after maxRows while counting quoted multiline rows accurately', () => {
+    const lines = [
+      'id,note',
+      '1,first',
+      '2,"line a\nline b"',
+      '',
+      '3,"escaped ""quote""\nstill row 3"',
+      '""',
+      '4,last',
+    ];
+    const table = parseDelimitedTable(lines.join('\n'), ',', 1);
+    expect(table.headers).toEqual(['id', 'note']);
+    expect(table.rows).toEqual([['1', 'first']]);
+    expect(table.truncated).toBe(true);
+    expect(table.totalRows).toBe(4);
+  });
 });
 
 describe('clipSource', () => {
