@@ -512,6 +512,73 @@ test('a slow version check cannot overwrite another local PATCH', async () => {
   expect(s.rows()[0].content).toContain('第二次更新');
 });
 
+test('a complete chart fallback updates the whole card but a partial table cannot replace it', async () => {
+  const s = session('chart-update');
+  await s.send('处理中');
+  const observe = async (version: number, status: string, count: number) => {
+    const next = card(status);
+    const chart = {
+      tag: 'chart',
+      chart_spec: {
+        type: 'bar',
+        xField: 'day',
+        yField: 'value',
+        stack: true,
+        percent: true,
+        data: {
+          values: Array.from({ length: count }, (_, i) => ({
+            day: i + 1,
+            value: 40,
+          })),
+        },
+      },
+    };
+    s.list.mockResolvedValueOnce({
+      code: 0,
+      data: {
+        items: [
+          {
+            message_id: s.msgId,
+            chat_id: s.route.chatId,
+            thread_id: s.route.threadId,
+            root_id: s.route.rootId,
+            msg_type: 'interactive',
+            updated: true,
+            update_time: String(version),
+            sender: { sender_type: 'app', id: 'cli_bot' },
+            body: {
+              content: JSON.stringify({
+                ...next,
+                body: { elements: [...next.body.elements, chart] },
+              }),
+            },
+          },
+        ],
+      },
+    });
+    await s.send(null);
+  };
+  await observe(1700000000000, '确认完成', 2);
+  const [complete] = s.rows();
+  expect(complete.content).toContain('确认完成');
+  expect(JSON.parse(complete.attachments!)[0].blocks).toMatchObject([
+    { type: 'markdown' },
+    { type: 'button', disabled: true },
+    { type: 'text' },
+    {
+      type: 'table',
+      rows: [
+        ['1', '40'],
+        ['2', '40'],
+      ],
+    },
+  ]);
+  await observe(1700000000001, '不完整', 101);
+  await observe(1700000000002, '缺少数据', 0);
+  expect(s.rows()).toEqual([complete]);
+  expect(s.broadcast).toHaveBeenCalledTimes(2);
+});
+
 test('a newer full Bot card observed in history refreshes its original row without replaying a tool or action', async () => {
   const s = session('observe');
   await s.send('处理中');

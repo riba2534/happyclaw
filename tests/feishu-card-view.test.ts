@@ -254,7 +254,7 @@ describe('Feishu public card view', () => {
       ]);
       expect(view.content).toContain('周一 | 30 | 华东');
       expect(view.content).toContain('周一 | 70 | 华南');
-      expect(view.truncated).toBe(true);
+      expect(view.truncated).toBe(false);
     },
   );
 
@@ -296,6 +296,41 @@ describe('Feishu public card view', () => {
       expect(view.truncated).toBe(false);
     },
   );
+
+  it('keeps sparse series in fallback tables and reports clipped columns', () => {
+    const preview = (extra: Record<string, number>) =>
+      feishuCardView({
+        elements: [
+          {
+            tag: 'chart',
+            chart_spec: {
+              type: 'bar',
+              stack: true,
+              data: {
+                values: [
+                  { day: '一', a: 1 },
+                  { day: '二', ...extra },
+                ],
+              },
+            },
+          },
+        ],
+      });
+    const sparse = preview({ b: 2, nonce: 1234 });
+    expect(sparse.attachment.blocks[1]).toEqual({
+      type: 'table',
+      columns: ['day', 'a', 'b'],
+      rows: [
+        ['一', '1', ''],
+        ['二', '', '2'],
+      ],
+    });
+    expect(sparse.truncated).toBe(false);
+    const wide = Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => [`series${i}`, i]),
+    );
+    expect(preview(wide).truncated).toBe(true);
+  });
 
   it('falls back to readable data for unsupported charts and ambiguous duplicate values', () => {
     for (const type of ['pie', 'line']) {

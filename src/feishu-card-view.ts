@@ -237,11 +237,19 @@ function chartFallback(
   rows: RecordValue[],
   budget: Budget,
 ): FeishuCardBlock | undefined {
-  const names = Object.keys(rows[0] ?? {})
-    .filter((name) => safeField(name))
-    .slice(0, MAX_COLUMNS);
-  if (names.length === 0) return undefined;
-  return tableBlock({ columns: names.map((name) => ({ name })), rows }, budget);
+  // Sparse series may first appear in a later row. Keep one extra column
+  // so tableBlock can report clipping and protect the last full snapshot.
+  const names = new Set<string>();
+  for (const row of rows.slice(0, MAX_ROWS)) {
+    for (const name of Object.keys(row)) {
+      if (safeField(name)) names.add(name);
+      if (names.size > MAX_COLUMNS) break;
+    }
+    if (names.size > MAX_COLUMNS) break;
+  }
+  if (!names.size) return undefined;
+  const columns = Array.from(names, (name) => ({ name }));
+  return tableBlock({ columns, rows }, budget);
 }
 
 function chartBlock(element: RecordValue, budget: Budget): FeishuCardBlock[] {
@@ -259,8 +267,10 @@ function chartBlock(element: RecordValue, budget: Budget): FeishuCardBlock[] {
   const seriesField = safeField(spec.seriesField ?? xFields[1]);
   const title = textOf(record(spec.title).text ?? spec.title, budget);
   const fallback = (): FeishuCardBlock[] => {
-    budget.incomplete = true;
     const table = chartFallback(rows, budget);
+    // A complete data table can refresh the rest of the card in history.
+    // Missing data or an exceeded table budget must not replace a full card.
+    if (!table) budget.incomplete = true;
     return [
       {
         type: 'text',
