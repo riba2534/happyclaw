@@ -2082,7 +2082,7 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 - `typing`
 - `status_update`
 - `stream_event`
-- `stream_snapshot`，连接建立时推送进行中回合的快照（含推理文本尾部、推理计时、
+- `stream_snapshot`，连接建立时按需推送进行中回合的快照（含推理文本尾部、推理计时、
   活动工具、子 Agent 状态、轨迹，以及主动模式 Web 回合已发的进展 `progress`）
 - `active_run_snapshot`，连接建立时推送；`usageLimitWaits[]`
   （`{ chatJid, agentId?, resumeAt, waitCount }`）列出正在等待用量重置的会话
@@ -2116,7 +2116,9 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 
 首次连接用 `/ws?resume=1`，重连用
 `/ws?resume=1&afterSeq=<最后处理的 seq>&streamId=<上次 ack 的 streamId>`。每个续传连接建立后都会
-收到恰好一条 `ws_resume_ack`，排在补发的帧之后：
+按顺序收到 `active_run_snapshot`、补发的广播帧、必要的 `stream_snapshot`，最后收到一条
+`ws_resume_ack`。客户端收到 ACK 后才能采用本次握手的 `latestSeq` 和 `streamId`，握手中断时沿用
+上次已确认的游标，没有游标则用 `/ws?resume=1` 重试。下面是一条 ACK 示例。
 
 ```json
 {
@@ -2136,6 +2138,9 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 - `replayed`：在 ack 之前补发的帧数，这些帧与实时帧格式相同。
 - `gap`：为 `true` 时 `afterSeq` 之后有帧没能补上，客户端应经 REST 重新拉取，然后以
   `latestSeq` 和 `streamId` 作为位置。服务端不会静默缺帧。
+
+普通连接、未带 `afterSeq` 的首次连接和 `gap: true` 的重连都会收到可恢复的 `stream_snapshot`。
+带 `afterSeq` 且 `gap: false` 时，服务端跳过当前帧流已完整覆盖的回合，建流前已开始或因权限变化漏收广播或重放帧的回合仍会在 ACK 前推送快照。
 
 `gap` 的判定：
 

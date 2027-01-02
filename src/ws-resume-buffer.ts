@@ -108,6 +108,11 @@ export class WsResumeBuffer {
     this.limits = { ...DEFAULT_LIMITS, ...limits };
   }
 
+  /** Identify a stream without starting one or extending its lifetime. */
+  streamIdFor(userId: string): string | undefined {
+    return this.streams.get(userId)?.streamId;
+  }
+
   /** The users with a stream: the only ones whose frames are recorded. */
   userIds(): IterableIterator<string> {
     return this.streams.keys();
