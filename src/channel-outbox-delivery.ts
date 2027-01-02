@@ -1,5 +1,6 @@
 import { describeChannelDeliveryFailure } from './channel-delivery-failure.js';
 import {
+  type ChannelChatProjection,
   ChannelOutboxItem,
   ChannelOutboxKind,
   ChannelRouteSnapshot,
@@ -95,6 +96,8 @@ export interface DeliverChannelOutboxInput extends ChannelRouteSnapshot {
   ordinal: number;
   kind: ChannelOutboxKind;
   payload: unknown;
+  /** Persisted atomically with the provider receipt for local-only recovery. */
+  chatProjection?: ChannelChatProjection;
   idempotencyKey?: string;
   owner: string;
   leaseMs?: number;
@@ -461,6 +464,7 @@ export async function deliverChannelOutboxItem(
     if (
       !completeChannelOutbox(claim, {
         providerMessageId,
+        chatProjection: input.chatProjection,
         now: nowValue(input),
       })
     ) {

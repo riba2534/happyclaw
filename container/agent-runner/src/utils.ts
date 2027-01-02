@@ -132,13 +132,38 @@ function formatInputSummary(key: string, value: string): string {
   return `${key}: ${shorten(redactInlineSecrets(value.trim()))}`;
 }
 
+function isFeishuCardTool(toolName: string | undefined): boolean {
+  return /^(?:mcp__happyclaw__)?feishu_(?:send_card|edit_message)$/.test(
+    toolName ?? '',
+  );
+}
+
+/** Card callback values belong to the provider request, never the Web trace. */
+export function redactFeishuCardToolInput(
+  toolName: string | undefined,
+  input: unknown,
+): unknown {
+  if (!isFeishuCardTool(toolName) || !input || typeof input !== 'object') {
+    return input;
+  }
+  const fields = input as Record<string, unknown>;
+  if (fields.card === undefined) return input;
+  return { ...fields, card: '[Feishu card content omitted]' };
+}
+
 /**
  * Summarize tool input for display in stream events.
  * Extracts key fields (command, query, file_path, pattern, url, etc.) or
  * serializes the object.
  */
-export function summarizeToolInput(input: unknown): string | undefined {
+export function summarizeToolInput(
+  input: unknown,
+  toolName?: string,
+): string | undefined {
   if (input == null) return undefined;
+  if (redactFeishuCardToolInput(toolName, input) !== input) {
+    return '飞书卡片内容已隐藏';
+  }
 
   if (typeof input === 'string') {
     return shorten(redactInlineSecrets(input.trim()));
@@ -222,7 +247,10 @@ function skipJsonSpace(s: string, from: number): number {
  */
 export function extractEarlyToolInputSummary(
   partialJson: string,
+  toolName?: string,
 ): string | undefined {
+  // Do not publish partial card parameters before the full tool input arrives.
+  if (isFeishuCardTool(toolName)) return undefined;
   const s =
     partialJson.length > EARLY_INPUT_SCAN_MAX
       ? partialJson.slice(0, EARLY_INPUT_SCAN_MAX)

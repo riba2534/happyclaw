@@ -2621,6 +2621,8 @@ export function initDatabase(
   // v59 -> v60: durable, provider-neutral channel inbox / Agent turn /
   // per-artifact outbox / streaming-card state. The store module owns the
   // schema and fenced APIs; db.ts only binds it to this process connection.
+  // v95 -> v96: pending Web projection for an acknowledged card. Existing
+  // receipts stay NULL and are never automatically added to history.
   createChannelReliabilitySchema(db);
   bindChannelReliabilityDatabase(db);
   initRuntimeStateStore(db);
@@ -3445,6 +3447,84 @@ export function storeMessageDirect(
     if (replaces) moveMessagesToIngestTail(chatJid, [effectiveMsgId]);
   })();
   return effectiveMsgId;
+}
+
+/** Only committed deliveries are eligible. The partial index is normally empty. */
+export function pendingFeishuCardProjections(target?: {
+  accountId: string;
+  messageId: string;
+}): Array<{ id: string; account_id: string; provider_message_id: string }> {
+  return prepareCached(
+    `SELECT id, account_id, provider_message_id FROM channel_outbox
+     WHERE pending_chat_projection IS NOT NULL AND status = 'delivered'
+       AND provider = 'feishu' AND kind = 'mutation'
+       AND (? IS NULL OR (account_id = ? AND provider_message_id = ?))
+     ORDER BY delivered_at, rowid`,
+  ).all(
+    target?.accountId ?? null,
+    target?.accountId ?? null,
+    target?.messageId ?? null,
+  );
+}
+
+/** Consume inside the transaction that writes the Web message. A rollback requeues it. */
+export function takePendingChatProjection(id: string): string | undefined {
+  const row = prepareCached(
+    `SELECT pending_chat_projection AS projection FROM channel_outbox
+     WHERE id = ? AND status = 'delivered' AND pending_chat_projection IS NOT NULL`,
+  ).get(id);
+  if (!row) return undefined;
+  prepareCached(
+    'UPDATE channel_outbox SET pending_chat_projection = NULL WHERE id = ?',
+  ).run(id);
+  return row.projection;
+}
+
+/** An acknowledged send can be edited even while its local write is pending. */
+export function hasPendingFeishuCard(
+  accountId: string,
+  messageId: string,
+  chatJid: string,
+  sourceJid: string,
+): boolean {
+  return !!prepareCached(
+    `SELECT 1 FROM channel_outbox
+     WHERE pending_chat_projection IS NOT NULL AND status = 'delivered'
+       AND provider = 'feishu' AND kind = 'mutation' AND account_id = ?
+       AND provider_message_id = ? AND source_jid = ?
+       AND json_extract(pending_chat_projection, '$.chatJid') = ?
+       AND json_extract(payload, '$.operation') = 'send_card'`,
+  ).get(accountId, messageId, sourceJid, chatJid);
+}
+
+/** Provider receipts are unique within the sending account, across sessions. */
+export function getStoredAssistantCard(id: string):
+  | {
+      chat_jid: string;
+      source_jid: string;
+      revision: number;
+      snapshotAt: number;
+    }
+  | undefined {
+  return prepareCached(
+    `SELECT chat_jid, source_jid, json_extract(attachments, '$[0].revision') AS revision,
+            json_extract(attachments, '$[0].snapshotAt') AS snapshotAt
+     FROM messages WHERE id = ? AND is_from_me = 1 AND sender = 'happyclaw-agent'
+       AND json_extract(attachments, '$[0].type') = 'feishu_card'`,
+  ).get(id);
+}
+
+/** Preserve the original timestamp, ingest sequence, turn, trace and usage. */
+export function updateAssistantMessageBody(
+  chatJid: string,
+  id: string,
+  content: string,
+  attachments: string,
+): void {
+  prepareCached(
+    `UPDATE messages SET content = ?, attachments = ?
+     WHERE chat_jid = ? AND id = ? AND is_from_me = 1 AND sender = 'happyclaw-agent'`,
+  ).run(content, attachments, chatJid, id);
 }
 
 /**
@@ -10396,6 +10476,30 @@ export function getMessagesPage(
   return rows.map((row) => normalizeMessageRow(row));
 }
 
+const MESSAGE_ROWS_WITH_SEQUENCE = `SELECT m.id, m.chat_jid, m.source_jid, m.sender, m.sender_name, m.content, m.timestamp,
+              m.is_from_me, m.attachments, m.token_usage, m.channel_context,
+              m.turn_id, m.session_id, m.sdk_message_uuid, m.source_kind, m.finalization_reason, m.automation_run_id,
+              m.delivery_mode, m.delivery_status, m.delivery_run_id, m.delivery_priority,
+              m.delivery_updated_at, seq.sequence AS ingest_sequence
+       FROM message_ingest_sequences seq
+       JOIN messages m ON m.chat_jid = seq.chat_jid AND m.id = seq.message_id`;
+
+/** Re-read edited rows within one authorized session, without moving a cursor. */
+export function getMessagesByIds(
+  chatJid: string,
+  ids: readonly string[],
+): Array<NewMessage & { is_from_me: boolean }> {
+  if (!ids.length) return [];
+  const rows = prepareCached(
+    `${MESSAGE_ROWS_WITH_SEQUENCE}
+     WHERE m.chat_jid = ? AND m.id IN (SELECT value FROM json_each(?))
+     ORDER BY seq.sequence`,
+  ).all(chatJid, JSON.stringify(ids)) as Array<
+    NewMessage & { is_from_me: number }
+  >;
+  return rows.map((row) => normalizeMessageRow(row));
+}
+
 /** Exact persisted rows for one logical input turn, newest first. */
 export function getMessagesForTurn(
   chatJid: string,
@@ -10403,18 +10507,11 @@ export function getMessagesForTurn(
 ): Array<NewMessage & { is_from_me: boolean }> {
   const normalizedTurnId = turnId.trim();
   if (!normalizedTurnId) return [];
-  const rows =
-    prepareCached(`SELECT m.id, m.chat_jid, m.source_jid, m.sender, m.sender_name, m.content, m.timestamp,
-              m.is_from_me, m.attachments, m.token_usage, m.channel_context,
-              m.turn_id, m.session_id, m.sdk_message_uuid, m.source_kind, m.finalization_reason, m.automation_run_id,
-              m.delivery_mode, m.delivery_status, m.delivery_run_id, m.delivery_priority,
-              m.delivery_updated_at, seq.sequence AS ingest_sequence
-       FROM message_ingest_sequences seq
-       JOIN messages m ON m.chat_jid = seq.chat_jid AND m.id = seq.message_id
+  const rows = prepareCached(`${MESSAGE_ROWS_WITH_SEQUENCE}
        WHERE m.chat_jid = ? AND m.turn_id = ?
        ORDER BY seq.sequence DESC`).all(chatJid, normalizedTurnId) as Array<
-      NewMessage & { is_from_me: number }
-    >;
+    NewMessage & { is_from_me: number }
+  >;
   return rows.map((row) => normalizeMessageRow(row));
 }
 

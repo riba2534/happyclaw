@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 
+import { ensureColumn } from './sqlite-columns.js';
+
 /**
  * Durable channel delivery primitives.
  *
@@ -77,6 +79,12 @@ export interface ChannelRouteSnapshot {
   chatId?: string | null;
   rootId?: string | null;
   threadId?: string | null;
+}
+
+/** Trusted host metadata for a local Chat projection after provider delivery. */
+export interface ChannelChatProjection {
+  chatJid: string;
+  turnId: string;
 }
 
 export interface ChannelInboxItem extends ChannelRouteSnapshot {
@@ -386,6 +394,7 @@ export function createChannelReliabilitySchema(
       status TEXT NOT NULL,
       provider_message_id TEXT,
       provider_upload_key TEXT,
+      pending_chat_projection TEXT,
       available_at TEXT NOT NULL,
       lease_owner TEXT,
       lease_token INTEGER NOT NULL DEFAULT 0,
@@ -433,6 +442,14 @@ export function createChannelReliabilitySchema(
       ON streaming_cards(status, updated_at, created_at);
     CREATE INDEX IF NOT EXISTS idx_streaming_cards_message
       ON streaming_cards(provider, account_id, message_id);
+  `);
+  // The reliability schema is also ensured on every startup of an existing
+  // database. Additive and nullable so old receipts need no rewrite.
+  ensureColumn(connection, 'channel_outbox', 'pending_chat_projection', 'TEXT');
+  connection.exec(`
+    CREATE INDEX IF NOT EXISTS idx_channel_outbox_pending_chat
+      ON channel_outbox(delivered_at)
+      WHERE pending_chat_projection IS NOT NULL;
   `);
 }
 
@@ -2200,13 +2217,18 @@ export function markChannelOutboxSending(
 
 export function completeChannelOutbox(
   claim: Pick<ClaimedChannelOutboxItem, 'id' | 'leaseOwner' | 'leaseToken'>,
-  input: { providerMessageId: string; now?: Date | string },
+  input: {
+    providerMessageId: string;
+    chatProjection?: ChannelChatProjection;
+    now?: Date | string;
+  },
 ): boolean {
   const now = isoNow(input.now);
   const changed = requireDatabase()
     .prepare(
       `UPDATE channel_outbox
        SET status = 'delivered', provider_message_id = ?, delivered_at = ?,
+           pending_chat_projection = ?,
            lease_owner = NULL, lease_expires_at = NULL, error = NULL,
            revision = revision + 1, updated_at = ?
        WHERE id = ? AND status IN ('claimed','uploaded','sending')
@@ -2215,6 +2237,7 @@ export function completeChannelOutbox(
     .run(
       input.providerMessageId,
       now,
+      stringifyPayload(input.chatProjection),
       now,
       claim.id,
       claim.leaseOwner,
@@ -2858,7 +2881,7 @@ export function cleanupChannelReliability(
       .prepare(
         `UPDATE channel_outbox SET payload = NULL
          WHERE status IN ('delivered','failed','cancelled') AND updated_at < ?
-           AND payload IS NOT NULL`,
+           AND payload IS NOT NULL AND pending_chat_projection IS NULL`,
       )
       .run(input.payloadsBefore).changes;
     const turnResultsCleared = connection
@@ -2888,6 +2911,11 @@ export function cleanupChannelReliability(
           `DELETE FROM turn_runs
            WHERE status IN ('completed','failed','interrupted','cancelled')
              AND updated_at < ?
+             AND NOT EXISTS (
+               SELECT 1 FROM channel_outbox
+               WHERE channel_outbox.turn_run_id = turn_runs.id
+                 AND channel_outbox.pending_chat_projection IS NOT NULL
+             )
              AND NOT EXISTS (
                SELECT 1 FROM channel_outbox
                WHERE channel_outbox.turn_run_id = turn_runs.id

@@ -6,6 +6,7 @@
  */
 
 import { withTimeout } from './with-timeout.js';
+import { feishuCardView } from './feishu-card-view.js';
 
 export interface FeishuRichContentClient {
   im: {
@@ -198,30 +199,11 @@ async function getMessageItems(
   return responseItems(response);
 }
 
-function safeJson(raw: string): unknown {
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return raw;
-  }
-}
-
-function plainText(value: unknown): string | undefined {
-  if (typeof value === 'string') return value.trim() || undefined;
-  if (!value || typeof value !== 'object') return undefined;
-  const object = value as Record<string, unknown>;
-  for (const key of ['content', 'text', 'title', 'plain_text']) {
-    const nested = object[key];
-    if (typeof nested === 'string' && nested.trim()) return nested.trim();
-  }
-  return undefined;
-}
-
 interface NormalizedInteractiveCard extends FeishuParsedContent {
   materialComplete: boolean;
 }
 
-/** Recursively harvest user-visible card fields without serializing styling. */
+/** Reuse the display allowlist before a card enters references or model input. */
 function normalizeFeishuInteractiveCardWithCompleteness(
   rawContent: string,
   limits: Pick<
@@ -229,114 +211,26 @@ function normalizeFeishuInteractiveCardWithCompleteness(
     'maxCardNodes' | 'maxTextChars' | 'maxImageKeys'
   > = DEFAULT_FEISHU_RICH_CONTENT_LIMITS,
 ): NormalizedInteractiveCard {
-  const root = safeJson(rawContent);
-  if (typeof root === 'string') {
-    return {
-      text: root.trim() || '[飞书卡片消息]',
-      materialComplete: false,
-    };
+  let card: unknown;
+  try {
+    card = JSON.parse(rawContent);
+  } catch {
+    return { text: '[飞书卡片内容暂不可读]', materialComplete: false };
   }
-
-  const lines: string[] = [];
-  const imageKeys = new Set<string>();
-  let visited = 0;
-  let textChars = 0;
-  let droppedChars = 0;
-  let materialComplete = true;
-  const seenObjects = new Set<object>();
-
-  const addLine = (value: string | undefined) => {
-    const normalized = value?.replace(/\s+/g, ' ').trim();
-    if (!normalized || lines[lines.length - 1] === normalized) return;
-    if (textChars >= limits.maxTextChars) {
-      materialComplete = false;
-      droppedChars += codePointLength(normalized);
-      return;
-    }
-    const remaining = limits.maxTextChars - textChars;
-    const clipped = sliceFeishuText(normalized, remaining);
-    if (clipped.length < normalized.length) {
-      materialComplete = false;
-      droppedChars += codePointLength(normalized.slice(clipped.length));
-    }
-    if (lines[lines.length - 1] !== clipped) {
-      lines.push(clipped);
-      textChars += clipped.length + 1;
-    }
-  };
-
-  const visit = (node: unknown, depth: number) => {
-    if (node === null || node === undefined) {
-      return;
-    }
-    if (depth > 12 || visited >= limits.maxCardNodes) {
-      materialComplete = false;
-      return;
-    }
-    if (Array.isArray(node)) {
-      for (const child of node) visit(child, depth + 1);
-      return;
-    }
-    if (typeof node !== 'object') return;
-    if (seenObjects.has(node)) return;
-    seenObjects.add(node);
-    visited++;
-
-    const object = node as Record<string, unknown>;
-    const imageKey =
-      typeof object.image_key === 'string'
-        ? object.image_key
-        : typeof object.img_key === 'string'
-          ? object.img_key
-          : undefined;
-    if (imageKey && !imageKeys.has(imageKey)) {
-      if (imageKeys.size < limits.maxImageKeys) {
-        imageKeys.add(imageKey);
-        addLine('[图片]');
-      } else {
-        materialComplete = false;
-      }
-    }
-
-    const tag = typeof object.tag === 'string' ? object.tag : undefined;
-    const label = plainText(object.text) ?? plainText(object.title);
-    const href =
-      typeof object.href === 'string'
-        ? object.href
-        : typeof object.url === 'string'
-          ? object.url
-          : undefined;
-    if ((tag === 'a' || tag === 'button') && label) {
-      addLine(
-        href
-          ? `[${label}](${href})`
-          : tag === 'button'
-            ? `[按钮] ${label}`
-            : label,
-      );
-    } else {
-      for (const key of ['title', 'text', 'content', 'plain_text']) {
-        const value = object[key];
-        if (typeof value === 'string') addLine(value);
-      }
-    }
-
-    for (const value of Object.values(object)) {
-      if (value && typeof value === 'object') visit(value, depth + 1);
-    }
-  };
-  visit(root, 0);
-
-  let text = lines.join('\n').trim();
-  if (droppedChars > 0) {
-    // Say the card was cut instead of silently ending mid-content.
-    const marker = truncationMarker(droppedChars);
-    text = `${sliceFeishuText(text, Math.max(0, limits.maxTextChars - marker.length))}${marker}`;
+  if (!card || typeof card !== 'object' || Array.isArray(card)) {
+    return { text: '[飞书卡片内容暂不可读]', materialComplete: false };
   }
+  const view = feishuCardView(card, {
+    maxElements: limits.maxCardNodes,
+    maxImageKeys: limits.maxImageKeys,
+  });
+  // The display converter has its own bounded safety budget. Apply the
+  // caller's smaller reference limit here so its truncation marker survives.
+  const bounded = clipFeishuMaterial(view.content, limits.maxTextChars);
   return {
-    text: text || '[飞书卡片消息]',
-    imageKeys: imageKeys.size > 0 ? [...imageKeys] : undefined,
-    materialComplete,
+    text: bounded.text,
+    imageKeys: view.imageKeys.length ? view.imageKeys : undefined,
+    materialComplete: !view.truncated && !bounded.truncated,
   };
 }
 

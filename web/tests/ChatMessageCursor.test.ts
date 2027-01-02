@@ -28,4 +28,43 @@ describe('chat message cursor preservation', () => {
       ingest_sequence: 10,
     });
   });
+
+  test('applies attachment-only changes without moving a message', () => {
+    const original = message({
+      attachments: '[{"type":"image","data":"old"}]',
+      ingest_sequence: 10,
+    });
+    const changed = {
+      ...original,
+      attachments: '[{"type":"image","data":"new"}]',
+    };
+    expect(mergeMessagesChronologically([original], [changed])).toEqual([
+      changed,
+    ]);
+  });
+
+  test('a stale card response keeps the latest card and body while merging other metadata', () => {
+    const attachment = (revision: number) =>
+      JSON.stringify([
+        { type: 'feishu_card', messageId: 'om_1', revision, blocks: [] },
+      ]);
+    const latest = message({
+      attachments: attachment(3),
+      content: '确认完成',
+      ingest_sequence: 10,
+    });
+    const stale = message({
+      attachments: attachment(1),
+      content: '等待确认',
+      token_usage: '{}',
+    });
+    const merged = mergeMessagesChronologically([latest], [stale]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({
+      content: '确认完成',
+      attachments: attachment(3),
+      ingest_sequence: 10,
+      token_usage: '{}',
+    });
+  });
 });

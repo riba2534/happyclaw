@@ -107,6 +107,8 @@ import {
 import {
   definitiveFeishuHttpRejection,
   executeFeishuCapability,
+  observeFeishuCardUpdate,
+  type FeishuCardUpdate,
   withFeishuPreAcceptanceRetry,
   type FeishuCapabilityRequest,
   type FeishuCapabilityResult,
@@ -119,6 +121,7 @@ import {
 import { preAcceptImDeliveryError } from './im-send-retry-policy.js';
 import {
   enrichFeishuInboundContent,
+  normalizeFeishuInteractiveCard,
   sliceFeishuText,
 } from './feishu-rich-content.js';
 import { createFeishuSenderNameResolver } from './feishu-sender-name.js';
@@ -196,6 +199,7 @@ interface FeishuFileInfo {
 }
 
 export interface ConnectOptions {
+  onFeishuCardUpdate?: (update: FeishuCardUpdate) => void;
   /** Explicit binding guard, checked before commands, reactions or downloads. */
   isChatBound?: (chatJid: string) => boolean;
   onReady: () => void;
@@ -1237,6 +1241,13 @@ function extractMessageContent(
 ): { text: string; imageKeys?: string[]; fileInfos?: FeishuFileInfo[] } {
   // merge_forward: WebSocket 推送的内容是纯字符串 "Merged and Forwarded Message"（非 JSON），
   // 必须在 JSON.parse 之前单独处理，否则 parse 失败导致消息被丢弃
+  // This event fallback also runs when the richer message.get lookup fails.
+  // Use the same display allowlist as fetched cards and quoted ancestors.
+  if (messageType === 'interactive') {
+    const card = normalizeFeishuInteractiveCard(content);
+    return { text: card.text, imageKeys: card.imageKeys };
+  }
+
   if (messageType === 'merge_forward') {
     let parsed: any;
     try {
@@ -1429,38 +1440,6 @@ function extractMessageContent(
       const body = parsed.body || parsed.content || '';
       const systemText = typeof body === 'string' ? body : JSON.stringify(body);
       return { text: `[系统消息: ${systemText.slice(0, 200)}]` };
-    }
-
-    if (messageType === 'interactive') {
-      // Extract title and text elements from interactive card messages
-      const parts: string[] = [];
-      if (parsed.title) {
-        parts.push(parsed.title);
-      }
-      if (Array.isArray(parsed.elements)) {
-        for (const row of parsed.elements) {
-          if (!Array.isArray(row)) continue;
-          for (const el of row) {
-            if (!el || typeof el !== 'object') continue;
-            if (el.tag === 'text' && typeof el.text === 'string') {
-              parts.push(el.text);
-            } else if (el.tag === 'a' && typeof el.text === 'string') {
-              parts.push(`[${el.text}](${el.href || ''})`);
-            } else if (el.tag === 'note' && Array.isArray(el.elements)) {
-              const noteText = el.elements
-                .filter(
-                  (n: any) => n.tag === 'text' && typeof n.text === 'string',
-                )
-                .map((n: any) => n.text)
-                .join('');
-              if (noteText) parts.push(noteText);
-            }
-            // Skip buttons, hr, select_static, img — not useful as text
-          }
-        }
-      }
-      const cardText = parts.filter(Boolean).join('\n');
-      return { text: cardText || '[飞书卡片消息]' };
     }
 
     if (messageType === 'media') {
@@ -5134,6 +5113,7 @@ export function createFeishuConnection(
       container_id: input.containerId,
       sort_type: 'ByCreateTimeDesc' as const,
       page_size: BACKFILL_PAGE_SIZE,
+      card_msg_content_type: 'user_card_content',
       ...(input.containerType === 'chat'
         ? {
             start_time: String(Math.max(0, Math.floor(input.sinceMs / 1000))),
@@ -5171,6 +5151,13 @@ export function createFeishuConnection(
         if (createdAt > 0 && createdAt < input.sinceMs) {
           reachedWindowStart = true;
           continue;
+        }
+        if (connectOptions?.onFeishuCardUpdate) {
+          observeFeishuCardUpdate(
+            item,
+            { appId: config.appId, openId: botOpenId },
+            connectOptions.onFeishuCardUpdate,
+          );
         }
         const normalized = normalizeListApiMessage(item, {
           chatId: input.chatId,
@@ -6619,7 +6606,12 @@ export function createFeishuConnection(
 
     async executeCapability(context, request) {
       if (!client) throw new Error('Feishu client is not connected');
-      return executeFeishuCapability(client, context, request);
+      return executeFeishuCapability(
+        client,
+        context,
+        request,
+        connectOptions?.onFeishuCardUpdate,
+      );
     },
 
     async syncGroups(): Promise<void> {

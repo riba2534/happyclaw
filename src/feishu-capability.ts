@@ -6,6 +6,11 @@ import {
   feishuErrorCode,
   feishuRetryAfterMs as feishuResponseRetryAfterMs,
 } from './feishu-errors.js';
+import {
+  feishuCardView,
+  type FeishuCardAttachment,
+} from './feishu-card-view.js';
+import { feishuEpochMs } from './feishu-intake-message.js';
 import type { ChannelTurnContext } from './types.js';
 
 export type FeishuCapabilityOperation =
@@ -436,7 +441,16 @@ function sanitizeMessage(item: unknown): Record<string, unknown> {
   const message = record(item);
   const sender = record(message.sender);
   const body = record(message.body);
-  const content = optionalString(body.content);
+  let content = optionalString(body.content);
+  if (message.msg_type === 'interactive') {
+    let card: unknown;
+    try {
+      card = content ? JSON.parse(content) : undefined;
+    } catch {
+      // A malformed card must never expose raw callback values to the model.
+    }
+    content = feishuCardView(card).content;
+  }
   return {
     messageId: optionalString(message.message_id),
     rootId: optionalString(message.root_id),
@@ -460,6 +474,36 @@ function sanitizeMessage(item: unknown): Record<string, unknown> {
   };
 }
 
+/** Keep explicit card destinations and edits inside the trusted turn's topic. */
+function assertMessageInCurrentThread(
+  message: Record<string, unknown>,
+  context: ChannelTurnContext,
+): void {
+  const threadId = context.message?.threadId;
+  const rootId =
+    context.message?.rootId ||
+    (context.chat.isTopicStyle ? context.message?.id : undefined);
+  const actualThreadId = optionalString(message.threadId);
+  const actualRootId = optionalString(message.rootId);
+  const messageId = optionalString(message.messageId);
+  const rootMatches = Boolean(
+    rootId && (actualRootId === rootId || messageId === rootId),
+  );
+  const threadMatches = Boolean(threadId && actualThreadId === threadId);
+  if (
+    (threadId && actualThreadId && actualThreadId !== threadId) ||
+    (rootId && actualRootId && actualRootId !== rootId) ||
+    ((threadId || rootId) && !threadMatches && !rootMatches) ||
+    // Like planFeishuRoute, keep ordinary quote replies in the main chat.
+    // Feishu sets root_id on those too, but does not set thread_id.
+    (!threadId && !rootId && actualThreadId)
+  ) {
+    throw new DefinitiveFeishuCapabilityError(
+      'Message does not belong to the current Feishu thread',
+    );
+  }
+}
+
 async function assertMessageInCurrentChat(
   client: lark.Client,
   context: ChannelTurnContext,
@@ -480,31 +524,102 @@ async function assertMessageInCurrentChat(
   return sanitizeMessage(message);
 }
 
+function sentByBot(
+  sender: Record<string, unknown>,
+  bot: ChannelTurnContext['bot'],
+): boolean {
+  return (
+    sender.type === 'app' &&
+    [sender.id, sender.openBotId].some(
+      (id) =>
+        typeof id === 'string' &&
+        !!id &&
+        (id === bot?.openId || id === bot?.appId),
+    )
+  );
+}
+
+export interface FeishuCardUpdate {
+  messageId: string;
+  chatId: string;
+  threadId?: string;
+  rootId?: string;
+  updatedAt: number;
+  content: string;
+  attachment: FeishuCardAttachment;
+}
+
+/** A list response can carry a newer complete card. It is never an inbound turn. */
+export function observeFeishuCardUpdate(
+  item: unknown,
+  bot: ChannelTurnContext['bot'],
+  onUpdate?: (update: FeishuCardUpdate) => void,
+): void {
+  if (!onUpdate) return;
+  const message = record(item);
+  if (
+    message.msg_type !== 'interactive' ||
+    message.updated !== true ||
+    message.deleted
+  )
+    return;
+  const sender = record(message.sender);
+  if (
+    !sentByBot(
+      {
+        type: sender.sender_type,
+        id: sender.id,
+        openBotId: sender.open_bot_id,
+      },
+      bot,
+    )
+  )
+    return;
+  const messageId = optionalString(message.message_id);
+  const chatId = optionalString(message.chat_id);
+  const updatedAt = feishuEpochMs(message.update_time);
+  if (!messageId || !chatId || !updatedAt) return;
+  // A compact list response (rows of text fragments) is suitable for
+  // reading, but must never replace the structured card and its controls.
+  const raw = record(message.body).content;
+  if (typeof raw !== 'string' || raw.length > 64_000) return;
+  let card;
+  try {
+    card = record(JSON.parse(raw));
+  } catch {
+    return;
+  }
+  const elements = record(card.body).elements ?? card.elements;
+  if (
+    !Array.isArray(elements) ||
+    !elements.every((el) => typeof record(el).tag === 'string')
+  )
+    return;
+  const { content, attachment, truncated } = feishuCardView(card);
+  if (truncated) return;
+  onUpdate({
+    messageId,
+    chatId,
+    updatedAt,
+    rootId: optionalString(message.root_id),
+    threadId: optionalString(message.thread_id),
+    content,
+    attachment,
+  });
+}
+
 async function assertMessageOwnedByCurrentBot(
   client: lark.Client,
   context: ChannelTurnContext,
   messageId: string,
-): Promise<void> {
+): Promise<Record<string, unknown>> {
   const message = await assertMessageInCurrentChat(client, context, messageId);
-  const sender = record(message.sender);
-  const expected = new Set(
-    [context.bot?.openId, context.bot?.appId].filter(
-      (value): value is string => typeof value === 'string' && value.length > 0,
-    ),
-  );
-  const actual = [
-    optionalString(sender.id),
-    optionalString(sender.openBotId),
-  ].filter((value): value is string => !!value);
-  if (
-    optionalString(sender.type) !== 'app' ||
-    expected.size === 0 ||
-    !actual.some((identity) => expected.has(identity))
-  ) {
+  if (!sentByBot(record(message.sender), context.bot)) {
     throw new DefinitiveFeishuCapabilityError(
       'Message was not sent by the current bound Feishu Bot',
     );
   }
+  return message;
 }
 
 function resolveUserTarget(context: ChannelTurnContext): {
@@ -666,6 +781,7 @@ export async function executeFeishuCapability(
   client: lark.Client,
   context: ChannelTurnContext,
   request: FeishuCapabilityRequest,
+  onCardUpdate?: (update: FeishuCardUpdate) => void,
 ): Promise<FeishuCapabilityResult> {
   if (context.provider !== 'feishu') {
     throw new DefinitiveFeishuCapabilityError(
@@ -786,6 +902,7 @@ export async function executeFeishuCapability(
         params: {
           container_id_type: threadId ? 'thread' : 'chat',
           container_id: threadId || chatId,
+          card_msg_content_type: 'user_card_content',
           sort_type: 'ByCreateTimeDesc',
           page_size: boundedInt(params.pageSize, 20, 1, 50),
           page_token: optionalString(params.pageToken),
@@ -802,6 +919,8 @@ export async function executeFeishuCapability(
             message.message_id === rootId || message.root_id === rootId,
         );
       }
+      for (const item of items)
+        observeFeishuCardUpdate(item, context.bot, onCardUpdate);
       return {
         operation: request.operation,
         data: {
@@ -820,7 +939,12 @@ export async function executeFeishuCapability(
         context.message?.rootId ||
         currentMessageId(context);
       if (requestedMessageId) {
-        await assertMessageInCurrentChat(client, context, requestedMessageId);
+        const target = await assertMessageInCurrentChat(
+          client,
+          context,
+          requestedMessageId,
+        );
+        assertMessageInCurrentThread(target, context);
       }
       const card = normalizeFeishuCardForSend(record(params.card));
       if (Object.keys(card).length === 0) {
@@ -854,6 +978,11 @@ export async function executeFeishuCapability(
         });
       const response = await sendReplyWithReplay('send_card', send);
       assertApiSuccess('send_card', response);
+      if (response?.code !== 0 || !optionalString(response.data?.message_id)) {
+        // The provider may have accepted the card. An incomplete ACK is
+        // uncertain, so do not label it a definitive failure or resend it.
+        throw new Error('send_card returned no message acknowledgement');
+      }
       return {
         operation: request.operation,
         data: {
@@ -940,10 +1069,46 @@ export async function executeFeishuCapability(
     case 'edit_message': {
       const messageId = optionalString(params.messageId);
       const text = typeof params.text === 'string' ? params.text : undefined;
-      if (!messageId || text === undefined) {
+      const hasCard = params.card !== undefined;
+      if (!messageId || (params.text !== undefined) === hasCard) {
         throw new DefinitiveFeishuCapabilityError(
-          'messageId and text are required',
+          'messageId and exactly one of text or card are required',
         );
+      }
+      if (hasCard) {
+        const card = normalizeFeishuCardForSend(record(params.card));
+        if (Object.keys(card).length === 0) {
+          throw new DefinitiveFeishuCapabilityError('Card is required');
+        }
+        const content = JSON.stringify(card);
+        if (Buffer.byteLength(content, 'utf8') > FEISHU_SEND_CARD_MAX_BYTES) {
+          throw new DefinitiveFeishuCapabilityError(
+            'Feishu card exceeds the 30 KB broker limit',
+          );
+        }
+        const message = await assertMessageOwnedByCurrentBot(
+          client,
+          context,
+          messageId,
+        );
+        assertMessageInCurrentThread(message, context);
+        if (message.messageType !== 'interactive') {
+          throw new DefinitiveFeishuCapabilityError(
+            'Card edits require an interactive Feishu message',
+          );
+        }
+        const response = await client.im.v1.message.patch({
+          path: { message_id: messageId },
+          data: { content },
+        });
+        assertApiSuccess('edit_message', response);
+        if (response?.code !== 0) {
+          throw new Error('Card edit returned no provider acknowledgement');
+        }
+        return { operation: request.operation, data: { messageId } };
+      }
+      if (text === undefined) {
+        throw new DefinitiveFeishuCapabilityError('text must be a string');
       }
       await assertMessageOwnedByCurrentBot(client, context, messageId);
       const response = await client.im.v1.message.update({

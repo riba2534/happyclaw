@@ -253,6 +253,7 @@ export interface IMChannelConnectOpts {
   resolveRegisteredGroup?: (
     jid: string,
   ) => ({ activation_mode?: string } & GroupOwnerView) | undefined;
+  onFeishuCardUpdate?: FeishuConnectOptions['onFeishuCardUpdate'];
   /** 飞书流式卡片按钮中断回调 */
   onCardInterrupt?: (
     chatJid: string,
@@ -423,6 +424,7 @@ export function createFeishuChannel(config: FeishuChannelConfig): IMChannel {
         resolveFeishuConversationPlan: opts.resolveFeishuConversationPlan,
         isGroupOwnerMessage: opts.isGroupOwnerMessage,
         isSenderAllowedInGroup: opts.isSenderAllowedInGroup,
+        onFeishuCardUpdate: opts.onFeishuCardUpdate,
         onCardInterrupt: opts.onCardInterrupt,
         onP2pSender: opts.onP2pSender,
         normalizeIncomingJid: opts.normalizeIncomingJid,

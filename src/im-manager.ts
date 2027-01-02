@@ -224,6 +224,7 @@ export interface ConnectFeishuOptions {
   ) => FeishuConversationPlan;
   isGroupOwnerMessage?: (chatJid: string, senderImId?: string) => boolean;
   isSenderAllowedInGroup?: (chatJid: string, senderImId?: string) => boolean;
+  onFeishuCardUpdate?: IMChannelConnectOpts['onFeishuCardUpdate'];
   onCardInterrupt?: (
     chatJid: string,
     operatorImId: string,
@@ -681,6 +682,13 @@ export class IMConnectionManager {
               inboundAllowed()
                 ? opts.resolveRegisteredGroup!(scope(jid))
                 : undefined,
+          }
+        : {}),
+      ...(opts.onFeishuCardUpdate
+        ? {
+            onFeishuCardUpdate: (update) => {
+              if (inboundAllowed()) opts.onFeishuCardUpdate!(update);
+            },
           }
         : {}),
       ...(opts.onCardInterrupt
@@ -1461,6 +1469,7 @@ export class IMConnectionManager {
         resolveFeishuConversationPlan: options?.resolveFeishuConversationPlan,
         isGroupOwnerMessage: options?.isGroupOwnerMessage,
         isSenderAllowedInGroup: options?.isSenderAllowedInGroup,
+        onFeishuCardUpdate: options?.onFeishuCardUpdate,
         onCardInterrupt: options?.onCardInterrupt,
         onP2pSender: options?.onP2pSender,
         onMessageRecalled: options?.onMessageRecalled,

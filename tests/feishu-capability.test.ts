@@ -45,6 +45,7 @@ function mockClient() {
           list: vi.fn(),
           reply: vi.fn(),
           update: vi.fn(),
+          patch: vi.fn(),
           delete: vi.fn(),
         },
         messageReaction: { create: vi.fn(), delete: vi.fn() },
@@ -54,6 +55,19 @@ function mockClient() {
     request: vi.fn(),
   };
   return client as unknown as Client & typeof client;
+}
+
+function ownCard(overrides: Record<string, unknown> = {}) {
+  return {
+    message_id: 'om_card',
+    chat_id: 'oc_chat',
+    root_id: 'om_root',
+    thread_id: 'omt_thread',
+    msg_type: 'interactive',
+    sender: { id: 'ou_bot', sender_type: 'app' },
+    body: { content: '{"schema":"2.0","body":{"elements":[]}}' },
+    ...overrides,
+  };
 }
 
 describe('Feishu pre-acceptance delivery recovery', () => {
@@ -116,6 +130,61 @@ describe('Feishu pre-acceptance delivery recovery', () => {
 });
 
 describe('Feishu Capability Broker executor', () => {
+  it('returns display text for interactive history without callback data or raw JSON', async () => {
+    const client = mockClient();
+    client.im.v1.message.list.mockResolvedValue({
+      code: 0,
+      data: {
+        items: [
+          ownCard({
+            body: {
+              content: JSON.stringify({
+                schema: '2.0',
+                header: { title: { tag: 'plain_text', content: 'Analysis' } },
+                body: {
+                  elements: [
+                    { tag: 'markdown', content: '**Ready**' },
+                    {
+                      tag: 'button',
+                      text: { tag: 'plain_text', content: 'Confirm' },
+                      value: { nonce: 'private-nonce', token: 'private-token' },
+                      behaviors: [
+                        {
+                          type: 'callback',
+                          value: { authorization: 'private-authorization' },
+                        },
+                      ],
+                      url: 'https://example.test/confirm?nonce=private-url',
+                    },
+                  ],
+                },
+              }),
+            },
+          }),
+          ownCard({
+            message_id: 'om_broken',
+            body: { content: '{"nonce":"private-broken"' },
+          }),
+          ownCard({
+            message_id: 'om_string',
+            body: { content: '"private-string"' },
+          }),
+        ],
+      },
+    });
+
+    const result = await executeFeishuCapability(client, context(), {
+      operation: 'get_history',
+    });
+    const serialized = JSON.stringify(result);
+    expect(serialized).toContain('Analysis');
+    expect(serialized).toContain('Ready');
+    expect(serialized).toContain('Confirm');
+    expect(serialized).not.toContain('private-');
+    expect(serialized).not.toContain('behaviors');
+    expect(serialized).not.toContain('schema');
+  });
+
   it('reads only the current thread and returns sanitized message fields', async () => {
     const client = mockClient();
     client.im.v1.message.list.mockResolvedValue({
@@ -223,6 +292,62 @@ describe('Feishu Capability Broker executor', () => {
       },
     });
     expect(result.data).toMatchObject({ messageId: 'om_card' });
+  });
+
+  it('leaves a send without a message ID uncertain', async () => {
+    const client = mockClient();
+    client.im.v1.message.reply.mockResolvedValue({ code: 0, data: {} });
+    const promise = executeFeishuCapability(client, context(), {
+      operation: 'send_card',
+      params: { card: { schema: '2.0', body: { elements: [] } } },
+    });
+    await expect(promise).rejects.toThrow('no message acknowledgement');
+    await expect(promise).rejects.not.toBeInstanceOf(
+      DefinitiveFeishuCapabilityError,
+    );
+    expect(client.im.v1.message.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an explicit reply target from another topic in the same chat', async () => {
+    const client = mockClient();
+    client.im.v1.message.get.mockResolvedValue({
+      code: 0,
+      data: {
+        items: [ownCard({ root_id: 'om_other', thread_id: 'omt_other' })],
+      },
+    });
+    await expect(
+      executeFeishuCapability(client, context(), {
+        operation: 'send_card',
+        params: { replyToMessageId: 'om_card', card: { schema: '2.0' } },
+      }),
+    ).rejects.toThrow('current Feishu thread');
+    expect(client.im.v1.message.reply).not.toHaveBeenCalled();
+  });
+
+  it('accepts an explicit reply to the trusted root when its thread ID is absent', async () => {
+    const client = mockClient();
+    client.im.v1.message.get.mockResolvedValue({
+      code: 0,
+      data: {
+        items: [
+          ownCard({
+            message_id: 'om_root',
+            root_id: undefined,
+            thread_id: undefined,
+          }),
+        ],
+      },
+    });
+    client.im.v1.message.reply.mockResolvedValue({
+      code: 0,
+      data: { message_id: 'om_reply' },
+    });
+    await executeFeishuCapability(client, context(), {
+      operation: 'send_card',
+      params: { replyToMessageId: 'om_root', card: { schema: '2.0' } },
+    });
+    expect(client.im.v1.message.reply).toHaveBeenCalledTimes(1);
   });
 
   it('normalizes lossless legacy components embedded in a Schema 2.0 card', async () => {
@@ -357,6 +482,194 @@ describe('Feishu Capability Broker executor', () => {
       enrichmentStatus: 'unavailable',
       enrichmentErrorCode: 99991672,
     });
+  });
+
+  it('patches a normalized card in place and returns only its message ID', async () => {
+    const client = mockClient();
+    client.im.v1.message.get.mockResolvedValue({
+      code: 0,
+      data: { items: [ownCard()] },
+    });
+    client.im.v1.message.patch.mockResolvedValue({ code: 0, data: {} });
+    const card = {
+      schema: '2.0',
+      header: { theme: { color_style: 'green' } },
+      body: {
+        elements: [
+          {
+            tag: 'action',
+            actions: [
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', content: 'Completed' },
+                value: { nonce: 'private-card-nonce' },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const result = await executeFeishuCapability(client, context(), {
+      operation: 'edit_message',
+      params: { messageId: 'om_card', card },
+    });
+    expect(client.im.v1.message.patch).toHaveBeenCalledWith({
+      path: { message_id: 'om_card' },
+      data: { content: JSON.stringify(normalizeFeishuCardForSend(card)) },
+    });
+    expect(result).toEqual({
+      operation: 'edit_message',
+      data: { messageId: 'om_card' },
+    });
+    expect(client.im.v1.message.reply).not.toHaveBeenCalled();
+    expect(client.im.v1.message.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['another chat', { chat_id: 'oc_other' }, 'current Feishu chat'],
+    [
+      'another bot',
+      { sender: { id: 'ou_other_bot', sender_type: 'app' } },
+      'current bound Feishu Bot',
+    ],
+    [
+      'a user',
+      { sender: { id: 'ou_sender', sender_type: 'user' } },
+      'current bound Feishu Bot',
+    ],
+    ['another thread', { thread_id: 'omt_other' }, 'current Feishu thread'],
+    ['another root', { root_id: 'om_other' }, 'current Feishu thread'],
+    [
+      'an unverified thread',
+      { thread_id: undefined, root_id: undefined },
+      'current Feishu thread',
+    ],
+    ['a text message', { msg_type: 'text' }, 'interactive Feishu message'],
+  ])('rejects a card edit targeting %s', async (_name, fields, error) => {
+    const client = mockClient();
+    client.im.v1.message.get.mockResolvedValue({
+      code: 0,
+      data: { items: [ownCard(fields as Record<string, unknown>)] },
+    });
+    await expect(
+      executeFeishuCapability(client, context(), {
+        operation: 'edit_message',
+        params: {
+          messageId: 'om_card',
+          card: { schema: '2.0', body: { elements: [] } },
+        },
+      }),
+    ).rejects.toThrow(error as string);
+    expect(client.im.v1.message.patch).not.toHaveBeenCalled();
+  });
+
+  it.each(['group', 'p2p'] as const)(
+    'supports card edits in an unthreaded %s conversation',
+    async (type) => {
+      const client = mockClient();
+      client.im.v1.message.get.mockResolvedValue({
+        code: 0,
+        data: {
+          items: [ownCard({ root_id: 'om_quoted', thread_id: undefined })],
+        },
+      });
+      client.im.v1.message.patch.mockResolvedValue({ code: 0 });
+      await executeFeishuCapability(
+        client,
+        context({
+          chat: { id: 'oc_chat', type },
+          message: { id: 'om_incoming' },
+        }),
+        {
+          operation: 'edit_message',
+          params: { messageId: 'om_card', card: { schema: '2.0' } },
+        },
+      );
+      expect(client.im.v1.message.patch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('rejects editing a threaded card from an unthreaded turn', async () => {
+    const client = mockClient();
+    client.im.v1.message.get.mockResolvedValue({
+      code: 0,
+      data: { items: [ownCard()] },
+    });
+    await expect(
+      executeFeishuCapability(
+        client,
+        context({
+          chat: { id: 'oc_chat', type: 'group' },
+          message: { id: 'om_incoming' },
+        }),
+        {
+          operation: 'edit_message',
+          params: { messageId: 'om_card', card: { schema: '2.0' } },
+        },
+      ),
+    ).rejects.toThrow('current Feishu thread');
+    expect(client.im.v1.message.patch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {},
+    { card: null },
+    { card: [] },
+    { card: {} },
+    { text: 42 },
+    { text: 'hello', card: { schema: '2.0' } },
+    {
+      card: {
+        body: { elements: [{ tag: 'markdown', content: '大'.repeat(11_000) }] },
+      },
+    },
+  ])(
+    'rejects invalid edit input before any provider call (%j)',
+    async (params) => {
+      const client = mockClient();
+      await expect(
+        executeFeishuCapability(client, context(), {
+          operation: 'edit_message',
+          params: { messageId: 'om_card', ...params },
+        }),
+      ).rejects.toBeInstanceOf(DefinitiveFeishuCapabilityError);
+      expect(client.im.v1.message.get).not.toHaveBeenCalled();
+      expect(client.im.v1.message.patch).not.toHaveBeenCalled();
+      expect(client.im.v1.message.update).not.toHaveBeenCalled();
+    },
+  );
+
+  it('distinguishes card patch rejection from an uncertain acknowledgement', async () => {
+    const client = mockClient();
+    client.im.v1.message.get.mockResolvedValue({
+      code: 0,
+      data: { items: [ownCard()] },
+    });
+    const request = {
+      operation: 'edit_message' as const,
+      params: { messageId: 'om_card', card: { schema: '2.0' } },
+    };
+    client.im.v1.message.patch.mockResolvedValueOnce({
+      code: 230099,
+      msg: 'invalid card',
+    });
+    await expect(
+      executeFeishuCapability(client, context(), request),
+    ).rejects.toBeInstanceOf(DefinitiveFeishuCapabilityError);
+
+    client.im.v1.message.patch.mockResolvedValueOnce({});
+    const missingAck = executeFeishuCapability(client, context(), request);
+    await expect(missingAck).rejects.toThrow('no provider acknowledgement');
+    await expect(missingAck).rejects.not.toBeInstanceOf(
+      DefinitiveFeishuCapabilityError,
+    );
+
+    const timeout = new Error('socket timed out');
+    client.im.v1.message.patch.mockRejectedValueOnce(timeout);
+    await expect(
+      executeFeishuCapability(client, context(), request),
+    ).rejects.toBe(timeout);
+    expect(client.im.v1.message.patch).toHaveBeenCalledTimes(3);
   });
 
   it('verifies message ownership before edit and recall', async () => {

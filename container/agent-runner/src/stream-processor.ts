@@ -15,6 +15,7 @@ import {
   extractEarlyToolInputSummary,
   extractSkillName,
   shorten,
+  redactFeishuCardToolInput,
   summarizeToolInput,
   summarizeToolResult,
 } from './utils.js';
@@ -491,6 +492,21 @@ export class StreamEventProcessor {
       'elicitation_id',
     ]) {
       if (message?.[key] !== undefined) raw[key] = message[key];
+    }
+    // Unmatched sub-agent messages are emitted as diagnostics at timeout and
+    // cleanup. Preserve their structure while omitting private card actions.
+    if (Array.isArray(message?.message?.content)) {
+      raw.message = {
+        ...message.message,
+        content: message.message.content.map((block: any) =>
+          block?.type === 'tool_use'
+            ? {
+                ...block,
+                input: redactFeishuCardToolInput(block.name, block.input),
+              }
+            : block,
+        ),
+      };
     }
     if (typeof message?.content === 'string')
       raw.content = message.content.slice(0, 2000);
@@ -1062,7 +1078,7 @@ export class StreamEventProcessor {
       });
     }
 
-    const inputSummary = summarizeToolInput(block.input);
+    const inputSummary = summarizeToolInput(block.input, block.name);
     this.emit({
       status: 'stream',
       result: null,
@@ -1381,7 +1397,10 @@ export class StreamEventProcessor {
       }
       pendingGeneric.inputJson += partialJson;
       if (!pendingGeneric.earlySummary && !pendingGeneric.scanExhausted) {
-        const early = extractEarlyToolInputSummary(pendingGeneric.inputJson);
+        const early = extractEarlyToolInputSummary(
+          pendingGeneric.inputJson,
+          pendingGeneric.toolName,
+        );
         if (early) {
           pendingGeneric.earlySummary = early;
           this.emitToolInputSummary(
@@ -1403,6 +1422,7 @@ export class StreamEventProcessor {
                 return null;
               }
             })(),
+            pendingGeneric.toolName,
           )
         : undefined;
       if (summary) {
@@ -2127,7 +2147,7 @@ export class StreamEventProcessor {
                 agentScope: 'subagent',
                 subagentType: message.subagent_type,
                 taskDescription: message.task_description,
-                toolInputSummary: summarizeToolInput(block.input),
+                toolInputSummary: summarizeToolInput(block.input, block.name),
               },
             });
             if (!this.activeSubAgentToolsByTask.has(msgParentToolUseId)) {
@@ -2408,7 +2428,7 @@ export class StreamEventProcessor {
       call.command = command;
       call.backgroundRequested = backgroundRequested;
       if (!call.announced || SPECIAL_TOOLS.includes(block.name)) continue;
-      const summary = summarizeToolInput(block.input);
+      const summary = summarizeToolInput(block.input, block.name);
       if (summary && summary !== call.summary) {
         this.emitToolInputSummary(block.id, summary, {
           toolName: call.name,
