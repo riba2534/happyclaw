@@ -140,3 +140,63 @@ describe('the new-session dialog in the workspace menu', () => {
     ).not.toBeNull();
   });
 });
+
+describe('local hide action in the workspace menu', () => {
+  async function openHideMenu({
+    isHome,
+    isHidden,
+  }: {
+    isHome: boolean;
+    isHidden?: boolean;
+  }) {
+    useAuthStore.setState({
+      user: { id: 'u1', username: 'owner', role: 'member' },
+    } as never);
+    const onToggleHidden = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () =>
+      root!.render(
+        <WorkspaceRowMenu
+          group={group}
+          isHome={isHome}
+          isHidden={isHidden}
+          displayName="Dev"
+          actions={{ onClearHistory: vi.fn(), onToggleHidden }}
+        />,
+      ),
+    );
+    const trigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Dev的更多操作"]',
+    )!;
+    await act(async () => {
+      trigger.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+      );
+    });
+    return onToggleHidden;
+  }
+
+  test('offers local hide for a normal workspace and restore when hidden', async () => {
+    const onToggleHidden = await openHideMenu({ isHome: false });
+    expect(items()).toContain('在本机隐藏');
+    await choose('在本机隐藏');
+    expect(onToggleHidden).toHaveBeenCalledWith(group, 'Dev');
+
+    act(() => root?.unmount());
+    document.body.innerHTML = '';
+
+    const onRestore = await openHideMenu({ isHome: false, isHidden: true });
+    expect(items()).toContain('恢复显示');
+    expect(items()).not.toContain('在本机隐藏');
+    await choose('恢复显示');
+    expect(onRestore).toHaveBeenCalledWith(group, 'Dev');
+  });
+
+  test('never offers local hide for the home workspace', async () => {
+    await openHideMenu({ isHome: true });
+    expect(items()).not.toContain('在本机隐藏');
+    expect(items()).not.toContain('恢复显示');
+  });
+});

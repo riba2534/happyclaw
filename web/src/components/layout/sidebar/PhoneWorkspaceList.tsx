@@ -14,11 +14,13 @@ import { AnimatePresence, m } from 'motion/react';
 import { ChevronRight, Folder, Link2, Pin, Timer } from 'lucide-react';
 import {
   HoldWorkspaceRows,
+  isWorkspaceLocallyHidden,
   useHoldWorkspaceRows,
   useWorkspaceFolds,
 } from '../../../lib/sidebar-workspace-fold';
 import { useNewConversation } from '../../../hooks/useNewConversation';
 import type { NewSessionOptions } from '../../../hooks/useSessionActions';
+import { Badge } from '@/components/ui/badge';
 import { Spinner } from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
 import { TeamSessionTag } from '../../team/TeamSessionTag';
@@ -77,6 +79,12 @@ import {
   useWorkspaceSessions,
   WorkItemsGroupRow,
 } from './workspace-sessions';
+import {
+  HiddenWorkspacesSection,
+  RestoreWorkspaceButton,
+  toggleWorkspaceHiddenWithNotice,
+  useHiddenSectionOpen,
+} from './HiddenWorkspacesSection';
 
 const ImBindingDialog = lazyImBindingDialog.Component;
 
@@ -139,9 +147,24 @@ export function PhoneWorkspaceList({
   const { startNewConversation } = useNewConversation();
 
   const currentGroupJid = useChatStore((s) => s.currentGroup);
+  const runnerStates = useGroupsStore((s) => s.runnerStates);
   const filter = useWorkspaceSearch({ primary, custom }, currentGroupJid);
   const { matches, resetSearch, userId } = filter;
-  const { primaryRows, customRows, isSearching } = matches;
+  const { primaryRows, customRows, hiddenItems, hiddenJids, isSearching } =
+    matches;
+  const [hiddenOpen, setHiddenOpen, hasActiveHidden] = useHiddenSectionOpen(
+    hiddenItems,
+    hiddenJids,
+    currentGroupJid,
+    userId,
+  );
+  const hiddenRunningCount = useMemo(
+    () =>
+      hiddenItems.filter(({ group }) =>
+        isWorkspaceRunning(runnerStates, group.jid),
+      ).length,
+    [hiddenItems, runnerStates],
+  );
   // A deep link reveals just its target until the selection changes. Only
   // the explicit fold toggle may change the shared per-account preference.
   const [revealedJid, setRevealedJid] = useState<string>();
@@ -151,6 +174,33 @@ export function PhoneWorkspaceList({
     isSearching,
     revealedJid,
   );
+
+  const hiddenEntries = useMemo<WorkspaceEntry[]>(() => {
+    const primaryIdentity = primary
+      ? sectionIdentity(primary, appearance, true)
+      : null;
+    const customIdentities = new Map(
+      custom.map((section) => [
+        section.id,
+        sectionIdentity(section, appearance, false),
+      ]),
+    );
+    return hiddenItems.map((item) => {
+      const isHome = !!item.group.is_my_home;
+      return {
+        group: item.group,
+        label: item.label ?? workspaceDisplayName(item.group, isHome, username),
+        agentName: item.agentName,
+        identity: item.isPrimary
+          ? isHome
+            ? primaryIdentity
+            : null
+          : (customIdentities.get(item.section.id) ?? null),
+        agentId: item.agentId,
+        isHome,
+      };
+    });
+  }, [hiddenItems, primary, custom, appearance, username]);
 
   // Keep row props stable when only activity or fold preferences change.
   const entries = useMemo(() => {
@@ -226,15 +276,21 @@ export function PhoneWorkspaceList({
     const group = owner?.items.find((item) => item.folder === reveal.folder);
     // A new workspace may not be listed yet: wait for it.
     if (!owner || !group) return;
-    const visible = sections.some((section) =>
+    const inSections = sections.some((section) =>
       section.entries.some(
         (entry) => 'group' in entry && entry.group.jid === group.jid,
       ),
     );
+    const inHiddenSection =
+      !isSearching &&
+      hiddenOpen &&
+      hiddenEntries.some((entry) => entry.group.jid === group.jid);
+    const isTargetHidden = isWorkspaceLocallyHidden(group, hiddenJids);
     setRevealedJid(group.jid);
     // Retry after the target has mounted, then consume the request and scroll.
-    if (!visible) {
+    if (!inSections && !inHiddenSection) {
       if (isSearching) resetSearch();
+      if (isTargetHidden && !hiddenOpen) setHiddenOpen(true);
       return;
     }
     clearReveal();
@@ -250,6 +306,10 @@ export function PhoneWorkspaceList({
     primary,
     custom,
     sections,
+    hiddenEntries,
+    hiddenJids,
+    hiddenOpen,
+    setHiddenOpen,
     isSearching,
     resetSearch,
     userId,
@@ -265,9 +325,24 @@ export function PhoneWorkspaceList({
     (group: GroupEntry, options?: NewSessionOptions) =>
       startNewConversation({ target: { jid: group.jid }, create: options }),
   );
+  const defaultToggleHidden = useStableCallback(
+    (group: GroupEntry, displayName: string) => {
+      toggleWorkspaceHiddenWithNotice(
+        userId,
+        group,
+        displayName,
+        isWorkspaceLocallyHidden(group, hiddenJids),
+      );
+    },
+  );
   const menuActions = useMemo<WorkspaceMenuActions>(
-    () => ({ ...actions, onCreateSession: createWorkspaceSession }),
-    [actions, createWorkspaceSession],
+    () => ({
+      ...actions,
+      onToggleHidden:
+        actions.onToggleHidden ?? (userId ? defaultToggleHidden : undefined),
+      onCreateSession: createWorkspaceSession,
+    }),
+    [actions, userId, defaultToggleHidden, createWorkspaceSession],
   );
 
   return (
@@ -305,6 +380,14 @@ export function PhoneWorkspaceList({
                     <WorkspaceBlock
                       key={entry.group.jid}
                       entry={entry}
+                      isHidden={isWorkspaceLocallyHidden(
+                        entry.group,
+                        hiddenJids,
+                      )}
+                      showHiddenBadge={
+                        isSearching &&
+                        isWorkspaceLocallyHidden(entry.group, hiddenJids)
+                      }
                       expanded={expandedWorkspaces[entry.group.jid] !== false}
                       onExpandedChange={toggleExpanded}
                       menuActions={menuActions}
@@ -316,6 +399,37 @@ export function PhoneWorkspaceList({
             </section>
           ))}
         </HoldWorkspaceRows.Provider>
+        {!isSearching && hiddenEntries.length > 0 && (
+          <HiddenWorkspacesSection
+            count={hiddenEntries.length}
+            hasActive={hasActiveHidden}
+            runningCount={hiddenRunningCount}
+            open={hiddenOpen}
+            onOpenChange={setHiddenOpen}
+            variant="phone"
+            headerTrailing={
+              sections.length === 0 && !filter.showSearchBar ? (
+                <WorkspaceFilterButton filter={filter} className="-my-0.5" />
+              ) : undefined
+            }
+          >
+            {hiddenEntries.map((entry) => (
+              <WorkspaceBlock
+                key={entry.group.jid}
+                entry={entry}
+                isHidden
+                showHiddenBadge={false}
+                expanded={
+                  expandedWorkspaces[entry.group.jid] ??
+                  entry.group.jid === currentGroupJid
+                }
+                onExpandedChange={toggleExpanded}
+                menuActions={menuActions}
+                navigate={navigateTo}
+              />
+            ))}
+          </HiddenWorkspacesSection>
+        )}
       </div>
     </ListPausedContext.Provider>
   );
@@ -323,12 +437,16 @@ export function PhoneWorkspaceList({
 
 const WorkspaceBlock = memo(function WorkspaceBlock({
   entry,
+  isHidden = false,
+  showHiddenBadge = false,
   expanded,
   onExpandedChange,
   menuActions,
   navigate,
 }: {
   entry: WorkspaceEntry;
+  isHidden?: boolean;
+  showHiddenBadge?: boolean;
   expanded: boolean;
   onExpandedChange: (jid: string, expanded: boolean) => void;
   menuActions: WorkspaceMenuActions;
@@ -343,7 +461,11 @@ const WorkspaceBlock = memo(function WorkspaceBlock({
   const unread = useChatStore((s) => s.unreadReplies[group.jid] ?? 0);
 
   return (
-    <li className="scroll-mt-14 list-none" data-phone-workspace={group.folder}>
+    <li
+      className="scroll-mt-14 list-none"
+      data-phone-workspace={group.folder}
+      data-hc-hidden-workspace={isHidden ? 'true' : undefined}
+    >
       <div className="flex h-14 items-center gap-1 pr-2 pl-4">
         <button
           type="button"
@@ -370,6 +492,7 @@ const WorkspaceBlock = memo(function WorkspaceBlock({
               {agentName}
             </span>
           )}
+          {showHiddenBadge && <Badge variant="neutral">已隐藏</Badge>}
           {group.pinned_at && !isHome && (
             <Pin
               className="size-3.5 shrink-0 text-faint-foreground"
@@ -398,9 +521,18 @@ const WorkspaceBlock = memo(function WorkspaceBlock({
             />
           )
         )}
+        {isHidden && menuActions.onToggleHidden && (
+          <RestoreWorkspaceButton
+            jid={group.jid}
+            displayName={label}
+            onRestore={() => menuActions.onToggleHidden!(group, label)}
+            touch
+          />
+        )}
         <WorkspaceRowMenu
           group={group}
           isHome={isHome}
+          isHidden={isHidden}
           displayName={label}
           agentId={agentId}
           actions={menuActions}

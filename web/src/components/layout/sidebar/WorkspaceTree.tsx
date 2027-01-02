@@ -11,9 +11,10 @@ import {
 import {
   HoldWorkspaceRows,
   WORKSPACE_FOLD_LIMIT,
-  isWorkspaceSearchActive,
-  matchesWorkspaceSearch,
+  filterWorkspacePartitions,
+  isWorkspaceLocallyHidden,
   toggleAgentGroupExpandedAll,
+  useHiddenWorkspaces,
   useHoldWorkspaceRows,
   useWorkspaceFilter,
   useWorkspaceFolds,
@@ -26,6 +27,8 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Eye,
+  EyeOff,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -39,6 +42,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -52,11 +56,10 @@ import { EmojiAvatar } from '../../common/EmojiAvatar';
 import { useAuthStore, type AppearanceConfig } from '../../../stores/auth';
 import { useChatStore } from '../../../stores/chat';
 import { isWorkspaceRunning, useGroupsStore } from '../../../stores/groups';
+import { useStableCallback } from '../../../hooks/useStableCallback';
 import type { GroupEntry } from '../../../utils/group-utils';
 import {
   type AgentWorkspaceSection,
-  getAgentNavigationTargets,
-  getPrimaryAgentWorkspaceRows,
   isAgentSectionCollapsible,
 } from '../../../utils/agent-product';
 import {
@@ -64,6 +67,12 @@ import {
   resolveAgentDisplayIdentity,
 } from '../../../utils/agent-identity';
 import { sidebarRowClass } from './SidebarItem';
+import {
+  HiddenWorkspacesSection,
+  RestoreWorkspaceButton,
+  toggleWorkspaceHiddenWithNotice,
+  useHiddenSectionOpen,
+} from './HiddenWorkspacesSection';
 import { NewSessionDialog } from '../../chat/NewSessionDialog';
 import type { NewSessionOptions } from '../../../hooks/useSessionActions';
 import { useOpenedOnce } from '../../../lib/preloaded-component';
@@ -142,6 +151,8 @@ export interface WorkspaceActions {
   onClearHistory: (jid: string, name: string) => void;
   onDelete?: (jid: string, name: string) => void;
   onTogglePin?: (jid: string) => void;
+  /** Toggle recoverable local-only hidden state for a non-home workspace. */
+  onToggleHidden?: (group: GroupEntry, displayName: string) => void;
   /**
    * Create a session in the workspace and open it; resolves whether it was
    * created. Options come from the new-session dialog.
@@ -202,10 +213,27 @@ export const WorkspaceTree = memo(function WorkspaceTree({
   onClearHistory,
   onDelete,
   onTogglePin,
+  onToggleHidden,
   onCreateSession,
   onCreateWorkspace,
   onOpenAgent,
 }: WorkspaceTreeProps) {
+  const userId = useAuthStore((s) => s.user?.id);
+  const runnerStates = useGroupsStore((s) => s.runnerStates);
+  const { primaryRows, customRows, hiddenItems, hiddenJids, isSearching } =
+    matches;
+  const defaultToggleHidden = useStableCallback(
+    (group: GroupEntry, displayName: string) => {
+      toggleWorkspaceHiddenWithNotice(
+        userId,
+        group,
+        displayName,
+        isWorkspaceLocallyHidden(group, hiddenJids),
+      );
+    },
+  );
+  const resolvedToggleHidden =
+    onToggleHidden ?? (userId ? defaultToggleHidden : undefined);
   // Rows are memoized and receive only primitives plus stable callbacks, so
   // switching session or workspace re-renders the rows whose state changed
   // instead of every row of a long tree.
@@ -216,6 +244,7 @@ export const WorkspaceTree = memo(function WorkspaceTree({
       onClearHistory,
       onDelete,
       onTogglePin,
+      onToggleHidden: resolvedToggleHidden,
       onCreateSession,
       onCreateWorkspace,
       onOpenAgent,
@@ -226,6 +255,7 @@ export const WorkspaceTree = memo(function WorkspaceTree({
       onClearHistory,
       onDelete,
       onTogglePin,
+      resolvedToggleHidden,
       onCreateSession,
       onCreateWorkspace,
       onOpenAgent,
@@ -278,17 +308,36 @@ export const WorkspaceTree = memo(function WorkspaceTree({
     persistAgentState(id, next.has(id));
   };
 
-  const { primaryRows, customRows, isSearching } = matches;
+  const [hiddenOpen, setHiddenOpen, hasActiveHidden] = useHiddenSectionOpen(
+    hiddenItems,
+    hiddenJids,
+    currentGroupJid,
+    userId,
+  );
+  const hiddenRunningCount = useMemo(
+    () =>
+      hiddenItems.filter(({ group }) =>
+        isWorkspaceRunning(runnerStates, group.jid),
+      ).length,
+    [hiddenItems, runnerStates],
+  );
+
   const { groups, holdRows } = useWorkspaceFolds(customRows, isSearching);
   if (isSearching && !primaryRows.length && !customRows.length) {
     return <WorkspaceFilterEmpty onReset={onResetSearch} />;
   }
   const nested = !!renderSessions && variant !== 'mobile';
-  const rowProps = (group: GroupEntry) => {
+  const rowProps = (
+    group: GroupEntry,
+    options?: { showHiddenBadge?: boolean },
+  ) => {
     const isActive = currentGroupJid === group.jid;
+    const isHidden = isWorkspaceLocallyHidden(group, hiddenJids);
     return {
       variant,
       isActive,
+      isHidden,
+      showHiddenBadge: isHidden && (options?.showHiddenBadge ?? isSearching),
       expanded: nested && !!isExpanded?.(group),
       activeSessionId: isActive ? activeSessionId : null,
       onToggleExpanded,
@@ -374,6 +423,36 @@ export const WorkspaceTree = memo(function WorkspaceTree({
           </ul>
         </section>
       )}
+      {!isSearching && hiddenItems.length > 0 && (
+        <HiddenWorkspacesSection
+          count={hiddenItems.length}
+          hasActive={hasActiveHidden}
+          runningCount={hiddenRunningCount}
+          open={hiddenOpen}
+          onOpenChange={setHiddenOpen}
+          variant={variant === 'mobile' ? 'narrow' : 'desktop'}
+        >
+          {hiddenItems.map((item) => {
+            const identity = item.isPrimary
+              ? null
+              : item.label
+                ? (customIdentities.get(item.section.id) ?? null)
+                : null;
+            return (
+              <WorkspaceRow
+                key={item.group.jid}
+                group={item.group}
+                label={item.label}
+                subtitle={item.agentName}
+                agentId={item.agentId}
+                isHome={false}
+                identity={identity}
+                {...rowProps(item.group, { showHiddenBadge: false })}
+              />
+            );
+          })}
+        </HiddenWorkspacesSection>
+      )}
     </div>
   );
 });
@@ -407,7 +486,13 @@ export function useWorkspaceSearch(
       resetSearch();
     }
   }, [selectedJid, matches, resetSearch]);
-  return { ...filter, matches, total, userId };
+  return {
+    ...filter,
+    matches,
+    total,
+    hiddenCount: matches.hiddenItems.length,
+    userId,
+  };
 }
 
 type WorkspaceSearch = ReturnType<typeof useWorkspaceSearch>;
@@ -422,11 +507,15 @@ export function WorkspaceFilterButton({
   const {
     showSearchBar,
     total,
+    hiddenCount,
     filterButtonRef,
     resetSearch,
     setFilterManuallyOpen,
   } = filter;
-  if (total > WORKSPACE_FOLD_LIMIT || (total <= 1 && !showSearchBar))
+  if (
+    total > WORKSPACE_FOLD_LIMIT ||
+    (total <= 1 && hiddenCount === 0 && !showSearchBar)
+  )
     return null;
   return (
     <IconButton
@@ -493,37 +582,19 @@ function useFilteredWorkspaces(
   query: string,
 ) {
   const username = useAuthStore((s) => s.user?.username);
-  return useMemo(() => {
-    const isSearching = isWorkspaceSearchActive(query);
-    const rows = primary ? getPrimaryAgentWorkspaceRows(primary) : [];
-    // The primary row is renamed for display. Keep its original name searchable.
-    const primaryRows = rows.filter((row, index) => {
-      if (!isSearching || !primary) return true;
-      const original =
-        index === 0 ? getAgentNavigationTargets(primary).directGroup : row;
-      return matchesWorkspaceSearch(original ?? row, {
-        displayName: workspaceDisplayName(row, !!row.is_my_home, username),
-        agentName: primary.name,
+  const hiddenJids = useHiddenWorkspaces();
+  return useMemo(
+    () =>
+      filterWorkspacePartitions({
+        primary,
+        custom,
         query,
-      });
-    });
-    const customRows = custom
-      .map((section) => {
-        const matchedItems = isSearching
-          ? section.items.filter((group) =>
-              matchesWorkspaceSearch(group, {
-                displayName:
-                  section.items.length === 1 ? section.name : group.name,
-                agentName: section.name,
-                query,
-              }),
-            )
-          : section.items;
-        return { section, matchedItems };
-      })
-      .filter(({ matchedItems }) => matchedItems.length > 0);
-    return { primaryRows, customRows, isSearching };
-  }, [primary, custom, query, username]);
+        hiddenJids,
+        getPrimaryDisplayName: (row, isHome) =>
+          workspaceDisplayName(row, isHome, username),
+      }),
+    [primary, custom, query, username, hiddenJids],
+  );
 }
 
 export function WorkspaceFilterEmpty({ onReset }: { onReset?: () => void }) {
@@ -833,8 +904,11 @@ function AgentGroup({
 const WorkspaceRow = memo(function WorkspaceRow({
   group,
   label,
+  subtitle,
   agentId,
   isHome,
+  isHidden = false,
+  showHiddenBadge = false,
   identity,
   depth = 0,
   variant,
@@ -848,9 +922,13 @@ const WorkspaceRow = memo(function WorkspaceRow({
   group: GroupEntry;
   /** Shown instead of the workspace name (an agent's single workspace). */
   label?: string;
+  /** Subtle secondary context (e.g. owning agent name in the hidden list). */
+  subtitle?: string;
   /** Set when the row stands for a whole agent with one workspace. */
   agentId?: string;
   isHome: boolean;
+  isHidden?: boolean;
+  showHiddenBadge?: boolean;
   /** Agent avatar for rows named after their agent; others show a folder. */
   identity: AgentDisplayIdentity | null;
   depth?: number;
@@ -890,6 +968,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
     <li className="list-none" data-hc-agent-group={agentId}>
       <div
         data-active={isActive && !expanded ? true : undefined}
+        data-hc-hidden-workspace={isHidden ? 'true' : undefined}
         className={cn(
           sidebarRowClass,
           'gap-1 pr-1 pl-0.5',
@@ -918,6 +997,16 @@ const WorkspaceRow = memo(function WorkspaceRow({
           className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left outline-none"
         >
           <span className="truncate">{displayName}</span>
+          {subtitle && (
+            <span className="max-w-[38%] shrink-0 truncate text-micro text-faint-foreground">
+              · {subtitle}
+            </span>
+          )}
+          {showHiddenBadge && (
+            <Badge variant="neutral" className="h-4 px-1 text-micro">
+              已隐藏
+            </Badge>
+          )}
           {group.pinned_at && !isHome && (
             <Pin
               className="size-3 shrink-0 text-faint-foreground"
@@ -935,6 +1024,14 @@ const WorkspaceRow = memo(function WorkspaceRow({
             {unread > 99 ? '99+' : unread}
           </span>
         ) : null}
+        {isHidden && actions.onToggleHidden && (
+          <RestoreWorkspaceButton
+            jid={group.jid}
+            displayName={displayName}
+            onRestore={() => actions.onToggleHidden!(group, displayName)}
+            touch={touch}
+          />
+        )}
         {nested && canModify && actions.onCreateSession && (
           <CreateSessionButton
             label={`${createSessionLabel(group)}（${displayName}）`}
@@ -944,6 +1041,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
         <WorkspaceRowMenu
           group={group}
           isHome={isHome}
+          isHidden={isHidden}
           displayName={displayName}
           agentId={agentId}
           actions={actions}
@@ -997,6 +1095,7 @@ export function createSessionLabel(group: GroupEntry): string {
 export function WorkspaceRowMenu({
   group,
   isHome,
+  isHidden = false,
   displayName,
   agentId,
   actions,
@@ -1005,6 +1104,7 @@ export function WorkspaceRowMenu({
 }: {
   group: GroupEntry;
   isHome: boolean;
+  isHidden?: boolean;
   displayName: string;
   /** Set when the row stands for a whole agent or one of its workspaces. */
   agentId?: string;
@@ -1014,7 +1114,8 @@ export function WorkspaceRowMenu({
 }) {
   const canModify = !!group.can_modify;
   const canPin = !isHome && !!actions.onTogglePin;
-  const hasWorkspaceItems = canPin || canModify;
+  const canToggleHide = !isHome && !!actions.onToggleHidden;
+  const hasWorkspaceItems = canPin || canModify || canToggleHide;
   const hasAgentItems =
     !!agentId && (!!actions.onCreateWorkspace || !!actions.onOpenAgent);
   const canCreateSession =
@@ -1072,6 +1173,13 @@ export function WorkspaceRowMenu({
       label: `重命名${noun}`,
       icon: Pencil,
       onSelect: () => actions.onRename!(group.jid, group.name),
+    });
+  }
+  if (canToggleHide) {
+    organize.push({
+      label: isHidden ? '恢复显示' : '在本机隐藏',
+      icon: isHidden ? Eye : EyeOff,
+      onSelect: () => actions.onToggleHidden!(group, displayName),
     });
   }
   const manage: MenuAction[] = [];

@@ -8,7 +8,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { useWorkspaceTree } from '../../../hooks/useWorkspaceTree';
 import {
   clearExpandedAgentGroups,
+  clearHiddenWorkspaces,
+  setWorkspaceHidden,
   workspaceFoldStorageKey,
+  workspaceHiddenStorageKey,
 } from '../../../lib/sidebar-workspace-fold';
 import { ChatPage } from '../../../pages/ChatPage';
 import { useAuthStore, type UserPublic } from '../../../stores/auth';
@@ -31,6 +34,7 @@ vi.mock('../../chat/ChatView', () => ({ ChatView: () => null }));
 let root: Root;
 let container: HTMLDivElement;
 const key = workspaceFoldStorageKey('user-a')!;
+const hiddenKey = workspaceHiddenStorageKey('user-a')!;
 const collapsedKey = 'happyclaw:collapsed-agent-sections';
 const initialChat = useChatStore.getState();
 const initialShell = useShellStore.getState();
@@ -65,6 +69,8 @@ afterEach(() => {
   useGroupsStore.setState({ runnerStates: {} });
   clearExpandedAgentGroups('user-a');
   clearExpandedAgentGroups('user-b');
+  clearHiddenWorkspaces('user-a');
+  clearHiddenWorkspaces('user-b');
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -742,4 +748,201 @@ test('phone identifies the agent and reveals a folded workspace even through a f
   act(() => useChatStore.setState({ currentGroup: 'web:w1' }));
   expect(studios()).toContain('Studio 1');
   expect(studios()).not.toContain('Studio 0');
+});
+
+describe.each(layouts)('%s local hide and recovery', (layout) => {
+  const hiddenToggle = () =>
+    container.querySelector<HTMLButtonElement>(
+      '[data-hc-hidden-workspaces-toggle]',
+    );
+  const restoreButton = (jid: string) =>
+    container.querySelector<HTMLButtonElement>(
+      `button[data-hc-restore-workspace="${jid}"]`,
+    );
+
+  async function chooseMenuAction(label: string) {
+    const item = [
+      ...document.querySelectorAll<HTMLElement>(
+        '[role="menuitem"], [role="dialog"] button',
+      ),
+    ].find((candidate) => candidate.textContent?.trim() === label);
+    expect(item).toBeDefined();
+    await act(async () => item!.click());
+  }
+
+  test('hides a workspace locally, discloses it at the bottom, and restores it cleanly', async () => {
+    seed(4, 0, [home]);
+    render(layout);
+    expect(hiddenToggle()).toBeNull();
+    expect(studios()).toHaveLength(4);
+
+    await openMenu('Studio 1');
+    await chooseMenuAction('在本机隐藏');
+
+    expect(localStorage.getItem(hiddenKey)).toBe('["web:w1"]');
+    expect(studios()).not.toContain('Studio 1');
+    expect(hiddenToggle()?.textContent).toContain('本机已隐藏 (1)');
+    expect(hiddenToggle()?.getAttribute('aria-expanded')).toBe('false');
+
+    act(() => hiddenToggle()!.click());
+    expect(hiddenToggle()?.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      container.querySelector('[data-hc-hidden-workspaces-section]')
+        ?.textContent,
+    ).toContain('不影响会话、记忆与运行状态');
+    expect(studios()).toContain('Studio 1');
+
+    act(() => restoreButton('web:w1')!.click());
+    expect(localStorage.getItem(hiddenKey)).toBeNull();
+    expect(hiddenToggle()).toBeNull();
+    expect(studios()).toHaveLength(4);
+  });
+
+  test('protects the home workspace from hiding even when forced in localStorage', async () => {
+    seed(2, 0, [{ ...home, can_modify: true }]);
+    localStorage.setItem(hiddenKey, JSON.stringify([home.jid]));
+    render(layout);
+
+    expect(hiddenToggle()).toBeNull();
+    // Primary agent home row displays the primary agent name ("HappyClaw").
+    await openMenu('HappyClaw');
+    const labels = [
+      ...document.querySelectorAll<HTMLElement>(
+        '[role="menuitem"], [role="dialog"] button',
+      ),
+    ].map((item) => item.textContent?.trim());
+    expect(labels).not.toContain('在本机隐藏');
+  });
+
+  test('search surfaces hidden workspaces with badge, opens them directly, and ignores flow-* folders', async () => {
+    seed(6, 0, [
+      {
+        jid: 'web:secret',
+        name: 'Quarterly Plan',
+        folder: 'flow-xyz789-abc',
+        added_at: '2026-01-09',
+        interaction_mode: 'assistant',
+        agent_profile_id: 'design',
+        agent_profile_name: 'Design',
+        can_modify: true,
+      },
+    ]);
+    useChatStore.setState({
+      agents: { 'web:secret': [conversation('2026-01-10')] },
+    });
+    setWorkspaceHidden('user-a', 'web:secret', true);
+    render(layout);
+
+    expect(hiddenToggle()?.textContent).toContain('本机已隐藏 (1)');
+    expect(container.textContent).not.toContain('Quarterly Plan');
+
+    // Internal flow-* folder id must not match.
+    await filter('xyz789');
+    expect(container.querySelector('[data-hc-filter-empty]')).not.toBeNull();
+
+    // User-facing name finds the hidden workspace with badge and quick restore.
+    await filter('Quarterly');
+    expect(hiddenToggle()).toBeNull();
+    const row = container.querySelector('[data-hc-hidden-workspace="true"]');
+    expect(row).not.toBeNull();
+    expect(row?.textContent).toContain('Quarterly Plan');
+    expect(row?.textContent).toContain('已隐藏');
+    expect(restoreButton('web:secret')).not.toBeNull();
+
+    // Clicking the row opens the workspace (or expands its sessions on phone).
+    const openBtn = Array.from(row!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Quarterly Plan'),
+    )!;
+    await act(async () => openBtn.click());
+    if (layout === 'phone') {
+      expect(row?.textContent).toContain('Sketch');
+    } else {
+      expect(useChatStore.getState().currentGroup).toBe('web:secret');
+    }
+
+    // Clicking quick restore restores immediately while keeping search open.
+    act(() => restoreButton('web:secret')!.click());
+    expect(localStorage.getItem(hiddenKey)).toBeNull();
+    expect(
+      container.querySelector('[data-hc-hidden-workspace="true"]'),
+    ).toBeNull();
+    expect(container.textContent).toContain('Quarterly Plan');
+  });
+
+  test('handles active and running hidden workspaces without breaking navigation or bouncing open', async () => {
+    seed(4, 0, [home]);
+    useChatStore.setState({ currentGroup: 'web:w0' });
+    useGroupsStore.setState({
+      runnerStates: { 'web:w0#agent:s': 'running' },
+    });
+    render(layout);
+
+    // Hiding the already-active workspace keeps the hidden drawer collapsed
+    // with active and running indicators.
+    await openMenu('Studio 0');
+    await chooseMenuAction('在本机隐藏');
+    expect(hiddenToggle()?.getAttribute('aria-expanded')).toBe('false');
+    expect(
+      hiddenToggle()?.querySelector('[aria-label="包含当前工作区"]'),
+    ).not.toBeNull();
+    expect(
+      hiddenToggle()?.querySelector('[aria-label="1 个已隐藏工作区运行中"]'),
+    ).not.toBeNull();
+
+    // Switching away and navigating back to a hidden workspace auto-expands it.
+    act(() => useChatStore.setState({ currentGroup: 'web:w1' }));
+    expect(hiddenToggle()?.getAttribute('aria-expanded')).toBe('false');
+    act(() => useChatStore.setState({ currentGroup: 'web:w0' }));
+    expect(hiddenToggle()?.getAttribute('aria-expanded')).toBe('true');
+    expect(studios()).toContain('Studio 0');
+  });
+
+  test('isolates hidden workspaces per account, syncs across tabs, and keeps controls when all rows are hidden', () => {
+    seed(2);
+    setWorkspaceHidden('user-a', 'web:w0', true);
+    setWorkspaceHidden('user-a', 'web:w1', true);
+    render(layout);
+
+    expect(hiddenToggle()?.textContent).toContain('本机已隐藏 (2)');
+    expect(
+      container.querySelector('button[aria-label="筛选工作区"]'),
+    ).not.toBeNull();
+
+    act(() => signIn('user-b'));
+    expect(hiddenToggle()).toBeNull();
+    expect(studios()).toHaveLength(2);
+
+    const keyB = workspaceHiddenStorageKey('user-b')!;
+    localStorage.setItem(keyB, '["web:w0"]');
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: keyB }));
+    });
+    expect(hiddenToggle()?.textContent).toContain('本机已隐藏 (1)');
+    expect(studios()).toEqual(['Studio 1']);
+  });
+});
+
+test('phone deep-link reveal expands hidden section and scrolls to a locally hidden workspace', async () => {
+  seed(4, 0, [home]);
+  setWorkspaceHidden('user-a', 'web:w0', true);
+  render('phone');
+
+  const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
+  act(() => useShellStore.getState().revealOnPhoneHome('w0'));
+
+  expect(
+    container
+      .querySelector('[data-hc-hidden-workspaces-toggle]')
+      ?.getAttribute('aria-expanded'),
+  ).toBe('true');
+  expect(container.querySelector('[data-phone-workspace="w0"]')).not.toBeNull();
+  expect(useShellStore.getState().phoneHomeReveal).toBeNull();
+  await act(async () => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => resolve()),
+    );
+  });
+  expect(scroll.mock.contexts).toContain(
+    container.querySelector('[data-phone-workspace="w0"]'),
+  );
 });
