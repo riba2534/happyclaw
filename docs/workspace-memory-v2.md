@@ -105,20 +105,23 @@ Workspace 有独立的 store revision，每个 item 有单独的 revision：
 
 Agent Runtime 还按执行上下文收紧写权限，所有写入都必须带 Runner 的 HMAC 写能力：
 
-- 当前批次的输入全部来自 owner 本人（Web 输入按用户 id；IM 输入按发送者 IM id，
-  只认该工作区由宿主记录 owner 的注册：`configured`、`trusted_direct`、
-  `auto_feishu`）的 Main/Runtime Session 轮次可以直接创建、更新和忘记。
-- 其他交互轮次（群聊成员、混有非 owner 输入的批次）和 Scheduled Run
+- 默认情况下，当前批次的输入全部来自 owner 本人时，可以直接创建、更新和忘记。
+  Web 输入按用户 id 判定，IM 输入按宿主记录在 Home 或当前工作区的可信身份判定，
+  详见[权限矩阵](ACL-MATRIX.md)。
+- 在「工作区设置」开启「群聊记忆写入需审批」后，只要本批次含群聊或群话题输入，
+  即使全部来自 owner，也只能提议。宿主无法确认是否是私聊的 IM 输入同样需要审批。
+  owner 的 Web 和已识别的私聊输入仍可直接写入。开关默认关闭，只影响当前工作区
+  后续的记忆写入，不改变已有记忆的状态，也不影响 Owner Profile。
+- 需要审批的群聊轮次、含非 owner 输入的批次和 Scheduled Run
   （group/isolated）的写入一律存为 `proposed`：创建得到待确认条目，更新和忘记
   只能作用于待确认条目，不能改动已生效的记忆（`owner_confirmation_required`）。
   工具结果告诉模型“已提交，待主人确认”。
 - Spawn/Task 会话和 SDK Sub-Agent 只能读取。
 
-`proposed` 条目不进入召回、记忆目录和搜索，由 owner 在记忆页确认（变为 active）或
-拒绝（写入 tombstone）；两者各自写一条 `confirm` / `reject` 审计事件。`proposed`
-只装提议者写下的内容：owner 的写入（Web 编辑或 owner 轮次的更新）会把提议直接变为
-active 并记为 `confirm`，owner 也不能把条目设成 `proposed`，所以提议者永远改不到
-owner 写过的内容。
+`proposed` 条目会持久化，但不进入召回、记忆目录和搜索。owner 可在 Web 的「记忆」
+页选择工作区，进入「待确认」确认（变为 active）或拒绝（写入 tombstone），分别记录
+`confirm` 或 `reject` 审计事件。owner 在 Web 编辑提议或从允许直写的轮次更新提议，
+也会使提议生效并记为 `confirm`。客户端不能自行将条目设为 `proposed`。
 
 已知取舍：
 

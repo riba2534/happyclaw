@@ -211,6 +211,7 @@ import {
   getAgentProfileForWorkspace,
   getWorkspaceInteractionMode,
   getWorkspaceProcessVisibility,
+  getWorkspaceRequireGroupMemoryApproval,
   getLastAgentMessageIdForTurn,
   pruneOrphanMessageIngestSequences,
   pruneOrphanTurnTraces,
@@ -601,7 +602,10 @@ import {
   resolveNativeThreadContext,
   type NativeThreadContext,
 } from './channel-native-context.js';
-import { resolveChannelConversationKind } from './channel-conversation-kind.js';
+import {
+  isDirectChannelRoute,
+  resolveChannelConversationKind,
+} from './channel-conversation-kind.js';
 import {
   resolveFeishuConversationPlan,
   type ActiveFeishuContext,
@@ -10428,13 +10432,21 @@ async function processTaskIpc(
           },
         };
         const mutationOperation = isWorkspaceMemoryMutation(data.operation);
-        // Only the owner's own interactive turns write directly; a group
-        // member's turn or an automation run only proposes.
+        // Only the owner's own interactive turns may write directly. Optional
+        // workspace approval also makes the owner's group turns propose.
         const proposal = !(
           mutationOperation &&
           hostTurnKind === 'interactive' &&
           isWorkspaceMemoryOwnerTurn({
             ...buildWorkspaceOwnerIdentityLookup(actor.id, sourceGroup),
+            requireGroupMemoryApproval:
+              getWorkspaceRequireGroupMemoryApproval(sourceGroup),
+            isDirectChat: (jid) =>
+              isDirectChannelRoute(
+                jid,
+                (chatJid) =>
+                  registeredGroups[chatJid] ?? getRegisteredGroup(chatJid),
+              ),
             requireActiveOwnerTurn: (isOwnerInput) =>
               activeAgentBuilderTurns.requireExactActiveOwnerHumanTurn(
                 agentBuilderTurnScope(sourceGroup, ipcAgentId),

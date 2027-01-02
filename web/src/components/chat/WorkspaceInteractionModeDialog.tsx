@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/switch';
 import { Callout } from '@/components/capabilities/capability-ui';
 import type { InteractionMode, ProcessVisibility } from '../../types';
 import { useAgentProfilesStore } from '../../stores/agent-profiles';
@@ -18,6 +19,8 @@ import {
   WorkspaceAgentField,
 } from '../agents/WorkspaceAgentField';
 import { getErrorMessage } from '../settings/types';
+import { SettingsGroup } from '../settings/SettingsLayout';
+import { SettingsSwitchRow } from '../settings/SettingsFormControls';
 import { InteractionModeSelector } from './InteractionModeSelector';
 import { ProcessVisibilitySelector } from './ProcessVisibilitySelector';
 import { WorkModeSelector } from './WorkModeSelector';
@@ -33,10 +36,13 @@ interface WorkspaceInteractionModeDialogProps {
   currentMode: InteractionMode;
   currentVisibility: ProcessVisibility;
   currentWorkMode: WorkMode;
+  currentRequireGroupMemoryApproval?: boolean;
+  canManageMemoryApproval: boolean;
   onClose: () => void;
   onSave: (mode: InteractionMode) => Promise<boolean>;
   onSaveVisibility: (visibility: ProcessVisibility) => Promise<boolean>;
   onSaveWorkMode: (mode: WorkMode) => Promise<boolean>;
+  onSaveMemoryApproval: (required: boolean) => Promise<boolean>;
 }
 
 export function WorkspaceInteractionModeDialog({
@@ -46,14 +52,20 @@ export function WorkspaceInteractionModeDialog({
   currentMode,
   currentVisibility,
   currentWorkMode,
+  currentRequireGroupMemoryApproval = false,
+  canManageMemoryApproval,
   onClose,
   onSave,
   onSaveVisibility,
   onSaveWorkMode,
+  onSaveMemoryApproval,
 }: WorkspaceInteractionModeDialogProps) {
   const [draftMode, setDraftMode] = useState(currentMode);
   const [draftVisibility, setDraftVisibility] = useState(currentVisibility);
   const [draftWorkMode, setDraftWorkMode] = useState(currentWorkMode);
+  const [draftMemoryApproval, setDraftMemoryApproval] = useState(
+    currentRequireGroupMemoryApproval,
+  );
   // Only a Web Workspace belongs to an Agent and has a work mode.
   const workspaceJid = groupJid?.startsWith('web:') ? groupJid : undefined;
   // Tasks delegated and still running, for the notice on leaving multi-task.
@@ -89,6 +101,10 @@ export function WorkspaceInteractionModeDialog({
     }
   }, [currentAgentId, currentMode, currentVisibility, currentWorkMode, open]);
 
+  useEffect(() => {
+    if (open) setDraftMemoryApproval(currentRequireGroupMemoryApproval);
+  }, [currentRequireGroupMemoryApproval, open, workspaceJid]);
+
   // Only a proactive workspace has a process to show or hide: an Assistant
   // workspace always shows its whole process on the Web.
   const visibilityApplies = draftMode === 'proactive';
@@ -100,11 +116,16 @@ export function WorkspaceInteractionModeDialog({
     const visibilityChanged =
       visibilityApplies && draftVisibility !== currentVisibility;
     const workModeChanged = !!workspaceJid && draftWorkMode !== currentWorkMode;
+    const memoryApprovalChanged =
+      !!workspaceJid &&
+      canManageMemoryApproval &&
+      draftMemoryApproval !== currentRequireGroupMemoryApproval;
     if (
       !agentChanged &&
       !modeChanged &&
       !visibilityChanged &&
-      !workModeChanged
+      !workModeChanged &&
+      !memoryApprovalChanged
     ) {
       onClose();
       return;
@@ -141,6 +162,13 @@ export function WorkspaceInteractionModeDialog({
           return;
         }
       }
+      if (memoryApprovalChanged) {
+        const saved = await onSaveMemoryApproval(draftMemoryApproval);
+        if (!saved) {
+          toast.error('群聊记忆审批设置保存失败，请重试');
+          return;
+        }
+      }
       toast.success(
         modeChanged
           ? `已切换为${draftMode === 'proactive' ? '主动模式' : 'Assistant 模式'}`
@@ -148,7 +176,9 @@ export function WorkspaceInteractionModeDialog({
             ? `已切换为${draftWorkMode === 'multi' ? '多任务' : '单任务'}`
             : visibilityChanged
               ? '过程可见性已更新'
-              : '已更换工作区智能体',
+              : memoryApprovalChanged
+                ? '群聊记忆审批设置已更新'
+                : '已更换工作区智能体',
       );
       onClose();
     } finally {
@@ -168,7 +198,7 @@ export function WorkspaceInteractionModeDialog({
           <DialogTitle>工作区设置</DialogTitle>
           <DialogDescription>
             设置“{workspaceName}
-            ”的所属智能体、工作方式，以及由谁控制对用户发消息的时机和数量。
+            ”的所属智能体、工作方式、回复模式和群聊记忆审批。
           </DialogDescription>
         </DialogHeader>
 
@@ -218,6 +248,24 @@ export function WorkspaceInteractionModeDialog({
             name="workspace-process-visibility"
             disabled={saving}
           />
+        )}
+
+        {workspaceJid && canManageMemoryApproval && (
+          <SettingsGroup>
+            <SettingsSwitchRow
+              label="群聊记忆写入需审批"
+              htmlFor="workspace-group-memory-approval"
+              description="默认关闭。开启后，Owner 在群聊和群话题中新增的记忆需在「记忆 → 待确认」中审批，也不能直接修改或删除已生效的记忆。无法识别会话类型时按群聊处理。Web 和已识别的私聊不受影响。"
+              control={
+                <Switch
+                  id="workspace-group-memory-approval"
+                  checked={draftMemoryApproval}
+                  onCheckedChange={setDraftMemoryApproval}
+                  disabled={saving}
+                />
+              }
+            />
+          </SettingsGroup>
         )}
 
         <DialogFooter>

@@ -238,6 +238,8 @@ describe('schema version head', () => {
     // (schema-v94-passkeys.test.ts).
     // v95: full-text notice option, its run snapshot and pending delivery
     // receipt (schema-v95-automation-notice.test.ts).
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(95);
+    // v96: opt-in approval for group-origin Owner memory writes
+    // (schema-v96-group-memory-approval.test.ts).
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(96);
   });
 });

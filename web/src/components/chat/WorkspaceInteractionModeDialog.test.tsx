@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   onSave: vi.fn(async () => true),
   onSaveVisibility: vi.fn(async () => true),
   onSaveWorkMode: vi.fn(async () => true),
+  onSaveMemoryApproval: vi.fn(async (_required: boolean) => true),
   onClose: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
@@ -65,9 +66,18 @@ function openItems(...items: { origin: string; status: string }[]) {
   });
 }
 
-async function render(currentWorkMode: WorkMode, groupJid = WS) {
-  const container = document.body.appendChild(document.createElement('div'));
-  root = createRoot(container);
+async function render(
+  currentWorkMode: WorkMode,
+  groupJid = WS,
+  memoryApproval: {
+    currentRequireGroupMemoryApproval?: boolean;
+    canManageMemoryApproval?: boolean;
+  } = {},
+) {
+  if (!root) {
+    const container = document.body.appendChild(document.createElement('div'));
+    root = createRoot(container);
+  }
   await act(async () => {
     root!.render(
       <WorkspaceInteractionModeDialog
@@ -77,10 +87,15 @@ async function render(currentWorkMode: WorkMode, groupJid = WS) {
         currentMode="assistant"
         currentVisibility="activity"
         currentWorkMode={currentWorkMode}
+        currentRequireGroupMemoryApproval={
+          memoryApproval.currentRequireGroupMemoryApproval
+        }
+        canManageMemoryApproval={memoryApproval.canManageMemoryApproval ?? true}
         onClose={mocks.onClose}
         onSave={mocks.onSave}
         onSaveVisibility={mocks.onSaveVisibility}
         onSaveWorkMode={mocks.onSaveWorkMode}
+        onSaveMemoryApproval={mocks.onSaveMemoryApproval}
       />,
     );
   });
@@ -154,5 +169,92 @@ describe('workspace settings: 工作方式', () => {
   test('only a Web workspace has a work mode', async () => {
     await render('single', 'feishu:oc_1');
     expect(radio('single')).toBeNull();
+  });
+});
+
+const memoryApprovalSwitch = () =>
+  document.querySelector<HTMLButtonElement>('#workspace-group-memory-approval');
+
+describe('workspace settings: 群聊记忆审批', () => {
+  test('defaults off for old workspaces and saves only when changed', async () => {
+    await render('single');
+    expect(memoryApprovalSwitch()?.getAttribute('aria-checked')).toBe('false');
+    expect(document.body.textContent).toContain('记忆 → 待确认');
+    expect(document.body.textContent).toContain('群聊和群话题');
+    expect(document.body.textContent).toContain('无法识别会话类型时按群聊处理');
+    expect(document.body.textContent).toContain('Web 和已识别的私聊不受影响');
+
+    await save();
+    expect(mocks.onSaveMemoryApproval).not.toHaveBeenCalled();
+    expect(mocks.onClose).toHaveBeenCalledOnce();
+  });
+
+  test('enables approval without changing other workspace settings', async () => {
+    await render('single');
+    await act(async () => memoryApprovalSwitch()!.click());
+    expect(mocks.onSaveMemoryApproval).not.toHaveBeenCalled();
+    await save();
+    expect(mocks.onSaveMemoryApproval).toHaveBeenCalledWith(true);
+    expect(mocks.onSave).not.toHaveBeenCalled();
+    expect(mocks.onSaveWorkMode).not.toHaveBeenCalled();
+    expect(mocks.onSaveVisibility).not.toHaveBeenCalled();
+    expect(mocks.toastSuccess).toHaveBeenCalledWith('群聊记忆审批设置已更新');
+    expect(mocks.onClose).toHaveBeenCalledOnce();
+  });
+
+  test('reads the saved value and permits turning approval off', async () => {
+    await render('single', WS, { currentRequireGroupMemoryApproval: true });
+    expect(memoryApprovalSwitch()?.getAttribute('aria-checked')).toBe('true');
+    await act(async () => memoryApprovalSwitch()!.click());
+    await save();
+    expect(mocks.onSaveMemoryApproval).toHaveBeenCalledWith(false);
+  });
+
+  test('keeps an unsaved change open after a rejected save', async () => {
+    mocks.onSaveMemoryApproval.mockResolvedValueOnce(false);
+    await render('single');
+    await act(async () => memoryApprovalSwitch()!.click());
+    await save();
+    expect(mocks.onClose).not.toHaveBeenCalled();
+    expect(memoryApprovalSwitch()?.getAttribute('aria-checked')).toBe('true');
+    expect(mocks.toastError).toHaveBeenCalledWith(
+      '群聊记忆审批设置保存失败，请重试',
+    );
+  });
+
+  test('preserves the approval draft when another workspace setting changes', async () => {
+    openItems();
+    await render('single');
+    await act(async () => memoryApprovalSwitch()!.click());
+    await render('multi');
+    expect(memoryApprovalSwitch()?.getAttribute('aria-checked')).toBe('true');
+    await save();
+    expect(mocks.onSaveMemoryApproval).toHaveBeenCalledWith(true);
+  });
+
+  test('cancelling does not persist the changed draft', async () => {
+    await render('single');
+    await act(async () => memoryApprovalSwitch()!.click());
+    await act(async () =>
+      [...document.querySelectorAll('button')]
+        .find((button) => button.textContent?.trim() === '取消')!
+        .click(),
+    );
+    expect(mocks.onSaveMemoryApproval).not.toHaveBeenCalled();
+    expect(mocks.onClose).toHaveBeenCalledOnce();
+  });
+
+  test('hides the setting without workspace modification permission', async () => {
+    await render('single', WS, { canManageMemoryApproval: false });
+    expect(memoryApprovalSwitch()).toBeNull();
+    await save();
+    expect(mocks.onSaveMemoryApproval).not.toHaveBeenCalled();
+  });
+
+  test('hides the setting for an IM group alias', async () => {
+    await render('single', 'feishu:oc_1');
+    expect(memoryApprovalSwitch()).toBeNull();
+    await save();
+    expect(mocks.onSaveMemoryApproval).not.toHaveBeenCalled();
   });
 });

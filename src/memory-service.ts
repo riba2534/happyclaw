@@ -275,7 +275,7 @@ function translateStoreError(
     throw options.proposal
       ? new WorkspaceMemoryServiceError(
           'owner_confirmation_required',
-          "Only the workspace owner's own turns can change confirmed memory; a proposal from this turn can only revise another proposal.",
+          'This turn can only revise proposals. The workspace owner can edit confirmed memory on the Memory page.',
           error.details,
         )
       : new WorkspaceMemoryServiceError(
@@ -480,15 +480,15 @@ export function getWorkspaceMemory(
 }
 
 /**
- * `proposed` holds only what turns that may not write memory directly wrote:
- * an owner write never sets it, so a proposer never changes owner content.
+ * Only the host can route a write to `proposed`. A direct write must never
+ * make confirmed content editable by a turn restricted to proposals.
  */
 function rejectOwnerProposal(
   status: WorkspaceMemoryStatus | undefined,
   proposal: boolean | undefined,
 ): void {
   if (status === 'proposed' && !proposal) {
-    invalid('Only a non-owner or scheduled turn can propose a memory');
+    invalid('A direct write cannot set memory status to proposed');
   }
 }
 

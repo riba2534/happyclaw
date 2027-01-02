@@ -66,10 +66,12 @@ async function renderDialog(groupJid: string) {
         currentMode="assistant"
         currentVisibility="activity"
         currentWorkMode="single"
+        canManageMemoryApproval
         onClose={mocks.onClose}
         onSave={mocks.onSave}
         onSaveVisibility={mocks.onSave}
         onSaveWorkMode={mocks.onSave}
+        onSaveMemoryApproval={mocks.onSave}
       />,
     );
   });

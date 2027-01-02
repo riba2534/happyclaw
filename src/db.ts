@@ -2542,6 +2542,13 @@ export function initDatabase(
     'work_mode',
     "TEXT NOT NULL DEFAULT 'single' CHECK (work_mode IN ('single', 'multi'))",
   );
+  // v95 -> v96: opt-in approval for the Owner's group memory writes.
+  // Keep existing workspaces unchanged and add this after the v62 rebuild.
+  ensureColumn(
+    'workspace_agent_profiles',
+    'require_group_memory_approval',
+    'INTEGER NOT NULL DEFAULT 0 CHECK (require_group_memory_approval IN (0, 1))',
+  );
 
   db.exec('DROP TABLE IF EXISTS group_members');
   backfillAgentProfileDefaultsAndWorkspaceMappings();
@@ -7404,7 +7411,7 @@ export function getWorkspaceAgentProfileBinding(
   groupFolder: string,
 ): WorkspaceAgentProfileBinding | undefined {
   const row =
-    prepareCached(`SELECT group_folder, agent_profile_id, interaction_mode, process_visibility, work_mode, created_at, updated_at
+    prepareCached(`SELECT group_folder, agent_profile_id, interaction_mode, process_visibility, work_mode, require_group_memory_approval, created_at, updated_at
        FROM workspace_agent_profiles
        WHERE group_folder = ?`).get(groupFolder) as
       | {
@@ -7413,6 +7420,7 @@ export function getWorkspaceAgentProfileBinding(
           interaction_mode: unknown;
           process_visibility: unknown;
           work_mode: unknown;
+          require_group_memory_approval: number;
           created_at: string;
           updated_at: string;
         }
@@ -7427,6 +7435,7 @@ export function getWorkspaceAgentProfileBinding(
     ),
     process_visibility: parseProcessVisibility(row.process_visibility),
     work_mode: parseWorkMode(row.work_mode) ?? DEFAULT_WORK_MODE,
+    require_group_memory_approval: row.require_group_memory_approval === 1,
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -7447,12 +7456,13 @@ export function getWorkspaceModes(
 ): Pick<
   WorkspaceAgentProfileBinding,
   'interaction_mode' | 'process_visibility' | 'work_mode'
-> {
+> & { requireGroupMemoryApproval: boolean } {
   const binding = getWorkspaceAgentProfileBinding(groupFolder);
   return {
     interaction_mode: binding?.interaction_mode ?? 'assistant',
     process_visibility: binding?.process_visibility ?? 'hidden',
     work_mode: binding?.work_mode ?? DEFAULT_WORK_MODE,
+    requireGroupMemoryApproval: binding?.require_group_memory_approval ?? false,
   };
 }
 
@@ -7460,6 +7470,27 @@ export function getWorkspaceInteractionMode(
   groupFolder: string,
 ): InteractionMode {
   return getWorkspaceModes(groupFolder).interaction_mode;
+}
+
+/** Read for each memory mutation so an Owner's policy change applies immediately. */
+export function getWorkspaceRequireGroupMemoryApproval(
+  groupFolder: string,
+): boolean {
+  return getWorkspaceModes(groupFolder).requireGroupMemoryApproval;
+}
+
+export function setWorkspaceRequireGroupMemoryApproval(
+  groupFolder: string,
+  required: boolean,
+): boolean {
+  const result = prepareCached(`UPDATE workspace_agent_profiles
+       SET require_group_memory_approval = ?, updated_at = ?
+       WHERE group_folder = ?`).run(
+    required ? 1 : 0,
+    new Date().toISOString(),
+    groupFolder,
+  );
+  return result.changes > 0;
 }
 
 export function setWorkspaceInteractionMode(

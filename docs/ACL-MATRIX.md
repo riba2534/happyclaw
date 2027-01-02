@@ -271,12 +271,16 @@ admin 没有跨 owner bypass。目标 Workspace/item 不存在或授权失败均
 
 Agent Runtime 的 Workspace Memory MCP 还叠加执行上下文策略：
 
-| 执行上下文                                  | 读取 | 创建、更新、忘记                   |
-| ------------------------------------------- | ---- | ---------------------------------- |
-| 顶层 Runtime Session，批次全部是 owner 输入 | 允许 | 按 Workspace ACL                   |
-| 顶层 Runtime Session，含非 owner 输入       | 允许 | 只能创建/修改/忘记 `proposed` 条目 |
-| 自动化运行的轮次                            | 允许 | 只能创建/修改/忘记 `proposed` 条目 |
-| Spawn/Task 会话、SDK Task Sub-Agent         | 允许 | 拒绝                               |
+| 执行上下文                                       | 读取 | 创建、更新、忘记                   |
+| ------------------------------------------------ | ---- | ---------------------------------- |
+| 顶层 Runtime Session，全部是可直写的 owner 输入  | 允许 | 按 Workspace ACL                   |
+| 开启群聊记忆审批，批次含群聊或未知类型的 IM 输入 | 允许 | 只能创建/修改/忘记 `proposed` 条目 |
+| 顶层 Runtime Session，含非 owner 输入            | 允许 | 只能创建/修改/忘记 `proposed` 条目 |
+| 自动化运行的轮次                                 | 允许 | 只能创建/修改/忘记 `proposed` 条目 |
+| Spawn/Task 会话、SDK Task Sub-Agent              | 允许 | 拒绝                               |
+
+工作区的 `requireGroupMemoryApproval` 默认关闭。开启后，owner 只有通过 Web 或宿主
+确认的私聊才能直接写入记忆。群话题和普通群聊一样需要审批，其他工具的 owner 权限不变。
 
 owner 输入的判定在宿主（`src/workspace-owner-identity.ts`）：Web 输入的 sender 等于
 owner 用户 id；IM 输入的来源聊天必须是工作区主人（`created_by`）自己的注册，发送者 IM id
@@ -297,7 +301,7 @@ Owner Profile）按它指明的那一轮精确判定，之后的一轮因此只�
 `install_skill`、`uninstall_skill`、`agent_profile_*`、`fresh_window` 仍把它算在内，直到其后
 有一轮完成；被打断的是主人自己的一轮时不受影响。
 
-写入一律要求 Runner 的 HMAC 写能力；proposed 只有 owner 在 Web 确认后才生效。
+写入一律要求 Runner 的 HMAC 写能力。owner 可在 Web 确认提议，或在有直写权限的轮次更新提议使其生效。
 Sub-Agent 的只读限制由 PreToolUse hook 与主进程
 IPC broker 共同执行，不能由模型参数扩大权限。
 

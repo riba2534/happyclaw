@@ -328,6 +328,9 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
     (s) => s.updateProcessVisibility,
   );
   const updateWorkMode = useChatStore((s) => s.updateWorkMode);
+  const updateGroupMemoryApproval = useChatStore(
+    (s) => s.updateGroupMemoryApproval,
+  );
 
   const agentsLoaded = useChatStore((s) => s.agents[groupJid] !== undefined);
   const agents = useChatStore((s) => s.agents[groupJid] ?? EMPTY_AGENTS);
@@ -1877,12 +1880,19 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
           currentMode={interactionMode}
           currentVisibility={processVisibility}
           currentWorkMode={workMode}
+          currentRequireGroupMemoryApproval={
+            group?.requireGroupMemoryApproval === true
+          }
+          canManageMemoryApproval={canModifyWorkspaceConfig}
           onClose={() => setShowInteractionModeDialog(false)}
           onSave={(mode) => updateInteractionMode(groupJid, mode)}
           onSaveVisibility={(visibility) =>
             updateProcessVisibility(groupJid, visibility)
           }
           onSaveWorkMode={(mode) => updateWorkMode(groupJid, mode)}
+          onSaveMemoryApproval={(required) =>
+            updateGroupMemoryApproval(groupJid, required)
+          }
         />
       )}
 

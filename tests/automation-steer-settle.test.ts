@@ -60,6 +60,7 @@ import {
 import { AutomationError } from '../src/automation-contract.js';
 import type { AutomationActor } from '../src/automation-contract.js';
 import type { AutomationEngine } from '../src/automation-scheduler.js';
+import { isDirectChannelRoute } from '../src/channel-conversation-kind.js';
 import { resolveContainerOutputInputTurnId } from '../src/channel-output-correlation.js';
 import { resolveFollowUpMode } from '../src/follow-up-policy.js';
 import type { IpcDeliveryReceipt } from '../src/group-queue.js';
@@ -974,6 +975,9 @@ describe('a session on the real queue', () => {
         skillMutationTurnRejection,
         registeredGroups: {},
         getRegisteredGroup: db.getRegisteredGroup,
+        getWorkspaceRequireGroupMemoryApproval:
+          db.getWorkspaceRequireGroupMemoryApproval,
+        isDirectChannelRoute,
         getGroupsByOwner: db.getGroupsByOwner,
         getUserHomeGroup: db.getUserHomeGroup,
         getJidsByFolder: db.getJidsByFolder,

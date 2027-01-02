@@ -61,6 +61,7 @@ vi.mock('../utils/messageSnapshotCache', () => ({
 
 const { useChatStore } = await import('./chat');
 const { useGroupsStore } = await import('./groups');
+const { resetUserScopedStores } = await import('./user-scope');
 const initialState = useChatStore.getState();
 
 const JID = 'web:alpha';
@@ -132,5 +133,133 @@ describe('work mode (工作方式)', () => {
       useChatStore.getState().updateWorkMode(JID, 'multi'),
     ).resolves.toBe(false);
     expect(useChatStore.getState().groups[JID].work_mode).toBeUndefined();
+  });
+});
+
+describe('workspace group memory approval', () => {
+  it.each([true, false])(
+    'saves %s and updates both group caches',
+    async (required) => {
+      const sibling = {
+        ...group,
+        folder: 'other',
+        requireGroupMemoryApproval: !required,
+      };
+      useChatStore.setState({ groups: { [JID]: group, 'web:other': sibling } });
+      useGroupsStore.setState({
+        groups: { [JID]: group, 'web:other': sibling },
+      });
+      apiPatchMock.mockResolvedValueOnce({
+        success: true,
+        requireGroupMemoryApproval: required,
+      });
+
+      await expect(
+        useChatStore.getState().updateGroupMemoryApproval(JID, required),
+      ).resolves.toBe(true);
+      expect(apiPatchMock).toHaveBeenCalledWith(
+        `/api/groups/${encodeURIComponent(JID)}`,
+        { requireGroupMemoryApproval: required },
+      );
+      expect(
+        useChatStore.getState().groups[JID].requireGroupMemoryApproval,
+      ).toBe(required);
+      expect(
+        useGroupsStore.getState().groups[JID].requireGroupMemoryApproval,
+      ).toBe(required);
+      expect(useChatStore.getState().groups['web:other']).toEqual(sibling);
+      expect(useGroupsStore.getState().groups['web:other']).toEqual(sibling);
+    },
+  );
+
+  it('uses the server value, including false', async () => {
+    apiPatchMock.mockResolvedValueOnce({
+      success: true,
+      requireGroupMemoryApproval: false,
+    });
+    await useChatStore.getState().updateGroupMemoryApproval(JID, true);
+    expect(useChatStore.getState().groups[JID].requireGroupMemoryApproval).toBe(
+      false,
+    );
+    expect(
+      useGroupsStore.getState().groups[JID].requireGroupMemoryApproval,
+    ).toBe(false);
+  });
+
+  it('preserves the saved setting when the server rejects a change', async () => {
+    const enabled = { ...group, requireGroupMemoryApproval: true };
+    useChatStore.setState({ groups: { [JID]: enabled } });
+    useGroupsStore.setState({ groups: { [JID]: enabled } });
+    apiPatchMock.mockRejectedValueOnce(new Error('forbidden'));
+
+    await expect(
+      useChatStore.getState().updateGroupMemoryApproval(JID, false),
+    ).resolves.toBe(false);
+    expect(useChatStore.getState().error).toBe('forbidden');
+    expect(useChatStore.getState().groups[JID].requireGroupMemoryApproval).toBe(
+      true,
+    );
+    expect(
+      useGroupsStore.getState().groups[JID].requireGroupMemoryApproval,
+    ).toBe(true);
+  });
+
+  it.each([
+    ['missing response', undefined],
+    ['null response', null],
+    ['missing setting', { success: true }],
+    ['null setting', { success: true, requireGroupMemoryApproval: null }],
+    ['string setting', { success: true, requireGroupMemoryApproval: 'false' }],
+    ['number setting', { success: true, requireGroupMemoryApproval: 0 }],
+    ['missing confirmation', { requireGroupMemoryApproval: false }],
+    ['rejected save', { success: false, requireGroupMemoryApproval: false }],
+    [
+      'non-boolean confirmation',
+      { success: 'true', requireGroupMemoryApproval: false },
+    ],
+  ])(
+    'preserves both caches for a 2xx response with %s',
+    async (_name, response) => {
+      const enabled = { ...group, requireGroupMemoryApproval: true };
+      useChatStore.setState({ groups: { [JID]: enabled } });
+      useGroupsStore.setState({ groups: { [JID]: enabled } });
+      const chatGroups = useChatStore.getState().groups;
+      const groups = useGroupsStore.getState().groups;
+      apiPatchMock.mockResolvedValueOnce(response);
+
+      await expect(
+        useChatStore.getState().updateGroupMemoryApproval(JID, false),
+      ).resolves.toBe(false);
+      expect(useChatStore.getState().error).toBe(
+        '群聊记忆审批设置保存失败，服务端未确认，请重试',
+      );
+      expect(useChatStore.getState().groups).toBe(chatGroups);
+      expect(useGroupsStore.getState().groups).toBe(groups);
+    },
+  );
+
+  it('does not publish a response after the signed-in user changes', async () => {
+    let resolveSave!: (result: unknown) => void;
+    apiPatchMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const pending = useChatStore
+      .getState()
+      .updateGroupMemoryApproval(JID, true);
+    resetUserScopedStores();
+    useChatStore.setState({ groups: { [JID]: group } });
+    useGroupsStore.setState({ groups: { [JID]: group } });
+    resolveSave({ success: true, requireGroupMemoryApproval: true });
+
+    await expect(pending).resolves.toBe(false);
+    expect(
+      useChatStore.getState().groups[JID].requireGroupMemoryApproval,
+    ).toBeUndefined();
+    expect(
+      useGroupsStore.getState().groups[JID].requireGroupMemoryApproval,
+    ).toBeUndefined();
   });
 });
